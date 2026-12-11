@@ -3,6 +3,24 @@
 All notable changes to devbench are documented in this file. Format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- **Terraform providers pinned to versions published before 2026-12-05
+  (HCSEC-2026-64).** Every module under `infra/terraform/modules` now pins
+  `hashicorp/aws` to `= 6.75.0` (published 2026-12-03) and commits a
+  `.terraform.lock.hcl` beside it and beside each Terragrunt unit
+  (`infra/terragrunt/network`, `infra/terragrunt/instances/_template`), with
+  `h1:` and `zh:` hashes for linux_amd64, linux_arm64, darwin_arm64 and
+  darwin_amd64. `.gitignore` no longer ignores lock files.
+  `tools/tf_provider_pin_guard.py` (run by
+  `tests/unit/test_tf_provider_pin_guard.py`) fails on a non-exact constraint, a
+  missing lock, a locked version published on or after the cutoff, or a `zh:`
+  hash absent from the official checksums in
+  `infra/terraform/provider-checksums.json`. The pin stays until the owner lifts
+  it.
+
 ## [0.6.0] -- 2026-08-20
 
 ### Added

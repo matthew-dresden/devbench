@@ -219,6 +219,11 @@ class TestViolations:
         )
         assert any("lock file has no entry for hashicorp/aws (pinned 6.75.0)" in v for v in run_check(tree))
 
+    def test_symlinked_directories_are_not_followed(self, tree: Path) -> None:
+        loop = module_dir(tree) / "loop"
+        loop.symlink_to(tree, target_is_directory=True)
+        assert run_check(tree) == []
+
     def test_vendor_and_cache_directories_are_not_scanned(self, tree: Path) -> None:
         cache = module_dir(tree) / ".terraform" / "modules" / "dep"
         cache.mkdir(parents=True)
@@ -268,6 +273,22 @@ class TestMain:
         assert "cannot read checksum table" in capsys.readouterr().err
 
 
+TABLE_FOR_PIN_ONLY = {
+    "cutoff": CUTOFF,
+    "providers": {
+        ADDRESS: {
+            PIN: {
+                "published_at": "2026-12-03T20:04:31Z",
+                "sha256sums_url": f"https://releases.hashicorp.com/terraform-provider-aws/{PIN}/terraform-provider-aws_{PIN}_SHA256SUMS",
+                "sha256sums": dict(
+                    sorted({**PLATFORM_ZIPS, f"terraform-provider-aws_{PIN}_manifest.json": MANIFEST_SUM}.items())
+                ),
+            }
+        }
+    },
+}
+
+
 @pytest.mark.unit
 class TestRefresh:
     def test_refresh_rebuilds_the_table_from_the_lock_files(self, tree: Path) -> None:
@@ -313,6 +334,62 @@ class TestRefresh:
         assert guard.main(["--root", str(tree), "--table", "provider-checksums.json", "--refresh"]) == 1
         assert "ERROR: fetching https://registry.terraform.io/v2/providers/hashicorp/aws" in capsys.readouterr().err
 
+    def test_refresh_fails_when_the_registry_does_not_list_the_locked_version(self, tree: Path) -> None:
+        registry = {
+            "included": [{"type": "provider-versions", "attributes": {"version": "1.0.0", "published-at": "x"}}]
+        }
+        table_path = tree / "provider-checksums.json"
+        with pytest.raises(guard.TableError, match=r"registry does not list hashicorp/aws 6\.75\.0"):
+            guard.refresh_table(tree, table_path, lambda url: json.dumps(registry).encode())
+
+    def test_refresh_fails_when_the_registry_reply_is_not_json(self, tree: Path) -> None:
+        with pytest.raises(guard.TableError, match="not a provider-versions document"):
+            guard.refresh_table(tree, tree / "provider-checksums.json", lambda url: b"<html>error</html>")
+
+    def test_refresh_fails_when_the_official_sums_file_is_empty(self, tree: Path) -> None:
+        registry = {"included": [{"type": "provider-versions", "attributes": {"version": PIN, "published-at": "x"}}]}
+
+        def fetcher(url: str) -> bytes:
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"\n"
+
+        with pytest.raises(guard.TableError, match="lists no files"):
+            guard.refresh_table(tree, tree / "provider-checksums.json", fetcher)
+
+    def test_refresh_rejects_a_lock_entry_that_is_not_a_registry_address(self, tree: Path) -> None:
+        (module_dir(tree) / guard.LOCK_NAME).write_text(
+            'provider "example" {\n  version = "1.0.0"\n}\n', encoding="utf-8"
+        )
+        with pytest.raises(guard.TableError, match="is not a registry address"):
+            guard.refresh_table(tree, tree / "provider-checksums.json", lambda url: b"")
+
+    def test_main_refresh_succeeds_through_the_cli(self, tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        registry = {
+            "included": [
+                {"type": "provider-versions", "attributes": {"version": PIN, "published-at": "2026-12-03T20:04:31Z"}}
+            ]
+        }
+        timeouts: list[int] = []
+
+        def fake_fetch(url: str, timeout_seconds: int) -> bytes:
+            timeouts.append(timeout_seconds)
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"a" * 64 + b"  f.zip\n"
+
+        monkeypatch.setattr(guard, "fetch", fake_fetch)
+        assert (
+            guard.main(
+                ["--root", str(tree), "--table", "provider-checksums.json", "--refresh", "--timeout-seconds", "7"]
+            )
+            == 0
+        )
+        assert set(timeouts) == {7}
+        rebuilt = json.loads((tree / "provider-checksums.json").read_text(encoding="utf-8"))
+        assert rebuilt["providers"][ADDRESS][PIN]["published_at"] == "2026-12-03T20:04:31Z"
+
+    @pytest.mark.parametrize("seconds", ["0", "-3", "abc"])
+    def test_timeout_must_be_a_positive_number(self, seconds: str) -> None:
+        with pytest.raises(SystemExit):
+            guard.build_parser().parse_args(["--timeout-seconds", seconds])
+
     def test_third_party_sums_come_from_the_github_release(self) -> None:
         assert guard.sha256sums_url("integrations/github", "6.0.0") == (
             "https://github.com/integrations/terraform-provider-github/releases/download/v6.0.0/terraform-provider-github_6.0.0_SHA256SUMS"
@@ -321,22 +398,6 @@ class TestRefresh:
     def test_fetch_failure_is_loud(self) -> None:
         with pytest.raises(OSError, match=r"fetching https://127\.0\.0\.1:1/x failed"):
             guard.fetch("https://127.0.0.1:1/x", timeout_seconds=2)
-
-
-TABLE_FOR_PIN_ONLY = {
-    "cutoff": CUTOFF,
-    "providers": {
-        ADDRESS: {
-            PIN: {
-                "published_at": "2026-12-03T20:04:31Z",
-                "sha256sums_url": f"https://releases.hashicorp.com/terraform-provider-aws/{PIN}/terraform-provider-aws_{PIN}_SHA256SUMS",
-                "sha256sums": dict(
-                    sorted({**PLATFORM_ZIPS, f"terraform-provider-aws_{PIN}_manifest.json": MANIFEST_SUM}.items())
-                ),
-            }
-        }
-    },
-}
 
 
 @pytest.mark.unit

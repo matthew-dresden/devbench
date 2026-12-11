@@ -52,8 +52,9 @@ lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
   `network` and `ec2-dev-instance` modules are also consumed by Terragrunt
   units. The units (`terragrunt/network`, `terragrunt/instances/_template`)
   commit their own lock file; Terragrunt copies it into its working directory on
-  `init`. An in-repo operator leaf (`terragrunt/instances/<slug>`, gitignored)
-  needs a copy of the template's lock file next to its `terragrunt.hcl`.
+  `init`. An operator leaf, in repo (`terragrunt/instances/<slug>`, gitignored)
+  or out of repo (`$DEVBENCH_INSTANCES_DIR/<slug>`), needs a copy of the
+  template's lock file next to its `terragrunt.hcl`.
 - Lock files hold `h1:` and `zh:` hashes for linux_amd64, linux_arm64,
   darwin_arm64 and darwin_amd64. Generate them without cloud credentials and
   without running a provider, with a Terraform CLI that predates the advisory:
@@ -63,8 +64,8 @@ lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
   `.terraform/`.
 - `terraform/provider-checksums.json` records the registry publish time and the
   official `SHA256SUMS` entries of every pinned version. After changing a pin
-  or a lock file, run `uv run python tools/tf_provider_pin_guard.py --refresh`
-  (online) to rebuild it, then `uv run python tools/tf_provider_pin_guard.py`
+  or a lock file, run `python3 tools/tf_provider_pin_guard.py --refresh`
+  (online) to rebuild it, then `python3 tools/tf_provider_pin_guard.py`
   (offline) to check the repository. The same check runs in
   `tests/unit/test_tf_provider_pin_guard.py` as part of `make test`.
 - To change a pin, edit the constraint in every module that declares it,

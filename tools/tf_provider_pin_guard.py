@@ -11,8 +11,8 @@ times) of every pinned provider version. It reports a violation when:
 
 * a ``required_providers`` entry in a directory that holds ``*.tf`` files is
   not an exact ``= X.Y.Z`` pin (every directory under ``infra/terraform`` is
-  initialised by the ``infra-validate`` workflow and consumed by Terragrunt, so
-  every one is treated as a root);
+  initialised by the ``infra-validate`` workflow, so every one is treated as a
+  root; ``network`` and ``ec2-dev-instance`` are also consumed by Terragrunt units);
 * a directory with ``*.tf`` files, or a Terragrunt unit (a ``terragrunt.hcl``
   with ``terraform { source = ... }``), has no ``.terraform.lock.hcl``;
 * a lock file records a version the table does not list, or one the table says
@@ -60,7 +60,8 @@ LOCK_VERSION = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 LOCK_HASH = re.compile(r'"((?:h1|zh):[^"]+)"')
 ENTRY_START = re.compile(r"([A-Za-z_][\w-]*)\s*=\s*([{\"])")
 ATTRIBUTE = re.compile(r'(source|version)\s*=\s*"([^"]*)"')
-UNIT_SOURCE = re.compile(r"terraform\s*\{[^}]*?\bsource\s*=", re.DOTALL)
+TERRAFORM_BLOCK = re.compile(r"\bterraform\s*\{")
+SOURCE_ATTRIBUTE = re.compile(r"\bsource\s*=")
 
 Fetcher = Callable[[str], bytes]
 
@@ -187,9 +188,31 @@ def _walk(root: Path) -> Iterator[Path]:
         stack.extend(child for child in sorted(current.iterdir()) if child.is_dir() and child.name not in SKIP_DIRS)
 
 
+def _top_level(body: str) -> str:
+    """Return ``body`` with every nested ``{...}`` block removed, keeping only depth-0 text."""
+    kept: list[str] = []
+    depth = 0
+    for ch in body:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0:
+            kept.append(ch)
+    return "".join(kept)
+
+
 def _is_terragrunt_unit(directory: Path) -> bool:
+    """A directory whose ``terragrunt.hcl`` has a ``terraform`` block with a top-level ``source`` attribute."""
     hcl = directory / "terragrunt.hcl"
-    return hcl.is_file() and UNIT_SOURCE.search(_strip_comments(hcl.read_text(encoding="utf-8"))) is not None
+    if not hcl.is_file():
+        return False
+    text = _strip_comments(hcl.read_text(encoding="utf-8"))
+    for header in TERRAFORM_BLOCK.finditer(text):
+        end = _matching_brace(text, header.end() - 1)
+        if end != -1 and SOURCE_ATTRIBUTE.search(_top_level(text[header.end() : end])):
+            return True
+    return False
 
 
 def _check_constraints(directory: Path, label: str) -> tuple[list[str], dict[str, str]]:
@@ -287,6 +310,8 @@ def fetch(url: str, timeout_seconds: int = DEFAULT_FETCH_TIMEOUT_SECONDS) -> byt
             "--location",
             "--proto",
             "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             str(timeout_seconds),
             url,
@@ -319,6 +344,8 @@ def refresh_table(root: Path, table_path: Path, fetcher: Fetcher = fetch) -> Non
                 (address, version)
                 for address, (version, _) in parse_lock(lock_path.read_text(encoding="utf-8")).items()
             )
+    if not wanted:
+        raise TableError(f"no {LOCK_NAME} files found under {root}; nothing to refresh the table from")
     providers: dict[str, dict[str, dict[str, object]]] = {}
     for address, version in sorted(wanted):
         namespace, name = address.split("/")
@@ -368,8 +395,8 @@ def main(argv: list[str] | None = None) -> int:
             refresh_table(args.root, table_path, functools.partial(fetch, timeout_seconds=args.timeout_seconds))
             return 0
         violations = check(args.root, table_path)
-    except TableError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except (TableError, OSError, KeyError, ValueError) as exc:
+        print(f"ERROR: {exc!r}" if isinstance(exc, KeyError) else f"ERROR: {exc}", file=sys.stderr)
         return 1
     for violation in violations:
         print(f"ERROR: {violation}", file=sys.stderr)

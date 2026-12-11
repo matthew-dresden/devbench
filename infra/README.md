@@ -47,11 +47,13 @@ Providers are pinned to versions published before 2026-12-05 until the owner
 lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
 
 - Every directory under `terraform/modules/` is initialised by the
-  `infra-validate` workflow and consumed by a Terragrunt unit, so each one
-  declares an exact `version = "= X.Y.Z"` for every provider and commits a
-  `.terraform.lock.hcl` beside it. The Terragrunt units
-  (`terragrunt/network`, `terragrunt/instances/_template`) commit their own
-  lock file; Terragrunt copies it into its working directory on `init`.
+  `infra-validate` workflow, so each one declares an exact `version = "= X.Y.Z"`
+  for every provider and commits a `.terraform.lock.hcl` beside it. The
+  `network` and `ec2-dev-instance` modules are also consumed by Terragrunt
+  units. The units (`terragrunt/network`, `terragrunt/instances/_template`)
+  commit their own lock file; Terragrunt copies it into its working directory on
+  `init`. An in-repo operator leaf (`terragrunt/instances/<slug>`, gitignored)
+  needs a copy of the template's lock file next to its `terragrunt.hcl`.
 - Lock files hold `h1:` and `zh:` hashes for linux_amd64, linux_arm64,
   darwin_arm64 and darwin_amd64. Generate them without cloud credentials and
   without running a provider, with a Terraform CLI that predates the advisory:
@@ -67,5 +69,8 @@ lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
   `tests/unit/test_tf_provider_pin_guard.py` as part of `make test`.
 - To change a pin, edit the constraint in every module that declares it,
   regenerate the lock files, refresh the table, and review the new version's
-  publish time. The guard fails if the lock names a version published on or
-  after the cutoff stored in the table.
+  publish time. The guard fails if a lock names a version published on or after
+  the cutoff stored in the table.
+- To lift the pin, the owner changes the `cutoff` in
+  `terraform/provider-checksums.json` (or retires the guard and its test), then
+  moves the constraints and locks to the wanted versions as above.

@@ -16,9 +16,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   darwin_amd64. `.gitignore` no longer ignores lock files.
   `tools/tf_provider_pin_guard.py` (run by
   `tests/unit/test_tf_provider_pin_guard.py`) fails on a non-exact constraint, a
-  missing lock, a locked version published on or after the cutoff, or a `zh:`
-  hash absent from the official checksums in
-  `infra/terraform/provider-checksums.json`. The pin stays until the owner lifts
+  missing lock, a locked version published on or after the cutoff, a `zh:` hash
+  absent from the official checksums in
+  `infra/terraform/provider-checksums.json`, a lock missing a platform's `zh:`
+  hash, or a lock with fewer than four `h1:` hashes. The pin stays until the owner lifts
   it.
 
 ## [0.6.0] -- 2026-08-20

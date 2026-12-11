@@ -153,6 +153,23 @@ class TestViolations:
         (unit / guard.LOCK_NAME).write_text(lock_text(), encoding="utf-8")
         assert run_check(tree) == []
 
+    def test_terragrunt_unit_with_a_nested_block_before_source_still_needs_a_lock(self, tree: Path) -> None:
+        unit = tree / "infra" / "terragrunt" / "network"
+        unit.mkdir(parents=True)
+        (unit / "terragrunt.hcl").write_text(
+            'terraform {\n  extra_arguments "retry" {\n    commands = ["init"]\n  }\n  source = "x"\n}\n',
+            encoding="utf-8",
+        )
+        assert run_check(tree) == [f"infra/terragrunt/network: missing {guard.LOCK_NAME}"]
+
+    def test_terragrunt_nested_source_attribute_is_not_a_unit(self, tree: Path) -> None:
+        root_dir = tree / "infra" / "terragrunt"
+        root_dir.mkdir(parents=True)
+        (root_dir / "terragrunt.hcl").write_text(
+            'terraform {\n  before_hook "x" {\n    source = "y"\n  }\n}\n', encoding="utf-8"
+        )
+        assert run_check(tree) == []
+
     def test_terragrunt_root_without_terraform_source_is_not_a_unit(self, tree: Path) -> None:
         root_dir = tree / "infra" / "terragrunt"
         root_dir.mkdir(parents=True)
@@ -279,6 +296,22 @@ class TestRefresh:
             f"https://releases.hashicorp.com/terraform-provider-aws/{PIN}/terraform-provider-aws_{PIN}_SHA256SUMS",
         ]
         assert run_check(tree) == []
+
+    def test_refresh_without_any_lock_file_fails_loudly(self, tmp_path: Path) -> None:
+        table = tmp_path / "provider-checksums.json"
+        table.write_text(json.dumps({"cutoff": CUTOFF, "providers": {}}), encoding="utf-8")
+        with pytest.raises(guard.TableError, match="nothing to refresh"):
+            guard.refresh_table(tmp_path, table, lambda url: b"")
+
+    def test_main_reports_a_refresh_fetch_failure_as_an_error(
+        self, tree: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def failing_fetch(url: str, timeout_seconds: int) -> bytes:
+            raise OSError(f"fetching {url} failed: offline")
+
+        monkeypatch.setattr(guard, "fetch", failing_fetch)
+        assert guard.main(["--root", str(tree), "--table", "provider-checksums.json", "--refresh"]) == 1
+        assert "ERROR: fetching https://registry.terraform.io/v2/providers/hashicorp/aws" in capsys.readouterr().err
 
     def test_third_party_sums_come_from_the_github_release(self) -> None:
         assert guard.sha256sums_url("integrations/github", "6.0.0") == (

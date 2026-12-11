@@ -204,7 +204,7 @@ define _require_owner
 	  echo "  export DEVBENCH_INSTANCES_DIR=\$$HOME/.devbench/instances" >&2; \
 	  echo "Then copy the in-repo template once:" >&2; \
 	  echo "  mkdir -p \"\$$DEVBENCH_INSTANCES_DIR/$(EC2_LEAF_SLUG)\"" >&2; \
-	  echo "  cp infra/terragrunt/instances/_template/terragrunt.hcl \"\$$DEVBENCH_INSTANCES_DIR/$(EC2_LEAF_SLUG)/\"" >&2; \
+	  echo "  cp infra/terragrunt/instances/_template/terragrunt.hcl infra/terragrunt/instances/_template/.terraform.lock.hcl \"\$$DEVBENCH_INSTANCES_DIR/$(EC2_LEAF_SLUG)/\"" >&2; \
 	  echo "Edit the copy with your email/user/key, then re-run this target." >&2; \
 	  exit 1; \
 	fi

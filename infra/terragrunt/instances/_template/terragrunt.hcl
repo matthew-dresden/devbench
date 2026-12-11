@@ -6,6 +6,7 @@
 #     devbench checkout, survives `git clean`):
 #       mkdir -p ~/.devbench/instances/<your-slug>
 #       cp infra/terragrunt/instances/_template/terragrunt.hcl \
+#          infra/terragrunt/instances/_template/.terraform.lock.hcl \
 #          ~/.devbench/instances/<your-slug>/
 #       export DEVBENCH_INSTANCES_DIR=$HOME/.devbench/instances
 #       export DEVBENCH_DEVBENCH_REPO=$(pwd)   # absolute path to this checkout

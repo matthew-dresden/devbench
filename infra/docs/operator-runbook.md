@@ -32,6 +32,7 @@ Your leaf lives in `~/.devbench/instances/<slug>/` and survives `git clean`, bra
 ```bash
 mkdir -p ~/.devbench/instances/bob-smith
 cp <devbench-checkout>/infra/terragrunt/instances/_template/terragrunt.hcl \
+   <devbench-checkout>/infra/terragrunt/instances/_template/.terraform.lock.hcl \
    ~/.devbench/instances/bob-smith/
 
 # Add to your ~/.zshrc or ~/.bashrc so every shell sees them.
@@ -46,6 +47,8 @@ export AWS_ACCOUNT_ID="<your aws account id>"
 export AWS_REGION="<your aws region, e.g. us-east-1>"
 export AWS_PROFILE="<your aws sso profile name>"
 ```
+
+The lock file pins the AWS provider to a version published before 2026-12-05 and records its hashes (see `infra/README.md`, "Terraform provider pin"); keep it next to your leaf's `terragrunt.hcl`.
 
 Then edit `~/.devbench/instances/bob-smith/terragrunt.hcl`. Re-clone devbench whenever you like — your leaf is unaffected.
 

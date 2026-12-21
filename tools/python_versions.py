@@ -32,8 +32,8 @@ Exit codes:
 
 Importable: ``parse_python_versions(text, source)`` is pure (TOML text in, the
 sorted list out, or a ``PythonVersionsError`` whose ``str()`` is the stderr
-line), so the release merge gate can validate the ``pyproject.toml`` of a pull
-request head fetched from the API, with no temporary file.
+line), so a caller, such as the planned merge gate, can validate the ``pyproject.toml``
+of a pull request head fetched from the API, with no temporary file.
 """
 
 from __future__ import annotations

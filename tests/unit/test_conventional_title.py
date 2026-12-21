@@ -1263,13 +1263,12 @@ class TestConfigErrorsNeverEscape:
     def test_load_rules_reports_an_unreadable_file_as_a_config_error_with_the_system_text(
         self, tmp_path: Path, kind: str
     ) -> None:
+        # `system_text` is computed here, by opening the same path (`OSError.strerror`) or decoding the
+        # same bytes (`UnicodeDecodeError.reason`), so the whole message is compared, not a fragment.
         path, system_text = _unreadable_pyproject(tmp_path, kind)
         with pytest.raises(ct.ConfigError) as excinfo:
             ct.load_rules(path)
-        message = str(excinfo.value)
-        assert message.startswith(CANNOT_READ_PREFIX)
-        assert "\n" not in message
-        assert system_text in message
+        assert str(excinfo.value) == f"{CANNOT_READ_PREFIX}{system_text}"
 
     @pytest.mark.parametrize("kind", ["directory", "non-utf-8-bytes"])
     def test_main_exits_3_with_the_single_cannot_read_message_for_an_unreadable_file(
@@ -1277,9 +1276,8 @@ class TestConfigErrorsNeverEscape:
     ) -> None:
         path, system_text = _unreadable_pyproject(tmp_path, kind)
         outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
-        message = _assert_single_config_error_line(outcome)
-        assert message.startswith(CANNOT_READ_PREFIX)
-        assert system_text in message
+        assert _assert_single_config_error_line(outcome) == f"{CANNOT_READ_PREFIX}{system_text}"
+        assert outcome == Outcome(3, "", f"{CANNOT_READ_PREFIX}{system_text}\n")
 
     def test_a_missing_file_stays_e_title_20_and_not_a_read_failure(self, tmp_path: Path) -> None:
         with pytest.raises(ct.ConfigError) as excinfo:
@@ -1324,6 +1322,63 @@ class TestConfigErrorsNeverEscape:
         patch = "[]" if key == "patch_tags" else None
         path = _write_pyproject(tmp_path, _pyproject_raw(STANDARD_ALLOWED_RAW, minor, patch))
         assert ct.load_rules(path).allowed_types == ALLOWED_TYPES
+
+
+# ---------------------------------------------------------------------------
+# `allowed_tags` that is not a list (a string, a number, a boolean, a table) is
+# the E-TITLE-22 error: it must never be iterated as if it were a list, which would
+# raise TypeError, split a string into letters, or accept the keys of a table.
+# ---------------------------------------------------------------------------
+
+NOT_A_LIST_ALLOWED_SHAPES = [
+    ("string", '"feat"'),
+    ("int", "5"),
+    ("bool", "true"),
+    ("float", "1.5"),
+    ("table", "{ feat = true }"),
+]
+
+# Each shape twice: next to valid `minor_tags` and `patch_tags` lists, and alone.
+NOT_A_LIST_ALLOWED_PYPROJECTS = [
+    pytest.param(_pyproject_raw(raw, minor, patch), id=f"{shape}-{variant}")
+    for shape, raw in NOT_A_LIST_ALLOWED_SHAPES
+    for variant, minor, patch in (
+        ("with-minor-and-patch", VALID_MINOR_RAW, VALID_PATCH_RAW),
+        ("alone", None, None),
+    )
+]
+
+NOT_A_LIST_ALLOWED_SCRIPT_PYPROJECTS = [
+    pytest.param(_pyproject_raw(raw, VALID_MINOR_RAW, VALID_PATCH_RAW), id=shape)
+    for shape, raw in NOT_A_LIST_ALLOWED_SHAPES
+]
+
+
+class TestAllowedTagsThatIsNotAList:
+    @pytest.mark.parametrize("text", NOT_A_LIST_ALLOWED_PYPROJECTS)
+    def test_load_rules_raises_the_allowed_tags_missing_message(self, tmp_path: Path, text: str) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_write_pyproject(tmp_path, text))
+        assert str(excinfo.value) == MSG_ALLOWED_TAGS_MISSING
+
+    @pytest.mark.parametrize("text", NOT_A_LIST_ALLOWED_PYPROJECTS)
+    def test_main_exits_3_with_the_single_allowed_tags_missing_message(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+    ) -> None:
+        path = _write_pyproject(tmp_path, text)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        assert _assert_single_config_error_line(outcome) == MSG_ALLOWED_TAGS_MISSING
+        assert outcome == Outcome(3, "", f"{MSG_ALLOWED_TAGS_MISSING}\n")
+        assert "Traceback" not in outcome.err
+
+    @pytest.mark.parametrize("text", NOT_A_LIST_ALLOWED_SCRIPT_PYPROJECTS)
+    def test_the_script_exits_3_with_the_single_allowed_tags_missing_message(self, tmp_path: Path, text: str) -> None:
+        path = _write_pyproject(tmp_path, text)
+        result = _run_tool("--title", "feat: x", "--pyproject", str(path))
+        assert result.returncode == 3
+        assert result.stdout == ""
+        assert result.stderr == f"{MSG_ALLOWED_TAGS_MISSING}\n"
+        assert "Traceback" not in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -1723,6 +1778,96 @@ class TestUnwritableStepSummary:
         assert _check(capsys, pyproject, title).code == code
         written = summary.read_text(encoding="utf-8")
         assert all(needle in written for needle in needles)
+
+
+# ---------------------------------------------------------------------------
+# The exact text appended to GITHUB_STEP_SUMMARY: the `### PR title` heading, a
+# blank line, the verdict as a block indented by four spaces (so title text can never
+# be read as Markdown), and a closing blank line. An empty GITHUB_STEP_SUMMARY counts
+# as unset: nothing is written and the exit code is unchanged. GITHUB_ACTIONS is
+# irrelevant to the summary, so these tests run it both unset and true.
+# ---------------------------------------------------------------------------
+
+VALID_SUMMARY_BLOCK = "### PR title\n\n    valid: feat(release): add merge gate\n    bump: minor\n\n"
+INVALID_SUMMARY_BLOCK = (
+    "### PR title\n\n"
+    '    invalid PR title: type "Feat" is not allowed\n'
+    "    expected: <type>[(<scope>)][!]: <subject>\n"
+    "    allowed types: build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test\n"
+    "\n"
+)
+ACTIONS_SETTINGS = [pytest.param(None, id="actions-unset"), pytest.param("true", id="actions-true")]
+
+
+class TestStepSummaryText:
+    @pytest.mark.parametrize("actions", ACTIONS_SETTINGS)
+    def test_a_valid_title_appends_exactly_the_heading_and_the_indented_verdict(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        actions: str | None,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        if actions is not None:
+            monkeypatch.setenv("GITHUB_ACTIONS", actions)
+        assert _check(capsys, pyproject, "feat(release): add merge gate").code == 0
+        assert summary.read_text(encoding="utf-8") == VALID_SUMMARY_BLOCK
+
+    @pytest.mark.parametrize("actions", ACTIONS_SETTINGS)
+    def test_an_invalid_title_appends_exactly_the_heading_and_the_indented_failure_lines(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        actions: str | None,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        if actions is not None:
+            monkeypatch.setenv("GITHUB_ACTIONS", actions)
+        assert _check(capsys, pyproject, "Feat: x").code == 1
+        assert summary.read_text(encoding="utf-8") == INVALID_SUMMARY_BLOCK
+
+    def test_the_block_goes_after_the_existing_content_and_each_run_adds_one(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pyproject: Path
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        _check(capsys, pyproject, "feat(release): add merge gate")
+        _check(capsys, pyproject, "Feat: x")
+        assert summary.read_text(encoding="utf-8") == "# existing\n" + VALID_SUMMARY_BLOCK + INVALID_SUMMARY_BLOCK
+
+    @pytest.mark.parametrize(
+        ("title", "code", "out", "err"),
+        [
+            pytest.param("feat: x", 0, "valid: feat: x\nbump: minor\n", "", id="valid"),
+            pytest.param(
+                "Feat: x", 1, "", _failure_stderr('invalid PR title: type "Feat" is not allowed'), id="invalid"
+            ),
+        ],
+    )
+    def test_an_empty_summary_variable_writes_nothing_and_keeps_the_exit_code(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        title: str,
+        code: int,
+        out: str,
+        err: str,
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.chdir(work)
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", "")
+        assert _check(capsys, pyproject, title) == Outcome(code, out, err)
+        assert list(work.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """conventional_title: validate a pull request title as a conventional commit.
 
-The title of a pull request becomes the squash commit subject on main, and the
-release tooling reads that subject to decide the next version. This tool accepts
+The title of a pull request into main becomes the squash commit subject on main. The
+planned release workflow is meant to read that subject with python-semantic-release
+(PSR) to choose the next version; no such workflow exists yet. This tool accepts
 exactly the titles of one fixed grammar (spec 1 section 4.1)::
 
     <type>[(<scope>)][!]: <subject>
@@ -11,7 +12,8 @@ exactly the titles of one fixed grammar (spec 1 section 4.1)::
 in pyproject.toml, in the configured order. ``scope`` matches ``[a-z0-9][a-z0-9._/,-]*``.
 ``subject`` starts and ends with a non-whitespace character. No control character may
 appear anywhere, and the title has at most MAX_TITLE_LENGTH characters. Every accepted
-title is read by python-semantic-release as the same type, scope and breaking flag.
+title matches PSR's conventional-commit header regex with the same type, scope and
+breaking flag.
 
 The checks run in this order and stop at the first failure: empty, control character,
 length, header shape, type allowed, scope, subject, ambiguity. A valid title gets a
@@ -91,12 +93,13 @@ SUBJECT_PATTERN = r"\S(?:.*\S)?"
 TAG_PATTERN = r"[a-z]+"
 CONTROL_CATEGORY = "Cc"
 
-# E-TITLE-09 (a rule beyond the section 4.1 grammar). With a scope, python-semantic-release
-# ends the scope at the LAST ")" that is followed by an optional "!" and then ":" and
-# whitespace. A subject that holds such a sequence would be read with another scope and
-# possibly another breaking flag than this grammar gives it, so the sequence is rejected.
-# That keeps every accepted title read identically by the release tooling (AC-7). A title
-# without a scope is unaffected, because the release tooling's scope group cannot start.
+# E-TITLE-09 (a rule beyond the section 4.1 grammar). With a scope, PSR's header regex
+# (python-semantic-release) ends the scope at the LAST ")" that is followed by an optional
+# "!" and then ":" and whitespace. A subject that holds such a sequence would be parsed with
+# another scope and possibly another breaking flag than this grammar gives it, so the
+# sequence is rejected. That keeps every accepted title parsing under PSR's regex as the
+# same type, scope and breaking flag (AC-7). A title without a scope is unaffected, because
+# the regex's optional scope group has no "(" to start from.
 AMBIGUOUS_SUBJECT = re.compile(r"\)!?:\s")
 
 # A title read loosely, only to explain why the grammar rejected it: a word, an optional
@@ -132,7 +135,7 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class TitleRules:
-    """The title types and which of them release; built only by ``load_rules``."""
+    """The title types and which of them select a minor or patch bump; built only by ``load_rules``."""
 
     allowed_types: tuple[str, ...]
     minor_types: tuple[str, ...]
@@ -276,8 +279,9 @@ def _bump(commit_type: str, breaking: bool, rules: TitleRules) -> str:
 def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> TitleVerdict:
     """Validate ``title`` against ``rules``; pure, no I/O.
 
-    ``enforce_length=False`` skips only the length check (the merge gate validates the final
-    squash string, which carries a ``(#n)`` suffix); every other check still applies.
+    ``enforce_length=False`` skips only the length check. It exists for a caller that validates
+    a final squash string, which carries a ``(#n)`` suffix, as the planned merge gate is
+    expected to; every other check still applies.
     """
     reason = _text_failure(title, enforce_length=enforce_length)
     if reason is not None:

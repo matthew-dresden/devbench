@@ -185,7 +185,7 @@ make format               # Auto-format with ruff
 make typecheck            # mypy type checking
 make test                 # All tests (unit + functional)
 make check-title          # Validate a PR title (TITLE="feat: subject")
-make lint-workflows       # actionlint + yamllint over .github (pinned)
+make lint-workflows       # actionlint (.github/workflows) + yamllint (.github), pinned
 make report               # Show backlog progress report
 make report-session       # Show progress since a timestamp (SINCE=<iso-ts>)
 make clean                # Remove caches

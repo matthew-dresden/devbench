@@ -62,6 +62,25 @@ SUBPROCESS_TIMEOUT_SECONDS = 600
 # parametrised tests below discover from the directory.
 PR_A_WORKFLOWS = ("ci.yml", "codeql-analysis.yml", "pr-title.yml")
 
+# Sections 1.2, 4.2 and 11.1: the complete `on:` mapping of each PR A workflow. A bare event such as
+# `workflow_dispatch:` is the empty mapping; `types` lists are compared without regard to order.
+# ci.yml and codeql-analysis.yml run for pull requests into any base and for pushes to main (11.1);
+# ci.yml also runs on manual dispatch (1.2); pr-title.yml runs for pull requests into main only (4.2).
+EXPECTED_TRIGGERS: dict[str, dict[str, dict[str, Any]]] = {
+    "ci.yml": {
+        "push": {"branches": ["main"]},
+        "pull_request": {"types": ["opened", "reopened", "synchronize"]},
+        "workflow_dispatch": {},
+    },
+    "codeql-analysis.yml": {
+        "push": {"branches": ["main"]},
+        "pull_request": {"types": ["opened", "reopened", "synchronize"]},
+    },
+    "pr-title.yml": {
+        "pull_request": {"branches": ["main"], "types": ["edited", "opened", "reopened", "synchronize"]},
+    },
+}
+
 # Section 4.5 items 3 and 10: the job ids and their check names in ci.yml.
 CI_JOB_NAMES = {
     "lint-ruff": "Lint (ruff)",
@@ -342,6 +361,13 @@ def _triggers(doc: dict[Any, Any]) -> dict[str, Any]:
     triggers = doc.get("on", doc.get(True))
     assert isinstance(triggers, dict), "the workflow has no `on` mapping"
     return triggers
+
+
+def _normalized_trigger(config: Any) -> dict[str, Any]:
+    """An event's settings with a bare event as ``{}`` and each ``types`` list sorted."""
+    settings = config or {}
+    assert isinstance(settings, dict), f"an event must be bare or a mapping, got {config!r}"
+    return {key: sorted(value) if key == "types" else value for key, value in settings.items()}
 
 
 def _jobs(doc: dict[Any, Any]) -> dict[str, dict[str, Any]]:
@@ -738,6 +764,20 @@ def test_ci_pull_request_trigger_has_no_branch_filter_and_keeps_its_types() -> N
 
 def test_ci_push_trigger_is_main_only() -> None:
     assert _triggers(_workflow("ci.yml")).get("push") == {"branches": ["main"]}
+
+
+@pytest.mark.parametrize("workflow", list(EXPECTED_TRIGGERS))
+def test_workflow_triggers_are_exactly_the_ones_the_spec_states(workflow: str) -> None:
+    # Dropping an event (for example the manual dispatch), adding one, or filtering a branch or an
+    # event type changes which PRs and pushes get a required check, so the whole mapping is pinned.
+    triggers = _triggers(_workflow(workflow))
+    expected = EXPECTED_TRIGGERS[workflow]
+    missing = sorted(set(expected) - set(triggers))
+    unexpected = sorted(set(triggers) - set(expected))
+    assert not missing and not unexpected, f"{workflow}: `on:` lacks {missing} and has unexpected {unexpected}"
+    for event, settings in expected.items():
+        actual = _normalized_trigger(triggers[event])
+        assert actual == settings, f"{workflow}: `{event}` settings are {actual}, the spec states {settings}"
 
 
 def test_ci_cancel_in_progress_is_true_only_for_pull_requests() -> None:

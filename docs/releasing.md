@@ -1,6 +1,6 @@
 # Releasing and merging to main
 
-A pull request into `main` needs a conventional title, passes fourteen required checks and runs on a pinned toolchain. This page states the title rule, lists the checks with the operator steps that put them in force, and names the place where each toolchain pin lives. No release automation runs yet. Secret scanning has its own page: [secret-scanning.md](secret-scanning.md).
+A pull request into `main` carries a conventional title, runs fourteen checks that will be required once the operator applies step G-2, and builds on a pinned toolchain. This page states the title rule, lists the checks with the operator steps that put them in force, and names the place where each toolchain pin lives. No release automation runs yet. Secret scanning has its own page: [secret-scanning.md](secret-scanning.md).
 
 ## The PR title rule
 
@@ -17,7 +17,7 @@ The title of a pull request into `main` becomes the squash commit subject on `ma
 - `!` is optional and marks a breaking change.
 - A colon and one space follow, then the subject. The subject starts and ends with a character that is not whitespace.
 - The title holds at most 100 characters and no control character (newline, tab or any other).
-- With a scope, the subject must not contain `)` followed by `:` or `!:` and whitespace. Release tooling (python-semantic-release) ends the scope at the last such `)`, so it would read a different scope and a different breaking marker than this rule does. `fix(api): handle retry (v2): again` is rejected. `fix(api): handle retry (v2) again` is accepted.
+- With a scope, the subject must not contain `)` followed by `:` or `!:` and whitespace. python-semantic-release, the planned reader of the squash subject, ends the scope at the last such `)`, so it would read a different scope and a different breaking marker than this rule does. `fix(api): handle retry (v2): again` is rejected. `fix(api): handle retry (v2) again` is accepted.
 
 ### Type to bump
 
@@ -39,6 +39,7 @@ The `PR title` check prints the bump below for a valid title. Nothing releases f
 
 ```console
 $ make check-title TITLE="feat(release): add merge gate"
+python3 tools/conventional_title.py --title-env CHECK_TITLE
 valid: feat(release): add merge gate
 bump: minor
 ```
@@ -70,7 +71,7 @@ The `main-protection` ruleset requires these fourteen contexts from the GitHub A
 | `Tests (Python 3.14)` | the suite on that Python version |
 | `Analyze (python)` | CodeQL |
 | `Workflow lint` | `make lint-workflows`: actionlint over `.github/workflows` (its default) and yamllint over `.github` |
-| `Release tools tests` | `make test-release-tools`: 100% line and branch coverage of the release tooling in `tools/` |
+| `Release tools tests` | `make test-release-tools`: 100% line and branch coverage of the `tools/` modules that the target names |
 | `Secret scan (gitleaks)` | gitleaks over the pull request's commits, within the limit that [secret-scanning.md](secret-scanning.md#the-ci-job) states |
 | `Lockfile up to date` | `make lock-check`: `uv.lock` matches `pyproject.toml` |
 | `PR title` | the title rule above |

@@ -2,9 +2,9 @@
 
 Covers spec 1 Section 4.5 (AC-71, AC-73): the pure parser
 `parse_python_versions` (pyproject.toml text in, sorted list of "3.N" strings
-out, or a typed `PythonVersionsError` whose text is the stderr line; PR B's
-merge gate calls it on the PR head's pyproject.toml read from the API, so no
-temporary file is needed), and `main()`'s two output formats (`json` prints
+out, or a typed `PythonVersionsError` whose text is the stderr line; a caller
+such as the planned merge gate can call it on the PR head's pyproject.toml, so
+no temporary file is needed), and `main()`'s two output formats (`json` prints
 the sorted list with no spaces, `lowest` prints its first entry).
 
 Each of the six validation messages (unreadable, unparsable, no 3.N
@@ -73,6 +73,22 @@ IGNORED_MINORS: dict[str, str] = {
     "leading-zero": "012",
     "thousands-of-digits": "9" * 5000,
 }
+
+# Minor-version sets, each with the list that must come out. CPython iterates a
+# set of small integers by hash slot, so list({8, 6, 7}) is [8, 6, 7] and a run
+# that straddles a multiple of the table size (8, then 32) comes out rotated:
+# an implementation that does not sort shows up here. 12 to 14 never does, which
+# is why the sets below start lower or higher.
+SET_ORDER_CASES: tuple[tuple[tuple[int, ...], list[str]], ...] = (
+    ((8, 6, 7), ["3.6", "3.7", "3.8"]),
+    ((6, 7, 8), ["3.6", "3.7", "3.8"]),
+    ((17, 15, 16), ["3.15", "3.16", "3.17"]),
+    ((7, 8, 6, 5), ["3.5", "3.6", "3.7", "3.8"]),
+    (
+        (30, 32, 26, 28, 25, 31, 27, 29),
+        ["3.25", "3.26", "3.27", "3.28", "3.29", "3.30", "3.31", "3.32"],
+    ),
+)
 
 # TOML that is valid but exceeds a limit of the parser itself. The recursion
 # limit is 1000 frames; arrays cost 2 frames per level and inline tables 3, so
@@ -181,18 +197,18 @@ def _toml_reason(text: str) -> str:
 
 
 def _os_reason(path: Path) -> str:
-    """The reason the operating system gives for refusing to read `path`."""
+    """The reason the operating system gives for refusing to read `path` (`OSError.strerror`)."""
     with pytest.raises(OSError) as info:
-        path.read_bytes()
+        path.read_text(encoding="utf-8")
     reason = info.value.strerror
     assert reason
     return reason
 
 
-def _decode_reason(data: bytes) -> str:
-    """The reason the UTF-8 decoder gives for rejecting `data`."""
+def _decode_reason(path: Path) -> str:
+    """The reason the UTF-8 decoder gives for the bytes of `path` (`UnicodeDecodeError.reason`)."""
     with pytest.raises(UnicodeDecodeError) as info:
-        data.decode("utf-8")
+        path.read_text(encoding="utf-8")
     return info.value.reason
 
 
@@ -432,6 +448,13 @@ class TestParsePythonVersions:
         assert "\r" not in message
         assert "\n" not in message
 
+    @pytest.mark.parametrize(("minors", "expected"), SET_ORDER_CASES, ids=[_minors_id(m) for m, _ in SET_ORDER_CASES])
+    def test_the_list_is_in_numeric_order_where_set_order_is_not(
+        self, minors: tuple[int, ...], expected: list[str]
+    ) -> None:
+        assert list(set(minors)) != sorted(minors), "a set of these minors iterates in ascending order"
+        assert pv.parse_python_versions(_pyproject(minors, _floor(minors))) == expected
+
     @pytest.mark.parametrize("minors", REPEATED_MINORS, ids=_minors_id)
     def test_a_repeated_classifier_is_listed_once(self, minors: tuple[int, ...]) -> None:
         text = _pyproject(minors, _floor(minors))
@@ -502,6 +525,28 @@ class TestMainOutput:
         expected = _compact(["3.12", "3.13"]) if fmt == "json" else "3.12"
         assert rc == 0
         assert out == expected + "\n"
+        assert err == ""
+
+    @pytest.mark.parametrize(("minors", "expected"), SET_ORDER_CASES, ids=[_minors_id(m) for m, _ in SET_ORDER_CASES])
+    def test_json_is_in_numeric_order_where_set_order_is_not(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], minors: tuple[int, ...], expected: list[str]
+    ) -> None:
+        path = _write(tmp_path, _pyproject(minors, _floor(minors)))
+        rc = pv.main(["--format", "json", "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        assert rc == 0
+        assert out == _compact(expected) + "\n"
+        assert err == ""
+
+    @pytest.mark.parametrize(("minors", "expected"), SET_ORDER_CASES, ids=[_minors_id(m) for m, _ in SET_ORDER_CASES])
+    def test_lowest_is_the_numerically_lowest_where_set_order_is_not(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], minors: tuple[int, ...], expected: list[str]
+    ) -> None:
+        path = _write(tmp_path, _pyproject(minors, _floor(minors)))
+        rc = pv.main(["--format", "lowest", "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        assert rc == 0
+        assert out == expected[0] + "\n"
         assert err == ""
 
     @pytest.mark.parametrize("fmt", FORMATS)
@@ -614,10 +659,7 @@ class TestMainValidationErrors:
         out, err = capsys.readouterr()
         assert rc == 1
         assert out == ""
-        assert err.startswith(f"error: cannot read {path}: ")
-        assert err.endswith("\n")
-        assert err.count("\n") == 1
-        assert reason in err
+        assert err == f"error: cannot read {path}: {reason}\n"
 
     @pytest.mark.parametrize("fmt", FORMATS)
     def test_non_utf8_bytes_give_the_cannot_read_line_and_exit_1(
@@ -625,15 +667,12 @@ class TestMainValidationErrors:
     ) -> None:
         path = tmp_path / "pyproject.toml"
         path.write_bytes(NON_UTF8_BYTES)
-        reason = _decode_reason(NON_UTF8_BYTES)
+        reason = _decode_reason(path)
         rc = pv.main(["--format", fmt, "--pyproject", str(path)])
         out, err = capsys.readouterr()
         assert rc == 1
         assert out == ""
-        assert err.startswith(f"error: cannot read {path}: ")
-        assert err.endswith("\n")
-        assert err.count("\n") == 1
-        assert reason in err
+        assert err == f"error: cannot read {path}: {reason}\n"
 
 
 @pytest.mark.unit
@@ -731,9 +770,7 @@ class TestScriptEntryPoint:
         result = _run_tool(["--format", "json", "--pyproject", str(path)], cwd=tmp_path)
         assert result.returncode == 1
         assert result.stdout == ""
-        assert result.stderr.startswith(f"error: cannot read {path}: ")
-        assert result.stderr.count("\n") == 1
-        assert "Traceback" not in result.stderr
+        assert result.stderr == f"error: cannot read {path}: {_decode_reason(path)}\n"
 
     @pytest.mark.parametrize("text", BEYOND_PARSER_LIMITS.values(), ids=list(BEYOND_PARSER_LIMITS))
     def test_toml_beyond_the_parser_limits_exits_1_with_one_line_and_no_traceback(

@@ -1310,8 +1310,9 @@ SKILL_AUDIT_QUALITY_THRESHOLD_REACHED: str = "[SKILL_QUALITY_THRESHOLD_REACHED]"
 
 # ---------------------------------------------------------------------------
 # Secret scanning: the single gitleaks pin (docs/secret-scanning.md)
-# Read by the Makefile (print-gitleaks-version) and the pre-commit rev contract
-# test; GITLEAKS_VERSION is also read by devbench's push scan (spec 2).
+# Read by the Makefile (print-gitleaks-version, which the CI secret-scan job runs) and
+# the pre-commit rev contract test. devbench's planned push scan (spec 2) is meant to
+# read the same GITLEAKS_VERSION.
 # ---------------------------------------------------------------------------
 GITLEAKS_VERSION: str = "8.30.1"
 GITLEAKS_COMMIT: str = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"

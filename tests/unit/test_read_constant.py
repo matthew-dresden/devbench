@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import errno
+import os
 import re
 import subprocess
 import sys
@@ -36,7 +38,7 @@ TOOL_PATH = REPO_ROOT / "tools" / "read_constant.py"
 # `error: GITLEAKS_VERSION not found in src/devbench/constants.py`).
 DEFAULT_PATH = "src/devbench/constants.py"
 
-# The two pins PR A appends to src/devbench/constants.py (section 4.5, D47).
+# The two gitleaks pins in src/devbench/constants.py (section 4.5, D47).
 GITLEAKS_VERSION_PIN = "8.30.1"
 GITLEAKS_COMMIT_PIN = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"
 
@@ -97,6 +99,20 @@ def _assert_one_line_error(outcome: Outcome, prefix: str) -> None:
     assert outcome.code == 1
     assert outcome.out == ""
     assert re.fullmatch(re.escape(prefix) + r"[^\n]+\n", outcome.err), outcome.err
+
+
+def _cannot_read_message(path: object, reason: str) -> str:
+    """The stderr text for a file that cannot be read: ``reason`` comes from the OS or the UTF-8 decoder."""
+    return f"error: cannot read {path}: {reason}\n"
+
+
+def _utf8_reason(data: bytes) -> str:
+    """Why Python's own UTF-8 decoder rejects ``data``, found without going through the tool."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return exc.reason
+    pytest.fail("the bytes are valid UTF-8, so no decoder reason exists")
 
 
 def _side_effect_prelude(marker: Path) -> str:
@@ -189,8 +205,9 @@ class TestPrintsStringConstant:
 
 # Valid modules in which CONSTANT_NAME is never assigned at the top level. Each is a
 # near miss for a careless matcher: a longer or shorter name, another case, an
-# attribute, a subscript or a tuple target, an import, a def, a class, and a
-# constant that lives only inside a function or class body (top level only).
+# attribute, a subscript or a tuple target, an annotation with no value (it binds
+# nothing), an import, a def, a class, and a constant that lives only inside a
+# function or class body (top level only).
 _NOT_ASSIGNED_SOURCES: dict[str, str] = {
     "empty-file": "",
     "longer-name": f'{CONSTANT_NAME}_SUFFIX = "suffix"\n',
@@ -200,6 +217,7 @@ _NOT_ASSIGNED_SOURCES: dict[str, str] = {
     "annotated-attribute-target": 'holder.attr: str = "annotated attribute"\n',
     "subscript-target": f'registry["{CONSTANT_NAME}"] = "subscript"\n',
     "tuple-target-of-other-names": 'first, second = "a", "b"\n',
+    "annotation-only-declaration": f"{CONSTANT_NAME}: str\n",
     "import-binding": f"from elsewhere import {CONSTANT_NAME}\n",
     "function-definition": f"def {CONSTANT_NAME}() -> None: ...\n",
     "class-definition": f"class {CONSTANT_NAME}: ...\n",
@@ -274,6 +292,85 @@ class TestNotAStringLiteral:
         assert outcome == Outcome(code=1, out="", err=f"error: {CONSTANT_NAME} in {target} is not a string literal\n")
 
 
+# Modules that assign CONSTANT_NAME more than once at the top level, with the value the
+# last assignment gives it. An annotation with no value binds nothing, and an assignment
+# to any other name leaves the constant alone.
+_LAST_ASSIGNMENT_VALUE_CASES = [
+    pytest.param(f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME} = "b"\n', "b", id="plain-then-plain"),
+    pytest.param(
+        f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME} = "b"\n{CONSTANT_NAME} = "c"\n', "c", id="three-plain-assignments"
+    ),
+    pytest.param(f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME}: str = "b"\n', "b", id="plain-then-annotated"),
+    pytest.param(f'{CONSTANT_NAME}: str = "a"\n{CONSTANT_NAME} = "b"\n', "b", id="annotated-then-plain"),
+    pytest.param(f'{CONSTANT_NAME}: str = "a"\n{CONSTANT_NAME}: str = "b"\n', "b", id="annotated-twice"),
+    pytest.param(f'{CONSTANT_NAME} = compute()\n{CONSTANT_NAME} = "b"\n', "b", id="literal-after-non-literal"),
+    pytest.param(f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME}: str\n', "a", id="annotation-only-after-an-assignment"),
+    pytest.param(
+        f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME} = "b"\n{CONSTANT_NAME}: str\n',
+        "b",
+        id="annotation-only-after-two-assignments",
+    ),
+    pytest.param(f'{CONSTANT_NAME}: str\n{CONSTANT_NAME} = "a"\n', "a", id="annotation-only-before-an-assignment"),
+    pytest.param(
+        f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME}_SUFFIX = "z"\nother = 1\n', "a", id="later-assignments-of-other-names"
+    ),
+]
+
+# Modules whose last assignment of CONSTANT_NAME is not a string literal, even though an
+# earlier one is.
+_LAST_ASSIGNMENT_NON_LITERAL_SOURCES: dict[str, str] = {
+    "call-after-plain": f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME} = compute()\n',
+    "integer-after-annotated": f'{CONSTANT_NAME}: str = "a"\n{CONSTANT_NAME}: int = 1\n',
+    "non-literal-after-two-literals": f'{CONSTANT_NAME} = "a"\n{CONSTANT_NAME} = "b"\n{CONSTANT_NAME} = compute()\n',
+}
+
+
+@pytest.mark.unit
+class TestLastAssignmentWins:
+    """A name assigned more than once at the top level has the value of its last assignment, as on import."""
+
+    @pytest.mark.parametrize(("source", "expected"), _LAST_ASSIGNMENT_VALUE_CASES)
+    def test_read_constant_returns_the_last_value(self, tmp_path: Path, source: str, expected: str) -> None:
+        target = _write_source(tmp_path, source)
+
+        assert rc.read_constant(CONSTANT_NAME, str(target)) == expected
+
+    @pytest.mark.parametrize(("source", "expected"), _LAST_ASSIGNMENT_VALUE_CASES)
+    def test_main_prints_the_last_value(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, expected: str
+    ) -> None:
+        target = _write_source(tmp_path, source)
+
+        outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
+
+        assert outcome == Outcome(code=0, out=f"{expected}\n", err="")
+
+    @pytest.mark.parametrize(
+        "source", list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES.values()), ids=list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES)
+    )
+    def test_read_constant_raises_when_the_last_value_is_not_a_string_literal(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        target = _write_source(tmp_path, source)
+
+        with pytest.raises(rc.ConstantError) as excinfo:
+            rc.read_constant(CONSTANT_NAME, str(target))
+
+        assert str(excinfo.value) == f"{CONSTANT_NAME} in {target} is not a string literal"
+
+    @pytest.mark.parametrize(
+        "source", list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES.values()), ids=list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES)
+    )
+    def test_main_reports_when_the_last_value_is_not_a_string_literal(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str
+    ) -> None:
+        target = _write_source(tmp_path, source)
+
+        outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
+
+        assert outcome == Outcome(code=1, out="", err=f"error: {CONSTANT_NAME} in {target} is not a string literal\n")
+
+
 _UNPARSABLE_SOURCES: dict[str, str] = {
     "unterminated-bracket": f"{CONSTANT_NAME} = (\n",
     "unterminated-string": f'{CONSTANT_NAME} = "unterminated\n',
@@ -291,12 +388,14 @@ class TestFileErrors:
 
         outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
 
-        _assert_one_line_error(outcome, f"error: cannot read {target}: ")
+        expected = _cannot_read_message(target, os.strerror(errno.ENOENT))
+        assert outcome == Outcome(code=1, out="", err=expected)
 
     def test_a_directory_cannot_be_read(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(tmp_path))
 
-        _assert_one_line_error(outcome, f"error: cannot read {tmp_path}: ")
+        expected = _cannot_read_message(tmp_path, os.strerror(errno.EISDIR))
+        assert outcome == Outcome(code=1, out="", err=expected)
 
     @pytest.mark.parametrize("source", list(_UNPARSABLE_SOURCES.values()), ids=list(_UNPARSABLE_SOURCES))
     def test_invalid_python_cannot_be_parsed(
@@ -308,28 +407,32 @@ class TestFileErrors:
 
         _assert_one_line_error(outcome, f"error: cannot parse {target}: ")
 
-    def test_undecodable_bytes_are_reported_as_one_of_the_two_file_errors(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            pytest.param(b' = "\xff"\n', id="invalid-start-byte"),
+            pytest.param(b' = "caf\xe9"\n', id="invalid-continuation-byte"),
+            pytest.param(b' = "caf\xc3', id="sequence-cut-off-at-the-end-of-the-file"),
+        ],
+    )
+    def test_undecodable_bytes_cannot_be_read_as_utf_8(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], tail: bytes
     ) -> None:
-        # Section 4.5 does not say whether bytes that are not UTF-8 are "unreadable" or
-        # "unparsable". Either message is accepted; a traceback is not.
-        target = tmp_path / "latin1.py"
-        target.write_bytes(f'{CONSTANT_NAME} = "caf\xe9"\n'.encode("latin-1"))
+        data = CONSTANT_NAME.encode("ascii") + tail
+        target = tmp_path / "undecodable.py"
+        target.write_bytes(data)
 
         outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
 
-        assert outcome.code == 1
-        assert outcome.out == ""
-        assert re.fullmatch(rf"error: cannot (?:read|parse) {re.escape(str(target))}: [^\n]+\n", outcome.err), (
-            outcome.err
-        )
+        expected = _cannot_read_message(target, f"not valid UTF-8 ({_utf8_reason(data)})")
+        assert outcome == Outcome(code=1, out="", err=expected)
 
 
 _PARSER_FAILURE_SOURCES: dict[str, Callable[[], str]] = {
     "attribute-chain-recursion-error": _attribute_chain_source,
     "not-chain-parser-stack-overflow": _not_chain_source,
     "elif-chain-parser-stack-overflow": _elif_chain_source,
-    # Guard: already a SyntaxError on 3.12 and later, so it holds today and must keep holding.
+    # A NUL byte is a SyntaxError on every interpreter this project supports.
     "nul-byte": _nul_byte_source,
 }
 
@@ -461,7 +564,8 @@ class TestDefaultPath:
 
         outcome = _run_main(capsys, "GITLEAKS_VERSION")
 
-        _assert_one_line_error(outcome, f"error: cannot read {DEFAULT_PATH}: ")
+        expected = _cannot_read_message(DEFAULT_PATH, os.strerror(errno.ENOENT))
+        assert outcome == Outcome(code=1, out="", err=expected)
 
     def test_a_default_file_without_the_constant_gives_the_spec_4_8_message(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -498,6 +602,32 @@ class TestScriptEntryPoint:
         outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
 
         assert outcome == Outcome(code=1, out="", err=f"error: {CONSTANT_NAME} not found in {target}\n")
+
+    @pytest.mark.parametrize(("source", "expected"), _LAST_ASSIGNMENT_VALUE_CASES)
+    def test_the_last_assignment_wins(self, tmp_path: Path, source: str, expected: str) -> None:
+        target = _write_source(tmp_path, source)
+
+        outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
+
+        assert outcome == Outcome(code=0, out=f"{expected}\n", err="")
+
+    @pytest.mark.parametrize(
+        "source", list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES.values()), ids=list(_LAST_ASSIGNMENT_NON_LITERAL_SOURCES)
+    )
+    def test_a_non_literal_last_assignment_exits_one(self, tmp_path: Path, source: str) -> None:
+        target = _write_source(tmp_path, source)
+
+        outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
+
+        assert outcome == Outcome(code=1, out="", err=f"error: {CONSTANT_NAME} in {target} is not a string literal\n")
+
+    def test_a_missing_file_exits_one_with_the_operating_system_reason(self, tmp_path: Path) -> None:
+        target = tmp_path / "absent.py"
+
+        outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
+
+        expected = _cannot_read_message(target, os.strerror(errno.ENOENT))
+        assert outcome == Outcome(code=1, out="", err=expected)
 
     def test_a_source_that_overflows_the_parser_exits_one_with_a_cannot_parse_line(self, tmp_path: Path) -> None:
         target = _write_source(tmp_path, _not_chain_source())

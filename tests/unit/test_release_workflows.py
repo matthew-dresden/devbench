@@ -561,8 +561,42 @@ def _clean_env() -> dict[str, str]:
     }
 
 
-def _make(*args: str) -> subprocess.CompletedProcess[str]:
-    return _run_command(["make", *args])
+# The variables GNU make reads from its environment or sets for the recipes it runs, from the GNU
+# make manual (https://www.gnu.org/software/make/manual/make.html): section 5.7.3 "Communicating
+# Options to a Sub-make" (MAKEFLAGS, GNUMAKEFLAGS, MFLAGS, MAKEOVERRIDES), section 5.7.2
+# "Communicating Variables to a Sub-make" (MAKELEVEL, MAKEFILES), section 3.4 "The Variable
+# MAKEFILES", section 6.14 "Other Special Variables" (MAKE_TERMOUT, MAKE_TERMERR, MAKE_RESTARTS)
+# and section 13.2 "Synchronized Terminal Output" (MAKE_TERMOUT, MAKE_TERMERR). Of these the
+# `man make` of GNU Make 3.81 (macOS) names only MAKEFLAGS; the rest come from the manual of 4.x.
+MAKE_OWNED_VARIABLES = (
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+    "MAKEOVERRIDES",
+    "MAKELEVEL",
+    "MAKEFILES",
+    "MAKE_TERMOUT",
+    "MAKE_TERMERR",
+    "MAKE_RESTARTS",
+)
+
+
+def _make_env() -> dict[str, str]:
+    """``_clean_env()`` without ``MAKE_OWNED_VARIABLES``, so a make answers the same inside a recipe.
+
+    Run by a recipe (``make test-unit`` runs pytest), this process inherits ``MAKELEVEL`` and
+    ``MAKEFLAGS``, which turn a make started from here into a sub-make that prints directory lines.
+    """
+    return {key: value for key, value in _clean_env().items() if key not in MAKE_OWNED_VARIABLES}
+
+
+def _make(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``make --no-print-directory <args>`` from the repository root; the one way these tests start make.
+
+    The environment is ``_make_env()`` plus ``extra_env``. ``--no-print-directory`` keeps the
+    ``Entering directory`` and ``Leaving directory`` lines out of stdout on any make version.
+    """
+    return _run_command(["make", "--no-print-directory", *args], env={**_make_env(), **(extra_env or {})})
 
 
 # constants.py, pyproject and pre-commit helpers
@@ -1630,18 +1664,18 @@ DATA_TITLES = {
 
 
 def _check_title(title: str | None, *, via: str = "command-line") -> subprocess.CompletedProcess[str]:
-    """Run `make check-title` from the repository root with a clean environment.
+    """Run `make check-title` through ``_make`` with a clean environment.
 
     ``via`` chooses how the title is given: as ``TITLE=<title>`` on the make command line or as
     the ``TITLE`` environment variable. ``None`` leaves it unset.
     """
-    env = _clean_env()
-    argv = ["make", "check-title"]
+    args = ["check-title"]
+    extra_env: dict[str, str] = {}
     if title is not None and via == "environment":
-        env["TITLE"] = title
+        extra_env["TITLE"] = title
     elif title is not None:
-        argv.append(f"TITLE={title}")
-    return _run_command(argv, env=env)
+        args.append(f"TITLE={title}")
+    return _make(*args, extra_env=extra_env)
 
 
 @pytest.mark.functional
@@ -2022,3 +2056,81 @@ def test_gitignore_has_none_of_the_removed_ec2_lines() -> None:
     lines = [line.strip() for line in _read_text(".gitignore").splitlines()]
     assert [line for line in REMOVED_GITIGNORE_LINES if line in lines] == []
     assert not [line for line in lines if re.search(r"ec2|terraform|terragrunt|infra/", line, re.IGNORECASE)]
+
+
+# ===========================================================================
+# make started by these tests, inside and outside a make recipe
+# ===========================================================================
+
+# `make test-unit`, `make test-coverage` and `make test-release-tools` run pytest inside a recipe,
+# so each make these tests start is a sub-make of the one running them unless the variables a
+# parent make hands down are dropped: a sub-make prints `make[1]: Entering directory` and
+# `Leaving directory` lines around the recipe output, and an exact comparison of stdout reads them.
+MAKE_RECIPE_FLAGS = {"short-flag": "w", "long-flag": "--print-directory"}
+MAKE_DIRECTORY_MESSAGE = re.compile(r"^make(?:\[\d+\])?: (?:Entering|Leaving) directory ")
+
+
+@pytest.fixture(params=list(MAKE_RECIPE_FLAGS.values()), ids=list(MAKE_RECIPE_FLAGS))
+def inside_a_make_recipe(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Give this process the make state a recipe passes to its children.
+
+    ``MAKELEVEL`` says one make is already running and ``MAKEFLAGS`` carries the directory flag,
+    so a make started from here would print the directory lines if it inherited them.
+    """
+    monkeypatch.setenv("MAKELEVEL", "1")
+    monkeypatch.setenv("MAKEFLAGS", request.param)
+
+
+@pytest.mark.parametrize("name", MAKE_OWNED_VARIABLES)
+def test_make_env_drops_every_variable_make_owns(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setenv(name, "leaked-from-the-running-make")
+    leaked = sorted(key for key in _make_env() if key in MAKE_OWNED_VARIABLES)
+    assert leaked == [], f"_make_env() kept {leaked} while {name} was set"
+
+
+def test_make_helper_starts_make_without_directory_messages_from_the_scrubbed_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def record(
+        argv: list[str], *, cwd: Path = REPO_ROOT, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        started.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_command", record)
+    monkeypatch.setenv("MAKEFLAGS", "w")
+    _make("lint-workflows")
+    assert [argv for argv, _ in started] == [["make", "--no-print-directory", "lint-workflows"]]
+    # The environment holds the operator's secrets, so a failure must not print it.
+    scrubbed = [env == _make_env() for _, env in started]
+    assert scrubbed == [True], "make was not started with the environment _make_env() builds"
+
+
+@pytest.mark.functional
+@pytest.mark.usefixtures("inside_a_make_recipe")
+def test_make_help_output_holds_no_directory_message_inside_a_make_recipe() -> None:
+    # The no-ec2 help check reads every help line, so it would depend on the checkout path
+    # if a directory line were among them; no line may be one.
+    result = _make("-s", "help")
+    assert result.returncode == 0, result.stderr
+    assert [line for line in result.stdout.splitlines() if MAKE_DIRECTORY_MESSAGE.match(line)] == []
+
+
+# The existing tests that compare what make prints; each must answer the same inside a recipe.
+MAKE_STDOUT_TESTS = [
+    test_make_print_gitleaks_version_prints_the_constant,
+    test_make_check_title_reads_a_title_given_in_the_environment,
+    test_make_print_python_versions_prints_the_sorted_classifier_list_as_json,
+    test_make_print_lowest_python_prints_the_first_declared_version,
+    test_make_help_lists_every_new_target,
+    test_make_help_lists_no_ec2_target,
+]
+
+
+@pytest.mark.functional
+@pytest.mark.usefixtures("inside_a_make_recipe")
+@pytest.mark.parametrize("scenario", MAKE_STDOUT_TESTS, ids=lambda scenario: scenario.__name__)
+def test_make_scenarios_answer_the_same_inside_a_make_recipe(scenario: Callable[[], None]) -> None:
+    scenario()

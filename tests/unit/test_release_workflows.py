@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib.util
 import json
 import os
 import re
@@ -546,13 +547,17 @@ def _run_command(
 
 
 def _clean_env() -> dict[str, str]:
-    """A copy of the environment without runner-owned, stub and title variables.
+    """A copy of the environment without runner-owned, stub, pre-commit and title variables.
 
     Dropping the ``GITHUB_*`` variables keeps a test run on a CI runner from appending to the
-    real job summary or environment files, and dropping ``TITLE`` makes the unset case real.
+    real job summary or environment files, dropping the ``PRE_COMMIT*`` variables keeps the range
+    of a running pre-push hook out of the probe repositories, and dropping ``TITLE`` makes the
+    unset case real.
     """
     return {
-        key: value for key, value in os.environ.items() if not key.startswith(("GITHUB_", "STUB_")) and key != "TITLE"
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GITHUB_", "STUB_", "PRE_COMMIT")) and key != "TITLE"
     }
 
 
@@ -1479,16 +1484,76 @@ def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_to_ref_cannot_be_r
     assert not args_file.exists(), "gitleaks must not run when the pushed tip cannot be resolved"
 
 
-@pytest.mark.functional
-@pytest.mark.parametrize("to_ref", [None, ""], ids=["unset-to-ref", "empty-to-ref"])
-def test_pre_commit_gitleaks_push_entry_scans_up_to_head_when_there_is_no_to_ref(
-    tmp_path: Path, to_ref: str | None
+def _pre_commit_exported_variables() -> list[str]:
+    """Every ``PRE_COMMIT*`` variable that ``pre-commit run`` exports to its hooks.
+
+    pre-commit assigns them as ``environ["NAME"] = ...`` in ``pre_commit.commands.run``, so the
+    installed module is parsed with ``ast`` (never imported) and the names are read, not remembered.
+    A pre-push hook gets the ones for the pushed range and remote, and the ``PRE_COMMIT`` flag.
+    """
+    spec = importlib.util.find_spec("pre_commit.commands.run")
+    assert spec is not None
+    assert spec.origin is not None, "pre_commit.commands.run has no source file"
+    tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
+    names = {
+        target.slice.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Subscript)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "environ"
+        and isinstance(target.slice, ast.Constant)
+        and isinstance(target.slice.value, str)
+        and target.slice.value.startswith("PRE_COMMIT")
+    }
+    assert names, "no PRE_COMMIT variable assignment was found in pre_commit.commands.run"
+    read_by_entry = set(re.findall(r"PRE_COMMIT_[A-Z_]+", _gitleaks_push_hook()["entry"]))
+    assert read_by_entry <= names, (
+        f"the gitleaks-push entry reads {read_by_entry - names}, which pre-commit does not export"
+    )
+    return sorted(names)
+
+
+@pytest.mark.parametrize("name", _pre_commit_exported_variables())
+def test_clean_env_drops_every_variable_pre_commit_exports_to_a_hook(
+    monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
+    # Inside `git push` the pre-push hook runs `make validate` with these set, so a test that built
+    # its subprocess environment from os.environ would answer differently there than outside a hook.
+    monkeypatch.setenv(name, "leaked-from-the-running-hook")
+    leaked = sorted(key for key in _clean_env() if key.startswith("PRE_COMMIT"))
+    assert leaked == [], f"_clean_env() kept {leaked} while {name} was set"
+
+
+def _assert_scans_up_to_head(tmp_path: Path, to_ref: str | None) -> None:
     repo = tmp_path / "repo"
     base, head = _init_probe_repo(repo)
     result, args_file = _run_push_entry(tmp_path, repo, base, to_ref)
     assert result.returncode == 0, result.stderr
     assert _scanned_range(args_file) in {f"{base}..HEAD", f"{base}..{head}"}
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("to_ref", [None, ""], ids=["unset-to-ref", "empty-to-ref"])
+def test_pre_commit_gitleaks_push_entry_scans_up_to_head_when_there_is_no_to_ref(
+    tmp_path: Path, to_ref: str | None
+) -> None:
+    _assert_scans_up_to_head(tmp_path, to_ref)
+
+
+HOOK_LEAKED_SHA = "1" * 40  # the shape of the pushed sha a real hook exports, absent from every probe repository
+
+
+@pytest.mark.functional
+def test_pre_commit_gitleaks_push_entry_ignores_the_range_of_a_hook_that_is_running_the_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The pre-push hook of this repository runs `make validate`, so the process running this test
+    # carries the pushed range of the real push; an unset to-ref must still mean HEAD of the probe.
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", HOOK_LEAKED_SHA)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", HOOK_LEAKED_SHA)
+    _assert_scans_up_to_head(tmp_path, None)
 
 
 @pytest.mark.functional

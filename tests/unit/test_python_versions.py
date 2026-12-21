@@ -17,8 +17,13 @@ empty stdout and exit status 1. Usage errors exit 2. One group of tests runs
 
 A minor number counts only with 1 to 3 digits and no leading zero, so an
 absurdly long classifier such as "3." plus 5000 digits is ignored rather than
-raising. `TestStandardLibraryOnly` is a static guard that the tool imports
-only the standard library.
+raising. TOML that exceeds the parser's own limits (nesting past the recursion
+limit, an integer past the 4300-digit limit) gives the "cannot parse" line,
+never a traceback. The requires-python text in the fifth message is untrusted,
+so it is rendered as an escaped JSON string and can never start a second line
+(a workflow command such as "::warning::" must not reach the log).
+`TestStandardLibraryOnly` is a static guard that the tool imports only the
+standard library.
 
 Every expectation is derived from a tmp_path fixture built here. The
 repository's own supported list is never hard-coded (spec 3 adds 3.15 later);
@@ -68,6 +73,32 @@ IGNORED_MINORS: dict[str, str] = {
     "leading-zero": "012",
     "thousands-of-digits": "9" * 5000,
 }
+
+# TOML that is valid but exceeds a limit of the parser itself. The recursion
+# limit is 1000 frames; arrays cost 2 frames per level and inline tables 3, so
+# tomllib fails from about 500 and 340 levels in a fresh interpreter (sooner
+# under pytest), and the sizes below keep a 20% margin. int() refuses a digit
+# string longer than 4300, so the smallest failing integer has 4301 digits.
+NESTED_ARRAY_LEVELS = 600
+NESTED_INLINE_TABLE_LEVELS = 400
+INTEGER_DIGITS = 4301
+BEYOND_PARSER_LIMITS: dict[str, str] = {
+    "nested-arrays": "x = " + "[" * NESTED_ARRAY_LEVELS + "]" * NESTED_ARRAY_LEVELS + "\n",
+    "nested-inline-tables": (
+        "x = " + "{a=" * NESTED_INLINE_TABLE_LEVELS + "1" + "}" * NESTED_INLINE_TABLE_LEVELS + "\n"
+    ),
+    "huge-integer": "x = 1" + "0" * (INTEGER_DIGITS - 1) + "\n",
+}
+
+# requires-python values that hold a line break followed by a workflow command.
+UNTRUSTED_LINE_BREAKS: dict[str, str] = {
+    "newline": "x\n::warning::INJECT",
+    "carriage-return": "x\r::error::INJECT",
+    "carriage-return-newline": "x\r\n::notice::INJECT",
+}
+
+# Classifier lists in which a version is repeated; each is listed once.
+REPEATED_MINORS: tuple[tuple[int, ...], ...] = ((12, 12, 13), (13, 12, 13, 12), (12, 12, 12))
 
 # TOML that tomllib rejects: the table header is never closed.
 UNPARSABLE_TEXT = '[project\nname = "fixture"\n'
@@ -182,8 +213,13 @@ def _msg_not_contiguous(versions: Sequence[str]) -> str:
     return f"error: supported versions are not contiguous: {_compact(versions)}"
 
 
+def _msg_requires_python_rendered(rendered: str) -> str:
+    return f'error: requires-python {rendered} is not of the form ">=3.N"'
+
+
 def _msg_bad_requires_python(spec: str) -> str:
-    return f'error: requires-python "{spec}" is not of the form ">=3.N"'
+    """The fifth message: the untrusted spec is shown as a JSON string (non-ASCII kept as is)."""
+    return _msg_requires_python_rendered(json.dumps(spec, ensure_ascii=False))
 
 
 def _msg_lowest_mismatch(lowest: str, spec: str) -> str:
@@ -220,6 +256,16 @@ def _no_classifiers_case(case_id: str, text: str) -> _InvalidCase:
 def _classifiers_literal_case(case_id: str, literal: str) -> _InvalidCase:
     """A [project] table whose `classifiers` value is the raw TOML `literal`."""
     return _no_classifiers_case(case_id, _project_text('requires-python = ">=3.12"', f"classifiers = {literal}"))
+
+
+def _untrusted_requires_case(case_id: str, toml_escaped: str, rendered: str) -> _InvalidCase:
+    """A `requires-python` whose value holds characters that need escaping.
+
+    `toml_escaped` is the body of a TOML basic string; `rendered` is the exact
+    quoted text the message must carry, written out by hand here.
+    """
+    text = _project_text(f'requires-python = "{toml_escaped}"', f"classifiers = {_classifier_array((12, 13))}")
+    return _InvalidCase(case_id, text, _msg_requires_python_rendered(rendered))
 
 
 def _requires_literal_case(case_id: str, literal: str) -> _InvalidCase:
@@ -277,6 +323,14 @@ INVALID_CASES: tuple[_InvalidCase, ...] = (
     _requires_literal_case("requires-bool", "true"),
     _requires_literal_case("requires-list", '[">=3.12"]'),
     _requires_literal_case("requires-table", '{ min = "3.12" }'),
+    # The spec is untrusted: JSON escaping keeps it on one line, so a workflow
+    # command in it cannot start a line of its own.
+    _untrusted_requires_case("requires-newline-workflow-command", r"x\n::warning::INJECT", r'"x\n::warning::INJECT"'),
+    _untrusted_requires_case("requires-carriage-return", r"x\r::error::INJECT", r'"x\r::error::INJECT"'),
+    _untrusted_requires_case("requires-double-quote", r"a\"b", r'"a\"b"'),
+    _untrusted_requires_case("requires-backslash", r"a\\b", r'"a\\b"'),
+    _untrusted_requires_case("requires-escape-character", r"x\u001b[31m", r'"x\u001b[31m"'),
+    _untrusted_requires_case("requires-non-ascii-stays-unescaped", r"\u00e9", '"\u00e9"'),
 )
 
 
@@ -357,6 +411,32 @@ class TestParsePythonVersions:
             pv.parse_python_versions(text)
         assert str(info.value) == expected
 
+    @pytest.mark.parametrize("source", SOURCES)
+    @pytest.mark.parametrize("text", BEYOND_PARSER_LIMITS.values(), ids=list(BEYOND_PARSER_LIMITS))
+    def test_toml_beyond_the_parser_limits_raises_the_cannot_parse_error(self, text: str, source: str) -> None:
+        with pytest.raises(pv.PythonVersionsError) as info:
+            pv.parse_python_versions(text, source=source)
+        message = str(info.value)
+        prefix = f"error: cannot parse {source}: "
+        assert message.startswith(prefix)
+        assert message[len(prefix) :].strip() != ""
+        assert len(message.splitlines()) == 1
+
+    @pytest.mark.parametrize("value", UNTRUSTED_LINE_BREAKS.values(), ids=list(UNTRUSTED_LINE_BREAKS))
+    def test_untrusted_requires_python_never_breaks_the_error_line(self, value: str) -> None:
+        text = _project_text(f"requires-python = {json.dumps(value)}", f"classifiers = {_classifier_array((12, 13))}")
+        with pytest.raises(pv.PythonVersionsError) as info:
+            pv.parse_python_versions(text)
+        message = str(info.value)
+        assert len(message.splitlines()) == 1
+        assert "\r" not in message
+        assert "\n" not in message
+
+    @pytest.mark.parametrize("minors", REPEATED_MINORS, ids=_minors_id)
+    def test_a_repeated_classifier_is_listed_once(self, minors: tuple[int, ...]) -> None:
+        text = _pyproject(minors, _floor(minors))
+        assert pv.parse_python_versions(text) == _versions(sorted(set(minors)))
+
     @pytest.mark.parametrize("digits", IGNORED_MINORS.values(), ids=list(IGNORED_MINORS))
     def test_a_minor_with_over_three_digits_or_a_leading_zero_is_ignored(self, digits: str) -> None:
         assert pv.parse_python_versions(_with_ignored_minor(digits)) == ["3.12", "3.13"]
@@ -425,6 +505,20 @@ class TestMainOutput:
         assert err == ""
 
     @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize("minors", REPEATED_MINORS, ids=_minors_id)
+    def test_a_repeated_classifier_is_listed_once(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], minors: tuple[int, ...], fmt: str
+    ) -> None:
+        path = _write(tmp_path, _pyproject(minors, _floor(minors)))
+        rc = pv.main(["--format", fmt, "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        expected_versions = _versions(sorted(set(minors)))
+        expected = _compact(expected_versions) if fmt == "json" else expected_versions[0]
+        assert rc == 0
+        assert out == expected + "\n"
+        assert err == ""
+
+    @pytest.mark.parametrize("fmt", FORMATS)
     @pytest.mark.parametrize("digits", IGNORED_MINORS.values(), ids=list(IGNORED_MINORS))
     def test_a_minor_with_over_three_digits_or_a_leading_zero_is_ignored(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str], digits: str, fmt: str
@@ -476,6 +570,38 @@ class TestMainValidationErrors:
         assert rc == 1
         assert out == ""
         assert err == f"error: cannot parse {path}: {_toml_reason(UNPARSABLE_TEXT)}\n"
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize("text", BEYOND_PARSER_LIMITS.values(), ids=list(BEYOND_PARSER_LIMITS))
+    def test_toml_beyond_the_parser_limits_prints_one_cannot_parse_line_and_exits_1(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str, fmt: str
+    ) -> None:
+        path = _write(tmp_path, text)
+        rc = pv.main(["--format", fmt, "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        prefix = f"error: cannot parse {path}: "
+        assert rc == 1
+        assert out == ""
+        assert err.startswith(prefix)
+        assert err[len(prefix) :].strip() != ""
+        assert err.endswith("\n")
+        assert len(err.splitlines()) == 1
+        assert "Traceback" not in err
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize("value", UNTRUSTED_LINE_BREAKS.values(), ids=list(UNTRUSTED_LINE_BREAKS))
+    def test_untrusted_requires_python_never_starts_a_second_stderr_line(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str, fmt: str
+    ) -> None:
+        text = _project_text(f"requires-python = {json.dumps(value)}", f"classifiers = {_classifier_array((12, 13))}")
+        path = _write(tmp_path, text)
+        rc = pv.main(["--format", fmt, "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        assert rc == 1
+        assert out == ""
+        assert err.count("\n") == 1
+        assert "\r" not in err
+        assert not any(line.startswith("::") for line in err.splitlines())
 
     @pytest.mark.parametrize("fmt", FORMATS)
     @pytest.mark.parametrize("kind", ["missing", "directory"])
@@ -607,6 +733,20 @@ class TestScriptEntryPoint:
         assert result.stdout == ""
         assert result.stderr.startswith(f"error: cannot read {path}: ")
         assert result.stderr.count("\n") == 1
+        assert "Traceback" not in result.stderr
+
+    @pytest.mark.parametrize("text", BEYOND_PARSER_LIMITS.values(), ids=list(BEYOND_PARSER_LIMITS))
+    def test_toml_beyond_the_parser_limits_exits_1_with_one_line_and_no_traceback(
+        self, tmp_path: Path, text: str
+    ) -> None:
+        path = _write(tmp_path, text)
+        result = _run_tool(["--format", "json", "--pyproject", str(path)], cwd=tmp_path)
+        prefix = f"error: cannot parse {path}: "
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr.startswith(prefix)
+        assert result.stderr[len(prefix) :].strip() != ""
+        assert len(result.stderr.splitlines()) == 1
         assert "Traceback" not in result.stderr
 
     def test_a_minor_of_thousands_of_digits_exits_1_with_one_line_and_no_traceback(self, tmp_path: Path) -> None:

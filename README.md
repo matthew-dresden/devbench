@@ -179,7 +179,7 @@ make plugin-install       # !! DEFAULT: DO NOT RUN. Only required for `make star
                           # operator workflow of editing work units in a separate Claude session.
                           # If you must install (for interactive mode), plan to uninstall after.
 make start-interactive    # Launch interactive Claude session with devbench plugin (observation only)
-make validate             # Full validation: lint + type check + tests + coverage
+make validate             # Full validation: lint, format check, type check, tests + coverage, workflow lint, release tools tests
 make lint                 # ruff + bandit + no-duplicates guard
 make format               # Auto-format with ruff
 make typecheck            # mypy type checking

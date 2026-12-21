@@ -50,11 +50,19 @@ def _read_source(path: str) -> str:
 
 
 def _parse_source(source: str, path: str) -> ast.Module:
-    """Parse the whole of ``source``, or raise ConstantError; ``path`` only labels errors."""
+    """Parse the whole of ``source``, or raise ConstantError; ``path`` only labels errors.
+
+    Besides SyntaxError, ``ast.parse`` fails with RecursionError or MemoryError ("Parser stack
+    overflowed") on a source that is nested too deeply, and with ValueError on a source it
+    rejects outright. All of them mean the file cannot be parsed, so none escapes as a traceback.
+    """
     try:
         return ast.parse(source, filename=path)
     except SyntaxError as exc:
         raise ConstantError(f"cannot parse {path}: {exc}") from exc
+    except (RecursionError, MemoryError, ValueError) as exc:
+        reason = f"the parser could not process this source ({type(exc).__name__})"
+        raise ConstantError(f"cannot parse {path}: {reason}") from exc
 
 
 def _assignment_parts(node: ast.stmt) -> tuple[list[ast.expr], ast.expr | None]:

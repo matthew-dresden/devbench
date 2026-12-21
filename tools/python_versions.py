@@ -11,10 +11,12 @@ formats run every check first, so a bad ``pyproject.toml`` never prints a list.
 Validation, in this order, stopping at the first failure:
 
 1. the file is readable UTF-8 (``error: cannot read <PATH>: <reason>``);
-2. it is valid TOML (``error: cannot parse <PATH>: <reason>``);
+2. it is TOML the parser accepts, including its own limits on nesting depth
+   and integer size (``error: cannot parse <PATH>: <reason>``);
 3. at least one ``3.N`` classifier exists;
 4. the minor versions are contiguous (no gap between the lowest and highest);
-5. ``requires-python`` is exactly ``>=3.N``;
+5. ``requires-python`` is exactly ``>=3.N`` (a value that is not is shown as a
+   JSON string, so it stays on one line);
 6. that ``3.N`` is the lowest classifier.
 
 Usage:
@@ -91,7 +93,10 @@ def parse_python_versions(text: str, source: str = DEFAULT_PYPROJECT) -> list[st
     """
     try:
         document = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (RecursionError, ValueError) as exc:
+        # ValueError covers tomllib.TOMLDecodeError (malformed TOML) and int()
+        # refusing an integer past its digit limit; RecursionError is nesting
+        # past the interpreter's recursion limit. The reason is one line.
         raise PythonVersionsError(f"error: cannot parse {source}: {exc}") from exc
 
     project = document.get("project")
@@ -109,7 +114,10 @@ def parse_python_versions(text: str, source: str = DEFAULT_PYPROJECT) -> list[st
     requires_python = project.get("requires-python", "")
     floor = _REQUIRES_PYTHON.fullmatch(requires_python) if isinstance(requires_python, str) else None
     if floor is None:
-        raise PythonVersionsError(f'error: requires-python "{requires_python}" is not of the form ">=3.N"')
+        # The value comes from a file anyone can edit: a JSON string keeps a line
+        # break, a quote or an escape character from breaking out of this line.
+        spec = json.dumps(str(requires_python), ensure_ascii=False)
+        raise PythonVersionsError(f'error: requires-python {spec} is not of the form ">=3.N"')
     if int(floor.group(1)) != minors[0]:
         raise PythonVersionsError(
             f'error: lowest classifier {versions[0]} does not match requires-python "{requires_python}"'

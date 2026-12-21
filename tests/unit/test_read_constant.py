@@ -5,7 +5,9 @@ Covers spec 1 section 4.5 (AC-63): an annotated `NAME: str = "x"` and a plain
 (`cannot read`, `cannot parse`, `not found`, `is not a string literal`) return 1
 with the exact stderr text and an empty stdout; usage errors exit 2 through
 argparse; a target whose top level would write a marker file or raise proves the
-module is parsed with `ast` and never imported; the default `--path`
+module is parsed with `ast` and never imported; sources that overflow the parser
+(very long attribute, `not` and `elif` chains) or hold a NUL byte still give the
+`cannot parse` line, never a traceback; the default `--path`
 (`src/devbench/constants.py`, relative to the working directory) prints the pinned
 `GITLEAKS_VERSION` and `GITLEAKS_COMMIT` read from the real constants file (the
 constants half of AC-59; its Makefile half is a contract test in
@@ -21,6 +23,7 @@ import dataclasses
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -41,6 +44,16 @@ GITLEAKS_COMMIT_PIN = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"
 CONSTANT_NAME = "EXAMPLE_PIN"
 
 SUBPROCESS_TIMEOUT_SECONDS = 60
+
+# Chain lengths that make ast.parse raise something other than SyntaxError. Measured on
+# CPython 3.12, 3.14 and 3.15. The `not` and `elif` chains hit the parser's fixed stack of
+# about 6000 levels (MemoryError "Parser stack overflowed"; 5000 levels parse, 6000 do not),
+# so 8000 fails on every platform. The attribute chain hits the interpreter's recursion or
+# C-stack limit (RecursionError): from about 10000 links on 3.12 and from about 100000 on
+# 3.14 (90000 still parses there), so 200000 leaves a margin for hosts with another stack size.
+NOT_CHAIN_LENGTH = 8000
+ELIF_CHAIN_LENGTH = 8000
+ATTRIBUTE_CHAIN_LENGTH = 200000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +97,39 @@ def _assert_one_line_error(outcome: Outcome, prefix: str) -> None:
     assert outcome.code == 1
     assert outcome.out == ""
     assert re.fullmatch(re.escape(prefix) + r"[^\n]+\n", outcome.err), outcome.err
+
+
+def _side_effect_prelude(marker: Path) -> str:
+    """Top-level statements that would write ``marker``, import a missing module and raise if executed."""
+    marker_literal = repr(str(marker))
+    return "".join(
+        [
+            "from pathlib import Path\n",
+            f"Path({marker_literal}).write_text('executed', encoding='utf-8')\n",
+            "import module_that_does_not_exist_anywhere\n",
+            "raise RuntimeError('the target module was executed')\n",
+        ]
+    )
+
+
+def _attribute_chain_source() -> str:
+    """One assignment whose value is a very long attribute chain: ast.parse raises RecursionError."""
+    return f"{CONSTANT_NAME} = a" + ".b" * ATTRIBUTE_CHAIN_LENGTH + "\n"
+
+
+def _not_chain_source() -> str:
+    """One assignment whose value is a very long ``not not ...`` chain: ast.parse raises MemoryError."""
+    return f"{CONSTANT_NAME} = " + "not " * NOT_CHAIN_LENGTH + "1\n"
+
+
+def _elif_chain_source() -> str:
+    """A very long ``elif`` chain: ast.parse raises MemoryError."""
+    return "if x:\n    pass\n" + "elif x:\n    pass\n" * ELIF_CHAIN_LENGTH
+
+
+def _nul_byte_source() -> str:
+    """A well-formed assignment followed by a NUL: ast.parse raises SyntaxError on 3.12 to 3.15."""
+    return f'{CONSTANT_NAME} = "x"\x00\n'
 
 
 # Each case is (file text, stdout expected). The literal is read, never evaluated.
@@ -279,6 +325,35 @@ class TestFileErrors:
         )
 
 
+_PARSER_FAILURE_SOURCES: dict[str, Callable[[], str]] = {
+    "attribute-chain-recursion-error": _attribute_chain_source,
+    "not-chain-parser-stack-overflow": _not_chain_source,
+    "elif-chain-parser-stack-overflow": _elif_chain_source,
+    # Guard: already a SyntaxError on 3.12 and later, so it holds today and must keep holding.
+    "nul-byte": _nul_byte_source,
+}
+
+
+@pytest.mark.unit
+class TestParserLimits:
+    """A source ast.parse cannot take is still an ``error: cannot parse`` line, never a traceback."""
+
+    @pytest.mark.parametrize("build", list(_PARSER_FAILURE_SOURCES.values()), ids=list(_PARSER_FAILURE_SOURCES))
+    def test_a_source_the_parser_cannot_handle_is_a_cannot_parse_error(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], build: Callable[[], str]
+    ) -> None:
+        marker = tmp_path / "executed.marker"
+        module_name = "read_constant_parser_limit_probe"
+        target = _write_source(tmp_path, _side_effect_prelude(marker) + build(), name=f"{module_name}.py")
+
+        outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
+
+        _assert_one_line_error(outcome, f"error: cannot parse {target}: ")
+        assert "Traceback" not in outcome.err
+        assert not marker.exists()
+        assert module_name not in sys.modules
+
+
 @pytest.mark.unit
 class TestUsageErrors:
     @pytest.mark.parametrize(
@@ -322,14 +397,7 @@ class TestNeverImportsTheTarget:
     ) -> None:
         marker = tmp_path / "executed.marker"
         module_name = "read_constant_target_probe"
-        marker_literal = repr(str(marker))
-        side_effects = [
-            "from pathlib import Path\n",
-            f"Path({marker_literal}).write_text('executed', encoding='utf-8')\n",
-            "import module_that_does_not_exist_anywhere\n",
-            "raise RuntimeError('the target module was executed')\n",
-        ]
-        target = _write_source(tmp_path, "".join([*side_effects, constant_line]), name=f"{module_name}.py")
+        target = _write_source(tmp_path, _side_effect_prelude(marker) + constant_line, name=f"{module_name}.py")
 
         outcome = _run_main(capsys, CONSTANT_NAME, "--path", str(target))
 
@@ -430,6 +498,14 @@ class TestScriptEntryPoint:
         outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
 
         assert outcome == Outcome(code=1, out="", err=f"error: {CONSTANT_NAME} not found in {target}\n")
+
+    def test_a_source_that_overflows_the_parser_exits_one_with_a_cannot_parse_line(self, tmp_path: Path) -> None:
+        target = _write_source(tmp_path, _not_chain_source())
+
+        outcome = _run_script(CONSTANT_NAME, "--path", str(target), cwd=tmp_path)
+
+        _assert_one_line_error(outcome, f"error: cannot parse {target}: ")
+        assert "Traceback" not in outcome.err
 
     def test_a_usage_error_exits_two(self, tmp_path: Path) -> None:
         outcome = _run_script(cwd=tmp_path)

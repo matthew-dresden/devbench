@@ -181,9 +181,13 @@ lock-check:
 	uv lock --check
 
 ## check-title: Validate a PR title against the conventional-commit rule (TITLE="feat: subject")
-# make exports command-line variables to the recipe environment, so the title never reaches a shell parser (deliberate deviation from the spec's quoted --title form)
+# make expands command-line variables when it exports them, so a title holding a make
+# function such as $(shell ...) would run during the export. TITLE is therefore unexported
+# and its raw text is exported as CHECK_TITLE, which the tool reads with --title-env.
+unexport TITLE
+check-title: export CHECK_TITLE := $(value TITLE)
 check-title:
-	python3 tools/conventional_title.py --title-env TITLE
+	python3 tools/conventional_title.py --title-env CHECK_TITLE
 
 ## lint-workflows: Lint GitHub workflows with actionlint and yamllint (pinned, run through uvx)
 lint-workflows:

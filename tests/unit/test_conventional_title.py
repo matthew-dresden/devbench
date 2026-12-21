@@ -21,11 +21,20 @@ read, and a ``tool`` or ``commit_parser_options`` value that is not a table are 
 config errors (exit 3), and ``load_rules`` never lets any other exception escape.
 ``--help`` is the Section 14.1 text at any terminal width.
 
-Rules come from ``tmp_path`` pyproject files through ``load_rules`` (the spec
-says ``TitleRules`` is built only by ``load_rules``); ``TitleRules`` is
-constructed directly in exactly one test, to pin its field names. The tests in
-``TestRealCommandLine`` run ``python tools/conventional_title.py`` as a
-subprocess against the repository's own ``pyproject.toml``.
+A pyproject the TOML parser cannot cope with (nesting beyond the recursion limit, an
+integer beyond the digit limit) is the same config error as invalid TOML. A
+``GITHUB_STEP_SUMMARY`` that cannot be written is reported on one stderr line, with
+exit 3 for a valid title and exit 1 kept for an invalid one. In the ``::error``
+annotation the message escapes ``%``, carriage return and line feed, and text taken
+from the pyproject is rendered as an escaped JSON string.
+
+Rules for the title checks come from ``tmp_path`` pyproject files through
+``load_rules`` (the spec says ``TitleRules`` is built only by ``load_rules``);
+``TitleRules`` is constructed directly only to pin its field names and to state
+what ``load_rules`` must return. ``TestRealCommandLine`` runs
+``python tools/conventional_title.py`` as a subprocess against the repository's own
+``pyproject.toml``; other tests run the script the same way where the process
+boundary matters.
 """
 
 from __future__ import annotations
@@ -1318,6 +1327,114 @@ class TestConfigErrorsNeverEscape:
 
 
 # ---------------------------------------------------------------------------
+# Parser limits: a pyproject that nests too deeply or holds an absurd integer
+# makes tomllib raise RecursionError or ValueError. It is the same config error
+# as invalid TOML, never a traceback.
+# ---------------------------------------------------------------------------
+
+NOT_VALID_TOML_PREFIX = "config error: pyproject.toml is not valid TOML: "
+# tomllib takes two or three interpreter frames per nesting level (measured: 497 nested
+# arrays and 331 nested inline tables exhaust the default limit of 1000 on CPython 3.12,
+# 3.14 and 3.15), so a depth equal to the recursion limit always exhausts it.
+NESTING_DEPTH = sys.getrecursionlimit()
+# CPython refuses to convert an integer of more than 4300 digits by default.
+INTEGER_DIGITS = 4301
+
+PARSER_LIMIT_PYPROJECTS = [
+    pytest.param("x = " + "[" * NESTING_DEPTH + "]" * NESTING_DEPTH + "\n", id="nested-arrays"),
+    pytest.param("x = " + "{a=" * NESTING_DEPTH + "1" + "}" * NESTING_DEPTH + "\n", id="nested-inline-tables"),
+    pytest.param("x = 1" + "0" * (INTEGER_DIGITS - 1) + "\n", id="integer-over-the-digit-limit"),
+]
+
+
+def _assert_not_valid_toml_message(message: str) -> None:
+    assert message.startswith(NOT_VALID_TOML_PREFIX)
+    assert "\n" not in message
+    assert message.removeprefix(NOT_VALID_TOML_PREFIX).strip() != ""
+
+
+class TestParserLimitsAreConfigErrors:
+    @pytest.mark.parametrize("text", PARSER_LIMIT_PYPROJECTS)
+    def test_load_rules_raises_config_error_instead_of_the_parser_exception(self, tmp_path: Path, text: str) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_write_pyproject(tmp_path, text))
+        _assert_not_valid_toml_message(str(excinfo.value))
+
+    @pytest.mark.parametrize("text", PARSER_LIMIT_PYPROJECTS)
+    def test_main_exits_3_with_the_single_not_valid_toml_message(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+    ) -> None:
+        path = _write_pyproject(tmp_path, text)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        _assert_not_valid_toml_message(_assert_single_config_error_line(outcome))
+        assert "Traceback" not in outcome.err
+
+    @pytest.mark.parametrize("text", PARSER_LIMIT_PYPROJECTS)
+    def test_the_script_exits_3_and_prints_no_traceback(self, tmp_path: Path, text: str) -> None:
+        path = _write_pyproject(tmp_path, text)
+        result = _run_tool("--title", "feat: x", "--pyproject", str(path))
+        assert result.returncode == 3
+        assert result.stdout == ""
+        assert "Traceback" not in result.stderr
+        assert result.stderr.count("\n") == 1
+        _assert_not_valid_toml_message(result.stderr.removesuffix("\n"))
+
+
+# ---------------------------------------------------------------------------
+# Text taken from the pyproject is untrusted: a config error renders it as an
+# escaped JSON string, so it stays on one line and never starts a workflow command.
+# ---------------------------------------------------------------------------
+
+# Rows of (TOML source of the second `allowed_tags` entry, exact message). The messages
+# hold a literal backslash and letter where the entry holds a control character.
+UNTRUSTED_ENTRY_CASES = [
+    pytest.param(
+        '"A\\n::warning::x"',
+        'config error: allowed_tags entry "A\\n::warning::x" must match [a-z]+',
+        id="newline-and-workflow-command",
+    ),
+    pytest.param('"A\\rB"', 'config error: allowed_tags entry "A\\rB" must match [a-z]+', id="carriage-return"),
+    pytest.param('"A\\tB"', 'config error: allowed_tags entry "A\\tB" must match [a-z]+', id="tab"),
+    pytest.param('"A\\u0007B"', 'config error: allowed_tags entry "A\\u0007B" must match [a-z]+', id="bell"),
+    pytest.param("'A\"B'", 'config error: allowed_tags entry "A\\"B" must match [a-z]+', id="double-quote"),
+    pytest.param("'A\\B'", 'config error: allowed_tags entry "A\\\\B" must match [a-z]+', id="backslash"),
+    pytest.param('"Feat"', 'config error: allowed_tags entry "Feat" must match [a-z]+', id="ordinary-entry"),
+]
+
+
+class TestUntrustedTextInConfigErrors:
+    @pytest.mark.parametrize(("entry", "message"), UNTRUSTED_ENTRY_CASES)
+    def test_load_rules_renders_the_entry_as_an_escaped_json_string(
+        self, tmp_path: Path, entry: str, message: str
+    ) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_raw(f'["feat", {entry}]', None, None))
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(path)
+        assert str(excinfo.value) == message
+
+    @pytest.mark.parametrize(("entry", "message"), UNTRUSTED_ENTRY_CASES)
+    def test_main_prints_the_single_line_and_no_line_can_start_a_workflow_command(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entry: str,
+        message: str,
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        path = _write_pyproject(tmp_path, _pyproject_raw(f'["feat", {entry}]', None, None))
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        assert outcome == Outcome(3, "", f"{message}\n")
+        assert not any(line.startswith("::") for line in (outcome.out + outcome.err).splitlines())
+
+    def test_the_tag_list_of_a_subset_error_is_escaped_the_same_way(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_raw(STANDARD_ALLOWED_RAW, None, '["A\\n::warning::x"]'))
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(path)
+        assert str(excinfo.value) == 'config error: patch_tags lists ["A\\n::warning::x"] not in allowed_tags'
+
+
+# ---------------------------------------------------------------------------
 # --help is the Section 14.1 text at any terminal width: the usage line and the
 # option lines are not re-wrapped by argparse.
 # ---------------------------------------------------------------------------
@@ -1496,6 +1613,198 @@ class TestGithubActionsOutput:
         assert _check(capsys, pyproject, "feat: x").code == 0
         assert _check(capsys, pyproject, "Feat: x").code == 1
         assert sorted(entry.name for entry in tmp_path.iterdir()) == ["pyproject.toml"]
+
+
+# ---------------------------------------------------------------------------
+# An unwritable GITHUB_STEP_SUMMARY: the verdict is printed as usual, then one
+# stderr line names the path and the system reason. A valid title then exits 3;
+# an invalid title keeps its exit code 1. Summary writing depends only on
+# GITHUB_STEP_SUMMARY, so GITHUB_ACTIONS stays unset in these tests.
+# ---------------------------------------------------------------------------
+
+
+def _append_error_text(path_text: str) -> str:
+    """The `OSError.strerror` that opening `path_text` for appending gives."""
+    try:
+        Path(path_text).open("a", encoding="utf-8").close()
+    except OSError as exc:
+        assert exc.strerror is not None
+        return exc.strerror
+    raise AssertionError("opening the path for appending was expected to fail")
+
+
+def _unwritable_summary(tmp_path: Path, kind: str) -> tuple[str, str]:
+    """A summary path that cannot be appended to, and the expected stderr line about it."""
+    if kind == "directory":
+        target = tmp_path / "summary-dir"
+        target.mkdir()
+    else:
+        target = tmp_path / "no-such-directory" / "summary.md"
+    path_text = str(target)
+    return path_text, f"error: cannot write GITHUB_STEP_SUMMARY {path_text}: {_append_error_text(path_text)}\n"
+
+
+UNWRITABLE_SUMMARY_KINDS = ["missing-directory", "directory"]
+
+
+class TestUnwritableStepSummary:
+    @pytest.mark.parametrize("kind", UNWRITABLE_SUMMARY_KINDS)
+    def test_a_valid_title_prints_its_verdict_then_the_write_error_and_exits_3(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        kind: str,
+    ) -> None:
+        summary, error_line = _unwritable_summary(tmp_path, kind)
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        outcome = _check(capsys, pyproject, "feat(release): add merge gate")
+        assert outcome == Outcome(3, "valid: feat(release): add merge gate\nbump: minor\n", error_line)
+
+    @pytest.mark.parametrize("kind", UNWRITABLE_SUMMARY_KINDS)
+    def test_an_invalid_title_keeps_exit_1_and_prints_the_write_error_after_the_verdict(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        kind: str,
+    ) -> None:
+        summary, error_line = _unwritable_summary(tmp_path, kind)
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        outcome = _check(capsys, pyproject, "Feat: x")
+        reason = 'invalid PR title: type "Feat" is not allowed'
+        assert outcome == Outcome(1, "", _failure_stderr(reason) + error_line)
+
+    @pytest.mark.parametrize("kind", UNWRITABLE_SUMMARY_KINDS)
+    def test_the_script_exits_3_for_a_valid_title_and_prints_no_traceback(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+    ) -> None:
+        summary, error_line = _unwritable_summary(tmp_path, kind)
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        result = _run_tool("--title", "feat: x")
+        assert result.returncode == 3
+        assert result.stdout == "valid: feat: x\nbump: minor\n"
+        assert result.stderr == error_line
+
+    @pytest.mark.parametrize("kind", UNWRITABLE_SUMMARY_KINDS)
+    def test_the_script_keeps_exit_1_for_an_invalid_title_and_prints_no_traceback(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+    ) -> None:
+        summary, error_line = _unwritable_summary(tmp_path, kind)
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        result = _run_tool("--title", "Feat: x")
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr.endswith(error_line)
+        assert "Traceback" not in result.stderr
+
+    @pytest.mark.parametrize(
+        ("title", "code", "needles"),
+        [
+            pytest.param("feat: x", 0, ("valid: feat: x", "bump: minor"), id="valid"),
+            pytest.param("Feat: x", 1, ('invalid PR title: type "Feat" is not allowed',), id="invalid"),
+        ],
+    )
+    def test_the_summary_is_written_when_only_github_step_summary_is_set(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        title: str,
+        code: int,
+        needles: tuple[str, ...],
+    ) -> None:
+        # A guard that passes today: GITHUB_ACTIONS is unset here (the autouse fixture) and the file is still written.
+        summary = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        assert _check(capsys, pyproject, title).code == code
+        written = summary.read_text(encoding="utf-8")
+        assert all(needle in written for needle in needles)
+
+
+# ---------------------------------------------------------------------------
+# Annotation escaping, per GitHub's workflow-command rules: in the message of
+# `::error title=PR title::<message>` a percent sign is written as %25, a carriage
+# return as %0D and a line feed as %0A. The ordinary stderr message keeps the text.
+# ---------------------------------------------------------------------------
+
+
+def _escaped_for_annotation(message: str) -> str:
+    """GitHub's escaping of a workflow-command message; the percent sign goes first."""
+    return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _annotation_lines(outcome: Outcome) -> list[str]:
+    return [line for line in (outcome.out + outcome.err).splitlines() if line.startswith("::")]
+
+
+class TestAnnotationEscaping:
+    @pytest.mark.parametrize(
+        ("title", "stderr_reason", "annotation_reason"),
+        [
+            pytest.param(
+                "Feat%0A: y",
+                'invalid PR title: type "Feat%0A" is not allowed',
+                'invalid PR title: type "Feat%250A" is not allowed',
+                id="percent-sequence-in-the-type",
+            ),
+            pytest.param(
+                "100%: y",
+                'invalid PR title: type "100%" is not allowed',
+                'invalid PR title: type "100%25" is not allowed',
+                id="bare-percent-in-the-type",
+            ),
+            pytest.param(
+                "feat(a%b): y",
+                'invalid PR title: scope "a%b" must match [a-z0-9][a-z0-9._/,-]*',
+                'invalid PR title: scope "a%25b" must match [a-z0-9][a-z0-9._/,-]*',
+                id="percent-in-the-scope",
+            ),
+        ],
+    )
+    def test_the_annotation_escapes_the_percent_sign_and_stderr_keeps_the_text(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        pyproject: Path,
+        title: str,
+        stderr_reason: str,
+        annotation_reason: str,
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        outcome = _check(capsys, pyproject, title)
+        assert outcome.code == 1
+        assert _annotation_lines(outcome) == [f"::error title=PR title::{annotation_reason}"]
+        assert outcome.err == _failure_stderr(stderr_reason)
+
+    def test_a_title_that_carries_a_workflow_command_gives_one_escaped_annotation_line(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        outcome = _check(capsys, pyproject, "Feat%0A::error::x: y")
+        assert outcome.code == 1
+        reason = outcome.err.splitlines()[0]
+        assert reason.startswith('invalid PR title: type "Feat%0A')
+        assert _annotation_lines(outcome) == [f"::error title=PR title::{_escaped_for_annotation(reason)}"]
+        assert "%250A" in _annotation_lines(outcome)[0]
+        assert not any(line.startswith("::") for line in outcome.err.splitlines())
+
+    def test_report_to_github_escapes_percent_carriage_return_and_line_feed(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        ct.report_to_github(["unused"], error="100% sure\r\nnext %0A")
+        assert capsys.readouterr().out == "::error title=PR title::100%25 sure%0D%0Anext %250A\n"
+
+    def test_report_to_github_leaves_a_message_without_special_characters_as_is(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        ct.report_to_github(["unused"], error='invalid PR title: type "Feat" is not allowed')
+        assert capsys.readouterr().out == '::error title=PR title::invalid PR title: type "Feat" is not allowed\n'
 
 
 # ---------------------------------------------------------------------------

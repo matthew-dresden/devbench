@@ -106,11 +106,16 @@ jobs:
           require-checksums: "true"
       - id: v
         shell: bash
+        # The values are assigned before they are echoed so that a failing make exits the step
+        # (bash -e does not see a failure inside echo "$(cmd)"). Both are shape-checked so
+        # nothing unexpected reaches GITHUB_OUTPUT.
         run: |
           all="$(make -s print-python-versions)"
           lowest="$(make -s print-lowest-python)"
-          if [ -z "$all" ] || [ -z "$lowest" ]; then
-            echo "print-python-versions or print-lowest-python printed nothing" >&2
+          all_re='^\["3\.[0-9]+"(,"3\.[0-9]+")*\]$'
+          lowest_re='^3\.[0-9]+$'
+          if ! [[ "$all" =~ $all_re ]] || ! [[ "$lowest" =~ $lowest_re ]]; then
+            echo "print-python-versions or print-lowest-python printed an unexpected value" >&2
             exit 1
           fi
           echo "all=${all}" >> "$GITHUB_OUTPUT"

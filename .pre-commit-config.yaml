@@ -34,9 +34,17 @@ repos:
         alias: gitleaks-push
         name: gitleaks (commits being pushed)
         stages: [pre-push]
+        # This hook reads commits, not files. A secret added and removed inside one push leaves an
+        # empty net diff, and pre-commit skips a hook that has no files to check, so it always runs.
+        always_run: true
+        pass_filenames: false
+        # gitleaks logs "unknown revision" and exits 0 when either end of a range does not resolve,
+        # so both ends are checked first and the hook fails instead of reporting a clean push.
         entry: >-
-          bash -c 'base="${PRE_COMMIT_FROM_REF}";
+          bash -c 'base="${PRE_COMMIT_FROM_REF}"; to="${PRE_COMMIT_TO_REF:-HEAD}";
           case "$base" in ""|0000000000000000000000000000000000000000) base=origin/main;; esac;
           git rev-parse --verify --quiet "${base}^{commit}" >/dev/null ||
           { echo "gitleaks-push: cannot resolve ${base}" >&2; exit 1; };
-          exec gitleaks git --redact --verbose --log-opts="${base}..${PRE_COMMIT_TO_REF}"' --
+          git rev-parse --verify --quiet "${to}^{commit}" >/dev/null ||
+          { echo "gitleaks-push: cannot resolve ${to}" >&2; exit 1; };
+          exec gitleaks git --redact --verbose --log-opts="${base}..${to}"' --

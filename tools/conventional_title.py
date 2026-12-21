@@ -32,11 +32,20 @@ Exit codes:
        line on stderr
     2  usage error (argparse), or ``--title-env`` names an unset variable
     3  config error: ``config error: <reason>`` on stderr, for a pyproject.toml that is
-       missing, unreadable, not valid TOML, or whose rules are missing or malformed
+       missing, unreadable, not valid TOML (including a parser limit such as nesting too
+       deep), or whose rules are missing or malformed; also a valid title whose verdict
+       cannot be appended to the step summary (see below)
 
 Under GitHub Actions (``GITHUB_ACTIONS=true``) an invalid title also prints a
-``::error title=PR title::<reason>`` annotation, and whenever ``GITHUB_STEP_SUMMARY``
-names a file the verdict is appended to it; both go through ``report_to_github``.
+``::error title=PR title::<reason>`` annotation on stdout, with ``%``, CR and LF escaped
+as GitHub requires, and whenever ``GITHUB_STEP_SUMMARY`` names a file the verdict is
+appended to it; both go through ``report_to_github``. If that append fails, one
+``error: cannot write GITHUB_STEP_SUMMARY <path>: <reason>`` line follows the verdict on
+stderr: a valid title then exits 3 and an invalid title still exits 1.
+
+Tag entries copied from pyproject.toml into a config error are untrusted, so they are always
+rendered by ``json.dumps``: one line of ASCII with quotes and escapes, never a raw control
+character.
 """
 
 from __future__ import annotations
@@ -146,7 +155,7 @@ class TitleVerdict:
 
 
 def _read_toml(pyproject: Path) -> dict[str, Any]:
-    """Parse ``pyproject`` as TOML, or raise ConfigError for a file that is missing, unreadable or not TOML."""
+    """Parse ``pyproject`` as TOML, or raise ConfigError for a file that is missing, unreadable or not parsable."""
     try:
         with pyproject.open("rb") as handle:
             return tomllib.load(handle)
@@ -156,7 +165,10 @@ def _read_toml(pyproject: Path) -> dict[str, Any]:
         raise ConfigError(f"{_MSG_CANNOT_READ}{exc.strerror}") from exc
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{_MSG_CANNOT_READ}{exc.reason}") from exc
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # A TOMLDecodeError is a ValueError. tomllib also lets two parser limits escape as
+        # themselves: a ValueError for an integer of more than 4300 digits, a RecursionError
+        # for nesting that is too deep. All of them mean the file cannot be parsed.
         raise ConfigError(f"{CONFIG_PREFIX}pyproject.toml is not valid TOML: {exc}") from exc
 
 
@@ -175,7 +187,7 @@ def _allowed_tags(options: Mapping[str, Any]) -> list[str]:
         raise ConfigError(MSG_ALLOWED_MISSING)
     for tag in allowed:
         if not isinstance(tag, str) or re.fullmatch(TAG_PATTERN, tag) is None:
-            raise ConfigError(f'{CONFIG_PREFIX}allowed_tags entry "{tag}" must match {TAG_PATTERN}')
+            raise ConfigError(f"{CONFIG_PREFIX}allowed_tags entry {json.dumps(str(tag))} must match {TAG_PATTERN}")
     return allowed
 
 
@@ -288,22 +300,36 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     )
 
 
-def report_to_github(lines: Sequence[str], *, error: str | None = None) -> None:
+def _escape_annotation(message: str) -> str:
+    """Escape ``message`` as workflow-command data: the percent sign first, then CR and LF."""
+    return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def report_to_github(lines: Sequence[str], *, error: str | None = None) -> bool:
     """Write the GitHub Actions side of a verdict: the error annotation, then the step summary.
 
     This is the one place that reads ``GITHUB_ACTIONS`` and ``GITHUB_STEP_SUMMARY``.
     ``error`` is the failure reason: it becomes a ``::error title=PR title::<reason>``
-    annotation on stdout, only when ``GITHUB_ACTIONS`` is ``true``. ``lines`` are appended
-    to the file named by ``GITHUB_STEP_SUMMARY`` whenever that variable is set, as an
-    indented block so title text can never be read as Markdown.
+    annotation on stdout, only when ``GITHUB_ACTIONS`` is ``true``, escaped so it stays one
+    line. ``lines`` are appended to the file named by ``GITHUB_STEP_SUMMARY`` whenever that
+    variable is set, as an indented block so title text can never be read as Markdown.
+
+    Returns False, after one ``error: cannot write ...`` line on stderr, when the summary
+    could not be appended; the caller decides what that does to its exit code.
     """
     if error is not None and os.environ.get(ACTIONS_VARIABLE) == "true":
-        print(f"::error title={ANNOTATION_TITLE}::{error}")
+        print(f"::error title={ANNOTATION_TITLE}::{_escape_annotation(error)}")
     summary_path = os.environ.get(SUMMARY_VARIABLE)
-    if summary_path:
-        block = "".join(f"    {line}\n" for line in lines)
+    if not summary_path:
+        return True
+    block = "".join(f"    {line}\n" for line in lines)
+    try:
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(f"### {ANNOTATION_TITLE}\n\n{block}\n")
+    except OSError as exc:
+        print(f"error: cannot write {SUMMARY_VARIABLE} {summary_path}: {exc.strerror}", file=sys.stderr)
+        return False
+    return True
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -349,8 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     if verdict.reason is None:
         lines = [f"valid: {title}", f"bump: {verdict.bump}"]
         print("\n".join(lines))
-        report_to_github(lines)
-        return EXIT_VALID
+        return EXIT_VALID if report_to_github(lines) else EXIT_CONFIG
     lines = [verdict.reason, EXPECTED_LINE, f"allowed types: {', '.join(rules.allowed_types)}"]
     print("\n".join(lines), file=sys.stderr)
     report_to_github(lines, error=verdict.reason)

@@ -1,10 +1,10 @@
 # Releasing and merging to main
 
-A pull request into `main` carries a conventional title, passes fourteen required checks and runs on a pinned toolchain. This page states the title rule, lists the checks with the operator steps that require them, and names the place where each toolchain pin lives. Secret scanning has its own page: [secret-scanning.md](secret-scanning.md).
+A pull request into `main` needs a conventional title, passes fourteen required checks and runs on a pinned toolchain. This page states the title rule, lists the checks with the operator steps that put them in force, and names the place where each toolchain pin lives. No release automation runs yet. Secret scanning has its own page: [secret-scanning.md](secret-scanning.md).
 
 ## The PR title rule
 
-The title of a pull request into `main` becomes the squash commit subject on `main`, and the version bump comes from that subject. The `PR title` check validates the title against the grammar below and prints the bump it selects. A pull request into an `epic/*` branch gets no such check, so devbench task titles such as `E2-F1-S1-T1: Push checkpoints` stay valid there.
+The title of a pull request into `main` becomes the squash commit subject on `main`. The `PR title` check validates the title against the grammar below and prints the bump it selects. A pull request into an `epic/*` branch gets no such check, so devbench task titles such as `E2-F1-S1-T1: Push checkpoints` stay valid there.
 
 ### Grammar
 
@@ -21,6 +21,8 @@ The title of a pull request into `main` becomes the squash commit subject on `ma
 
 ### Type to bump
 
+The `PR title` check prints the bump below for a valid title. Nothing releases from `main` yet. The planned release automation will read the same bump from the squash commit subject, so the table also shows the version it will produce.
+
 | Title type | Bump | Next version from 0.6.0 | Next version from 1.4.2 |
 |---|---|---|---|
 | `feat` | minor | 0.7.0 | 1.5.0 |
@@ -31,7 +33,7 @@ The title of a pull request into `main` becomes the squash commit subject on `ma
 
 `pyproject.toml` is authoritative for the type list: `allowed_tags`, `minor_tags` and `patch_tags` under `[tool.semantic_release.commit_parser_options]`. This page shows the list once, in the table.
 
-> **Warning: a `!` title releases the next MAJOR version.** A breaking change bumps MAJOR even while the major version is 0, so the first merge whose title carries `!` releases 1.0.0 from any 0.x version. `feat` and `fix` titles stay on 0.x. Put `!` in an epic's title only when that epic is meant to release 1.0.0. The `PR title` check prints `bump: breaking` for such a title, so you see it before you merge.
+> **Warning: a `!` title selects the next MAJOR version.** A breaking change bumps MAJOR even while the major version is 0, so once release automation exists, the first merge whose title carries `!` will release 1.0.0 from any 0.x version. `feat` and `fix` titles stay on 0.x. Put `!` in an epic's title only when that epic is meant to release 1.0.0. The `PR title` check prints `bump: breaking` for such a title, so you see it before you merge.
 
 ### Check a title before you open the pull request
 
@@ -41,11 +43,16 @@ valid: feat(release): add merge gate
 bump: minor
 ```
 
-The target hands the title to `tools/conventional_title.py` through the environment, because make exports command-line variables. No shell parses the title. An unset `TITLE` prints `error: environment variable TITLE is not set`, and the tool exits 2.
+The target runs `python3 tools/conventional_title.py` directly, without `uv`. The tool imports `tomllib`, so `python3` must be 3.11 or newer, and the stock macOS `python3` may be older.
 
-An invalid title makes the tool print the reason, an `expected:` line and an `allowed types:` line on stderr and exit 1. `make` reports that failure as its own exit status 2 (`make: *** [check-title] Error 1`).
+The target reads the title as data. make exports the raw `TITLE` text as `CHECK_TITLE`, and the tool reads it with `--title-env`, so no shell and no make function ever evaluates the title. An unset or empty `TITLE` is the empty-title error.
 
-make expands `$` itself in a command-line value, so write `$$` for a dollar sign in a title, or use the environment form: `TITLE='...' make check-title`.
+The tool exits with:
+
+- 0 when the title is valid.
+- 1 when the title is invalid. It prints the reason, an `expected:` line and an `allowed types:` line on stderr. `make` reports that failure as its own exit status 2 (`make: *** [check-title] Error 1`).
+- 2 for a usage error, or when `--title-env` names an unset variable.
+- 3 for a config error: `pyproject.toml` is missing, unreadable or not valid TOML (a parser limit such as nesting that is too deep counts), or its rules are missing or malformed. A valid title also exits 3 when the tool cannot append its verdict to the file that `GITHUB_STEP_SUMMARY` names. An invalid title still exits 1 in that case.
 
 ## Required checks
 
@@ -55,14 +62,14 @@ The `main-protection` ruleset requires these fourteen contexts from the GitHub A
 |---|---|
 | `Lint (ruff)` | the ruff lint rules |
 | `Lint (bandit)` | the bandit security lint |
-| `Lint (no duplicates)` | no `* (1).*` leftover-download files in the working tree |
+| `Lint (no duplicates)` | no leftover-download files named like `* (1)*` in the working tree |
 | `Format check` | the ruff format check |
 | `Type check (mypy)` | mypy |
 | `Tests (Python 3.12)` | the suite on that Python version; the lowest declared version also enforces the 98% coverage gate |
 | `Tests (Python 3.13)` | the suite on that Python version |
 | `Tests (Python 3.14)` | the suite on that Python version |
 | `Analyze (python)` | CodeQL |
-| `Workflow lint` | `make lint-workflows`: actionlint and yamllint over `.github` |
+| `Workflow lint` | `make lint-workflows`: actionlint over `.github/workflows` (its default) and yamllint over `.github` |
 | `Release tools tests` | `make test-release-tools`: 100% line and branch coverage of the release tooling in `tools/` |
 | `Secret scan (gitleaks)` | gitleaks over the pull request's commits, within the limit that [secret-scanning.md](secret-scanning.md#the-ci-job) states |
 | `Lockfile up to date` | `make lock-check`: `uv.lock` matches `pyproject.toml` |
@@ -72,9 +79,9 @@ The three `Tests (Python 3.N)` contexts follow the `Programming Language :: Pyth
 
 ### Why every CI install is `--locked`
 
-`Lockfile up to date` runs `uv lock --check` and fails when `uv.lock` no longer matches `pyproject.toml`. That happens when a dependency is added or removed, or when a constraint now excludes the locked version. Every `uv sync` that CI runs carries `--locked`, so a job installs the versions `uv.lock` records and fails when the lock is stale. CI never resolves a newer version, so the version CI tests is the version a contributor installs.
+`Lockfile up to date` runs `uv lock --check` and fails when `uv.lock` no longer matches `pyproject.toml`. `uv.lock` records every requirement's specifier, so any edit to a requirement fails the check: a dependency added or removed, or a specifier changed, even a loosening that still admits the locked version. Every `uv sync` that CI runs carries `--locked`, so a job installs the versions `uv.lock` records and fails when the lock is stale. CI never resolves a newer version, so the version CI tests is the version a contributor installs.
 
-A stale lock fails `Lockfile up to date` and every locked install together. To fix it, run `uv lock`, run `make validate`, and commit `pyproject.toml` and `uv.lock` together. A constraint change that still admits the locked version passes.
+A stale lock fails `Lockfile up to date` and every locked install together. To fix it, run `uv lock`, which keeps each locked version that the new specifiers still admit, and commit `uv.lock` together with the `pyproject.toml` change. Then run `make validate`.
 
 Upgrading dependencies on purpose is a separate procedure. It belongs to spec 3's dependency doc, and this page does not repeat it.
 

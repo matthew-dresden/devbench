@@ -140,11 +140,11 @@ MAKE_RECIPES = {
     "print-python-versions": ("uv run --locked --quiet python tools/python_versions.py --format json",),
     "print-lowest-python": ("uv run --locked --quiet python tools/python_versions.py --format lowest",),
     "lock-check": ("uv lock --check",),
-    # Deliberate deviation from the spec's literal `--title="$(TITLE)"`: that form expands the
-    # title inside a shell string, so a title holding a backtick or a double quote runs as code.
-    # make exports command-line variables to the recipe environment, so `--title-env TITLE`
-    # hands the title to the validator without a shell parser ever seeing it (spec 4.1 D41).
-    "check-title": ("python3 tools/conventional_title.py --title-env TITLE",),
+    # Deliberate deviation from the literal `--title="$(TITLE)"` of Section 4.5: that form expands
+    # the title inside a shell string, so a backtick or a double quote in a title runs as code.
+    # The title must never reach a shell parser or make's own expansion: the Makefile exports the
+    # raw text of TITLE (`$(value TITLE)`) as CHECK_TITLE and the validator reads that variable.
+    "check-title": ("python3 tools/conventional_title.py --title-env CHECK_TITLE",),
     "lint-workflows": (
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint",
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github",
@@ -467,9 +467,13 @@ def _expand(value: str, variables: dict[str, str]) -> str:
 
 
 def _recipe(text: str, target: str) -> list[str]:
-    """Return the logical recipe lines of a target (backslash continuations joined)."""
+    """Return the logical recipe lines of a target (backslash continuations joined).
+
+    A target-specific assignment such as ``check-title: export NAME := value`` is not the rule.
+    """
     lines = text.splitlines()
-    rule = re.compile(rf"{re.escape(target)}:(?!=)")
+    assignment = r"\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:?+!]?="
+    rule = re.compile(rf"{re.escape(target)}:(?!=)(?!{assignment})")
     start = next((index for index, line in enumerate(lines) if rule.match(line)), None)
     assert start is not None, f"the Makefile has no `{target}:` rule"
     logical: list[str] = []
@@ -968,12 +972,63 @@ def _run_step_script(
 
 
 @pytest.mark.functional
-def test_python_versions_step_writes_both_outputs_when_make_succeeds(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("all_versions", "lowest"),
+    [(STUB_ALL_VERSIONS, STUB_LOWEST_VERSION), ('["3.12"]', "3.12"), ('["3.9","3.10","3.11","3.15"]', "3.9")],
+    ids=["three-versions", "one-version", "single-and-double-digit-minors"],
+)
+def test_python_versions_step_writes_both_outputs_when_make_succeeds(
+    tmp_path: Path, all_versions: str, lowest: str
+) -> None:
+    stub_env = {"STUB_OUT_PRINT_PYTHON_VERSIONS": all_versions, "STUB_OUT_PRINT_LOWEST_PYTHON": lowest}
     result, written = _run_step_script(
-        tmp_path, _python_versions_script(), output_variable="GITHUB_OUTPUT", stub_env=PYTHON_VERSIONS_STUB_ENV
+        tmp_path, _python_versions_script(), output_variable="GITHUB_OUTPUT", stub_env=stub_env
     )
     assert result.returncode == 0, result.stderr
-    assert sorted(written.splitlines()) == sorted([f"all={STUB_ALL_VERSIONS}", f"lowest={STUB_LOWEST_VERSION}"])
+    assert sorted(written.splitlines()) == sorted([f"all={all_versions}", f"lowest={lowest}"])
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": "garbage"},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.12"]\nlowest=evil\nfoo=bar'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": r'["3.12\"; id; echo \""]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.12", "3.13"]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.x"]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": "[]"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.12 "},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.x"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "v3.12"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.12\n3.13"},
+    ],
+    ids=[
+        "all-garbage",
+        "all-multi-line-with-injected-output",
+        "all-quote-breakout",
+        "all-spaces",
+        "all-non-numeric-minor",
+        "all-empty-list",
+        "lowest-trailing-space",
+        "lowest-non-numeric",
+        "lowest-v-prefix",
+        "lowest-two-lines",
+    ],
+)
+def test_python_versions_step_rejects_malformed_values_and_writes_nothing(
+    tmp_path: Path, broken: dict[str, str]
+) -> None:
+    # The values go into $GITHUB_OUTPUT and then into a matrix and a `uv sync --python` command, so
+    # `all` must be a JSON list of "3.N" strings and `lowest` a bare 3.N, with nothing else on a line.
+    result, written = _run_step_script(
+        tmp_path,
+        _python_versions_script(),
+        output_variable="GITHUB_OUTPUT",
+        stub_env={**PYTHON_VERSIONS_STUB_ENV, **broken},
+    )
+    assert result.returncode != 0, f"the step must reject {broken}; wrote {written!r}"
+    assert written == "", f"nothing may be written to $GITHUB_OUTPUT for {broken}, got {written!r}"
 
 
 @pytest.mark.functional
@@ -1252,6 +1307,10 @@ def test_pre_commit_gitleaks_hooks_run_at_pre_commit_and_pre_push() -> None:
         ("gitleaks", "gitleaks-push", ["pre-push"]),
     ]
     assert "entry" not in hooks[0], "the pre-commit hook uses the upstream entry unchanged (Section 4.8)"
+    # A secret added and removed inside one push leaves an empty net diff, and pre-commit skips a
+    # hook that has no files to check; the push scan reads commits, not files, so it always runs.
+    assert hooks[1].get("always_run") is True, "gitleaks-push must set always_run: true"
+    assert hooks[1].get("pass_filenames") is False, "gitleaks-push must set pass_filenames: false"
 
 
 def test_pre_commit_gitleaks_push_entry_passes_redact_and_builds_log_opts_from_the_refs() -> None:
@@ -1291,9 +1350,12 @@ def _init_probe_repo(repo: Path) -> tuple[str, str]:
 
 
 def _run_push_entry(
-    tmp_path: Path, repo: Path, from_ref: str, to_ref: str
+    tmp_path: Path, repo: Path, from_ref: str, to_ref: str | None
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
-    """Run the gitleaks-push hook entry inside ``repo`` against a stub gitleaks that records its arguments."""
+    """Run the gitleaks-push hook entry inside ``repo`` against a stub gitleaks that records its arguments.
+
+    ``to_ref`` ``None`` leaves ``PRE_COMMIT_TO_REF`` unset.
+    """
     args_file = tmp_path / "gitleaks-args.txt"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -1305,7 +1367,7 @@ def _run_push_entry(
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "GITLEAKS_ARGS_FILE": str(args_file),
         "PRE_COMMIT_FROM_REF": from_ref,
-        "PRE_COMMIT_TO_REF": to_ref,
+        **({} if to_ref is None else {"PRE_COMMIT_TO_REF": to_ref}),
     }
     return _run_command(shlex.split(_gitleaks_push_hook()["entry"]), cwd=repo, env=env), args_file
 
@@ -1365,6 +1427,29 @@ def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_base_cannot_be_res
 
 
 @pytest.mark.functional
+def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_to_ref_cannot_be_resolved(tmp_path: Path) -> None:
+    # The same silent clean scan happens for `<base>..<unknown>`, so the pushed tip must resolve too.
+    repo = tmp_path / "repo"
+    base, _ = _init_probe_repo(repo)
+    result, args_file = _run_push_entry(tmp_path, repo, base, "does-not-exist-to")
+    assert result.returncode != 0, "the entry must fail when the pushed tip cannot be resolved"
+    assert "gitleaks-push: cannot resolve does-not-exist-to" in result.stderr
+    assert not args_file.exists(), "gitleaks must not run when the pushed tip cannot be resolved"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("to_ref", [None, ""], ids=["unset-to-ref", "empty-to-ref"])
+def test_pre_commit_gitleaks_push_entry_scans_up_to_head_when_there_is_no_to_ref(
+    tmp_path: Path, to_ref: str | None
+) -> None:
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    result, args_file = _run_push_entry(tmp_path, repo, base, to_ref)
+    assert result.returncode == 0, result.stderr
+    assert _scanned_range(args_file) in {f"{base}..HEAD", f"{base}..{head}"}
+
+
+@pytest.mark.functional
 def test_pre_commit_config_validates() -> None:
     result = _run_command([sys.executable, "-m", "pre_commit", "validate-config", ".pre-commit-config.yaml"])
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1416,46 +1501,75 @@ def test_makefile_recipe_matches_section_4_5(target: str, expected: tuple[str, .
 def test_check_title_recipe_never_expands_the_title_inside_the_shell_string() -> None:
     recipe = " ".join(_recipe(_makefile_text(), "check-title"))
     assert not re.search(r"\$[({]TITLE[)}]", recipe), f"the recipe interpolates the title into the shell: {recipe}"
-    assert "--title-env TITLE" in recipe
+    assert "--title-env CHECK_TITLE" in recipe
 
 
-# A title is data: the markers below are created by `touch` only if some shell parsed the title.
-INJECTION_TITLES = {
+def test_check_title_exports_the_raw_text_of_the_title_for_its_target() -> None:
+    # `$(value TITLE)` is the text as typed. make expands command-line variables when it exports
+    # them, so TITLE itself must not reach the recipe environment: a `$(shell ...)` in a title
+    # would run during that export even though the recipe never mentions it.
+    lines = [_squash(line) for line in _makefile_text().splitlines()]
+    assert "check-title: export CHECK_TITLE := $(value TITLE)" in lines
+
+
+# A title is data. The markers are created by `touch` only if a shell or make parsed the title,
+# and every title below is valid, so the validator must print it back unchanged.
+DATA_TITLES = {
     "backtick": "feat: use `touch {marker}` here",
     "double-quote": 'feat: x" ; touch {marker} ; echo "',
+    "make-shell": "feat: $(shell touch {marker})",
+    "dollars": "feat: costs $HOME and $5 and $$ in $(HOME)",
 }
 
 
-def _check_title(title: str | None) -> subprocess.CompletedProcess[str]:
-    """Run `make check-title [TITLE=<title>]` from the repository root with a clean environment."""
-    argv = ["make", "check-title", *([f"TITLE={title}"] if title is not None else [])]
-    return _run_command(argv, env=_clean_env())
+def _check_title(title: str | None, *, via: str = "command-line") -> subprocess.CompletedProcess[str]:
+    """Run `make check-title` from the repository root with a clean environment.
+
+    ``via`` chooses how the title is given: as ``TITLE=<title>`` on the make command line or as
+    the ``TITLE`` environment variable. ``None`` leaves it unset.
+    """
+    env = _clean_env()
+    argv = ["make", "check-title"]
+    if title is not None and via == "environment":
+        env["TITLE"] = title
+    elif title is not None:
+        argv.append(f"TITLE={title}")
+    return _run_command(argv, env=env)
 
 
 @pytest.mark.functional
-@pytest.mark.parametrize("kind", list(INJECTION_TITLES))
-def test_make_check_title_treats_the_title_as_data_and_never_runs_it(kind: str) -> None:
+@pytest.mark.parametrize("via", ["command-line", "environment"])
+@pytest.mark.parametrize("kind", list(DATA_TITLES))
+def test_make_check_title_treats_the_title_as_data_and_never_runs_it(kind: str, via: str) -> None:
     marker = REPO_ROOT / f".check-title-probe-{kind}"
-    title = INJECTION_TITLES[kind].format(marker=marker.name)
+    title = DATA_TITLES[kind].format(marker=marker.name)
     marker.unlink(missing_ok=True)
     try:
-        result = _check_title(title)
+        result = _check_title(title, via=via)
         created = marker.exists()
     finally:
         marker.unlink(missing_ok=True)
-    assert not created, f"make check-title ran part of the title as a shell command ({marker.name} was created)"
+    assert not created, f"make check-title ran part of the title as a command ({marker.name} was created)"
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines().count(f"valid: {title}") == 1, result.stdout
     assert "bump: minor" in result.stdout.splitlines()
 
 
 @pytest.mark.functional
-def test_make_check_title_without_a_title_reports_the_unset_variable() -> None:
-    # E-TITLE-25: the tool exits 2 and make reports `Error 2`; an empty --title would be E-TITLE-01.
-    result = _check_title(None)
+def test_make_check_title_reads_a_title_given_in_the_environment() -> None:
+    result = _check_title("feat: x", via="environment")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-2:] == ["valid: feat: x", "bump: minor"]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("title", [None, ""], ids=["unset", "empty"])
+def test_make_check_title_without_a_title_is_the_empty_title_error(title: str | None) -> None:
+    # Section 4.1 E-TITLE-01: the validator exits 1, and make reports `Error 1` and exits 2.
+    result = _check_title(title)
     assert result.returncode == 2, result.stdout + result.stderr
-    assert "error: environment variable TITLE is not set" in result.stderr
-    assert "Error 2" in result.stderr
+    assert "invalid PR title: empty title" in result.stderr
+    assert "Error 1" in result.stderr
 
 
 def test_makefile_validate_includes_the_workflow_lint_and_release_tool_tests() -> None:

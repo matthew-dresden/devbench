@@ -1,0 +1,11 @@
+---
+extends: default
+rules:
+  document-start: disable          # workflows are not required to start with ---
+  truthy:
+    check-keys: false              # the workflow key "on" is not a boolean
+  line-length:
+    max: 160
+    allow-non-breakable-words: true
+  comments:
+    min-spaces-from-content: 1     # "uses: x@<sha> # vX.Y.Z"

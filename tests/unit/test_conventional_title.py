@@ -1,0 +1,1391 @@
+"""Unit tests for `tools.conventional_title` (spec 1 Section 4.1, AC-1 to AC-8).
+
+Covers every row of the Section 4.1 error table (each yielding exactly its
+E-TITLE message, then the ``expected:`` and ``allowed types:`` lines, exit 1),
+every allowed type and its bump, ``!``, the scope charset including commas, the
+100 and 101 character boundary, control characters, non-ASCII subjects,
+``--title`` versus ``--title-env``, E-TITLE-25 and argparse usage errors
+(exit 2), E-TITLE-20 to E-TITLE-24 against ``tmp_path`` pyproject files
+(exit 3), the ``::error`` annotation and the step-summary append (both through
+``monkeypatch``), every Section 4.1 edge case and worked example, the Section
+14.1 ``--help`` text verbatim, the importable API, and the AC-7 subset property
+over a generated corpus checked against PSR's published header regex.
+
+E-TITLE-09 is an addition to the Section 4.1 catalog (dev manager decision): with
+a scope, a subject holding ``)`` then an optional ``!`` then ``:`` and whitespace
+is rejected, because PSR's greedy scope group would read another scope and
+possibly another breaking flag. It is the last check, after the subject check.
+A missing ``minor_tags`` or ``patch_tags`` key means an empty tuple (no error).
+
+Rules come from ``tmp_path`` pyproject files through ``load_rules`` (the spec
+says ``TitleRules`` is built only by ``load_rules``); ``TitleRules`` is
+constructed directly in exactly one test, to pin its field names. The tests in
+``TestRealCommandLine`` run ``python tools/conventional_title.py`` as a
+subprocess against the repository's own ``pyproject.toml``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import itertools
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import unicodedata
+from collections.abc import Mapping
+from pathlib import Path
+from typing import NamedTuple
+
+import conventional_title as ct
+import pytest
+
+pytestmark = pytest.mark.unit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOL_PATH = REPO_ROOT / "tools" / "conventional_title.py"
+
+ALLOWED_TYPES: tuple[str, ...] = (
+    "build",
+    "chore",
+    "ci",
+    "docs",
+    "feat",
+    "fix",
+    "perf",
+    "refactor",
+    "revert",
+    "style",
+    "test",
+)
+MINOR_TYPES: tuple[str, ...] = ("feat",)
+PATCH_TYPES: tuple[str, ...] = ("fix", "perf", "revert")
+
+# Section 6.1: the bump of every allowed type, spelled out so the tests do not
+# re-derive it from the very lists they feed to the validator.
+BUMP_BY_TYPE: dict[str, str] = {
+    "build": "none",
+    "chore": "none",
+    "ci": "none",
+    "docs": "none",
+    "feat": "minor",
+    "fix": "patch",
+    "perf": "patch",
+    "refactor": "none",
+    "revert": "patch",
+    "style": "none",
+    "test": "none",
+}
+
+EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
+ALLOWED_LINE = "allowed types: " + ", ".join(ALLOWED_TYPES)
+
+# Section 4.1 error table, messages as printed on stderr.
+MSG_EMPTY = "invalid PR title: empty title"
+MSG_CONTROL = "invalid PR title: title contains a control character (newline, tab or other)"
+MSG_SHAPE = 'invalid PR title: title does not match "<type>[(<scope>)][!]: <subject>"'
+MSG_SEPARATOR = 'invalid PR title: expected ": " and a subject after the type'
+MSG_WHITESPACE = "invalid PR title: subject must not start or end with whitespace"
+# E-TITLE-09, added by the dev manager decision; it is the last check.
+MSG_AMBIGUOUS = (
+    'invalid PR title: with a scope, the subject must not contain ")" followed by ":" or "!:" '
+    "(release tooling would read the scope and breaking marker differently)"
+)
+
+# Section 14.1, verbatim. argparse ends its help with one newline.
+HELP_TEXT = """\
+usage: conventional_title.py [-h] (--title TITLE | --title-env NAME) [--pyproject PATH]
+
+Validate a pull request title as a conventional commit, the string that
+becomes the squash commit on main. Allowed types come from
+[tool.semantic_release.commit_parser_options] in pyproject.toml.
+
+options:
+  -h, --help        show this help message and exit
+  --title TITLE     the title to validate
+  --title-env NAME  read the title from environment variable NAME
+  --pyproject PATH  path to pyproject.toml (default: pyproject.toml)
+
+exit codes: 0 valid, 1 invalid title, 2 usage error, 3 config error
+"""
+
+# The grammar of Section 4.1, one regular expression, used as the independent
+# oracle of the AC-7 test. ``{allowed}`` is the alternation in configured order.
+GRAMMAR_TEMPLATE = (
+    r"^(?P<type>{allowed})"
+    r"(?:\((?P<scope>[a-z0-9][a-z0-9._/,-]*)\))?"
+    r"(?P<breaking>!)?"
+    r": (?P<subject>\S(?:.*\S)?)$"
+)
+
+# The E-TITLE-09 rule: applied to the subject of a title that has a scope.
+AMBIGUITY_PATTERN = re.compile(r"\)!?:\s")
+
+# PSR's published conventional-commit header regex. Source: python-semantic-
+# release 10.7.0 ConventionalCommitParser, quoted in spec 1 Section 1.9 (row
+# "conventional parser header"). ``{allowed}`` is the allowed-types alternation.
+PSR_HEADER_TEMPLATE = r"^(?P<type>{allowed})(?:\((?P<scope>[^\n]+)\))?(?P<break>!)?:\s+(?P<subject>[^\n]+)"
+
+# Environment hygiene, applied in-process by `_hermetic_environment` and to
+# every subprocess: a CI run must not leak annotations or summaries into the
+# assertions, and the help text must not wrap or carry colour codes.
+UNSET_VARIABLES = ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "FORCE_COLOR", "PYTHON_COLORS")
+FIXED_VARIABLES: Mapping[str, str] = {"COLUMNS": "200", "NO_COLOR": "1"}
+
+
+class Outcome(NamedTuple):
+    """Exit code and captured streams of one `main` call."""
+
+    code: int
+    out: str
+    err: str
+
+
+def _pyproject_text(allowed: tuple[str, ...], minor: tuple[str, ...] | None, patch: tuple[str, ...] | None) -> str:
+    """Render a pyproject.toml with the Section 5.1 tables around the given tag lists.
+
+    `None` leaves the `minor_tags` or `patch_tags` key out of the file entirely.
+    """
+    minor_line = "" if minor is None else f"minor_tags = {json.dumps(list(minor))}\n"
+    patch_line = "" if patch is None else f"patch_tags = {json.dumps(list(patch))}\n"
+    return (
+        '[project]\nname = "fixture"\n\n'
+        '[tool.semantic_release]\ntag_format = "{version}"\nallow_zero_version = true\n\n'
+        "[tool.semantic_release.commit_parser_options]\n"
+        f"allowed_tags = {json.dumps(list(allowed))}\n"
+        f"{minor_line}"
+        f"{patch_line}"
+        "parse_squash_commits = false\n"
+        "ignore_merge_commits = true\n"
+    )
+
+
+def _write_pyproject(directory: Path, text: str) -> Path:
+    path = directory / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _title_of_length(length: int, prefix: str = "feat: ", filler: str = "x") -> str:
+    """Build a title of exactly `length` characters: `prefix` then `filler` repeated."""
+    assert length > len(prefix)
+    title = prefix + filler * (length - len(prefix))
+    assert len(title) == length
+    return title
+
+
+def _failure_stderr(reason: str) -> str:
+    """The exit-1 stderr of Section 4.1: the message, then the two guidance lines."""
+    return f"{reason}\n{EXPECTED_LINE}\n{ALLOWED_LINE}\n"
+
+
+def _run_main(capsys: pytest.CaptureFixture[str], argv: list[str]) -> Outcome:
+    """Call `main` and return its exit code; a SystemExit here is a failure."""
+    code = ct.main(argv)
+    captured = capsys.readouterr()
+    return Outcome(code, captured.out, captured.err)
+
+
+def _run_usage(capsys: pytest.CaptureFixture[str], argv: list[str]) -> Outcome:
+    """Call `main` on an argparse path (usage error or --help): SystemExit or a returned code both count."""
+    try:
+        code = ct.main(argv)
+    except SystemExit as exc:
+        assert isinstance(exc.code, int)
+        code = exc.code
+    captured = capsys.readouterr()
+    return Outcome(code, captured.out, captured.err)
+
+
+def _check(capsys: pytest.CaptureFixture[str], pyproject: Path, title: str) -> Outcome:
+    return _run_main(capsys, ["--title", title, "--pyproject", str(pyproject)])
+
+
+def _assign(target: object, name: str, value: object) -> None:
+    setattr(target, name, value)
+
+
+def _toml_detail(text: str) -> str:
+    """The `tomllib` error text for `text`, which must not be valid TOML."""
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        return str(exc)
+    raise AssertionError("fixture text must be invalid TOML")
+
+
+def _run_tool(*args: str, extra_env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run `python tools/conventional_title.py` from the repository root."""
+    return subprocess.run(
+        [sys.executable, str(TOOL_PATH), *args],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        env={**os.environ, **(extra_env or {})},
+        check=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in UNSET_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in FIXED_VARIABLES.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def pyproject(tmp_path: Path) -> Path:
+    """A pyproject.toml carrying the Section 5.1 `commit_parser_options` table."""
+    return _write_pyproject(tmp_path, _pyproject_text(ALLOWED_TYPES, MINOR_TYPES, PATCH_TYPES))
+
+
+@pytest.fixture
+def rules(pyproject: Path) -> ct.TitleRules:
+    return ct.load_rules(pyproject)
+
+
+# ---------------------------------------------------------------------------
+# Section 4.1 error table (AC-4): input, exact message.
+# ---------------------------------------------------------------------------
+
+ERROR_TABLE = [
+    # E-TITLE-01: empty title.
+    pytest.param("", MSG_EMPTY, id="E-TITLE-01-empty"),
+    # E-TITLE-02: a control character anywhere (Unicode category Cc).
+    pytest.param("feat: a\nb", MSG_CONTROL, id="E-TITLE-02-newline"),
+    pytest.param("feat:\tx", MSG_CONTROL, id="E-TITLE-02-tab"),
+    pytest.param("feat: x\x07", MSG_CONTROL, id="E-TITLE-02-bell"),
+    pytest.param("feat: x\r", MSG_CONTROL, id="E-TITLE-02-carriage-return"),
+    pytest.param("feat: x\x7f", MSG_CONTROL, id="E-TITLE-02-delete"),
+    pytest.param("feat: x\x85", MSG_CONTROL, id="E-TITLE-02-next-line"),
+    pytest.param("\nfeat: x", MSG_CONTROL, id="E-TITLE-02-leading-newline"),
+    pytest.param("feat: x\n", MSG_CONTROL, id="E-TITLE-02-trailing-newline"),
+    # E-TITLE-03: more than 100 characters, counted in characters.
+    pytest.param(
+        _title_of_length(101),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="E-TITLE-03-101",
+    ),
+    pytest.param(
+        _title_of_length(112),
+        "invalid PR title: title is 112 characters; the limit is 100",
+        id="E-TITLE-03-112",
+    ),
+    pytest.param(
+        _title_of_length(101, "docs: ", "\u00ef"),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="E-TITLE-03-101-non-ascii",
+    ),
+    # E-TITLE-04: the shape is word[(...)][!]: but word is not an allowed type.
+    pytest.param("Feat: x", 'invalid PR title: type "Feat" is not allowed', id="E-TITLE-04-capitalised"),
+    pytest.param("feature: add thing", 'invalid PR title: type "feature" is not allowed', id="E-TITLE-04-feature"),
+    pytest.param("release: 1.0.0", 'invalid PR title: type "release" is not allowed', id="E-TITLE-04-release"),
+    pytest.param("E1-F1-S1-T1: Push", 'invalid PR title: type "E1-F1-S1-T1" is not allowed', id="E-TITLE-04-task-id"),
+    pytest.param(
+        "E2-F1-S1-T1: Push checkpoints",
+        'invalid PR title: type "E2-F1-S1-T1" is not allowed',
+        id="E-TITLE-04-worked-example",
+    ),
+    pytest.param("Feat!: x", 'invalid PR title: type "Feat" is not allowed', id="E-TITLE-04-with-bang"),
+    pytest.param("feature(api): x", 'invalid PR title: type "feature" is not allowed', id="E-TITLE-04-with-scope"),
+    pytest.param("FIX(api)!: x", 'invalid PR title: type "FIX" is not allowed', id="E-TITLE-04-scope-and-bang"),
+    # E-TITLE-05: bad or empty scope.
+    pytest.param(
+        "feat(API): x",
+        'invalid PR title: scope "API" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-uppercase",
+    ),
+    pytest.param(
+        "feat(): x",
+        'invalid PR title: scope "" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-empty",
+    ),
+    pytest.param(
+        "feat(-x): x",
+        'invalid PR title: scope "-x" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-leading-hyphen",
+    ),
+    pytest.param(
+        "feat(.x): x",
+        'invalid PR title: scope ".x" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-leading-dot",
+    ),
+    pytest.param(
+        "feat(_x): x",
+        'invalid PR title: scope "_x" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-leading-underscore",
+    ),
+    pytest.param(
+        "feat(,x): x",
+        'invalid PR title: scope ",x" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-leading-comma",
+    ),
+    pytest.param(
+        "feat(a b): x",
+        'invalid PR title: scope "a b" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-space",
+    ),
+    pytest.param(
+        "feat(a+b)!: x",
+        'invalid PR title: scope "a+b" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-plus-with-bang",
+    ),
+    pytest.param(
+        "feat(aB): x",
+        'invalid PR title: scope "aB" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-inner-uppercase",
+    ),
+    pytest.param(
+        "feat(\u00e9): x",
+        'invalid PR title: scope "\u00e9" must match [a-z0-9][a-z0-9._/,-]*',
+        id="E-TITLE-05-non-ascii",
+    ),
+    # E-TITLE-06: no ": " or an empty subject.
+    pytest.param("feat:x", MSG_SEPARATOR, id="E-TITLE-06-no-space"),
+    pytest.param("feat: ", MSG_SEPARATOR, id="E-TITLE-06-empty-subject"),
+    pytest.param("feat:", MSG_SEPARATOR, id="E-TITLE-06-nothing-after-colon"),
+    pytest.param("fix(api):x", MSG_SEPARATOR, id="E-TITLE-06-with-scope"),
+    pytest.param("feat!:x", MSG_SEPARATOR, id="E-TITLE-06-with-bang"),
+    # E-TITLE-07: leading or trailing whitespace in the subject.
+    pytest.param("feat:  two spaces", MSG_WHITESPACE, id="E-TITLE-07-two-spaces"),
+    pytest.param("feat:   x", MSG_WHITESPACE, id="E-TITLE-07-three-spaces"),
+    pytest.param("feat: x ", MSG_WHITESPACE, id="E-TITLE-07-trailing-space"),
+    pytest.param("feat(api)!:  x", MSG_WHITESPACE, id="E-TITLE-07-scope-and-bang"),
+    # E-TITLE-08: anything else.
+    pytest.param("Add release automation", MSG_SHAPE, id="E-TITLE-08-sentence"),
+    pytest.param('Revert "feat: x"', MSG_SHAPE, id="E-TITLE-08-git-revert"),
+    pytest.param("Update docs wording", MSG_SHAPE, id="E-TITLE-08-e2e-1"),
+    pytest.param("feat", MSG_SHAPE, id="E-TITLE-08-bare-type"),
+    pytest.param("E1-F1-S1-T1 Push checkpoints", MSG_SHAPE, id="E-TITLE-08-no-colon"),
+    # E-TITLE-09: with a scope, the subject holds ")" then an optional "!" then ":" and whitespace.
+    pytest.param("feat(api): drop support (legacy)!: yes", MSG_AMBIGUOUS, id="E-TITLE-09-psr-reads-breaking"),
+    pytest.param("feat(a)!: foo(bar): baz", MSG_AMBIGUOUS, id="E-TITLE-09-psr-reads-not-breaking"),
+    pytest.param("feat(a): x (y): z", MSG_AMBIGUOUS, id="E-TITLE-09-psr-reads-another-scope"),
+    pytest.param("feat(a): f(x)!: y", MSG_AMBIGUOUS, id="E-TITLE-09-paren-bang-colon-space"),
+    pytest.param("feat(a): f(x): y", MSG_AMBIGUOUS, id="E-TITLE-09-paren-colon-space"),
+    pytest.param("fix(api)!: handle foo(bar)!: baz", MSG_AMBIGUOUS, id="E-TITLE-09-scope-and-bang-in-header"),
+    pytest.param("feat(a): x)!: y", MSG_AMBIGUOUS, id="E-TITLE-09-unopened-paren"),
+    pytest.param("feat(a): f(x):\u00a0y", MSG_AMBIGUOUS, id="E-TITLE-09-non-breaking-space"),
+    pytest.param("feat(a,b): see (c)!: d (e): f", MSG_AMBIGUOUS, id="E-TITLE-09-several-candidates"),
+]
+
+# The order of the checks (empty, control character, length, header shape, type
+# allowed, scope, subject, ambiguity) stops at the first failure. E-TITLE-09 is
+# last: each row below holds the ambiguous `): ` yet reports its own earlier message.
+ORDER_CASES = [
+    pytest.param("feat(a): foo(bar): baz\n", MSG_CONTROL, id="order-control-before-ambiguity"),
+    pytest.param("feat(a): foo(bar):\tbaz", MSG_CONTROL, id="order-control-tab-before-ambiguity"),
+    pytest.param(
+        _title_of_length(101, "feat(a): foo(bar): "),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="order-length-before-ambiguity",
+    ),
+    pytest.param(
+        "Feat(a): foo(bar): baz",
+        'invalid PR title: type "Feat" is not allowed',
+        id="order-type-before-ambiguity",
+    ),
+    pytest.param(
+        "feat(API): foo(bar): baz",
+        'invalid PR title: scope "API" must match [a-z0-9][a-z0-9._/,-]*',
+        id="order-scope-before-ambiguity",
+    ),
+    pytest.param("feat(a):foo(bar): baz", MSG_SEPARATOR, id="order-separator-before-ambiguity"),
+    pytest.param("feat(a): foo(bar): baz ", MSG_WHITESPACE, id="order-trailing-whitespace-before-ambiguity"),
+    pytest.param("feat(a):  foo(bar): baz", MSG_WHITESPACE, id="order-leading-whitespace-before-ambiguity"),
+    pytest.param("hello\nworld", MSG_CONTROL, id="order-control-before-shape"),
+    pytest.param(_title_of_length(200) + "\n", MSG_CONTROL, id="order-control-before-length"),
+    pytest.param(
+        "x" * 101,
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="order-length-before-shape",
+    ),
+    pytest.param("Feat(API): x", 'invalid PR title: type "Feat" is not allowed', id="order-type-before-scope"),
+    pytest.param("Feat:x", 'invalid PR title: type "Feat" is not allowed', id="order-type-before-subject"),
+    pytest.param(
+        "feat(API):x",
+        'invalid PR title: scope "API" must match [a-z0-9][a-z0-9._/,-]*',
+        id="order-scope-before-subject",
+    ),
+    pytest.param(
+        "feat(API): x ",
+        'invalid PR title: scope "API" must match [a-z0-9][a-z0-9._/,-]*',
+        id="order-scope-before-whitespace",
+    ),
+]
+
+ALL_ERROR_CASES = [*ERROR_TABLE, *ORDER_CASES]
+
+# Each row: id, pyproject text (None means the file does not exist), message.
+CONFIG_ERROR_CASES = [
+    pytest.param(
+        None,
+        "config error: pyproject.toml not found",
+        id="E-TITLE-20-missing-file",
+    ),
+    pytest.param(
+        "",
+        "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty",
+        id="E-TITLE-22-empty-file",
+    ),
+    pytest.param(
+        '[tool.semantic_release]\ntag_format = "{version}"\n',
+        "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty",
+        id="E-TITLE-22-no-options-table",
+    ),
+    pytest.param(
+        '[tool.semantic_release.commit_parser_options]\nminor_tags = ["feat"]\n',
+        "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty",
+        id="E-TITLE-22-key-missing",
+    ),
+    pytest.param(
+        _pyproject_text((), (), ()),
+        "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty",
+        id="E-TITLE-22-empty-list",
+    ),
+    pytest.param(
+        _pyproject_text(ALLOWED_TYPES, MINOR_TYPES, ("security",)),
+        'config error: patch_tags lists ["security"] not in allowed_tags',
+        id="E-TITLE-23-patch-tags",
+    ),
+    pytest.param(
+        _pyproject_text(ALLOWED_TYPES, ("security",), ("fix",)),
+        'config error: minor_tags lists ["security"] not in allowed_tags',
+        id="E-TITLE-23-minor-tags",
+    ),
+    pytest.param(
+        _pyproject_text(("feat", "Feat"), ("feat",), ()),
+        'config error: allowed_tags entry "Feat" must match [a-z]+',
+        id="E-TITLE-24-uppercase",
+    ),
+    pytest.param(
+        _pyproject_text(("fix", "feat2"), ("fix",), ()),
+        'config error: allowed_tags entry "feat2" must match [a-z]+',
+        id="E-TITLE-24-digit",
+    ),
+    pytest.param(
+        _pyproject_text(("fix", "ci-cd"), ("fix",), ()),
+        'config error: allowed_tags entry "ci-cd" must match [a-z]+',
+        id="E-TITLE-24-hyphen",
+    ),
+]
+
+INVALID_TOML = "[tool.semantic_release\nthis is = = not toml\n"
+
+
+def _config_path(tmp_path: Path, text: str | None) -> Path:
+    """The pyproject path for a config-error row: written, or deliberately absent."""
+    if text is None:
+        return tmp_path / "pyproject.toml"
+    return _write_pyproject(tmp_path, text)
+
+
+# ---------------------------------------------------------------------------
+# The importable API.
+# ---------------------------------------------------------------------------
+
+
+class TestImportableApi:
+    def test_max_title_length_is_100(self) -> None:
+        assert ct.MAX_TITLE_LENGTH == 100
+
+    def test_title_rules_is_a_frozen_dataclass_with_the_spec_fields(self) -> None:
+        assert dataclasses.is_dataclass(ct.TitleRules) is True
+        assert tuple(field.name for field in dataclasses.fields(ct.TitleRules)) == (
+            "allowed_types",
+            "minor_types",
+            "patch_types",
+        )
+        built = ct.TitleRules(allowed_types=ALLOWED_TYPES, minor_types=MINOR_TYPES, patch_types=PATCH_TYPES)
+        assert built.allowed_types == ALLOWED_TYPES
+        assert built.minor_types == MINOR_TYPES
+        assert built.patch_types == PATCH_TYPES
+
+    @pytest.mark.parametrize("field_name", ["allowed_types", "minor_types", "patch_types"])
+    def test_title_rules_fields_cannot_be_assigned(self, rules: ct.TitleRules, field_name: str) -> None:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            _assign(rules, field_name, ())
+
+    def test_title_verdict_is_a_frozen_dataclass_with_the_spec_fields(self, rules: ct.TitleRules) -> None:
+        names = tuple(field.name for field in dataclasses.fields(ct.TitleVerdict))
+        assert names == ("valid", "reason", "commit_type", "scope", "breaking", "bump")
+        assert "type" not in names
+        verdict = ct.validate("feat(api)!: x", rules)
+        assert isinstance(verdict, ct.TitleVerdict)
+
+    @pytest.mark.parametrize("field_name", ["valid", "reason", "commit_type", "scope", "breaking", "bump"])
+    def test_title_verdict_fields_cannot_be_assigned(self, rules: ct.TitleRules, field_name: str) -> None:
+        verdict = ct.validate("feat: x", rules)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            _assign(verdict, field_name, None)
+
+    def test_config_error_is_an_exception_subclass_raised_by_load_rules(self, tmp_path: Path) -> None:
+        assert issubclass(ct.ConfigError, Exception)
+        with pytest.raises(ct.ConfigError):
+            ct.load_rules(tmp_path / "pyproject.toml")
+
+    def test_validate_takes_enforce_length_as_a_keyword_only_argument_defaulting_to_true(
+        self, rules: ct.TitleRules
+    ) -> None:
+        parameters = inspect.signature(ct.validate).parameters
+        assert list(parameters) == ["title", "rules", "enforce_length"]
+        assert parameters["enforce_length"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters["enforce_length"].default is True
+        too_long = _title_of_length(101)
+        assert ct.validate(too_long, rules) == ct.validate(too_long, rules, enforce_length=True)
+        assert ct.validate(too_long, rules).valid is False
+
+    def test_main_argv_defaults_to_none_and_then_reads_sys_argv(
+        self, monkeypatch: pytest.MonkeyPatch, pyproject: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert inspect.signature(ct.main).parameters["argv"].default is None
+        monkeypatch.setattr(sys, "argv", ["conventional_title.py", "--title", "feat: x", "--pyproject", str(pyproject)])
+        code = ct.main()
+        assert code == 0
+        assert capsys.readouterr().out == "valid: feat: x\nbump: minor\n"
+
+    def test_validate_is_pure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules: ct.TitleRules,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        ct.validate("Feat: x", rules)
+        ct.validate("feat: x", rules)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+        assert not summary.exists()
+
+
+class TestLoadRules:
+    def test_returns_the_section_5_1_lists_as_tuples_in_configured_order(self, rules: ct.TitleRules) -> None:
+        assert rules == ct.TitleRules(allowed_types=ALLOWED_TYPES, minor_types=MINOR_TYPES, patch_types=PATCH_TYPES)
+        assert isinstance(rules.allowed_types, tuple)
+        assert isinstance(rules.minor_types, tuple)
+        assert isinstance(rules.patch_types, tuple)
+
+    def test_keeps_a_custom_order_and_accepts_an_empty_subset(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(("zeta", "alpha", "beta"), ("beta",), ()))
+        assert ct.load_rules(path) == ct.TitleRules(
+            allowed_types=("zeta", "alpha", "beta"), minor_types=("beta",), patch_types=()
+        )
+
+    @pytest.mark.parametrize(
+        ("minor", "patch", "expected_minor", "expected_patch"),
+        [
+            pytest.param(None, None, (), (), id="both-keys-missing"),
+            pytest.param(None, ("fix",), (), ("fix",), id="minor-tags-missing"),
+            pytest.param(("feat",), None, ("feat",), (), id="patch-tags-missing"),
+        ],
+    )
+    def test_a_missing_minor_or_patch_key_is_an_empty_tuple_not_an_error(
+        self,
+        tmp_path: Path,
+        minor: tuple[str, ...] | None,
+        patch: tuple[str, ...] | None,
+        expected_minor: tuple[str, ...],
+        expected_patch: tuple[str, ...],
+    ) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(("feat", "fix", "docs"), minor, patch))
+        assert ct.load_rules(path) == ct.TitleRules(
+            allowed_types=("feat", "fix", "docs"), minor_types=expected_minor, patch_types=expected_patch
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "message"),
+        [
+            pytest.param(
+                _pyproject_text(ALLOWED_TYPES, None, ("security",)),
+                'config error: patch_tags lists ["security"] not in allowed_tags',
+                id="minor-missing-patch-not-a-subset",
+            ),
+            pytest.param(
+                _pyproject_text(ALLOWED_TYPES, ("security",), None),
+                'config error: minor_tags lists ["security"] not in allowed_tags',
+                id="patch-missing-minor-not-a-subset",
+            ),
+            pytest.param(
+                _pyproject_text((), None, None),
+                "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty",
+                id="allowed-tags-rules-unchanged",
+            ),
+        ],
+    )
+    def test_a_present_key_is_still_checked_when_the_other_is_missing(
+        self, tmp_path: Path, text: str, message: str
+    ) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_write_pyproject(tmp_path, text))
+        assert str(excinfo.value) == message
+
+    @pytest.mark.parametrize(("text", "message"), CONFIG_ERROR_CASES)
+    def test_raises_config_error_with_the_catalog_message(self, tmp_path: Path, text: str | None, message: str) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_config_path(tmp_path, text))
+        assert str(excinfo.value) == message
+
+    def test_raises_config_error_for_invalid_toml_with_the_toml_detail(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, INVALID_TOML)
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(path)
+        assert str(excinfo.value) == f"config error: pyproject.toml is not valid TOML: {_toml_detail(INVALID_TOML)}"
+
+
+# ---------------------------------------------------------------------------
+# validate(): the verdicts.
+# ---------------------------------------------------------------------------
+
+
+def _valid_verdict(commit_type: str, scope: str | None, breaking: bool, bump: str) -> ct.TitleVerdict:
+    return ct.TitleVerdict(valid=True, reason=None, commit_type=commit_type, scope=scope, breaking=breaking, bump=bump)
+
+
+VALID_TITLES = [
+    pytest.param("feat(release): add merge gate", "feat", "release", False, "minor", id="AC-1"),
+    pytest.param("feat!: x", "feat", None, True, "breaking", id="AC-3-bang"),
+    pytest.param("fix(api)!: x", "fix", "api", True, "breaking", id="AC-3-scope-and-bang"),
+    pytest.param("feat(api)!: drop v1 endpoints", "feat", "api", True, "breaking", id="edge-breaking"),
+    pytest.param(
+        "fix(orchestrate,proposal): repair recovery",
+        "fix",
+        "orchestrate,proposal",
+        False,
+        "patch",
+        id="edge-comma-scope",
+    ),
+    pytest.param("chore(release): 0.6.1", "chore", "release", False, "none", id="edge-release-bot-commit"),
+    pytest.param("feat: x (#12)", "feat", None, False, "minor", id="edge-pr-number-suffix"),
+    pytest.param("docs: fix na\u00efve example", "docs", None, False, "none", id="edge-non-ascii-subject"),
+    pytest.param("docs: \u65e5\u672c\u8a9e", "docs", None, False, "none", id="non-ascii-only-subject"),
+    pytest.param("feat: add \U0001f680 launch", "feat", None, False, "minor", id="astral-plane-subject"),
+    pytest.param(
+        "ci: require conventional PR titles into main, lint workflows and scan for secrets",
+        "ci",
+        None,
+        False,
+        "none",
+        id="PR-A-own-title",
+    ),
+    pytest.param("ci(release): add release automation", "ci", "release", False, "none", id="G1-fixed-title"),
+    pytest.param("docs: update docs wording", "docs", None, False, "none", id="E2E-1-fixed-title"),
+    pytest.param(
+        "feat(push-safety): push checkpoints and keep work durable",
+        "feat",
+        "push-safety",
+        False,
+        "minor",
+        id="G2-epic-title",
+    ),
+    pytest.param(
+        "ci(deps): bump the github-actions group with 3 updates", "ci", "deps", False, "none", id="AC-65-group-title"
+    ),
+    pytest.param(
+        "ci(deps): bump actions/checkout from 7.0.1 to 7.1.0", "ci", "deps", False, "none", id="AC-65-single-title"
+    ),
+    pytest.param("fix: handle a: b", "fix", None, False, "patch", id="subject-with-colon"),
+    # E-TITLE-09 applies only with a scope: PSR's optional scope group cannot start without one.
+    pytest.param("feat: x (a)!: y", "feat", None, False, "minor", id="E-TITLE-09-no-scope-paren-bang-colon"),
+    pytest.param("feat!: foo(bar): baz", "feat", None, True, "breaking", id="E-TITLE-09-no-scope-bang-paren-colon"),
+    # Near misses with a scope: the rule needs ")" then optional "!" then ":" then whitespace.
+    pytest.param("feat(a): f(x)", "feat", "a", False, "minor", id="near-miss-paren-at-the-end"),
+    pytest.param("feat(a): f(x):y", "feat", "a", False, "minor", id="near-miss-no-space-after-colon"),
+    pytest.param("feat(a): f(x)!:y", "feat", "a", False, "minor", id="near-miss-no-space-after-bang-colon"),
+    pytest.param("feat(a): f(x) : y", "feat", "a", False, "minor", id="near-miss-space-before-colon"),
+    pytest.param("feat(a): f(x)!y", "feat", "a", False, "minor", id="near-miss-bang-without-colon"),
+    pytest.param("feat(a): (x)", "feat", "a", False, "minor", id="near-miss-paren-only-subject"),
+    pytest.param("feat(a): x: y", "feat", "a", False, "minor", id="near-miss-colon-without-paren"),
+    pytest.param("feat(a)!: x (y)", "feat", "a", True, "breaking", id="near-miss-scope-bang-and-paren"),
+]
+
+VALID_SCOPES = [
+    "a",
+    "0",
+    "a0",
+    "0a",
+    "a.b",
+    "a_b",
+    "a/b",
+    "a,b",
+    "a-b",
+    "a,b,c",
+    "a,",
+    "a-",
+    "orchestrate,proposal",
+    "a.b/c_d-e,f",
+]
+
+
+class TestValidate:
+    @pytest.mark.parametrize(("title", "commit_type", "scope", "breaking", "bump"), VALID_TITLES)
+    def test_accepts_the_title_with_the_expected_verdict(
+        self, rules: ct.TitleRules, title: str, commit_type: str, scope: str | None, breaking: bool, bump: str
+    ) -> None:
+        assert ct.validate(title, rules) == _valid_verdict(commit_type, scope, breaking, bump)
+
+    @pytest.mark.parametrize(("commit_type", "bump"), sorted(BUMP_BY_TYPE.items()))
+    def test_every_allowed_type_has_its_bump(self, rules: ct.TitleRules, commit_type: str, bump: str) -> None:
+        verdict = ct.validate(f"{commit_type}: x", rules)
+        assert verdict == _valid_verdict(commit_type, None, False, bump)
+
+    @pytest.mark.parametrize("commit_type", sorted(BUMP_BY_TYPE))
+    def test_bang_makes_every_allowed_type_breaking(self, rules: ct.TitleRules, commit_type: str) -> None:
+        assert ct.validate(f"{commit_type}!: x", rules) == _valid_verdict(commit_type, None, True, "breaking")
+        assert ct.validate(f"{commit_type}(api)!: x", rules) == _valid_verdict(commit_type, "api", True, "breaking")
+
+    @pytest.mark.parametrize("scope", VALID_SCOPES)
+    def test_scope_charset_accepts_lowercase_digits_and_punctuation_including_commas(
+        self, rules: ct.TitleRules, scope: str
+    ) -> None:
+        assert ct.validate(f"feat({scope}): x", rules) == _valid_verdict("feat", scope, False, "minor")
+
+    @pytest.mark.parametrize(("title", "reason"), ALL_ERROR_CASES)
+    def test_rejects_the_title_with_exactly_its_message(self, rules: ct.TitleRules, title: str, reason: str) -> None:
+        verdict = ct.validate(title, rules)
+        assert verdict.valid is False
+        assert verdict.reason == reason
+        assert verdict.bump is None
+
+    def test_length_boundary_100_is_valid_and_101_is_rejected(self, rules: ct.TitleRules) -> None:
+        at_limit = _title_of_length(100)
+        assert ct.validate(at_limit, rules).valid is True
+        over_limit = ct.validate(_title_of_length(101), rules)
+        assert over_limit.valid is False
+        assert over_limit.reason == "invalid PR title: title is 101 characters; the limit is 100"
+
+    def test_length_counts_characters_not_bytes(self, rules: ct.TitleRules) -> None:
+        at_limit = _title_of_length(100, "docs: ", "\u00ef")
+        assert len(at_limit.encode("utf-8")) > 100
+        assert ct.validate(at_limit, rules).valid is True
+
+    def test_enforce_length_false_validates_the_final_squash_string(self, rules: ct.TitleRules) -> None:
+        squash_title = _title_of_length(100) + " (#12)"
+        assert len(squash_title) == 106
+        rejected = ct.validate(squash_title, rules)
+        assert rejected.reason == "invalid PR title: title is 106 characters; the limit is 100"
+        assert ct.validate(squash_title, rules, enforce_length=False) == _valid_verdict("feat", None, False, "minor")
+
+    def test_enforce_length_false_accepts_the_spec_edge_case(self, rules: ct.TitleRules) -> None:
+        verdict = ct.validate("feat: x (#12)", rules, enforce_length=False)
+        assert verdict == _valid_verdict("feat", None, False, "minor")
+
+    @pytest.mark.parametrize(
+        ("title", "reason"),
+        [
+            pytest.param("Feat: " + "y" * 120, 'invalid PR title: type "Feat" is not allowed', id="type"),
+            pytest.param("feat: a\n" + "y" * 120, MSG_CONTROL, id="control-character"),
+            pytest.param("feat:" + "y" * 120, MSG_SEPARATOR, id="separator"),
+            pytest.param("feat:  " + "y" * 120, MSG_WHITESPACE, id="whitespace"),
+        ],
+    )
+    def test_enforce_length_false_still_applies_every_other_check(
+        self, rules: ct.TitleRules, title: str, reason: str
+    ) -> None:
+        verdict = ct.validate(title, rules, enforce_length=False)
+        assert verdict.valid is False
+        assert verdict.reason == reason
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            pytest.param("feat(a): foo(bar): baz", id="short"),
+            pytest.param(_title_of_length(130, "feat(a): foo(bar): "), id="over-the-length-limit"),
+        ],
+    )
+    def test_enforce_length_false_does_not_disable_the_ambiguity_check(self, rules: ct.TitleRules, title: str) -> None:
+        verdict = ct.validate(title, rules, enforce_length=False)
+        assert verdict.valid is False
+        assert verdict.reason == MSG_AMBIGUOUS
+        assert verdict.bump is None
+
+    def test_the_pr_number_suffix_of_a_squash_string_never_triggers_the_ambiguity_check(
+        self, rules: ct.TitleRules
+    ) -> None:
+        # " (#12)" ends in ")" with nothing after it, so the suffix alone cannot form `): `.
+        squash_title = "feat(a): x (#12)"
+        assert ct.validate(squash_title, rules, enforce_length=False) == _valid_verdict("feat", "a", False, "minor")
+
+    def test_rules_decide_the_types_the_bumps_and_the_allowed_line(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(("zeta", "fixup", "fix"), ("fixup",), ("fix",)))
+        custom = ct.load_rules(path)
+        assert ct.validate("zeta: x", custom) == _valid_verdict("zeta", None, False, "none")
+        assert ct.validate("fixup: x", custom) == _valid_verdict("fixup", None, False, "minor")
+        assert ct.validate("fix: x", custom) == _valid_verdict("fix", None, False, "patch")
+        assert ct.validate("fixup(api)!: x", custom) == _valid_verdict("fixup", "api", True, "breaking")
+        rejected = ct.validate("feat: x", custom)
+        assert rejected.reason == 'invalid PR title: type "feat" is not allowed'
+
+    def test_a_missing_minor_tags_key_gives_feat_the_bump_none(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(ALLOWED_TYPES, None, PATCH_TYPES))
+        without_minor = ct.load_rules(path)
+        assert ct.validate("feat: x", without_minor) == _valid_verdict("feat", None, False, "none")
+        assert ct.validate("fix: x", without_minor) == _valid_verdict("fix", None, False, "patch")
+        assert ct.validate("feat!: x", without_minor) == _valid_verdict("feat", None, True, "breaking")
+
+    def test_a_missing_patch_tags_key_gives_fix_the_bump_none(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(ALLOWED_TYPES, MINOR_TYPES, None))
+        without_patch = ct.load_rules(path)
+        assert ct.validate("fix: x", without_patch) == _valid_verdict("fix", None, False, "none")
+        assert ct.validate("feat: x", without_patch) == _valid_verdict("feat", None, False, "minor")
+
+    def test_both_bump_keys_missing_leave_every_unbanged_type_at_none(self, tmp_path: Path) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(ALLOWED_TYPES, None, None))
+        bare = ct.load_rules(path)
+        for commit_type in ALLOWED_TYPES:
+            assert ct.validate(f"{commit_type}: x", bare) == _valid_verdict(commit_type, None, False, "none")
+
+
+# ---------------------------------------------------------------------------
+# main(): streams, exit codes, options (AC-1 to AC-6).
+# ---------------------------------------------------------------------------
+
+
+class TestMainVerdicts:
+    def test_ac1_valid_title_prints_exactly_the_verdict_and_exits_0(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path
+    ) -> None:
+        outcome = _check(capsys, pyproject, "feat(release): add merge gate")
+        assert outcome == Outcome(0, "valid: feat(release): add merge gate\nbump: minor\n", "")
+
+    @pytest.mark.parametrize(("commit_type", "bump"), sorted(BUMP_BY_TYPE.items()))
+    def test_ac2_every_type_prints_its_bump(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path, commit_type: str, bump: str
+    ) -> None:
+        outcome = _check(capsys, pyproject, f"{commit_type}: x")
+        assert outcome == Outcome(0, f"valid: {commit_type}: x\nbump: {bump}\n", "")
+
+    @pytest.mark.parametrize("title", ["feat!: x", "fix(api)!: x"])
+    def test_ac3_bang_titles_print_bump_breaking(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path, title: str
+    ) -> None:
+        assert _check(capsys, pyproject, title) == Outcome(0, f"valid: {title}\nbump: breaking\n", "")
+
+    @pytest.mark.parametrize(("title", "commit_type", "scope", "breaking", "bump"), VALID_TITLES)
+    def test_every_valid_title_prints_the_verdict_lines(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        pyproject: Path,
+        title: str,
+        commit_type: str,
+        scope: str | None,
+        breaking: bool,
+        bump: str,
+    ) -> None:
+        assert _check(capsys, pyproject, title) == Outcome(0, f"valid: {title}\nbump: {bump}\n", "")
+
+    @pytest.mark.parametrize(("title", "reason"), ALL_ERROR_CASES)
+    def test_ac4_invalid_title_prints_message_expected_and_allowed_lines_and_exits_1(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path, title: str, reason: str
+    ) -> None:
+        assert _check(capsys, pyproject, title) == Outcome(1, "", _failure_stderr(reason))
+
+    def test_the_rules_of_the_given_pyproject_drive_the_allowed_line(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(("zeta", "fixup", "fix"), ("fixup",), ("fix",)))
+        outcome = _check(capsys, path, "feat: x")
+        assert outcome == Outcome(
+            1,
+            "",
+            'invalid PR title: type "feat" is not allowed\n'
+            "expected: <type>[(<scope>)][!]: <subject>\n"
+            "allowed types: zeta, fixup, fix\n",
+        )
+        assert _check(capsys, path, "fixup: x") == Outcome(0, "valid: fixup: x\nbump: minor\n", "")
+
+    def test_a_missing_minor_tags_key_prints_bump_none_for_feat_and_exits_0(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(ALLOWED_TYPES, None, PATCH_TYPES))
+        assert _check(capsys, path, "feat: x") == Outcome(0, "valid: feat: x\nbump: none\n", "")
+        assert _check(capsys, path, "fix: x") == Outcome(0, "valid: fix: x\nbump: patch\n", "")
+
+    def test_missing_minor_and_patch_keys_still_exit_0_for_every_type(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        path = _write_pyproject(tmp_path, _pyproject_text(("feat", "fix"), None, None))
+        assert _check(capsys, path, "feat!: x") == Outcome(0, "valid: feat!: x\nbump: breaking\n", "")
+        assert _check(capsys, path, "fix: x") == Outcome(0, "valid: fix: x\nbump: none\n", "")
+
+
+class TestTitleSources:
+    def test_title_env_reads_the_named_variable(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "feat(release): add merge gate")
+        outcome = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(0, "valid: feat(release): add merge gate\nbump: minor\n", "")
+
+    def test_title_env_reads_whichever_variable_is_named(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "feat: from the other variable")
+        monkeypatch.setenv("SQUASH_TITLE", "fix: from the named variable")
+        outcome = _run_main(capsys, ["--title-env", "SQUASH_TITLE", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(0, "valid: fix: from the named variable\nbump: patch\n", "")
+
+    def test_title_and_title_env_give_the_same_failure(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "Add release automation")
+        from_env = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(pyproject)])
+        from_flag = _check(capsys, pyproject, "Add release automation")
+        assert from_env == from_flag == Outcome(1, "", _failure_stderr(MSG_SHAPE))
+
+    def test_title_env_value_starting_with_a_dash_is_a_title_not_an_option(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "-x")
+        outcome = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(1, "", _failure_stderr(MSG_SHAPE))
+
+    def test_title_env_set_but_empty_is_an_empty_title(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "")
+        outcome = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(1, "", _failure_stderr(MSG_EMPTY))
+
+    def test_title_env_value_with_a_newline_is_a_control_character_failure(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("PR_TITLE", "feat: x\nBREAKING CHANGE: y")
+        outcome = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(1, "", _failure_stderr(MSG_CONTROL))
+
+    def test_title_flag_accepts_the_equals_form_make_check_title_uses(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path
+    ) -> None:
+        outcome = _run_main(capsys, ["--title=feat(release): add merge gate", "--pyproject", str(pyproject)])
+        assert outcome == Outcome(0, "valid: feat(release): add merge gate\nbump: minor\n", "")
+
+    def test_empty_title_flag_is_e_title_01_not_a_usage_error(
+        self, capsys: pytest.CaptureFixture[str], pyproject: Path
+    ) -> None:
+        assert _check(capsys, pyproject, "") == Outcome(1, "", _failure_stderr(MSG_EMPTY))
+
+    @pytest.mark.parametrize("name", ["PR_TITLE", "SQUASH_TITLE"])
+    def test_ac6_unset_title_env_is_e_title_25_and_exits_2(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path, name: str
+    ) -> None:
+        monkeypatch.delenv(name, raising=False)
+        outcome = _run_main(capsys, ["--title-env", name, "--pyproject", str(pyproject)])
+        assert outcome == Outcome(2, "", f"error: environment variable {name} is not set\n")
+
+    @pytest.mark.parametrize(
+        ("argv", "fragment"),
+        [
+            pytest.param([], "one of the arguments --title --title-env is required", id="neither"),
+            pytest.param(
+                ["--title", "feat: x", "--title-env", "PR_TITLE"],
+                "argument --title-env: not allowed with argument --title",
+                id="both",
+            ),
+            pytest.param(["--pyproject", "pyproject.toml"], "one of the arguments", id="only-pyproject"),
+            pytest.param(["--title", "feat: x", "--bogus"], "unrecognized arguments: --bogus", id="unknown-option"),
+        ],
+    )
+    def test_ac6_usage_errors_exit_2_with_the_argparse_usage_text(
+        self, capsys: pytest.CaptureFixture[str], argv: list[str], fragment: str
+    ) -> None:
+        outcome = _run_usage(capsys, argv)
+        assert outcome.code == 2
+        assert outcome.out == ""
+        assert outcome.err.startswith("usage: conventional_title.py")
+        assert "conventional_title.py: error: " in outcome.err
+        assert fragment in outcome.err
+
+    def test_help_text_is_section_14_1_verbatim(self, capsys: pytest.CaptureFixture[str]) -> None:
+        outcome = _run_usage(capsys, ["--help"])
+        assert outcome == Outcome(0, HELP_TEXT, "")
+
+    def test_short_help_flag_prints_the_same_text(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert _run_usage(capsys, ["-h"]) == Outcome(0, HELP_TEXT, "")
+
+
+class TestPyprojectOption:
+    def test_default_is_pyproject_toml_in_the_current_directory(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pyproject: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        outcome = _run_main(capsys, ["--title", "feat: x"])
+        assert outcome == Outcome(0, "valid: feat: x\nbump: minor\n", "")
+
+    def test_the_option_overrides_the_current_directory(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        here = tmp_path / "here"
+        there = tmp_path / "there"
+        here.mkdir()
+        there.mkdir()
+        _write_pyproject(here, _pyproject_text(("zeta",), (), ()))
+        elsewhere = _write_pyproject(there, _pyproject_text(("alpha",), (), ()))
+        monkeypatch.chdir(here)
+        outcome = _run_main(capsys, ["--title", "alpha: x", "--pyproject", str(elsewhere)])
+        assert outcome == Outcome(0, "valid: alpha: x\nbump: none\n", "")
+
+    @pytest.mark.parametrize(("text", "message"), CONFIG_ERROR_CASES)
+    def test_ac5_config_errors_print_the_message_only_and_exit_3(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str | None, message: str
+    ) -> None:
+        path = _config_path(tmp_path, text)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        assert outcome == Outcome(3, "", f"{message}\n")
+
+    def test_ac5_invalid_toml_prints_the_toml_detail_and_exits_3(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        path = _write_pyproject(tmp_path, INVALID_TOML)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        detail = _toml_detail(INVALID_TOML)
+        assert outcome == Outcome(3, "", f"config error: pyproject.toml is not valid TOML: {detail}\n")
+
+    def test_ac5_missing_default_pyproject_is_e_title_20(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        outcome = _run_main(capsys, ["--title", "feat: x"])
+        assert outcome == Outcome(3, "", "config error: pyproject.toml not found\n")
+
+    def test_a_config_error_takes_precedence_over_the_title_checks(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        missing = tmp_path / "pyproject.toml"
+        outcome = _run_main(capsys, ["--title", "", "--pyproject", str(missing)])
+        assert outcome == Outcome(3, "", "config error: pyproject.toml not found\n")
+
+    def test_the_title_is_read_before_the_config_is_loaded(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.delenv("PR_TITLE", raising=False)
+        missing = tmp_path / "pyproject.toml"
+        outcome = _run_main(capsys, ["--title-env", "PR_TITLE", "--pyproject", str(missing)])
+        assert outcome == Outcome(2, "", "error: environment variable PR_TITLE is not set\n")
+
+
+# ---------------------------------------------------------------------------
+# AC-8: annotation and step summary.
+# ---------------------------------------------------------------------------
+
+
+class TestGithubActionsOutput:
+    def test_ac8_invalid_title_also_prints_the_error_annotation(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        outcome = _check(capsys, pyproject, "Feat: x")
+        reason = 'invalid PR title: type "Feat" is not allowed'
+        assert outcome.code == 1
+        annotation_lines = [line for line in (outcome.out + outcome.err).splitlines() if line.startswith("::")]
+        assert annotation_lines == [f"::error title=PR title::{reason}"]
+        stderr_lines = outcome.err.splitlines()
+        assert reason in stderr_lines
+        assert EXPECTED_LINE in stderr_lines
+        assert ALLOWED_LINE in stderr_lines
+
+    @pytest.mark.parametrize(("title", "reason"), ERROR_TABLE)
+    def test_ac8_every_error_row_is_annotated_with_its_message(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        pyproject: Path,
+        title: str,
+        reason: str,
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        outcome = _check(capsys, pyproject, title)
+        assert outcome.code == 1
+        assert (outcome.out + outcome.err).splitlines().count(f"::error title=PR title::{reason}") == 1
+
+    @pytest.mark.parametrize("value", [None, "false"])
+    def test_ac8_no_annotation_unless_github_actions_is_true(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        pyproject: Path,
+        value: str | None,
+    ) -> None:
+        if value is not None:
+            monkeypatch.setenv("GITHUB_ACTIONS", value)
+        outcome = _check(capsys, pyproject, "Feat: x")
+        assert outcome == Outcome(1, "", _failure_stderr('invalid PR title: type "Feat" is not allowed'))
+
+    def test_ac8_a_valid_title_prints_no_annotation(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, pyproject: Path
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        outcome = _check(capsys, pyproject, "feat(release): add merge gate")
+        assert outcome == Outcome(0, "valid: feat(release): add merge gate\nbump: minor\n", "")
+
+    def test_ac8_the_valid_verdict_is_appended_to_the_step_summary(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        outcome = _check(capsys, pyproject, "feat(release): add merge gate")
+        assert outcome.code == 0
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert "valid: feat(release): add merge gate" in text
+        assert "bump: minor" in text
+
+    def test_ac8_the_invalid_verdict_is_appended_to_the_step_summary(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        outcome = _check(capsys, pyproject, "Feat: x")
+        assert outcome.code == 1
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert 'invalid PR title: type "Feat" is not allowed' in text
+
+    def test_ac8_the_ambiguity_failure_is_annotated_and_summarised_like_every_other_failure(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        outcome = _check(capsys, pyproject, "feat(api): drop support (legacy)!: yes")
+        assert outcome.code == 1
+        assert (outcome.out + outcome.err).splitlines().count(f"::error title=PR title::{MSG_AMBIGUOUS}") == 1
+        stderr_lines = outcome.err.splitlines()
+        assert MSG_AMBIGUOUS in stderr_lines
+        assert EXPECTED_LINE in stderr_lines
+        assert ALLOWED_LINE in stderr_lines
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert MSG_AMBIGUOUS in text
+
+    def test_ac8_each_run_appends_and_none_overwrites(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        _check(capsys, pyproject, "feat: first")
+        _check(capsys, pyproject, "fix: second")
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert "valid: feat: first" in text
+        assert "valid: fix: second" in text
+
+    def test_ac8_without_the_summary_variable_nothing_is_written(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        assert _check(capsys, pyproject, "feat: x").code == 0
+        assert _check(capsys, pyproject, "Feat: x").code == 1
+        assert sorted(entry.name for entry in tmp_path.iterdir()) == ["pyproject.toml"]
+
+
+# ---------------------------------------------------------------------------
+# AC-7: the validator accepts a strict subset of PSR's header grammar.
+# ---------------------------------------------------------------------------
+
+CORPUS_TYPES: tuple[str, ...] = (*ALLOWED_TYPES, "Feat", "feature", "release")
+CORPUS_SCOPES: tuple[str | None, ...] = (None, "api", "orchestrate,proposal", "a.b/c_d-1", "API", "", "-x")
+CORPUS_BANGS: tuple[str, ...] = ("", "!")
+CORPUS_SEPARATORS: tuple[str, ...] = (": ", ":", ":  ")
+# The subjects include every shape that makes PSR's greedy scope group read a
+# title differently: ")" then an optional "!" then ":" and whitespace, with and
+# without a following space; plus the near misses and a bare "(" and ": ".
+CORPUS_SUBJECTS: tuple[str, ...] = (
+    "x",
+    "add merge gate",
+    "x (#12)",
+    "foo(bar) baz",
+    "a: b",
+    "fix na\u00efve example",
+    "trailing ",
+    "f(x)!y",
+    "f(x):y",
+    "f(x): y",
+    "f(x)!: y",
+    "f(x)!:y",
+    "see (a) and (b): c",
+    "a (b)!: c (d): e",
+    "x)!: y",
+    "open ( paren",
+)
+
+
+def _corpus_title(commit_type: str, scope: str | None, bang: str, separator: str, subject: str) -> str:
+    scope_part = "" if scope is None else f"({scope})"
+    return f"{commit_type}{scope_part}{bang}{separator}{subject}"
+
+
+CORPUS: tuple[str, ...] = tuple(
+    _corpus_title(*parts)
+    for parts in itertools.product(CORPUS_TYPES, CORPUS_SCOPES, CORPUS_BANGS, CORPUS_SEPARATORS, CORPUS_SUBJECTS)
+)
+
+
+Reading = tuple[str, str | None, bool]
+
+
+def _grammar_reading(grammar: re.Pattern[str], title: str) -> Reading | None:
+    """(type, scope, breaking) as the Section 4.1 grammar reads the title, or None when it does not match."""
+    match = grammar.fullmatch(title)
+    if match is None:
+        return None
+    return (match.group("type"), match.group("scope"), match.group("breaking") is not None)
+
+
+def _psr_reading(psr_header: re.Pattern[str], title: str) -> Reading | None:
+    """(type, scope, breaking) as PSR's published header regex reads the title, or None when it does not match."""
+    match = psr_header.match(title)
+    if match is None:
+        return None
+    return (match.group("type"), match.group("scope"), match.group("break") is not None)
+
+
+class TestPsrSubsetProperty:
+    """AC-7 (Sections 1.9 and 4.1): every accepted title is read by PSR as the same type, scope and breaking flag.
+
+    The validator upholds this itself: E-TITLE-09 rejects the titles whose subject would make PSR's greedy
+    scope group read another scope (and so possibly another breaking flag).
+    """
+
+    def test_the_validator_accepts_exactly_the_grammar_titles_that_the_ambiguity_rule_leaves(
+        self, rules: ct.TitleRules
+    ) -> None:
+        # The corpus holds no control character and no title over 100 characters, so
+        # the grammar and the ambiguity rule alone decide acceptance (the oracle).
+        assert not any(unicodedata.category(char) == "Cc" for title in CORPUS for char in title)
+        assert all(len(title) <= 100 for title in CORPUS)
+        grammar = re.compile(GRAMMAR_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        disagreements: list[str] = []
+        rejected_by_rule = 0
+        for title in CORPUS:
+            match = grammar.fullmatch(title)
+            ambiguous = (
+                match is not None
+                and match.group("scope") is not None
+                and AMBIGUITY_PATTERN.search(match.group("subject")) is not None
+            )
+            rejected_by_rule += ambiguous
+            if ct.validate(title, rules).valid != (match is not None and not ambiguous):
+                disagreements.append(title)
+        assert rejected_by_rule >= 100
+        assert disagreements == []
+
+    def test_ac7_every_accepted_title_is_read_by_psr_with_the_same_type_scope_and_breaking_flag(
+        self, rules: ct.TitleRules
+    ) -> None:
+        assert len(CORPUS) >= 200
+        assert len(set(CORPUS)) == len(CORPUS)
+        psr_header = re.compile(PSR_HEADER_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        accepted: list[str] = []
+        violations: list[str] = []
+        for title in CORPUS:
+            verdict = ct.validate(title, rules)
+            if not verdict.valid:
+                continue
+            accepted.append(title)
+            reading = _psr_reading(psr_header, title)
+            if reading is None:
+                violations.append(f"{title!r}: no PSR match")
+            elif reading != (verdict.commit_type, verdict.scope, verdict.breaking):
+                violations.append(f"{title!r}: PSR reads {reading}, validator {verdict}")
+        assert len(accepted) >= 200
+        assert violations == []
+
+    def test_every_corpus_title_that_psr_reads_differently_is_rejected_as_ambiguous_and_nothing_else_is(
+        self, rules: ct.TitleRules
+    ) -> None:
+        grammar = re.compile(GRAMMAR_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        psr_header = re.compile(PSR_HEADER_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        divergent = [
+            title
+            for title in CORPUS
+            if grammar.fullmatch(title) is not None
+            and _psr_reading(psr_header, title) != _grammar_reading(grammar, title)
+        ]
+        assert len(divergent) >= 100
+        not_rejected = [title for title in divergent if ct.validate(title, rules).valid]
+        assert not_rejected == []
+        ambiguous = [title for title in CORPUS if ct.validate(title, rules).reason == MSG_AMBIGUOUS]
+        assert sorted(ambiguous) == sorted(divergent)
+
+
+# ---------------------------------------------------------------------------
+# The real command line: python tools/conventional_title.py against the
+# repository's own pyproject.toml (its commit_parser_options table, Section 5.1).
+# ---------------------------------------------------------------------------
+
+
+class TestRealCommandLine:
+    def test_ac1_the_script_prints_exactly_the_verdict_and_exits_0(self) -> None:
+        result = _run_tool("--title", "feat(release): add merge gate")
+        assert result.returncode == 0
+        assert result.stdout == "valid: feat(release): add merge gate\nbump: minor\n"
+        assert result.stderr == ""
+
+    def test_the_worked_example_of_section_4_1_fails_with_exit_1(self) -> None:
+        result = _run_tool("--title", "E2-F1-S1-T1: Push checkpoints")
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == (
+            'invalid PR title: type "E2-F1-S1-T1" is not allowed\n'
+            "expected: <type>[(<scope>)][!]: <subject>\n"
+            "allowed types: build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test\n"
+        )
+
+    def test_the_pr_title_workflow_invocation_reads_the_title_from_the_environment(self) -> None:
+        result = _run_tool("--title-env", "PR_TITLE", extra_env={"PR_TITLE": "Update docs wording"})
+        assert result.returncode == 1
+        assert result.stderr == _failure_stderr(MSG_SHAPE)
+
+    def test_the_script_prints_the_section_14_1_help_text(self) -> None:
+        result = _run_tool("--help")
+        assert result.returncode == 0
+        assert result.stdout == HELP_TEXT
+        assert result.stderr == ""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param([], id="neither"),
+            pytest.param(["--title", "feat: x", "--title-env", "PR_TITLE"], id="both"),
+        ],
+    )
+    def test_usage_errors_exit_2(self, args: list[str]) -> None:
+        result = _run_tool(*args)
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr.startswith("usage: conventional_title.py")

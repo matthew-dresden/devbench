@@ -57,6 +57,8 @@ Pick the doc closest to your role.
 | **A developer** extending or modifying devbench | [docs/architecture.md](docs/architecture.md) for the end-to-end model, [docs/plugin-architecture.md](docs/plugin-architecture.md) for agents/hooks/skill, the ADRs under [docs/adr/](docs/adr/) for rationale, [open GitHub issues](https://github.com/caylent-solutions/devbench/issues) for in-queue work and technical debt, [docs/spec-operator-attention-alerts.md](docs/spec-operator-attention-alerts.md) for the attention-alerts future-work design sketch |
 | **Authoring a new backlog** for devbench to execute | [docs/creating-specs-and-backlogs.md](docs/creating-specs-and-backlogs.md), [docs/backlog-contract.md](docs/backlog-contract.md), [docs/example-work-unit-template.md](docs/example-work-unit-template.md), [docs/authoring-manifests.md](docs/authoring-manifests.md) |
 | **A decision-maker** assessing fit | [docs/architecture.md §2 Capabilities](docs/architecture.md#2-capabilities), then skim the ADR list under [docs/adr/](docs/adr/) |
+| **Merging to main or cutting a release** | [docs/releasing.md](docs/releasing.md) |
+| **Secrets and secret scanning** | [docs/secret-scanning.md](docs/secret-scanning.md) |
 
 ## Table of contents
 
@@ -182,6 +184,8 @@ make lint                 # ruff + bandit + no-duplicates guard
 make format               # Auto-format with ruff
 make typecheck            # mypy type checking
 make test                 # All tests (unit + functional)
+make check-title          # Validate a PR title (TITLE="feat: subject")
+make lint-workflows       # actionlint + yamllint over .github (pinned)
 make report               # Show backlog progress report
 make report-session       # Show progress since a timestamp (SINCE=<iso-ts>)
 make clean                # Remove caches

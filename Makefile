@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 unexport VIRTUAL_ENV
 
-.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live
+.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools
 
 ## help: Show available targets
 help:
@@ -100,7 +100,7 @@ test-coverage:
 test: test-unit
 
 ## validate: Full validation (all checks -- identical to CI and pre-push)
-validate: lint-ruff lint-bandit lint-no-duplicates format-check typecheck test-coverage
+validate: lint-ruff lint-bandit lint-no-duplicates format-check typecheck test-coverage lint-workflows test-release-tools
 	@echo "All validations passed"
 
 ## pre-commit-check: Checks that run on every commit (fast)
@@ -158,3 +158,39 @@ watch:
 ## watch-live: Refresh the activity dashboard every N seconds (default 5; override with INTERVAL=2)
 watch-live:
 	uv run python -m devbench.cli watch --watch $${INTERVAL:-5}
+
+# Release tooling pins: the single source of truth. Workflows call these targets.
+UVX_EXCLUDE_NEWER := 2026-12-18T00:00:00Z
+ACTIONLINT_PY_VERSION := 1.7.12.25
+YAMLLINT_VERSION := 1.38.0
+
+## print-gitleaks-version: Print the pinned gitleaks version (read by the CI secret-scan job)
+print-gitleaks-version:
+	@uv run --locked --quiet python tools/read_constant.py GITLEAKS_VERSION
+
+## print-python-versions: Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)
+print-python-versions:
+	@uv run --locked --quiet python tools/python_versions.py --format json
+
+## print-lowest-python: Print the lowest supported Python version (the one that runs the coverage gate)
+print-lowest-python:
+	@uv run --locked --quiet python tools/python_versions.py --format lowest
+
+## lock-check: Fail if uv.lock is out of date with pyproject.toml (uv lock --check)
+lock-check:
+	uv lock --check
+
+## check-title: Validate a PR title against the conventional-commit rule (TITLE="feat: subject")
+check-title:
+	python3 tools/conventional_title.py --title="$(TITLE)"
+
+## lint-workflows: Lint GitHub workflows with actionlint and yamllint (pinned, run through uvx)
+lint-workflows:
+	uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint
+	uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github
+
+## test-release-tools: Release tooling tests with 100% line and branch coverage of tools/conventional_title.py, tools/read_constant.py and tools/python_versions.py
+test-release-tools:
+	uv run --locked pytest tests/unit/test_conventional_title.py tests/unit/test_read_constant.py tests/unit/test_python_versions.py tests/unit/test_release_workflows.py \
+	  --cov=conventional_title --cov=read_constant --cov=python_versions --cov-branch --cov-report=term-missing \
+	  --cov-fail-under=100 --cov-precision=2

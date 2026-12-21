@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""conventional_title: validate a pull request title as a conventional commit.
+
+The title of a pull request becomes the squash commit subject on main, and the
+release tooling reads that subject to decide the next version. This tool accepts
+exactly the titles of one fixed grammar (spec 1 section 4.1)::
+
+    <type>[(<scope>)][!]: <subject>
+
+``type`` is one of ``allowed_tags`` from ``[tool.semantic_release.commit_parser_options]``
+in pyproject.toml, in the configured order. ``scope`` matches ``[a-z0-9][a-z0-9._/,-]*``.
+``subject`` starts and ends with a non-whitespace character. No control character may
+appear anywhere, and the title has at most MAX_TITLE_LENGTH characters. Every accepted
+title is read by python-semantic-release as the same type, scope and breaking flag.
+
+The checks run in this order and stop at the first failure: empty, control character,
+length, header shape, type allowed, scope, subject, ambiguity. A valid title gets a
+bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch`` for
+``patch_tags``, else ``none``.
+
+Usage:
+    python3 tools/conventional_title.py (--title TITLE | --title-env NAME) [--pyproject PATH]
+    make check-title TITLE="feat(scope): subject"
+
+    PATH defaults to pyproject.toml in the current directory. ``--title-env`` reads the
+    title from the environment variable NAME, so a title that starts with ``-`` is never
+    parsed as an option.
+
+Exit codes:
+    0  the title is valid: ``valid: <title>`` and ``bump: <bump>`` on stdout
+    1  the title is invalid: the reason, an ``expected:`` line and an ``allowed types:``
+       line on stderr
+    2  usage error (argparse), or ``--title-env`` names an unset variable
+    3  config error: ``config error: <reason>`` on stderr
+
+Under GitHub Actions (``GITHUB_ACTIONS=true``) an invalid title also prints a
+``::error title=PR title::<reason>`` annotation, and whenever ``GITHUB_STEP_SUMMARY``
+names a file the verdict is appended to it; both go through ``report_to_github``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import os
+import re
+import sys
+import tomllib
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAX_TITLE_LENGTH = 100
+DEFAULT_PYPROJECT = Path("pyproject.toml")
+
+EXIT_VALID = 0
+EXIT_INVALID = 1
+EXIT_USAGE = 2
+EXIT_CONFIG = 3
+
+BUMP_BREAKING = "breaking"
+BUMP_MINOR = "minor"
+BUMP_PATCH = "patch"
+BUMP_NONE = "none"
+
+PROG = "conventional_title.py"
+OPTIONS_TABLE = "[tool.semantic_release.commit_parser_options]"
+
+# The pieces of the section 4.1 grammar. Each is stated once and shared by the compiled
+# grammar and by the failure diagnosis, so the two cannot drift apart.
+SCOPE_PATTERN = r"[a-z0-9][a-z0-9._/,-]*"
+SUBJECT_PATTERN = r"\S(?:.*\S)?"
+TAG_PATTERN = r"[a-z]+"
+CONTROL_CATEGORY = "Cc"
+
+# E-TITLE-09 (a rule beyond the section 4.1 grammar). With a scope, python-semantic-release
+# ends the scope at the LAST ")" that is followed by an optional "!" and then ":" and
+# whitespace. A subject that holds such a sequence would be read with another scope and
+# possibly another breaking flag than this grammar gives it, so the sequence is rejected.
+# That keeps every accepted title read identically by the release tooling (AC-7). A title
+# without a scope is unaffected, because the release tooling's scope group cannot start.
+AMBIGUOUS_SUBJECT = re.compile(r"\)!?:\s")
+
+# A title read loosely, only to explain why the grammar rejected it: a word, an optional
+# parenthesised scope that ends at the first ")" followed by an optional "!" and ":", an
+# optional "!", a ":", and everything after the colon.
+HEADER_SHAPE = re.compile(r"(?P<type>[^\s()!:]+)(?:\((?P<scope>.*?)\))?!?:(?P<rest>.*)")
+
+INVALID_PREFIX = "invalid PR title: "
+MSG_EMPTY = INVALID_PREFIX + "empty title"
+MSG_CONTROL = INVALID_PREFIX + "title contains a control character (newline, tab or other)"
+MSG_SHAPE = INVALID_PREFIX + 'title does not match "<type>[(<scope>)][!]: <subject>"'
+MSG_SEPARATOR = INVALID_PREFIX + 'expected ": " and a subject after the type'
+MSG_WHITESPACE = INVALID_PREFIX + "subject must not start or end with whitespace"
+MSG_AMBIGUOUS = (
+    INVALID_PREFIX + 'with a scope, the subject must not contain ")" followed by ":" or "!:" '
+    "(release tooling would read the scope and breaking marker differently)"
+)
+EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
+
+CONFIG_PREFIX = "config error: "
+MSG_PYPROJECT_MISSING = CONFIG_PREFIX + "pyproject.toml not found"
+MSG_ALLOWED_MISSING = CONFIG_PREFIX + f"{OPTIONS_TABLE}.allowed_tags is missing or empty"
+
+ACTIONS_VARIABLE = "GITHUB_ACTIONS"
+SUMMARY_VARIABLE = "GITHUB_STEP_SUMMARY"
+ANNOTATION_TITLE = "PR title"
+
+
+class ConfigError(Exception):
+    """The rules could not be loaded; the text is a ``config error: ...`` message (E-TITLE-20 to E-TITLE-24)."""
+
+
+@dataclass(frozen=True)
+class TitleRules:
+    """The title types and which of them release; built only by ``load_rules``."""
+
+    allowed_types: tuple[str, ...]
+    minor_types: tuple[str, ...]
+    patch_types: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TitleVerdict:
+    """The outcome of ``validate``; ``reason`` is one E-TITLE message when ``valid`` is false.
+
+    The field is ``commit_type``, not ``type``, so it does not shadow a builtin.
+    """
+
+    valid: bool
+    reason: str | None
+    commit_type: str | None
+    scope: str | None
+    breaking: bool
+    bump: str | None
+
+
+def _tags_within(options: Mapping[str, Any], key: str, allowed: Sequence[str]) -> tuple[str, ...]:
+    """The tags under ``key`` as a tuple (empty when the key is missing), all of them in ``allowed``."""
+    tags = tuple(options.get(key, ()))
+    unknown = [tag for tag in tags if tag not in allowed]
+    if unknown:
+        raise ConfigError(f"{CONFIG_PREFIX}{key} lists {json.dumps(unknown)} not in allowed_tags")
+    return tags
+
+
+def load_rules(pyproject: Path) -> TitleRules:
+    """Read the title rules from ``pyproject``, or raise ConfigError; never returns partial rules.
+
+    A missing ``minor_tags`` or ``patch_tags`` key is an empty tuple. A present key must list
+    only entries of ``allowed_tags``.
+    """
+    try:
+        with pyproject.open("rb") as handle:
+            data: dict[str, Any] = tomllib.load(handle)
+    except FileNotFoundError as exc:
+        raise ConfigError(MSG_PYPROJECT_MISSING) from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{CONFIG_PREFIX}pyproject.toml is not valid TOML: {exc}") from exc
+    options = data.get("tool", {}).get("semantic_release", {}).get("commit_parser_options", {})
+    allowed = options.get("allowed_tags")
+    if not isinstance(allowed, list) or not allowed:
+        raise ConfigError(MSG_ALLOWED_MISSING)
+    for tag in allowed:
+        if not isinstance(tag, str) or re.fullmatch(TAG_PATTERN, tag) is None:
+            raise ConfigError(f'{CONFIG_PREFIX}allowed_tags entry "{tag}" must match {TAG_PATTERN}')
+    return TitleRules(
+        allowed_types=tuple(allowed),
+        minor_types=_tags_within(options, "minor_tags", allowed),
+        patch_types=_tags_within(options, "patch_tags", allowed),
+    )
+
+
+@functools.cache
+def _grammar(allowed_types: tuple[str, ...]) -> re.Pattern[str]:
+    """The section 4.1 grammar for ``allowed_types``: the type alternation in configured order."""
+    alternation = "|".join(re.escape(commit_type) for commit_type in allowed_types)
+    return re.compile(
+        rf"(?P<type>{alternation})(?:\((?P<scope>{SCOPE_PATTERN})\))?(?P<breaking>!)?: (?P<subject>{SUBJECT_PATTERN})"
+    )
+
+
+def _rejected(reason: str) -> TitleVerdict:
+    return TitleVerdict(valid=False, reason=reason, commit_type=None, scope=None, breaking=False, bump=None)
+
+
+def _text_failure(title: str, *, enforce_length: bool) -> str | None:
+    """E-TITLE-01 to E-TITLE-03: the checks that need no grammar, or None when the text passes."""
+    if not title:
+        return MSG_EMPTY
+    if any(unicodedata.category(char) == CONTROL_CATEGORY for char in title):
+        return MSG_CONTROL
+    if enforce_length and len(title) > MAX_TITLE_LENGTH:
+        return f"{INVALID_PREFIX}title is {len(title)} characters; the limit is {MAX_TITLE_LENGTH}"
+    return None
+
+
+def _diagnose(title: str, rules: TitleRules) -> str:
+    """Why the grammar rejected ``title``: E-TITLE-04 to E-TITLE-08, the first failing check."""
+    shape = HEADER_SHAPE.fullmatch(title)
+    if shape is None:
+        return MSG_SHAPE
+    commit_type = shape["type"]
+    if commit_type not in rules.allowed_types:
+        return f'{INVALID_PREFIX}type "{commit_type}" is not allowed'
+    scope = shape["scope"]
+    if scope is not None and re.fullmatch(SCOPE_PATTERN, scope) is None:
+        return f'{INVALID_PREFIX}scope "{scope}" must match {SCOPE_PATTERN}'
+    rest = shape["rest"]
+    if not rest.startswith(" ") or not rest.strip():
+        return MSG_SEPARATOR
+    # The type, the scope and the separator are fine and the subject is not blank, so the
+    # only way left for the grammar to fail is whitespace at either end of the subject.
+    return MSG_WHITESPACE
+
+
+def _bump(commit_type: str, breaking: bool, rules: TitleRules) -> str:
+    if breaking:
+        return BUMP_BREAKING
+    if commit_type in rules.minor_types:
+        return BUMP_MINOR
+    if commit_type in rules.patch_types:
+        return BUMP_PATCH
+    return BUMP_NONE
+
+
+def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> TitleVerdict:
+    """Validate ``title`` against ``rules``; pure, no I/O.
+
+    ``enforce_length=False`` skips only the length check (the merge gate validates the final
+    squash string, which carries a ``(#n)`` suffix); every other check still applies.
+    """
+    reason = _text_failure(title, enforce_length=enforce_length)
+    if reason is not None:
+        return _rejected(reason)
+    match = _grammar(rules.allowed_types).fullmatch(title)
+    if match is None:
+        return _rejected(_diagnose(title, rules))
+    commit_type = match["type"]
+    scope = match["scope"]
+    breaking = match["breaking"] is not None
+    if scope is not None and AMBIGUOUS_SUBJECT.search(match["subject"]) is not None:
+        return _rejected(MSG_AMBIGUOUS)
+    return TitleVerdict(
+        valid=True,
+        reason=None,
+        commit_type=commit_type,
+        scope=scope,
+        breaking=breaking,
+        bump=_bump(commit_type, breaking, rules),
+    )
+
+
+def report_to_github(lines: Sequence[str], *, error: str | None = None) -> None:
+    """Write the GitHub Actions side of a verdict: the error annotation, then the step summary.
+
+    This is the one place that reads ``GITHUB_ACTIONS`` and ``GITHUB_STEP_SUMMARY``.
+    ``error`` is the failure reason: it becomes a ``::error title=PR title::<reason>``
+    annotation on stdout, only when ``GITHUB_ACTIONS`` is ``true``. ``lines`` are appended
+    to the file named by ``GITHUB_STEP_SUMMARY`` whenever that variable is set, as an
+    indented block so title text can never be read as Markdown.
+    """
+    if error is not None and os.environ.get(ACTIONS_VARIABLE) == "true":
+        print(f"::error title={ANNOTATION_TITLE}::{error}")
+    summary_path = os.environ.get(SUMMARY_VARIABLE)
+    if summary_path:
+        block = "".join(f"    {line}\n" for line in lines)
+        with Path(summary_path).open("a", encoding="utf-8") as summary:
+            summary.write(f"### {ANNOTATION_TITLE}\n\n{block}\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description=(
+            "Validate a pull request title as a conventional commit, the string that\n"
+            "becomes the squash commit on main. Allowed types come from\n"
+            f"{OPTIONS_TABLE} in pyproject.toml."
+        ),
+        epilog=(
+            f"exit codes: {EXIT_VALID} valid, {EXIT_INVALID} invalid title, "
+            f"{EXIT_USAGE} usage error, {EXIT_CONFIG} config error"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--title", metavar="TITLE", help="the title to validate")
+    source.add_argument("--title-env", metavar="NAME", help="read the title from environment variable NAME")
+    parser.add_argument(
+        "--pyproject",
+        type=Path,
+        default=DEFAULT_PYPROJECT,
+        metavar="PATH",
+        help=f"path to pyproject.toml (default: {DEFAULT_PYPROJECT})",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    title = args.title if args.title_env is None else os.environ.get(args.title_env)
+    if title is None:
+        print(f"error: environment variable {args.title_env} is not set", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        rules = load_rules(args.pyproject)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return EXIT_CONFIG
+    verdict = validate(title, rules)
+    if verdict.reason is None:
+        lines = [f"valid: {title}", f"bump: {verdict.bump}"]
+        print("\n".join(lines))
+        report_to_github(lines)
+        return EXIT_VALID
+    lines = [verdict.reason, EXPECTED_LINE, f"allowed types: {', '.join(rules.allowed_types)}"]
+    print("\n".join(lines), file=sys.stderr)
+    report_to_github(lines, error=verdict.reason)
+    return EXIT_INVALID
+
+
+if __name__ == "__main__":
+    sys.exit(main())

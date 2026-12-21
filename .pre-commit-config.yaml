@@ -23,3 +23,18 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+        name: gitleaks (staged changes)
+        stages: [pre-commit]
+      - id: gitleaks
+        alias: gitleaks-push
+        name: gitleaks (commits being pushed)
+        stages: [pre-push]
+        entry: >-
+          bash -c 'base="${PRE_COMMIT_FROM_REF}";
+          case "$base" in ""|0000000000000000000000000000000000000000) base=origin/main;; esac;
+          exec gitleaks git --redact --verbose --log-opts="${base}..${PRE_COMMIT_TO_REF}"' --

@@ -1307,3 +1307,11 @@ SKILL_AUDIT_MAX_ITERATIONS_REACHED: str = "[SKILL_MAX_ITERATIONS_REACHED]"
 
 # Audit-row tag emitted when a skill converges (unresolved count <= threshold).
 SKILL_AUDIT_QUALITY_THRESHOLD_REACHED: str = "[SKILL_QUALITY_THRESHOLD_REACHED]"
+
+# ---------------------------------------------------------------------------
+# Secret scanning: the single gitleaks pin (docs/secret-scanning.md)
+# Read by the Makefile (print-gitleaks-version) and the pre-commit rev contract
+# test; GITLEAKS_VERSION is also read by devbench's push scan (spec 2).
+# ---------------------------------------------------------------------------
+GITLEAKS_VERSION: str = "8.30.1"
+GITLEAKS_COMMIT: str = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"

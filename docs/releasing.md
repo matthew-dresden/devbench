@@ -4,7 +4,7 @@ A pull request into `main` carries a conventional title, runs fourteen checks th
 
 ## The PR title rule
 
-The title of a pull request into `main` becomes the squash commit subject on `main`. The `PR title` check validates the title against the grammar below and prints the bump it selects. A pull request into an `epic/*` branch gets no such check, so devbench task titles such as `E2-F1-S1-T1: Push checkpoints` stay valid there.
+The planned merge gate will use the title of a pull request into `main` as the squash commit subject. Until it exists, whoever merges types that subject (GitHub defaults to the commit's own title for a pull request with one commit). The `PR title` check validates the pull request title only, against the grammar below, and prints the bump it selects. A pull request into an `epic/*` branch gets no such check, so devbench task titles such as `E2-F1-S1-T1: Push checkpoints` stay valid there.
 
 ### Grammar
 
@@ -33,7 +33,7 @@ The `PR title` check prints the bump below for a valid title. Nothing releases f
 
 `pyproject.toml` is authoritative for the type list: `allowed_tags`, `minor_tags` and `patch_tags` under `[tool.semantic_release.commit_parser_options]`. This page shows the list once, in the table.
 
-> **Warning: a `!` title selects the next MAJOR version.** A breaking change bumps MAJOR even while the major version is 0, so once release automation exists, the first merge whose title carries `!` will release 1.0.0 from any 0.x version. `feat` and `fix` titles stay on 0.x. Put `!` in an epic's title only when that epic is meant to release 1.0.0. The `PR title` check prints `bump: breaking` for such a title, so you see it before you merge.
+> **Warning: a `!` title selects the next MAJOR version.** A breaking change bumps MAJOR even while the major version is 0, so once the planned merge gate and release automation exist, the first merge whose title carries `!` will release 1.0.0 from any 0.x version. `feat` and `fix` titles stay on 0.x. Put `!` in an epic's title only when that epic is meant to release 1.0.0. The `PR title` check prints `bump: breaking` for such a title, so you see it before you merge.
 
 ### Check a title before you open the pull request
 

@@ -22,8 +22,8 @@ limit, an integer past the 4300-digit limit) gives the "cannot parse" line,
 never a traceback. The requires-python text in the fifth message is untrusted,
 so it is rendered as an escaped JSON string and can never start a second line
 (a workflow command such as "::warning::" must not reach the log).
-`TestStandardLibraryOnly` is a static guard that the tool imports only the
-standard library.
+`TestStandardLibraryOnly` checks statically (an AST walk) that the tool imports
+only the standard library.
 
 Every expectation is derived from a tmp_path fixture built here. The
 repository's own supported list is never hard-coded (spec 3 adds 3.15 later);
@@ -809,10 +809,10 @@ class TestScriptEntryPoint:
 
 @pytest.mark.unit
 class TestStandardLibraryOnly:
-    """A static guard, not a red test: it passes against the tool as committed.
+    """Static guard: the module imports only the standard library.
 
-    Section 4.5 "Dependencies": Python standard library only. The release gate
-    imports the tool, so a third-party import would break it.
+    Section 4.5 "Dependencies": Python standard library only. The planned merge
+    gate is meant to import the tool, so a third-party import would break it.
     """
 
     def test_the_tool_imports_only_the_standard_library_and_uses_tomllib(self) -> None:

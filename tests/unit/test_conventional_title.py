@@ -1120,7 +1120,7 @@ NOT_A_TABLE_PYPROJECTS = [
     pytest.param("[tool.semantic_release]\ncommit_parser_options = 5\n", id="commit-parser-options-is-an-int"),
 ]
 
-# `allowed_tags` members that are not strings: the existing E-TITLE-24 text with str() of the member.
+# `allowed_tags` members that are not strings: the E-TITLE-24 text with str() of the member.
 NON_STRING_ALLOWED_TAGS = [
     ("int-member", '[5, "feat"]', "5"),
     ("bool-member", '["feat", true]', "True"),
@@ -1317,7 +1317,7 @@ class TestConfigErrorsNeverEscape:
 
     @pytest.mark.parametrize("key", ["minor_tags", "patch_tags"])
     def test_an_empty_list_and_a_missing_key_are_still_fine(self, tmp_path: Path, key: str) -> None:
-        # The new type check must not reject what was already allowed.
+        # The list-of-strings check applies only to a key that is present: an empty list and a missing key stay valid.
         minor = "[]" if key == "minor_tags" else None
         patch = "[]" if key == "patch_tags" else None
         path = _write_pyproject(tmp_path, _pyproject_raw(STANDARD_ALLOWED_RAW, minor, patch))
@@ -1772,7 +1772,8 @@ class TestUnwritableStepSummary:
         code: int,
         needles: tuple[str, ...],
     ) -> None:
-        # A guard that passes today: GITHUB_ACTIONS is unset here (the autouse fixture) and the file is still written.
+        # GITHUB_ACTIONS is unset here (the autouse fixture) and the summary is still written:
+        # it depends only on GITHUB_STEP_SUMMARY.
         summary = tmp_path / "summary.md"
         monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
         assert _check(capsys, pyproject, title).code == code
@@ -2131,13 +2132,15 @@ class TestRealCommandLine:
 
 
 # ---------------------------------------------------------------------------
-# A static guard, not a red test: it passes while the tool needs no install.
+# A static check of the tool's source: every import is absolute and from the standard
+# library, so the tool runs without installing anything.
 # ---------------------------------------------------------------------------
 
 
 class TestStandardLibraryOnly:
     def test_the_tool_imports_only_the_standard_library_with_absolute_imports(self) -> None:
-        # Spec 1 Section 4.1: the validator is stdlib only, so the PR title workflow needs no uv sync.
+        # Spec 1 Section 4.1: the validator uses the standard library only, so a CI step can run it
+        # with the runner's python3 and no dependency install.
         tree = ast.parse(TOOL_PATH.read_text(encoding="utf-8"), filename=str(TOOL_PATH))
         imported: set[str] = set()
         for node in ast.walk(tree):

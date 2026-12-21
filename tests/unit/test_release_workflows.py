@@ -159,10 +159,10 @@ MAKE_RECIPES = {
     "print-python-versions": ("uv run --locked --quiet python tools/python_versions.py --format json",),
     "print-lowest-python": ("uv run --locked --quiet python tools/python_versions.py --format lowest",),
     "lock-check": ("uv lock --check",),
-    # Deliberate deviation from the literal `--title="$(TITLE)"` of Section 4.5: that form expands
-    # the title inside a shell string, so a backtick or a double quote in a title runs as code.
-    # The title must never reach a shell parser or make's own expansion: the Makefile exports the
-    # raw text of TITLE (`$(value TITLE)`) as CHECK_TITLE and the validator reads that variable.
+    # The recipe reads the title from the environment, never from a shell string such as the
+    # `--title="$(TITLE)"` of Section 4.5, where a backtick or a double quote in a title would run as
+    # code. make also expands command-line variables when it exports them, so the Makefile unexports
+    # TITLE and exports its raw text (`$(value TITLE)`) as CHECK_TITLE, which the validator reads.
     "check-title": ("python3 tools/conventional_title.py --title-env CHECK_TITLE",),
     "lint-workflows": (
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint",
@@ -769,7 +769,8 @@ def test_ci_push_trigger_is_main_only() -> None:
 @pytest.mark.parametrize("workflow", list(EXPECTED_TRIGGERS))
 def test_workflow_triggers_are_exactly_the_ones_the_spec_states(workflow: str) -> None:
     # Dropping an event (for example the manual dispatch), adding one, or filtering a branch or an
-    # event type changes which PRs and pushes get a required check, so the whole mapping is pinned.
+    # event type changes which pull requests and pushes run these workflows, so the whole mapping is
+    # pinned.
     triggers = _triggers(_workflow(workflow))
     expected = EXPECTED_TRIGGERS[workflow]
     missing = sorted(set(expected) - set(triggers))
@@ -1204,7 +1205,7 @@ def test_codeql_action_steps_share_one_sha() -> None:
     assert len(shas) == 1, f"github/codeql-action init and analyze must share one SHA, got {sorted(shas)}"
 
 
-# AC-62 exempts release.yml: it keeps the App token because it pushes.
+# AC-62 exempts the planned release.yml, which will keep the App token because it will push.
 CHECKOUT_WORKFLOWS = [name for name in WORKFLOW_NAMES if name != "release.yml"]
 
 
@@ -1348,7 +1349,8 @@ def test_pre_commit_gitleaks_hooks_run_at_pre_commit_and_pre_push() -> None:
     ]
     assert "entry" not in hooks[0], "the pre-commit hook uses the upstream entry unchanged (Section 4.8)"
     # A secret added and removed inside one push leaves an empty net diff, and pre-commit skips a
-    # hook that has no files to check; the push scan reads commits, not files, so it always runs.
+    # hook that has no files to check; the pre-push gitleaks hook reads commits, not files, so it
+    # always runs.
     assert hooks[1].get("always_run") is True, "gitleaks-push must set always_run: true"
     assert hooks[1].get("pass_filenames") is False, "gitleaks-push must set pass_filenames: false"
 
@@ -1813,9 +1815,10 @@ def test_releasing_doc_states_the_title_rule_once_with_the_type_to_bump_table() 
 def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> None:
     """The Required checks section names one `Tests (Python X.Y)` row per declared version.
 
-    This is a deliberate docs-sync guard: adding a ``3.N`` classifier to ``pyproject.toml``
-    makes this test fail until ``docs/releasing.md`` also lists the new ``Tests (Python 3.N)``
-    context, so a version change must update the docs in the same PR (Section 8, Section 5.4).
+    This guard keeps the docs in step with the classifiers: adding a ``3.N`` classifier to
+    ``pyproject.toml`` makes this test fail until ``docs/releasing.md`` also lists the new
+    ``Tests (Python 3.N)`` context, so a version change must update the docs in the same PR
+    (Section 8, Section 5.4).
     """
     text = _read_text("docs/releasing.md")
     section = _heading_section(text, "Required checks")
@@ -1849,7 +1852,7 @@ def test_every_required_context_is_produced_by_a_workflow_job() -> None:
 
 
 def test_required_contexts_follow_the_declared_versions_without_other_literals(tmp_path: Path) -> None:
-    # Spec 3 adds Python 3.15 by adding one classifier: the derived contexts must follow it.
+    # Supporting Python 3.15 means adding one classifier: the derived contexts must follow it.
     probe = tmp_path / "pyproject.toml"
     newest = f"Programming Language :: Python :: 3.{_declared_minors()[-1]}"
     added = f"Programming Language :: Python :: 3.{_declared_minors()[-1] + 1}"

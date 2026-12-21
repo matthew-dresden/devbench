@@ -50,8 +50,10 @@ FORMAT_LOWEST = "lowest"
 
 CLASSIFIER_PREFIX = "Programming Language :: Python :: "
 
-# A minor version has no leading zeros, so "3.012" is not a 3.N classifier.
-_MINOR = r"(0|[1-9][0-9]*)"
+# A minor version is 0, or one to three digits with no leading zero (3.0 to
+# 3.999). Anything else, such as "3.012" or "3.1000", is not a 3.N classifier,
+# and no longer run of digits ever reaches int().
+_MINOR = r"(0|[1-9][0-9]{0,2})"
 _CLASSIFIER = re.compile(re.escape(CLASSIFIER_PREFIX) + rf"3\.{_MINOR}")
 _REQUIRES_PYTHON = re.compile(rf">=3\.{_MINOR}")
 

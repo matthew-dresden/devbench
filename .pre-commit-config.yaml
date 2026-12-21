@@ -37,4 +37,6 @@ repos:
         entry: >-
           bash -c 'base="${PRE_COMMIT_FROM_REF}";
           case "$base" in ""|0000000000000000000000000000000000000000) base=origin/main;; esac;
+          git rev-parse --verify --quiet "${base}^{commit}" >/dev/null ||
+          { echo "gitleaks-push: cannot resolve ${base}" >&2; exit 1; };
           exec gitleaks git --redact --verbose --log-opts="${base}..${PRE_COMMIT_TO_REF}"' --

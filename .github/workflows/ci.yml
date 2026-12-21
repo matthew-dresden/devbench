@@ -107,8 +107,14 @@ jobs:
       - id: v
         shell: bash
         run: |
-          echo "all=$(make -s print-python-versions)" >> "$GITHUB_OUTPUT"
-          echo "lowest=$(make -s print-lowest-python)" >> "$GITHUB_OUTPUT"
+          all="$(make -s print-python-versions)"
+          lowest="$(make -s print-lowest-python)"
+          if [ -z "$all" ] || [ -z "$lowest" ]; then
+            echo "print-python-versions or print-lowest-python printed nothing" >&2
+            exit 1
+          fi
+          echo "all=${all}" >> "$GITHUB_OUTPUT"
+          echo "lowest=${lowest}" >> "$GITHUB_OUTPUT"
 
   tests:
     name: Tests (Python ${{ matrix.python }})
@@ -185,7 +191,13 @@ jobs:
           require-checksums: "true"
       - name: Read the pinned gitleaks version
         shell: bash
-        run: echo "GITLEAKS_VERSION=$(make -s print-gitleaks-version)" >> "$GITHUB_ENV"
+        run: |
+          version="$(make -s print-gitleaks-version)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "print-gitleaks-version did not print MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          echo "GITLEAKS_VERSION=${version}" >> "$GITHUB_ENV"
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

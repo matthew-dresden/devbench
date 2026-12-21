@@ -31,7 +31,8 @@ Exit codes:
     1  the title is invalid: the reason, an ``expected:`` line and an ``allowed types:``
        line on stderr
     2  usage error (argparse), or ``--title-env`` names an unset variable
-    3  config error: ``config error: <reason>`` on stderr
+    3  config error: ``config error: <reason>`` on stderr, for a pyproject.toml that is
+       missing, unreadable, not valid TOML, or whose rules are missing or malformed
 
 Under GitHub Actions (``GITHUB_ACTIONS=true``) an invalid title also prints a
 ``::error title=PR title::<reason>`` annotation, and whenever ``GITHUB_STEP_SUMMARY``
@@ -67,7 +68,12 @@ BUMP_PATCH = "patch"
 BUMP_NONE = "none"
 
 PROG = "conventional_title.py"
-OPTIONS_TABLE = "[tool.semantic_release.commit_parser_options]"
+# --help is the section 14.1 text at any terminal width: argparse would otherwise wrap the
+# usage line and the option help to the terminal, so both are fixed here.
+_USAGE = f"{PROG} [-h] (--title TITLE | --title-env NAME) [--pyproject PATH]"
+_HELP_WIDTH = 80
+_OPTIONS_PATH = ("tool", "semantic_release", "commit_parser_options")
+OPTIONS_TABLE = f"[{'.'.join(_OPTIONS_PATH)}]"
 
 # The pieces of the section 4.1 grammar. Each is stated once and shared by the compiled
 # grammar and by the failure diagnosis, so the two cannot drift apart.
@@ -103,6 +109,7 @@ EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
 
 CONFIG_PREFIX = "config error: "
 MSG_PYPROJECT_MISSING = CONFIG_PREFIX + "pyproject.toml not found"
+_MSG_CANNOT_READ = CONFIG_PREFIX + "cannot read pyproject.toml: "
 MSG_ALLOWED_MISSING = CONFIG_PREFIX + f"{OPTIONS_TABLE}.allowed_tags is missing or empty"
 
 ACTIONS_VARIABLE = "GITHUB_ACTIONS"
@@ -138,35 +145,62 @@ class TitleVerdict:
     bump: str | None
 
 
-def _tags_within(options: Mapping[str, Any], key: str, allowed: Sequence[str]) -> tuple[str, ...]:
-    """The tags under ``key`` as a tuple (empty when the key is missing), all of them in ``allowed``."""
-    tags = tuple(options.get(key, ()))
-    unknown = [tag for tag in tags if tag not in allowed]
-    if unknown:
-        raise ConfigError(f"{CONFIG_PREFIX}{key} lists {json.dumps(unknown)} not in allowed_tags")
-    return tags
-
-
-def load_rules(pyproject: Path) -> TitleRules:
-    """Read the title rules from ``pyproject``, or raise ConfigError; never returns partial rules.
-
-    A missing ``minor_tags`` or ``patch_tags`` key is an empty tuple. A present key must list
-    only entries of ``allowed_tags``.
-    """
+def _read_toml(pyproject: Path) -> dict[str, Any]:
+    """Parse ``pyproject`` as TOML, or raise ConfigError for a file that is missing, unreadable or not TOML."""
     try:
         with pyproject.open("rb") as handle:
-            data: dict[str, Any] = tomllib.load(handle)
+            return tomllib.load(handle)
     except FileNotFoundError as exc:
         raise ConfigError(MSG_PYPROJECT_MISSING) from exc
+    except OSError as exc:
+        raise ConfigError(f"{_MSG_CANNOT_READ}{exc.strerror}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{_MSG_CANNOT_READ}{exc.reason}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{CONFIG_PREFIX}pyproject.toml is not valid TOML: {exc}") from exc
-    options = data.get("tool", {}).get("semantic_release", {}).get("commit_parser_options", {})
+
+
+def _options_table(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The ``commit_parser_options`` table, or an empty one when it or a table above it is missing or not a table."""
+    node: Any = data
+    for key in _OPTIONS_PATH:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _allowed_tags(options: Mapping[str, Any]) -> list[str]:
+    """``allowed_tags``: a non-empty list whose entries all match ``[a-z]+`` (E-TITLE-22 and E-TITLE-24)."""
     allowed = options.get("allowed_tags")
     if not isinstance(allowed, list) or not allowed:
         raise ConfigError(MSG_ALLOWED_MISSING)
     for tag in allowed:
         if not isinstance(tag, str) or re.fullmatch(TAG_PATTERN, tag) is None:
             raise ConfigError(f'{CONFIG_PREFIX}allowed_tags entry "{tag}" must match {TAG_PATTERN}')
+    return allowed
+
+
+def _tags_within(options: Mapping[str, Any], key: str, allowed: Sequence[str]) -> tuple[str, ...]:
+    """The tags under ``key``: empty when the key is missing, else a list of strings all in ``allowed`` (E-TITLE-23)."""
+    tags = options.get(key, [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ConfigError(f"{CONFIG_PREFIX}{key} must be a list of strings")
+    unknown = [tag for tag in tags if tag not in allowed]
+    if unknown:
+        raise ConfigError(f"{CONFIG_PREFIX}{key} lists {json.dumps(unknown)} not in allowed_tags")
+    return tuple(tags)
+
+
+def load_rules(pyproject: Path) -> TitleRules:
+    """Read the title rules from ``pyproject``, or raise ConfigError; never returns partial rules.
+
+    Every failure to read or interpret the file is a ConfigError, and no other exception escapes.
+    A value that is not a table anywhere on the way to ``commit_parser_options`` counts as
+    ``allowed_tags`` missing. A missing ``minor_tags`` or ``patch_tags`` key is an empty tuple.
+    The checks run in this order: E-TITLE-22, E-TITLE-24, then ``minor_tags`` and ``patch_tags``
+    each for its type and then its subset of ``allowed_tags``.
+    """
+    options = _options_table(_read_toml(pyproject))
+    allowed = _allowed_tags(options)
     return TitleRules(
         allowed_types=tuple(allowed),
         minor_types=_tags_within(options, "minor_tags", allowed),
@@ -275,6 +309,7 @@ def report_to_github(lines: Sequence[str], *, error: str | None = None) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROG,
+        usage=_USAGE,
         description=(
             "Validate a pull request title as a conventional commit, the string that\n"
             "becomes the squash commit on main. Allowed types come from\n"
@@ -284,7 +319,7 @@ def _build_parser() -> argparse.ArgumentParser:
             f"exit codes: {EXIT_VALID} valid, {EXIT_INVALID} invalid title, "
             f"{EXIT_USAGE} usage error, {EXIT_CONFIG} config error"
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=functools.partial(argparse.RawDescriptionHelpFormatter, width=_HELP_WIDTH),
     )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--title", metavar="TITLE", help="the title to validate")

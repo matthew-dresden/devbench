@@ -181,8 +181,9 @@ lock-check:
 	uv lock --check
 
 ## check-title: Validate a PR title against the conventional-commit rule (TITLE="feat: subject")
+# make exports command-line variables to the recipe environment, so the title never reaches a shell parser (deliberate deviation from the spec's quoted --title form)
 check-title:
-	python3 tools/conventional_title.py --title="$(TITLE)"
+	python3 tools/conventional_title.py --title-env TITLE
 
 ## lint-workflows: Lint GitHub workflows with actionlint and yamllint (pinned, run through uvx)
 lint-workflows:

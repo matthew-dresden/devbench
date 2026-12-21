@@ -11,11 +11,15 @@ every allowed type and its bump, ``!``, the scope charset including commas, the
 14.1 ``--help`` text verbatim, the importable API, and the AC-7 subset property
 over a generated corpus checked against PSR's published header regex.
 
-E-TITLE-09 is an addition to the Section 4.1 catalog (dev manager decision): with
-a scope, a subject holding ``)`` then an optional ``!`` then ``:`` and whitespace
-is rejected, because PSR's greedy scope group would read another scope and
-possibly another breaking flag. It is the last check, after the subject check.
-A missing ``minor_tags`` or ``patch_tags`` key means an empty tuple (no error).
+E-TITLE-09 is an addition to the Section 4.1 catalog; it is what makes AC-7 true,
+because PSR's scope group is greedy: with a scope, a subject holding ``)`` then an
+optional ``!`` then ``:`` and whitespace is rejected, since PSR would read another
+scope and possibly another breaking flag. It is the last check, after the subject
+check. A missing ``minor_tags`` or ``patch_tags`` key means an empty tuple (no
+error); a present one that is not a list of strings, a pyproject that cannot be
+read, and a ``tool`` or ``commit_parser_options`` value that is not a table are all
+config errors (exit 3), and ``load_rules`` never lets any other exception escape.
+``--help`` is the Section 14.1 text at any terminal width.
 
 Rules come from ``tmp_path`` pyproject files through ``load_rules`` (the spec
 says ``TitleRules`` is built only by ``load_rules``); ``TitleRules`` is
@@ -26,6 +30,7 @@ subprocess against the repository's own ``pyproject.toml``.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import inspect
 import itertools
@@ -89,7 +94,7 @@ MSG_CONTROL = "invalid PR title: title contains a control character (newline, ta
 MSG_SHAPE = 'invalid PR title: title does not match "<type>[(<scope>)][!]: <subject>"'
 MSG_SEPARATOR = 'invalid PR title: expected ": " and a subject after the type'
 MSG_WHITESPACE = "invalid PR title: subject must not start or end with whitespace"
-# E-TITLE-09, added by the dev manager decision; it is the last check.
+# E-TITLE-09 (an addition to the Section 4.1 catalog, see the module docstring): the last check.
 MSG_AMBIGUOUS = (
     'invalid PR title: with a scope, the subject must not contain ")" followed by ":" or "!:" '
     "(release tooling would read the scope and breaking marker differently)"
@@ -149,13 +154,25 @@ def _pyproject_text(allowed: tuple[str, ...], minor: tuple[str, ...] | None, pat
 
     `None` leaves the `minor_tags` or `patch_tags` key out of the file entirely.
     """
-    minor_line = "" if minor is None else f"minor_tags = {json.dumps(list(minor))}\n"
-    patch_line = "" if patch is None else f"patch_tags = {json.dumps(list(patch))}\n"
+    return _pyproject_raw(
+        json.dumps(list(allowed)),
+        None if minor is None else json.dumps(list(minor)),
+        None if patch is None else json.dumps(list(patch)),
+    )
+
+
+def _pyproject_raw(allowed: str, minor: str | None, patch: str | None) -> str:
+    """Like `_pyproject_text`, but each value is raw TOML text, so a test can write a wrongly typed value.
+
+    `None` leaves the `minor_tags` or `patch_tags` key out of the file entirely.
+    """
+    minor_line = "" if minor is None else f"minor_tags = {minor}\n"
+    patch_line = "" if patch is None else f"patch_tags = {patch}\n"
     return (
         '[project]\nname = "fixture"\n\n'
         '[tool.semantic_release]\ntag_format = "{version}"\nallow_zero_version = true\n\n'
         "[tool.semantic_release.commit_parser_options]\n"
-        f"allowed_tags = {json.dumps(list(allowed))}\n"
+        f"allowed_tags = {allowed}\n"
         f"{minor_line}"
         f"{patch_line}"
         "parse_squash_commits = false\n"
@@ -1072,6 +1089,274 @@ class TestPyprojectOption:
 
 
 # ---------------------------------------------------------------------------
+# Config errors never escape as another exception: every failure to read or to
+# interpret pyproject.toml is a ConfigError from load_rules and exit 3 from main,
+# with the single message on stderr and nothing on stdout.
+# ---------------------------------------------------------------------------
+
+CANNOT_READ_PREFIX = "config error: cannot read pyproject.toml: "
+CONFIG_ERROR_PREFIX = "config error: "
+NON_UTF8_BYTES = b"\xff\xfe"
+
+STANDARD_ALLOWED_RAW = json.dumps(list(ALLOWED_TYPES))
+VALID_MINOR_RAW = json.dumps(list(MINOR_TYPES))
+VALID_PATCH_RAW = json.dumps(list(PATCH_TYPES))
+
+# Raw TOML for a pyproject whose `commit_parser_options` is not a table somewhere on the way down.
+NOT_A_TABLE_PYPROJECTS = [
+    pytest.param('tool = "x"\n', id="tool-is-a-string"),
+    pytest.param("tool = [1, 2]\n", id="tool-is-a-list"),
+    pytest.param('[tool]\nsemantic_release = "x"\n', id="semantic-release-is-a-string"),
+    pytest.param('[tool.semantic_release]\ncommit_parser_options = "x"\n', id="commit-parser-options-is-a-string"),
+    pytest.param("[tool.semantic_release]\ncommit_parser_options = 5\n", id="commit-parser-options-is-an-int"),
+]
+
+# `allowed_tags` members that are not strings: the existing E-TITLE-24 text with str() of the member.
+NON_STRING_ALLOWED_TAGS = [
+    ("int-member", '[5, "feat"]', "5"),
+    ("bool-member", '["feat", true]', "True"),
+    ("float-member", '[1.5, "feat"]', "1.5"),
+    ("list-member", '[["x"], "feat"]', "['x']"),
+    ("table-member", '[{ a = 1 }, "feat"]', "{'a': 1}"),
+]
+
+# `minor_tags` or `patch_tags` that is not a list, or has a member that is not a string.
+NOT_A_LIST_OF_STRINGS = [
+    ("int", "5"),
+    ("bool", "true"),
+    ("string", '"feat"'),
+    ("table", "{ feat = true }"),
+    ("list-of-ints", "[5]"),
+    ("mixed-list", '["feat", 5]'),
+    ("nested-list", '[["feat"]]'),
+    ("list-of-tables", '[{ name = "feat" }]'),
+]
+
+MSG_ALLOWED_TAGS_MISSING = (
+    "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty"
+)
+
+# Rows of (pyproject text, exact message). The tag type check comes after E-TITLE-22 and
+# E-TITLE-24 and before the E-TITLE-23 subset test, and minor_tags comes before patch_tags.
+TAG_TYPE_CASES = [
+    pytest.param(
+        _pyproject_raw(
+            STANDARD_ALLOWED_RAW,
+            raw if key == "minor_tags" else VALID_MINOR_RAW,
+            raw if key == "patch_tags" else VALID_PATCH_RAW,
+        ),
+        f"config error: {key} must be a list of strings",
+        id=f"{key}-{shape}",
+    )
+    for key in ("minor_tags", "patch_tags")
+    for shape, raw in NOT_A_LIST_OF_STRINGS
+]
+
+TAG_ORDER_CASES = [
+    pytest.param(
+        _pyproject_raw("[]", "5", None),
+        MSG_ALLOWED_TAGS_MISSING,
+        id="order-allowed-missing-before-tag-type",
+    ),
+    pytest.param(
+        _pyproject_raw('["Feat"]', "5", None),
+        'config error: allowed_tags entry "Feat" must match [a-z]+',
+        id="order-allowed-entry-before-tag-type",
+    ),
+    pytest.param(
+        _pyproject_raw('[5, "feat"]', "5", "5"),
+        'config error: allowed_tags entry "5" must match [a-z]+',
+        id="order-non-string-allowed-entry-before-tag-type",
+    ),
+    pytest.param(
+        _pyproject_raw(STANDARD_ALLOWED_RAW, '["security", 5]', None),
+        "config error: minor_tags must be a list of strings",
+        id="order-minor-type-before-minor-subset",
+    ),
+    pytest.param(
+        _pyproject_raw(STANDARD_ALLOWED_RAW, None, '["security", 5]'),
+        "config error: patch_tags must be a list of strings",
+        id="order-patch-type-before-patch-subset",
+    ),
+    pytest.param(
+        _pyproject_raw(STANDARD_ALLOWED_RAW, '"security"', None),
+        "config error: minor_tags must be a list of strings",
+        id="order-not-a-list-before-minor-subset",
+    ),
+    pytest.param(
+        _pyproject_raw(STANDARD_ALLOWED_RAW, "5", "5"),
+        "config error: minor_tags must be a list of strings",
+        id="order-minor-before-patch",
+    ),
+    pytest.param(
+        _pyproject_raw(STANDARD_ALLOWED_RAW, VALID_MINOR_RAW, "5"),
+        "config error: patch_tags must be a list of strings",
+        id="order-patch-reported-when-minor-is-fine",
+    ),
+]
+
+EXACT_CONFIG_ERROR_CASES = [
+    *(
+        pytest.param(
+            _pyproject_raw(raw, VALID_MINOR_RAW, VALID_PATCH_RAW),
+            f'config error: allowed_tags entry "{member}" must match [a-z]+',
+            id=f"allowed-tags-{shape}",
+        )
+        for shape, raw, member in NON_STRING_ALLOWED_TAGS
+    ),
+    *TAG_TYPE_CASES,
+    *TAG_ORDER_CASES,
+]
+
+
+def _os_error_text(path: Path) -> str:
+    """The `OSError.strerror` that opening `path` for reading gives."""
+    try:
+        path.open("rb").close()
+    except OSError as exc:
+        assert exc.strerror is not None
+        return exc.strerror
+    raise AssertionError("opening the path was expected to fail")
+
+
+def _decode_error_reason(data: bytes) -> str:
+    """The `UnicodeDecodeError.reason` that decoding `data` as UTF-8 gives."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return exc.reason
+    raise AssertionError("decoding the bytes was expected to fail")
+
+
+def _unreadable_pyproject(tmp_path: Path, kind: str) -> tuple[Path, str]:
+    """A pyproject.toml that cannot be read, and the system text its message must carry."""
+    path = tmp_path / "pyproject.toml"
+    if kind == "directory":
+        path.mkdir()
+        return path, _os_error_text(path)
+    path.write_bytes(NON_UTF8_BYTES)
+    return path, _decode_error_reason(NON_UTF8_BYTES)
+
+
+def _assert_single_config_error_line(outcome: Outcome) -> str:
+    """Exit 3, nothing on stdout, exactly one `config error: ...` line on stderr; returns that line."""
+    assert outcome.code == 3
+    assert outcome.out == ""
+    assert outcome.err.endswith("\n")
+    assert outcome.err.count("\n") == 1
+    message = outcome.err.removesuffix("\n")
+    assert message.startswith(CONFIG_ERROR_PREFIX)
+    return message
+
+
+class TestConfigErrorsNeverEscape:
+    @pytest.mark.parametrize("kind", ["directory", "non-utf-8-bytes"])
+    def test_load_rules_reports_an_unreadable_file_as_a_config_error_with_the_system_text(
+        self, tmp_path: Path, kind: str
+    ) -> None:
+        path, system_text = _unreadable_pyproject(tmp_path, kind)
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(path)
+        message = str(excinfo.value)
+        assert message.startswith(CANNOT_READ_PREFIX)
+        assert "\n" not in message
+        assert system_text in message
+
+    @pytest.mark.parametrize("kind", ["directory", "non-utf-8-bytes"])
+    def test_main_exits_3_with_the_single_cannot_read_message_for_an_unreadable_file(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, kind: str
+    ) -> None:
+        path, system_text = _unreadable_pyproject(tmp_path, kind)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        message = _assert_single_config_error_line(outcome)
+        assert message.startswith(CANNOT_READ_PREFIX)
+        assert system_text in message
+
+    def test_a_missing_file_stays_e_title_20_and_not_a_read_failure(self, tmp_path: Path) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(tmp_path / "pyproject.toml")
+        assert str(excinfo.value) == "config error: pyproject.toml not found"
+
+    @pytest.mark.parametrize("text", NOT_A_TABLE_PYPROJECTS)
+    def test_load_rules_reports_a_value_that_is_not_a_table_as_a_config_error(self, tmp_path: Path, text: str) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_write_pyproject(tmp_path, text))
+        message = str(excinfo.value)
+        assert message.startswith(CONFIG_ERROR_PREFIX)
+        assert "\n" not in message
+
+    @pytest.mark.parametrize("text", NOT_A_TABLE_PYPROJECTS)
+    def test_main_exits_3_with_the_single_message_for_a_value_that_is_not_a_table(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+    ) -> None:
+        path = _write_pyproject(tmp_path, text)
+        _assert_single_config_error_line(_run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)]))
+
+    @pytest.mark.parametrize(("text", "message"), EXACT_CONFIG_ERROR_CASES)
+    def test_load_rules_raises_config_error_with_the_exact_message(
+        self, tmp_path: Path, text: str, message: str
+    ) -> None:
+        with pytest.raises(ct.ConfigError) as excinfo:
+            ct.load_rules(_write_pyproject(tmp_path, text))
+        assert str(excinfo.value) == message
+
+    @pytest.mark.parametrize(("text", "message"), EXACT_CONFIG_ERROR_CASES)
+    def test_main_exits_3_with_only_the_exact_message_on_stderr(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str, message: str
+    ) -> None:
+        path = _write_pyproject(tmp_path, text)
+        outcome = _run_main(capsys, ["--title", "feat: x", "--pyproject", str(path)])
+        assert outcome == Outcome(3, "", f"{message}\n")
+
+    @pytest.mark.parametrize("key", ["minor_tags", "patch_tags"])
+    def test_an_empty_list_and_a_missing_key_are_still_fine(self, tmp_path: Path, key: str) -> None:
+        # The new type check must not reject what was already allowed.
+        minor = "[]" if key == "minor_tags" else None
+        patch = "[]" if key == "patch_tags" else None
+        path = _write_pyproject(tmp_path, _pyproject_raw(STANDARD_ALLOWED_RAW, minor, patch))
+        assert ct.load_rules(path).allowed_types == ALLOWED_TYPES
+
+
+# ---------------------------------------------------------------------------
+# --help is the Section 14.1 text at any terminal width: the usage line and the
+# option lines are not re-wrapped by argparse.
+# ---------------------------------------------------------------------------
+
+TERMINAL_WIDTHS = [
+    pytest.param("40", id="columns-40"),
+    pytest.param("200", id="columns-200"),
+    pytest.param(None, id="columns-unset"),
+]
+
+
+def _set_columns(monkeypatch: pytest.MonkeyPatch, columns: str | None) -> None:
+    """Make the terminal width COLUMNS (or leave it unset, which argparse resolves to 80 off a terminal)."""
+    if columns is None:
+        monkeypatch.delenv("COLUMNS", raising=False)
+    else:
+        monkeypatch.setenv("COLUMNS", columns)
+
+
+class TestHelpAtAnyTerminalWidth:
+    @pytest.mark.parametrize("columns", TERMINAL_WIDTHS)
+    def test_in_process_help_is_section_14_1_verbatim(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, columns: str | None
+    ) -> None:
+        _set_columns(monkeypatch, columns)
+        assert _run_usage(capsys, ["--help"]) == Outcome(0, HELP_TEXT, "")
+
+    @pytest.mark.parametrize("columns", TERMINAL_WIDTHS)
+    def test_the_script_help_is_section_14_1_verbatim(
+        self, monkeypatch: pytest.MonkeyPatch, columns: str | None
+    ) -> None:
+        _set_columns(monkeypatch, columns)
+        result = _run_tool("--help")
+        assert result.returncode == 0
+        assert result.stdout == HELP_TEXT
+        assert result.stderr == ""
+
+
+# ---------------------------------------------------------------------------
 # AC-8: annotation and step summary.
 # ---------------------------------------------------------------------------
 
@@ -1389,3 +1674,25 @@ class TestRealCommandLine:
         assert result.returncode == 2
         assert result.stdout == ""
         assert result.stderr.startswith("usage: conventional_title.py")
+
+
+# ---------------------------------------------------------------------------
+# A static guard, not a red test: it passes while the tool needs no install.
+# ---------------------------------------------------------------------------
+
+
+class TestStandardLibraryOnly:
+    def test_the_tool_imports_only_the_standard_library_with_absolute_imports(self) -> None:
+        # Spec 1 Section 4.1: the validator is stdlib only, so the PR title workflow needs no uv sync.
+        tree = ast.parse(TOOL_PATH.read_text(encoding="utf-8"), filename=str(TOOL_PATH))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "relative imports are not the standard library"
+                assert node.module is not None
+                imported.add(node.module.split(".")[0])
+
+        assert {"argparse", "tomllib"} <= imported
+        assert imported <= set(sys.stdlib_module_names), sorted(imported - set(sys.stdlib_module_names))

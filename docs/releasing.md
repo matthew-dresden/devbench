@@ -41,7 +41,11 @@ valid: feat(release): add merge gate
 bump: minor
 ```
 
-An invalid title prints the reason, an `expected:` line and an `allowed types:` line on stderr, and the command exits 1.
+The target hands the title to `tools/conventional_title.py` through the environment, because make exports command-line variables. No shell parses the title. An unset `TITLE` prints `error: environment variable TITLE is not set`, and the tool exits 2.
+
+An invalid title makes the tool print the reason, an `expected:` line and an `allowed types:` line on stderr and exit 1. `make` reports that failure as its own exit status 2 (`make: *** [check-title] Error 1`).
+
+make expands `$` itself in a command-line value, so write `$$` for a dollar sign in a title, or use the environment form: `TITLE='...' make check-title`.
 
 ## Required checks
 
@@ -60,7 +64,7 @@ The `main-protection` ruleset requires these fourteen contexts from the GitHub A
 | `Analyze (python)` | CodeQL |
 | `Workflow lint` | `make lint-workflows`: actionlint and yamllint over `.github` |
 | `Release tools tests` | `make test-release-tools`: 100% line and branch coverage of the release tooling in `tools/` |
-| `Secret scan (gitleaks)` | gitleaks over every commit in the pull request ([secret-scanning.md](secret-scanning.md)) |
+| `Secret scan (gitleaks)` | gitleaks over the pull request's commits, within the limit that [secret-scanning.md](secret-scanning.md#the-ci-job) states |
 | `Lockfile up to date` | `make lock-check`: `uv.lock` matches `pyproject.toml` |
 | `PR title` | the title rule above |
 
@@ -76,7 +80,7 @@ Upgrading dependencies on purpose is a separate procedure. It belongs to spec 3'
 
 ### Operator steps
 
-These steps put the checks in force. `PR A` is the pull request that introduced the checks on this page. Steps G-18 and G-19, which cover secret scanning, are in [secret-scanning.md](secret-scanning.md#generic-pattern-scanning-g-18).
+These steps put the checks in force. `PR A` is the pull request that introduced the checks on this page. Steps [G-18](secret-scanning.md#generic-pattern-scanning-g-18) and [G-19](secret-scanning.md#baseline-scan-g-19), which cover secret scanning, are in `secret-scanning.md`.
 
 | Step | When | Action | Verify |
 |---|---|---|---|
@@ -98,8 +102,8 @@ A uv bump is one pull request, typed `build: bump uv to <X.Y.Z>`, that changes o
 
 To install the pinned version, take `<X.Y.Z>` from `required-version` (the number after `==`) and use one of these:
 
-- A standalone install: `uv self update <X.Y.Z>`.
-- The standalone installer for that version, with that uv first on `PATH`:
+- If uv came from the standalone installer: `uv self update <X.Y.Z>`.
+- For any other install, run the standalone installer for that version, with that uv first on `PATH`:
 
   ```console
   $ curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh
@@ -109,6 +113,8 @@ To install the pinned version, take `<X.Y.Z>` from `required-version` (the numbe
   The first line is for macOS and Linux, the second for Windows.
 
 Step G-20 above is the per-machine check, including `brew pin uv` for a Homebrew install.
+
+Both outputs below were captured while the pin was `==0.13.12`. A later pin changes the version numbers in them.
 
 Any other uv version stops with an error that names the required version. Captured by running `uvx --from uv==0.14.0 uv sync --locked` in a copy of the repository (exit code 2, on stderr):
 

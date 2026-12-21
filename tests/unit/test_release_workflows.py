@@ -16,9 +16,14 @@ boolean ``True``, so triggers are read with ``doc.get("on", doc.get(True))``), `
 ``pyproject.toml``, ``ast`` for ``constants.py``, and regular expressions for the ``Makefile``
 (its ``validate:`` prerequisite line, variables, ``.PHONY``, help lines and recipes).
 
-The only network use is the actionlint fixture run (AC-40), which executes the pinned tool
-through ``uvx`` exactly as ``make lint-workflows`` does; like ``make validate`` its first run
-fetches the pinned tool. The character U+2014 is built with ``chr(0x2014)`` and never typed.
+Network: the actionlint fixture run (AC-40) executes the pinned tool through ``uvx`` exactly as
+``make lint-workflows`` does, and like ``make validate`` its first run fetches the pinned tool.
+``make lint-workflows`` itself (yamllint and actionlint through ``uvx``) and the
+``uv run --locked`` calls behind the ``make -s print-*`` tests may also use the network on a
+cold cache. The CI step scripts, the ``check-title`` recipe and the pre-push hook entry are run
+for real against stubs and throwaway git repositories, never against the network.
+
+The character U+2014 is built with ``chr(0x2014)`` and never typed.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -134,7 +140,11 @@ MAKE_RECIPES = {
     "print-python-versions": ("uv run --locked --quiet python tools/python_versions.py --format json",),
     "print-lowest-python": ("uv run --locked --quiet python tools/python_versions.py --format lowest",),
     "lock-check": ("uv lock --check",),
-    "check-title": ('python3 tools/conventional_title.py --title="$(TITLE)"',),
+    # Deliberate deviation from the spec's literal `--title="$(TITLE)"`: that form expands the
+    # title inside a shell string, so a title holding a backtick or a double quote runs as code.
+    # make exports command-line variables to the recipe environment, so `--title-env TITLE`
+    # hands the title to the validator without a shell parser ever seeing it (spec 4.1 D41).
+    "check-title": ("python3 tools/conventional_title.py --title-env TITLE",),
     "lint-workflows": (
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint",
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github",
@@ -505,6 +515,17 @@ def _run_command(
     )
 
 
+def _clean_env() -> dict[str, str]:
+    """A copy of the environment without runner-owned, stub and title variables.
+
+    Dropping the ``GITHUB_*`` variables keeps a test run on a CI runner from appending to the
+    real job summary or environment files, and dropping ``TITLE`` makes the unset case real.
+    """
+    return {
+        key: value for key, value in os.environ.items() if not key.startswith(("GITHUB_", "STUB_")) and key != "TITLE"
+    }
+
+
 def _make(*args: str) -> subprocess.CompletedProcess[str]:
     return _run_command(["make", *args])
 
@@ -525,15 +546,29 @@ def _string_constant(rel: str, name: str) -> str:
     raise AssertionError(f"{name} is not defined in {rel}")
 
 
-def _declared_minors() -> list[int]:
-    classifiers = _pyproject()["project"]["classifiers"]
+def _minors_from_pyproject(pyproject: dict[str, Any]) -> list[int]:
+    """The sorted ``3.N`` minors declared by the classifiers of a parsed ``pyproject.toml``."""
+    classifiers = pyproject["project"]["classifiers"]
     minors = sorted(int(match["minor"]) for text in classifiers if (match := PYTHON_CLASSIFIER.match(text)))
     assert minors, "pyproject.toml declares no `Programming Language :: Python :: 3.N` classifiers (AC-71)"
     return minors
 
 
+def _declared_minors() -> list[int]:
+    return _minors_from_pyproject(_pyproject())
+
+
+def _versions_from_pyproject(pyproject: dict[str, Any]) -> list[str]:
+    return [f"3.{minor}" for minor in _minors_from_pyproject(pyproject)]
+
+
 def _declared_versions() -> list[str]:
-    return [f"3.{minor}" for minor in _declared_minors()]
+    return _versions_from_pyproject(_pyproject())
+
+
+def _required_contexts(versions: list[str]) -> list[str]:
+    """Section 5.4: the static contexts plus one ``Tests (Python X.Y)`` per declared version."""
+    return [*STATIC_REQUIRED_CONTEXTS, *(f"Tests (Python {version})" for version in versions)]
 
 
 def _gitleaks_repo() -> dict[str, Any]:
@@ -848,6 +883,164 @@ def test_secret_scan_job_has_no_guard_and_never_writes() -> None:
 
 
 # ===========================================================================
+# Fail-closed step scripts: python-versions step `v` and the secret-scan GITLEAKS_VERSION step
+# ===========================================================================
+
+# What `shell: bash` runs: `bash --noprofile --norc -eo pipefail {0}` (GitHub Actions documentation).
+BASH_STEP_COMMAND = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+
+# A stand-in for make. STUB_EXIT_<TARGET> and STUB_OUT_<TARGET> (target upper-cased, dashes as
+# underscores) set the exit status and stdout of the one `make [-flags] <target>` call.
+STUB_MAKE = """\
+#!/usr/bin/env bash
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *) target="$arg"; break ;;
+  esac
+done
+key=$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
+exit_var="STUB_EXIT_${key}"
+out_var="STUB_OUT_${key}"
+if [ -z "${!out_var+x}" ] && [ -z "${!exit_var+x}" ]; then
+  echo "stub make: unexpected target '$target'" >&2
+  exit 99
+fi
+code="${!exit_var:-0}"
+if [ "$code" != "0" ]; then
+  echo "stub make: $target failed" >&2
+  exit "$code"
+fi
+printf '%s\\n' "${!out_var-}"
+"""
+
+# Stub inputs (what a healthy make would print), not facts about this repository.
+STUB_ALL_VERSIONS = '["3.12","3.13","3.14"]'
+STUB_LOWEST_VERSION = "3.12"
+STUB_GITLEAKS_VERSION = "8.30.1"
+PYTHON_VERSIONS_STUB_ENV = {
+    "STUB_OUT_PRINT_PYTHON_VERSIONS": STUB_ALL_VERSIONS,
+    "STUB_OUT_PRINT_LOWEST_PYTHON": STUB_LOWEST_VERSION,
+}
+
+
+def _step_script(job: dict[str, Any], description: str, matches: Callable[[dict[str, Any]], bool]) -> str:
+    steps = [step for step in _steps(job) if matches(step)]
+    assert len(steps) == 1, f"expected exactly one step {description}, found {len(steps)}"
+    assert steps[0].get("shell") == "bash", f"the step {description} must set `shell: bash`"
+    return str(steps[0]["run"])
+
+
+def _python_versions_script() -> str:
+    return _step_script(_ci_job("python-versions"), "with id `v`", lambda step: step.get("id") == "v")
+
+
+def _gitleaks_env_script() -> str:
+    return _step_script(
+        _ci_job("secret-scan"),
+        "that writes GITLEAKS_VERSION to $GITHUB_ENV",
+        lambda step: "GITHUB_ENV" in str(step.get("run", "")),
+    )
+
+
+def _run_step_script(
+    tmp_path: Path, script: str, *, output_variable: str, stub_env: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run a step script with bash -eo pipefail, a stub make first on PATH and an empty output file."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "make"
+    stub.write_text(STUB_MAKE, encoding="utf-8")
+    stub.chmod(0o755)
+    script_path = tmp_path / "step.sh"
+    script_path.write_text(script + "\n", encoding="utf-8")
+    output = tmp_path / "output.txt"
+    output.write_text("", encoding="utf-8")
+    env = {
+        **_clean_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        output_variable: str(output),
+        **stub_env,
+    }
+    result = _run_command([*BASH_STEP_COMMAND, str(script_path)], cwd=tmp_path, env=env)
+    return result, output.read_text(encoding="utf-8")
+
+
+@pytest.mark.functional
+def test_python_versions_step_writes_both_outputs_when_make_succeeds(tmp_path: Path) -> None:
+    result, written = _run_step_script(
+        tmp_path, _python_versions_script(), output_variable="GITHUB_OUTPUT", stub_env=PYTHON_VERSIONS_STUB_ENV
+    )
+    assert result.returncode == 0, result.stderr
+    assert sorted(written.splitlines()) == sorted([f"all={STUB_ALL_VERSIONS}", f"lowest={STUB_LOWEST_VERSION}"])
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"STUB_EXIT_PRINT_PYTHON_VERSIONS": "1"},
+        {"STUB_EXIT_PRINT_LOWEST_PYTHON": "1"},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": ""},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": ""},
+    ],
+    ids=["all-fails", "lowest-fails", "all-empty", "lowest-empty"],
+)
+def test_python_versions_step_fails_closed_and_never_writes_an_empty_output(
+    tmp_path: Path, broken: dict[str, str]
+) -> None:
+    # `echo "k=$(make ...)"` discards a failing make and publishes `k=`, which makes the
+    # `tests` matrix expand over nothing and every Tests (Python X.Y) context go missing.
+    result, written = _run_step_script(
+        tmp_path,
+        _python_versions_script(),
+        output_variable="GITHUB_OUTPUT",
+        stub_env={**PYTHON_VERSIONS_STUB_ENV, **broken},
+    )
+    assert result.returncode != 0, f"the step must fail when make fails or prints nothing; wrote {written!r}"
+    lines = written.splitlines()
+    assert not [line for line in lines if line.endswith("=")], f"empty value written: {lines}"
+    assert all(re.fullmatch(r"(all|lowest)=\S.*", line) for line in lines), f"malformed output: {lines}"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("version", [STUB_GITLEAKS_VERSION, "10.2.13"])
+def test_gitleaks_version_step_exports_a_valid_version(tmp_path: Path, version: str) -> None:
+    result, written = _run_step_script(
+        tmp_path,
+        _gitleaks_env_script(),
+        output_variable="GITHUB_ENV",
+        stub_env={"STUB_OUT_PRINT_GITLEAKS_VERSION": version},
+    )
+    assert result.returncode == 0, result.stderr
+    assert written == f"GITLEAKS_VERSION={version}\n"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "stub_env",
+    [
+        {"STUB_EXIT_PRINT_GITLEAKS_VERSION": "1"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": ""},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "latest"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30.1\nBASE_REF=HEAD"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30.1 "},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "v8.30.1"},
+    ],
+    ids=["make-fails", "empty", "latest", "two-part", "multi-line", "trailing-space", "v-prefix"],
+)
+def test_gitleaks_version_step_rejects_anything_but_major_minor_patch(tmp_path: Path, stub_env: dict[str, str]) -> None:
+    # The value goes into $GITHUB_ENV, so a wrong or multi-line value would change later steps.
+    result, written = _run_step_script(
+        tmp_path, _gitleaks_env_script(), output_variable="GITHUB_ENV", stub_env=stub_env
+    )
+    assert result.returncode != 0, f"the step must fail on {stub_env}; wrote {written!r}"
+    assert written == "", f"nothing may be exported to $GITHUB_ENV, got {written!r}"
+
+
+# ===========================================================================
 # AC-56, AC-57, AC-64: locked installs and the lockfile check
 # ===========================================================================
 
@@ -1070,39 +1263,105 @@ def test_pre_commit_gitleaks_push_entry_passes_redact_and_builds_log_opts_from_t
     assert "origin/main" in entry
 
 
-@pytest.mark.functional
-@pytest.mark.parametrize(
-    ("from_ref", "to_ref", "range_scanned"),
-    [
-        ("abc1234", "def5678", "abc1234..def5678"),
-        ("", "def5678", "origin/main..def5678"),
-        ("0" * 40, "def5678", "origin/main..def5678"),
-    ],
-    ids=["remote-base", "no-base", "zero-base"],
-)
-def test_pre_commit_gitleaks_push_entry_scans_exactly_the_pushed_range(
-    tmp_path: Path, from_ref: str, to_ref: str, range_scanned: str
-) -> None:
-    # Section 4.8 semantics 2: scan the commits being pushed, or origin/main when there is no base.
-    args_file = tmp_path / "args.txt"
-    stub = tmp_path / "gitleaks"
+GIT_PROBE_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Probe Author",
+    "GIT_AUTHOR_EMAIL": "probe@example.invalid",
+    "GIT_COMMITTER_NAME": "Probe Committer",
+    "GIT_COMMITTER_EMAIL": "probe@example.invalid",
+}
+ZERO_SHA = "0" * 40
+
+
+def _probe_git(repo: Path, *args: str) -> str:
+    """Run plain git in a throwaway repository; the identity comes from the subprocess env only."""
+    result = _run_command(["git", *args], cwd=repo, env={**_clean_env(), **GIT_PROBE_IDENTITY})
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
+def _init_probe_repo(repo: Path) -> tuple[str, str]:
+    """Create a repository with two commits, built with plumbing so no hook runs; return (base, head)."""
+    repo.mkdir()
+    _probe_git(repo, "init", "-q")
+    tree = _probe_git(repo, "write-tree")
+    base = _probe_git(repo, "commit-tree", tree, "-m", "base")
+    head = _probe_git(repo, "commit-tree", tree, "-p", base, "-m", "head")
+    _probe_git(repo, "update-ref", "HEAD", head)
+    return base, head
+
+
+def _run_push_entry(
+    tmp_path: Path, repo: Path, from_ref: str, to_ref: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the gitleaks-push hook entry inside ``repo`` against a stub gitleaks that records its arguments."""
+    args_file = tmp_path / "gitleaks-args.txt"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "gitleaks"
     stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$GITLEAKS_ARGS_FILE"\n', encoding="utf-8")
     stub.chmod(0o755)
     env = {
-        **os.environ,
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        **_clean_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "GITLEAKS_ARGS_FILE": str(args_file),
         "PRE_COMMIT_FROM_REF": from_ref,
         "PRE_COMMIT_TO_REF": to_ref,
     }
-    result = _run_command(shlex.split(_gitleaks_push_hook()["entry"]), cwd=tmp_path, env=env)
-    assert result.returncode == 0, result.stderr
+    return _run_command(shlex.split(_gitleaks_push_hook()["entry"]), cwd=repo, env=env), args_file
+
+
+def _scanned_range(args_file: Path) -> str:
     args = args_file.read_text(encoding="utf-8").splitlines()
     assert args[0] == "git"
     assert "--redact" in args
     option = next(index for index, arg in enumerate(args) if arg.startswith("--log-opts"))
-    log_opts = args[option].partition("=")[2] if "=" in args[option] else args[option + 1]
-    assert log_opts == range_scanned
+    return args[option].partition("=")[2] if "=" in args[option] else args[option + 1]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("case", ["remote-base", "no-base", "zero-base", "named-base"])
+def test_pre_commit_gitleaks_push_entry_scans_exactly_the_pushed_range(tmp_path: Path, case: str) -> None:
+    # Section 4.8 semantics 2: scan the commits being pushed, or origin/main when there is no base.
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    if case != "remote-base":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/main", base)
+    if case == "named-base":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/release", base)
+    from_ref, expected = {
+        "remote-base": (base, f"{base}..{head}"),
+        "no-base": ("", f"origin/main..{head}"),
+        "zero-base": (ZERO_SHA, f"origin/main..{head}"),
+        "named-base": ("origin/release", f"origin/release..{head}"),
+    }[case]
+    result, args_file = _run_push_entry(tmp_path, repo, from_ref, head)
+    assert result.returncode == 0, result.stderr
+    assert _scanned_range(args_file) == expected
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    ("from_ref", "unresolved"),
+    [
+        ("", "origin/main"),
+        (ZERO_SHA, "origin/main"),
+        ("does-not-exist-ref", "does-not-exist-ref"),
+    ],
+    ids=["no-base-no-origin-main", "zero-base-no-origin-main", "unknown-explicit-base"],
+)
+def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_base_cannot_be_resolved(
+    tmp_path: Path, from_ref: str, unresolved: str
+) -> None:
+    # `gitleaks git --log-opts="<unknown>..HEAD"` logs `unknown revision`, scans nothing and exits 0:
+    # the entry must refuse to scan instead of reporting a clean push.
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    if unresolved != "origin/main":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/main", base)  # present, so no silent fallback
+    result, args_file = _run_push_entry(tmp_path, repo, from_ref, head)
+    assert result.returncode != 0, "the entry must fail when the scan base cannot be resolved"
+    assert f"gitleaks-push: cannot resolve {unresolved}" in result.stderr
+    assert not args_file.exists(), "gitleaks must not run when the base cannot be resolved"
 
 
 @pytest.mark.functional
@@ -1152,6 +1411,51 @@ def test_make_help_lists_every_new_target() -> None:
 def test_makefile_recipe_matches_section_4_5(target: str, expected: tuple[str, ...]) -> None:
     recipe = [_strip_recipe_prefix(line) for line in _recipe(_makefile_text(), target)]
     assert tuple(_squash(line) for line in recipe) == expected
+
+
+def test_check_title_recipe_never_expands_the_title_inside_the_shell_string() -> None:
+    recipe = " ".join(_recipe(_makefile_text(), "check-title"))
+    assert not re.search(r"\$[({]TITLE[)}]", recipe), f"the recipe interpolates the title into the shell: {recipe}"
+    assert "--title-env TITLE" in recipe
+
+
+# A title is data: the markers below are created by `touch` only if some shell parsed the title.
+INJECTION_TITLES = {
+    "backtick": "feat: use `touch {marker}` here",
+    "double-quote": 'feat: x" ; touch {marker} ; echo "',
+}
+
+
+def _check_title(title: str | None) -> subprocess.CompletedProcess[str]:
+    """Run `make check-title [TITLE=<title>]` from the repository root with a clean environment."""
+    argv = ["make", "check-title", *([f"TITLE={title}"] if title is not None else [])]
+    return _run_command(argv, env=_clean_env())
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("kind", list(INJECTION_TITLES))
+def test_make_check_title_treats_the_title_as_data_and_never_runs_it(kind: str) -> None:
+    marker = REPO_ROOT / f".check-title-probe-{kind}"
+    title = INJECTION_TITLES[kind].format(marker=marker.name)
+    marker.unlink(missing_ok=True)
+    try:
+        result = _check_title(title)
+        created = marker.exists()
+    finally:
+        marker.unlink(missing_ok=True)
+    assert not created, f"make check-title ran part of the title as a shell command ({marker.name} was created)"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines().count(f"valid: {title}") == 1, result.stdout
+    assert "bump: minor" in result.stdout.splitlines()
+
+
+@pytest.mark.functional
+def test_make_check_title_without_a_title_reports_the_unset_variable() -> None:
+    # E-TITLE-25: the tool exits 2 and make reports `Error 2`; an empty --title would be E-TITLE-01.
+    result = _check_title(None)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "error: environment variable TITLE is not set" in result.stderr
+    assert "Error 2" in result.stderr
 
 
 def test_makefile_validate_includes_the_workflow_lint_and_release_tool_tests() -> None:
@@ -1353,9 +1657,15 @@ def test_releasing_doc_states_the_title_rule_once_with_the_type_to_bump_table() 
 
 
 def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> None:
+    """The Required checks section names one `Tests (Python X.Y)` row per declared version.
+
+    This is a deliberate docs-sync guard: adding a ``3.N`` classifier to ``pyproject.toml``
+    makes this test fail until ``docs/releasing.md`` also lists the new ``Tests (Python 3.N)``
+    context, so a version change must update the docs in the same PR (Section 8, Section 5.4).
+    """
     text = _read_text("docs/releasing.md")
     section = _heading_section(text, "Required checks")
-    contexts = [*STATIC_REQUIRED_CONTEXTS, *(f"Tests (Python {version})" for version in _declared_versions())]
+    contexts = _required_contexts(_declared_versions())
     missing = [context for context in contexts if context not in section]
     assert not missing, f"the Required checks section does not list the contexts {missing}"
     assert "--locked" in section, "Required checks must say why every CI install is --locked"
@@ -1379,9 +1689,25 @@ def test_every_required_context_is_produced_by_a_workflow_job() -> None:
                 produced.update(title.replace("${{ matrix.python }}", version) for version in _declared_versions())
             else:
                 produced.add(title)
-    contexts = {*STATIC_REQUIRED_CONTEXTS, *(f"Tests (Python {version})" for version in _declared_versions())}
-    assert len(contexts) == 14
+    contexts = set(_required_contexts(_declared_versions()))
+    assert len(contexts) == len(STATIC_REQUIRED_CONTEXTS) + len(_declared_versions()), "contexts must be distinct"
     assert contexts <= produced, f"required contexts no job produces: {sorted(contexts - produced)}"
+
+
+def test_required_contexts_follow_the_declared_versions_without_other_literals(tmp_path: Path) -> None:
+    # Spec 3 adds Python 3.15 by adding one classifier: the derived contexts must follow it.
+    probe = tmp_path / "pyproject.toml"
+    newest = f"Programming Language :: Python :: 3.{_declared_minors()[-1]}"
+    added = f"Programming Language :: Python :: 3.{_declared_minors()[-1] + 1}"
+    text = _read_text("pyproject.toml")
+    assert text.count(f'"{newest}",') == 1, "the newest 3.N classifier is on its own line"
+    probe.write_text(text.replace(f'"{newest}",', f'"{newest}",\n    "{added}",'), encoding="utf-8")
+    versions = _versions_from_pyproject(tomllib.loads(probe.read_text(encoding="utf-8")))
+    contexts = _required_contexts(versions)
+    assert versions == [*_declared_versions(), added.rsplit(" ", 1)[1]]
+    assert len(contexts) == len(STATIC_REQUIRED_CONTEXTS) + len(_declared_versions()) + 1
+    assert contexts[-1] == f"Tests (Python {versions[-1]})"
+    assert contexts[: len(STATIC_REQUIRED_CONTEXTS)] == list(STATIC_REQUIRED_CONTEXTS)
 
 
 def test_secret_scanning_doc_names_the_four_layers_and_the_hook_caveat() -> None:

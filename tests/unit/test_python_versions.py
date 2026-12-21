@@ -15,6 +15,11 @@ empty stdout and exit status 1. Usage errors exit 2. One group of tests runs
 `python tools/python_versions.py` as a real subprocess to prove the
 `if __name__ == "__main__"` entry point.
 
+A minor number counts only with 1 to 3 digits and no leading zero, so an
+absurdly long classifier such as "3." plus 5000 digits is ignored rather than
+raising. `TestStandardLibraryOnly` is a static guard that the tool imports
+only the standard library.
+
 Every expectation is derived from a tmp_path fixture built here. The
 repository's own supported list is never hard-coded (spec 3 adds 3.15 later);
 the real pyproject.toml is checked for structure only.
@@ -22,6 +27,7 @@ the real pyproject.toml is checked for structure only.
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -51,7 +57,17 @@ VALID_MINORS: tuple[tuple[int, ...], ...] = (
     (14, 12, 13),
     (10, 11, 9),
     (7, 8, 9, 10, 11, 12),
+    (99, 100, 101),
 )
+
+# Minor numbers that never count as a supported version: more than three digits
+# (the last one is past the 4300-digit limit of int()) or a leading zero. A
+# minor counts only with 1 to 3 digits and no leading zero.
+IGNORED_MINORS: dict[str, str] = {
+    "four-digits": "1000",
+    "leading-zero": "012",
+    "thousands-of-digits": "9" * 5000,
+}
 
 # TOML that tomllib rejects: the table header is never closed.
 UNPARSABLE_TEXT = '[project\nname = "fixture"\n'
@@ -87,6 +103,13 @@ def _project_text(*lines: str) -> str:
 def _pyproject(minors: Sequence[int], requires_python: str) -> str:
     """Render a well-formed pyproject.toml: a 3.N classifier per minor and a string requires-python."""
     return _project_text(f'requires-python = "{requires_python}"', f"classifiers = {_classifier_array(minors)}")
+
+
+def _with_ignored_minor(digits: str) -> str:
+    """Valid 3.12 and 3.13 classifiers with a `3.<digits>` classifier between them."""
+    items = [f"{VERSION_PREFIX}3.12", f"{VERSION_PREFIX}3.{digits}", f"{VERSION_PREFIX}3.13"]
+    literal = "[" + ", ".join(f'"{item}"' for item in items) + "]"
+    return _project_text('requires-python = ">=3.12"', f"classifiers = {literal}")
 
 
 def _render(message: str, source: str) -> str:
@@ -235,6 +258,10 @@ INVALID_CASES: tuple[_InvalidCase, ...] = (
     _classifiers_literal_case("classifiers-int", "12"),
     _classifiers_literal_case("classifiers-table", f'{{ "{VERSION_PREFIX}3.12" = true }}'),
     _classifiers_literal_case("classifiers-empty-list", "[]"),
+    *(
+        _classifiers_literal_case(f"classifier-minor-{name}", f'["{VERSION_PREFIX}3.{digits}"]')
+        for name, digits in IGNORED_MINORS.items()
+    ),
     _classifiers_literal_case(
         "classifiers-only-non-strings", f'[12, 3.12, true, ["{VERSION_PREFIX}3.12"], {{ a = 1 }}]'
     ),
@@ -330,6 +357,10 @@ class TestParsePythonVersions:
             pv.parse_python_versions(text)
         assert str(info.value) == expected
 
+    @pytest.mark.parametrize("digits", IGNORED_MINORS.values(), ids=list(IGNORED_MINORS))
+    def test_a_minor_with_over_three_digits_or_a_leading_zero_is_ignored(self, digits: str) -> None:
+        assert pv.parse_python_versions(_with_ignored_minor(digits)) == ["3.12", "3.13"]
+
     def test_non_string_classifier_members_are_ignored_and_string_members_still_count(self) -> None:
         text = _project_text(
             'requires-python = ">=3.12"',
@@ -386,6 +417,19 @@ class TestMainOutput:
             f'classifiers = [12, "{VERSION_PREFIX}3.12", true, "{VERSION_PREFIX}3.13", ["{VERSION_PREFIX}3.99"]]',
         )
         path = _write(tmp_path, text)
+        rc = pv.main(["--format", fmt, "--pyproject", str(path)])
+        out, err = capsys.readouterr()
+        expected = _compact(["3.12", "3.13"]) if fmt == "json" else "3.12"
+        assert rc == 0
+        assert out == expected + "\n"
+        assert err == ""
+
+    @pytest.mark.parametrize("fmt", FORMATS)
+    @pytest.mark.parametrize("digits", IGNORED_MINORS.values(), ids=list(IGNORED_MINORS))
+    def test_a_minor_with_over_three_digits_or_a_leading_zero_is_ignored(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], digits: str, fmt: str
+    ) -> None:
+        path = _write(tmp_path, _with_ignored_minor(digits))
         rc = pv.main(["--format", fmt, "--pyproject", str(path)])
         out, err = capsys.readouterr()
         expected = _compact(["3.12", "3.13"]) if fmt == "json" else "3.12"
@@ -565,6 +609,18 @@ class TestScriptEntryPoint:
         assert result.stderr.count("\n") == 1
         assert "Traceback" not in result.stderr
 
+    def test_a_minor_of_thousands_of_digits_exits_1_with_one_line_and_no_traceback(self, tmp_path: Path) -> None:
+        text = _project_text(
+            'requires-python = ">=3.12"',
+            f'classifiers = ["{VERSION_PREFIX}3.{IGNORED_MINORS["thousands-of-digits"]}"]',
+        )
+        path = _write(tmp_path, text)
+        result = _run_tool(["--format", "json", "--pyproject", str(path)], cwd=tmp_path)
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == _render(_msg_no_classifiers(), str(path)) + "\n"
+        assert "Traceback" not in result.stderr
+
     def test_usage_error_exits_2_with_a_usage_message(self, tmp_path: Path) -> None:
         # A missing script also exits 2, so the usage text proves argparse ran.
         result = _run_tool(["--format", "yaml"], cwd=tmp_path)
@@ -572,3 +628,26 @@ class TestScriptEntryPoint:
         assert result.stdout == ""
         assert "usage:" in result.stderr
         assert "yaml" in result.stderr
+
+
+@pytest.mark.unit
+class TestStandardLibraryOnly:
+    """A static guard, not a red test: it passes against the tool as committed.
+
+    Section 4.5 "Dependencies": Python standard library only. The release gate
+    imports the tool, so a third-party import would break it.
+    """
+
+    def test_the_tool_imports_only_the_standard_library_and_uses_tomllib(self) -> None:
+        tree = ast.parse(TOOL_PATH.read_text(encoding="utf-8"), filename=str(TOOL_PATH))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "relative imports are not the standard library"
+                assert node.module is not None
+                imported.add(node.module.split(".")[0])
+
+        assert "tomllib" in imported
+        assert imported <= set(sys.stdlib_module_names), sorted(imported - set(sys.stdlib_module_names))

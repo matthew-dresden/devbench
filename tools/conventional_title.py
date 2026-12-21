@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """conventional_title: validate a pull request title as a conventional commit.
 
-The title of a pull request into main becomes the squash commit subject on main. The
-planned release workflow is meant to read that subject with python-semantic-release
-(PSR) to choose the next version; no such workflow exists yet. This tool accepts
-exactly the titles of one fixed grammar (spec 1 section 4.1)::
+The planned merge gate is meant to use the title of a pull request into main as the squash
+commit subject on main; no gate exists yet, so whoever merges types that subject. The
+planned release workflow is meant to read that subject with python-semantic-release (PSR)
+to choose the next version; no such workflow exists yet. This tool accepts exactly the
+titles of one fixed grammar (spec 1 section 4.1)::
 
     <type>[(<scope>)][!]: <subject>
 

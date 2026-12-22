@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "DevBench orchestrate marketplace -- ships the devbench-orchestrate plugin (autonomous execution phase). The companion devbench-authoring marketplace lives at plugin-authoring/ in the same repo (issue #224).",
-    "version": "0.6.0"
+    "version": "0.6.1"
   },
   "plugins": [
     {
       "name": "devbench-orchestrate",
       "source": "./devbench-orchestrate/",
       "description": "Autonomous backlog execution with LLM-as-judge review, guarded hooks, and the orchestrate skill. Use during the execution phase.",
-      "version": "0.6.0"
+      "version": "0.6.1"
     }
   ]
 }

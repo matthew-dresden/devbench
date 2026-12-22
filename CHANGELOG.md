@@ -9,6 +9,50 @@ as they are.
 
 <!-- version list -->
 
+## v0.6.1 (2026-12-22)
+
+### Bug Fixes
+
+- **plugin**: Track release versions and correct repository and license metadata
+  ([#23](https://github.com/matthew-dresden/devbench/pull/23),
+  [`ba9f66a`](https://github.com/matthew-dresden/devbench/commit/ba9f66a7b9cd11efd97a46e637e6a2a1bf2f1939))
+
+### Build System
+
+- Refresh the uv.lock revision ([#20](https://github.com/matthew-dresden/devbench/pull/20),
+  [`aecbafb`](https://github.com/matthew-dresden/devbench/commit/aecbafb1bfd6ea7884c09657873dc88e9fe6f42d))
+
+### Chores
+
+- Ignore the placeholder secrets found by the gitleaks baseline
+  ([#17](https://github.com/matthew-dresden/devbench/pull/17),
+  [`da120a5`](https://github.com/matthew-dresden/devbench/commit/da120a504eb8fc41e24371a74bae8c91566ecc56))
+
+- **infra**: Remove EC2 remote dev box support
+  ([#10](https://github.com/matthew-dresden/devbench/pull/10),
+  [`30fb0e9`](https://github.com/matthew-dresden/devbench/commit/30fb0e9675d34dd787fea482078c6769293a3b40))
+
+### Continuous Integration
+
+- Require conventional PR titles into main, lint workflows and scan for secrets
+  ([#11](https://github.com/matthew-dresden/devbench/pull/11),
+  [`bf68cb9`](https://github.com/matthew-dresden/devbench/commit/bf68cb997cafcb11d179aebbfd890dde670ae6ec))
+
+- **release**: Merge into main only through the release App gate
+  ([#18](https://github.com/matthew-dresden/devbench/pull/18),
+  [`6f31fcc`](https://github.com/matthew-dresden/devbench/commit/6f31fcc5f28e3d0ebd42ff62f36dc1a80e7b7a75))
+
+- **release**: Tag, version and release every merge to main
+  ([#22](https://github.com/matthew-dresden/devbench/pull/22),
+  [`4ebaa66`](https://github.com/matthew-dresden/devbench/commit/4ebaa660280c029456426018f8a574d6f995a4c5))
+
+### Documentation
+
+- Record the secret scanning go-live outcomes
+  ([#16](https://github.com/matthew-dresden/devbench/pull/16),
+  [`dc264b6`](https://github.com/matthew-dresden/devbench/commit/dc264b6b851e0d883345224a2028abdd3aac5aca))
+
+
 ## [0.6.0] -- 2026-08-20
 
 ### Added

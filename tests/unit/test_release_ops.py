@@ -62,6 +62,10 @@ MERGE_SHA = "1f2e3d4" + "b" * 33
 MERGE_SHA7 = "1f2e3d4"
 RUN_URL = f"https://github.com/{REPO}/actions/runs/123456789"
 TOKEN = "gate-secret-value-1234"
+# A made-up token of the shape GitHub issues, and the form git sends it in: base64 of ``x-access-token:<token>``,
+# the header the checkout step configures. The tests spell the encoding out and do not borrow the tool's.
+PAT_LIKE = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE1234"
+PAT_HEADER_FORM = base64.b64encode(f"x-access-token:{PAT_LIKE}".encode("ascii")).decode("ascii")
 ACTIONS_APP_ID = 15368
 OTHER_APP_ID = 4242
 PAGE_SIZE = 100
@@ -1533,6 +1537,57 @@ class TestToken:
             == f"GitHub API error (HTTP 0) on GET {PULL_PATH}: request failed: cannot reach host, token ***"
         )
 
+    def test_the_form_git_sends_the_token_in_is_masked_as_well_as_the_token(self) -> None:
+        line = f"raw {PAT_LIKE}, header {PAT_HEADER_FORM}, both {PAT_HEADER_FORM}{PAT_LIKE}"
+        assert ro.mask_value(line, PAT_LIKE) == "raw ***, header ***, both ******"
+
+    def test_only_the_encoding_of_the_users_own_token_is_masked(self) -> None:
+        other = base64.b64encode(b"x-access-token:another").decode("ascii")
+        unprefixed = base64.b64encode(PAT_LIKE.encode("ascii")).decode("ascii")
+        assert ro.mask_value(f"{other} {unprefixed}", PAT_LIKE) == f"{other} {unprefixed}"
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_without_a_token_nothing_is_masked(self, value: str | None) -> None:
+        assert ro.mask_value(f"header {PAT_HEADER_FORM}", value) == f"header {PAT_HEADER_FORM}"
+
+    def test_the_client_masks_the_form_git_sends_the_token_in_the_error_it_builds(self) -> None:
+        client = ro.GitHubClient(FakeTransport({}), PAT_LIKE)
+        error = client.failure(500, "GET", f"/x/{PAT_HEADER_FORM}", f"boom {PAT_HEADER_FORM} and {PAT_LIKE}")
+        assert str(error) == "GitHub API error (HTTP 500) on GET /x/***: boom *** and ***"
+        assert error.annotation_text == f"E-GATE-14 {error}"
+
+    def test_the_client_masks_the_form_git_sends_the_token_in_a_response_message_and_a_failed_request(self) -> None:
+        routes: dict[Key, list[Reply]] = {
+            PULL: [api(422, {"message": f"bad header {PAT_HEADER_FORM}"}), OSError(f"echoed {PAT_HEADER_FORM}")]
+        }
+        client = ro.GitHubClient(FakeTransport(routes), PAT_LIKE)
+        response = client.get(PULL_PATH)
+        assert response.message == "bad header ***"
+        with pytest.raises(ro.GitHubError) as excinfo:
+            client.get(PULL_PATH)
+        assert str(excinfo.value) == f"GitHub API error (HTTP 0) on GET {PULL_PATH}: request failed: echoed ***"
+
+    @pytest.mark.parametrize("scenario", ["failed", "rejected", "alarm"])
+    def test_the_form_git_sends_the_token_in_never_reaches_stdout_stderr_or_the_summary(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, scenario: str
+    ) -> None:
+        routes = happy_routes()
+        if scenario == "failed":
+            routes[MERGE] = [OSError(f"http.extraheader: Authorization: basic {PAT_HEADER_FORM}")]
+        elif scenario == "rejected":
+            routes[MERGE] = [api(422, {"message": f"bad credentials {PAT_HEADER_FORM}"})]
+        else:
+            routes[COMMIT] = [api(200, commit_payload(f"wrong {PAT_HEADER_FORM}"))]
+        summary = tmp_path / "summary.md"
+        environ = {"GH_TOKEN": PAT_LIKE, "GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)}
+        outcome = gate(capsys, routes, environ=environ)
+        for channel in (outcome.out, outcome.err, summary.read_text(encoding="utf-8")):
+            assert PAT_HEADER_FORM not in channel
+            assert PAT_LIKE not in channel
+        assert "***" in outcome.out
+        assert "***" in outcome.err
+        assert "\\*\\*\\*" in summary.read_text(encoding="utf-8")
+
     @pytest.mark.parametrize("scenario", ["merged", "dry-run", "refused", "failed", "alarm"])
     def test_ac20_the_token_never_reaches_stdout_stderr_or_the_summary(
         self, capsys: pytest.CaptureFixture[str], tmp_path: Path, scenario: str
@@ -2510,6 +2565,35 @@ def released_line(tag: str = NEXT, branch: str = "main") -> str:
     return f"released {tag}: pushed {branch} and tag {tag} atomically"
 
 
+def precommit(
+    repo: ReleaseRepo, files: Mapping[str, str] | None = None, subject: str = "fix: before the release"
+) -> None:
+    """Commit ``files`` (and whatever is staged), push it and make it the starting commit of the run."""
+    repo.commit(subject, files)
+    repo.push()
+    repo.before = repo.head()
+
+
+def amend_release(repo: ReleaseRepo, *commands: Sequence[str]) -> str:
+    """Run git ``commands`` on top of the release commit, amend it, and move its tag to the amended commit."""
+    for command in commands:
+        repo.git(*command)
+    repo.git("commit", "--quiet", "--amend", "--no-edit")
+    repo.git("tag", "--force", "-a", NEXT, "-m", NEXT)
+    return repo.head()
+
+
+def raw_changes(repo: ReleaseRepo) -> list[str]:
+    """The run's changes as git's plumbing reports them, ``<old mode> <new mode> <path>`` each: the evidence."""
+    listing = repo.git("diff-tree", "-r", "--raw", "--no-renames", "--ignore-submodules=none", repo.before, "HEAD")
+    lines = [line.split("\t", 1) for line in listing.splitlines()]
+    return [f"{meta[1:7]} {meta[8:14]} {path}" for meta, path in lines]
+
+
+GITMODULES_IGNORING_ALL = '[submodule "sub"]\n\tpath = sub\n\turl = ../sub\n\tignore = all\n'
+FIXTURE_RELEASE_FILES = ["CHANGELOG.md", "pyproject.toml", "uv.lock"]
+
+
 @pytest.mark.functional
 class TestPublishRelease:
     def test_a_release_commit_is_pushed_atomically_and_its_release_created(
@@ -2742,6 +2826,198 @@ class TestPublishGuards:
         outcome = publish(capsys, repo, new_release_routes())
         guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: a\\nb::error::x.txt")
 
+    def test_ac27_e_pub_04_a_gitlink_is_seen_although_gitmodules_says_to_ignore_every_submodule(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        precommit(repo, {".gitmodules": GITMODULES_IGNORING_ALL})
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["update-index", "--add", "--cacheinfo", f"160000,{repo.before},sub"])
+        # `git diff --name-only` obeys `ignore = all` and lists the three tracked files only; the plumbing lists `sub`.
+        assert repo.git("diff", "--name-only", repo.before, "HEAD").splitlines() == FIXTURE_RELEASE_FILES
+        assert "000000 160000 sub" in raw_changes(repo)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: sub")
+
+    def test_ac27_e_pub_04_a_gitlink_is_seen_although_the_diff_configuration_ignores_every_submodule(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("config", "diff.ignoreSubmodules", "all")
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["update-index", "--add", "--cacheinfo", f"160000,{repo.before},sub"])
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: sub")
+
+    def test_ac27_e_pub_04_a_tracked_file_replaced_by_a_gitlink_is_refused_with_its_modes(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["update-index", "--add", "--cacheinfo", f"160000,{repo.before},CHANGELOG.md"])
+        assert "100644 160000 CHANGELOG.md" in raw_changes(repo)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: CHANGELOG.md (mode 100644 to 160000)",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_file_made_executable_is_refused_with_its_modes(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["update-index", "--chmod=+x", "--", "pyproject.toml"])
+        # The content is as PSR wrote it, so only the mode differs, which the file list of `git diff` cannot show.
+        assert "100644 100755 pyproject.toml" in raw_changes(repo)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: pyproject.toml (mode 100644 to 100755)",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_file_replaced_by_a_symlink_is_refused_with_its_modes(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        changelog = repo.work / "CHANGELOG.md"
+        changelog.unlink()
+        changelog.symlink_to("pyproject.toml")
+        amend_release(repo, ["add", "--", "CHANGELOG.md"])
+        assert "100644 120000 CHANGELOG.md" in raw_changes(repo)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: CHANGELOG.md (mode 100644 to 120000)",
+        )
+
+    def test_ac27_e_pub_04_files_outside_the_set_and_files_with_a_changed_mode_are_listed_together_sorted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(files={"README.md": "changed\n"})
+        amend_release(repo, ["update-index", "--chmod=+x", "--", "uv.lock"])
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: README.md, uv.lock (mode 100644 to 100755)",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_name_with_a_control_character_is_printed_escaped_with_its_modes(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        tables = release_tables(version_variables='["a\\nb.json:version"]')
+        config = tmp_path / "config.toml"
+        config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        precommit(repo, {"a\nb.json": "{}\n"})
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["update-index", "--chmod=+x", "--", "a\nb.json"])
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: a\\nb.json (mode 100644 to 100755)",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_file_that_was_already_executable_is_accepted_when_only_its_content_changes(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        script = repo.work / "pyproject.toml"
+        script.chmod(0o755)
+        precommit(repo, {"pyproject.toml": pyproject_text(PREVIOUS)})
+        assert repo.git("ls-files", "--stage", "--", "pyproject.toml").startswith("100755 ")
+        repo.release()
+        assert "100755 100755 pyproject.toml" in raw_changes(repo)
+        assert publish(capsys, repo, new_release_routes()).code == 0
+
+    @pytest.mark.parametrize(("kind", "mode"), [("symlink", "120000"), ("gitlink", "160000")])
+    def test_ac27_e_pub_04_a_tracked_entry_that_is_not_a_regular_file_is_refused_although_its_mode_is_unchanged(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, kind: str, mode: str
+    ) -> None:
+        tables = release_tables(version_variables='["plugin/plugin.json:version"]')
+        config = tmp_path / "config.toml"
+        config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        link = repo.work / "plugin" / "plugin.json"
+        link.parent.mkdir()
+        if kind == "symlink":
+            link.symlink_to("first-target")
+            repo.git("add", "--", "plugin/plugin.json")
+            precommit(repo)
+        else:
+            repo.git("update-index", "--add", "--cacheinfo", f"160000,{repo.before},plugin/plugin.json")
+            precommit(repo)
+        refs = repo.origin_refs()
+        repo.release()
+        if kind == "symlink":
+            link.unlink()
+            link.symlink_to("second-target")
+            amend_release(repo, ["add", "--", "plugin/plugin.json"])
+        else:
+            amend_release(repo, ["update-index", "--cacheinfo", f"160000,{repo.first_commit()},plugin/plugin.json"])
+        assert f"{mode} {mode} plugin/plugin.json" in raw_changes(repo)
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            f"release commit touches files outside the tracked set: plugin/plugin.json (mode {mode} to {mode})",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_file_the_release_commit_creates_is_refused(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        config = tmp_path / "config.toml"
+        tables = release_tables(version_variables='["plugin/plugin.json:version"]')
+        config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        refs = repo.origin_refs()
+        repo.release(files={"plugin/plugin.json": "{}\n"})
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: plugin/plugin.json (mode 000000 to 100644)",
+        )
+
+    def test_ac27_e_pub_04_a_tracked_file_the_release_commit_deletes_is_refused(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        amend_release(repo, ["rm", "--quiet", "--", "CHANGELOG.md"])
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "release commit touches files outside the tracked set: CHANGELOG.md (mode 100644 to 000000)",
+        )
+
+    def test_ac27_e_pub_04_the_real_seven_tracked_files_with_their_content_changed_are_accepted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        tracked = sorted(ro.load_release_config(PYPROJECT).tracked)
+        assert len(tracked) == 7
+        manifests = {name: f'{{"version": "{PREVIOUS}"}}\n' for name in tracked if name.endswith(".json")}
+        assert len(manifests) == 4
+        precommit(repo, manifests)
+        repo.release(files=dict.fromkeys(manifests, f'{{"version": "{NEXT}"}}\n'))
+        assert sorted(path.split(" ", 2)[2] for path in raw_changes(repo)) == tracked
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(PYPROJECT)])
+        assert outcome.code == 0, outcome.err
+        assert outcome.stdout_lines[0] == released_line()
+
     def test_the_tracked_set_comes_from_the_config_it_is_given(
         self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
     ) -> None:
@@ -2751,6 +3027,7 @@ class TestPublishGuards:
         )
         config = tmp_path / "config.toml"
         config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        precommit(repo, {"plugin/plugin.json": "[]\n", "tools/version.py": "x = 0\n", "docs/CHANGES.md": "b\n"})
         refs = repo.origin_refs()
         repo.release(
             files={"plugin/plugin.json": "{}\n", "tools/version.py": "x = 1\n", "docs/CHANGES.md": "c\n"},
@@ -2768,6 +3045,7 @@ class TestPublishGuards:
         )
         config = tmp_path / "config.toml"
         config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        precommit(repo, {"plugin/plugin.json": "[]\n", "tools/version.py": "x = 0\n", "docs/CHANGES.md": "b\n"})
         repo.commit(
             f"chore(release): {NEXT}",
             {
@@ -2789,6 +3067,9 @@ class TestPublishGuards:
             pytest.param(lock_text(NEXT, other="1.0.1"), False, id="another-line-too"),
             pytest.param(lock_text(NEXT) + "# a comment\n", False, id="comment-line-too"),
             pytest.param(lock_text(NEXT).replace("requires-python", "\nrequires-python"), False, id="blank-line-too"),
+            pytest.param(lock_text(NEXT) + "\n", False, id="trailing-blank-line-too"),
+            pytest.param(lock_text(NEXT).replace("revision = 3", "revision  = 3"), False, id="whitespace-line-too"),
+            pytest.param(lock_text(NEXT).replace('">=3.12"\n', '">=3.12"\r\n'), False, id="another-line-ending-too"),
             pytest.param(lock_text("0.6.2"), True, id="version-is-not-the-tag"),
             pytest.param(lock_text(PREVIOUS, other="1.0.1"), True, id="another-package-only"),
             pytest.param(lock_text(PREVIOUS, name="devbenchx"), True, id="package-renamed"),
@@ -2832,6 +3113,43 @@ class TestPublishGuards:
     ) -> None:
         refs = repo.origin_refs()
         repo.release(files={"uv.lock": "\x00\x01 binary"})
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "uv.lock changes more than the devbench version line; refresh uv.lock on main through a PR first",
+        )
+
+    @pytest.mark.parametrize("attributes", ["uv.lock -diff\n", "*.lock binary\n"], ids=["minus-diff", "binary"])
+    def test_ac27_e_pub_05_a_diff_or_binary_attribute_on_the_lock_does_not_make_a_good_lock_fail(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, attributes: str
+    ) -> None:
+        precommit(repo, {".gitattributes": attributes})
+        repo.release()
+        # What `git diff --numstat` says under the attribute, and what the guard used to read as "not one line".
+        assert repo.git("diff", "--numstat", repo.before, "HEAD", "--", "uv.lock").split("\t")[:2] == ["-", "-"]
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0, outcome.err
+        assert outcome.stdout_lines[0] == released_line()
+
+    @pytest.mark.parametrize("attributes", ["uv.lock -diff\n", "*.lock binary\n"], ids=["minus-diff", "binary"])
+    @pytest.mark.parametrize(
+        "lock",
+        [
+            pytest.param(lock_text(NEXT, revision=5), id="revision-line-too"),
+            pytest.param(lock_text(NEXT, other="1.0.1"), id="another-line-too"),
+            pytest.param(lock_text(NEXT) + "# a comment\n", id="comment-line-too"),
+            pytest.param(lock_text("0.6.2"), id="version-is-not-the-tag"),
+        ],
+    )
+    def test_ac27_e_pub_05_a_lock_that_changes_more_is_still_refused_under_a_diff_or_binary_attribute(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, attributes: str, lock: str
+    ) -> None:
+        precommit(repo, {".gitattributes": attributes})
+        refs = repo.origin_refs()
+        repo.release(files={"uv.lock": lock})
+        assert repo.git("diff", "--numstat", repo.before, "HEAD", "--", "uv.lock").split("\t")[:2] == ["-", "-"]
         outcome = publish(capsys, repo, new_release_routes())
         guard_refused(
             outcome,
@@ -3441,6 +3759,32 @@ class TestPublishToken:
         repo.settle()
         outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [api(422, {"message": f"bad {TOKEN}"})]})
         assert outcome.err == f"GitHub API error (HTTP 422) on GET {release_path(NEXT)}: bad ***\n"
+
+    @pytest.mark.parametrize("scenario", ["git-error", "api-error", "subject"])
+    def test_the_form_git_sends_the_token_in_never_reaches_stdout_stderr_or_the_summary(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, scenario: str
+    ) -> None:
+        routes: dict[Key, list[Reply]] = new_release_routes()
+        if scenario == "git-error":
+            # A hook, or a git trace, that prints the header it was given.
+            install_hook(repo, f'echo "remote said: Authorization: basic {PAT_HEADER_FORM}" >&2; exit 1')
+            repo.release()
+        elif scenario == "api-error":
+            repo.release()
+            routes[("POST", RELEASES)] = [OSError(f"echoed basic {PAT_HEADER_FORM}")]
+        else:
+            repo.release(subject=f"chore(release): {PAT_HEADER_FORM}")
+        summary = tmp_path / "summary.md"
+        environ = {"GH_TOKEN": PAT_LIKE, "GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)}
+        outcome = publish(capsys, repo, routes, environ=environ)
+        assert outcome.code != 0
+        written = summary.read_text(encoding="utf-8")
+        for channel in (outcome.out, outcome.err, written):
+            assert PAT_HEADER_FORM not in channel
+            assert PAT_LIKE not in channel
+        assert "***" in outcome.out
+        assert "***" in outcome.err
+        assert md("***") in written
 
     @pytest.mark.parametrize(
         ("scenario", "masked"),

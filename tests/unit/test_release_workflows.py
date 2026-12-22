@@ -2550,7 +2550,10 @@ def test_releasing_doc_lists_every_operator_step_once_in_order() -> None:
         ("G-11", ("Squash and merge", "clear the description")),
         ("G-12", ("gh workflow run merge-to-main.yml -f pr=<any open PR into main> -f dry_run=true",)),
         ("G-13", ("main-merge-gate",)),
-        ("G-14", ("Merging is blocked", "Cannot update this protected ref")),
+        (
+            "G-14",
+            ("Merging is blocked", "Cannot update this protected ref", "the base branch policy prohibits the merge"),
+        ),
         ("G-15", ("main-protection", "main-merge-gate", "release-tags")),
         ("G-16", ("gh workflow run release.yml", "dry run")),
         ("G-17", ("gh release create 0.6.0 --verify-tag --title 0.6.0 --generate-notes --notes-start-tag 0.5.0",)),
@@ -3912,6 +3915,17 @@ def test_releasing_doc_e_pub_07_row_names_the_lookup_of_a_rerun_and_of_a_dry_run
     assert "release lookup" in row
     assert "re-run or a dry run" in row
     assert "nothing was pushed" in row.lower()
+
+
+def test_releasing_doc_says_what_the_release_guards_refuse_beyond_a_file_list_and_what_is_masked() -> None:
+    messages = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    assert "the base64 form git sends it in" in messages.split("| ID |", 1)[0]
+    (row,) = _table_rows(messages, PUBLISH_MESSAGE_ROW)["E-PUB-04"]
+    for phrase in ("`<path> (mode <old> to <new>)`", "`160000` submodule", "`.gitmodules` says to ignore it"):
+        assert phrase in row, f"the E-PUB-04 row lacks {phrase}"
+    tracked = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Tracked files")
+    assert "other than an edit of its content" in tracked
+    assert "`-diff` or `binary` attribute" in tracked
 
 
 def test_releasing_doc_grammar_refuses_skip_directives_and_em_dashes_in_one_bullet() -> None:

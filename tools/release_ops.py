@@ -51,9 +51,9 @@ Environment:
     not a conventional commit; the exit code is unaffected
  3. HEAD is --before: nothing was created (I-PUB-02); go to step 6
  4. guard the release commit: exactly one commit on top of --before (E-PUB-01), its subject is
-    ``chore(release): X.Y.Z`` (E-PUB-02), tag X.Y.Z points at it (E-PUB-03), it touches only the
-    tracked files (E-PUB-04), and uv.lock, if changed, differs only by the project's version line
-    (E-PUB-05)
+    ``chore(release): X.Y.Z`` (E-PUB-02), tag X.Y.Z points at it (E-PUB-03), it changes only the
+    content of tracked files, no mode, type or submodule entry (E-PUB-04), and uv.lock, if changed,
+    differs in exactly one line, the project's version (E-PUB-05)
  5. ``git push --atomic <remote> HEAD:refs/heads/<branch> refs/tags/X.Y.Z`` (E-PUB-06); skipped by
     --dry-run
  6. ensure the GitHub release of the newest version tag merged into HEAD: nothing to do when its
@@ -78,7 +78,7 @@ Exit codes:
 Every E- message goes to stderr, and under GitHub Actions also to stdout as ``::error::<id>
 <message>``; ``%``, CR and LF are escaped as GitHub requires. W- messages are annotated as
 ``::warning::``, and I- messages go to stdout. The token is never printed: every line the tool
-writes has it replaced with ``***``.
+writes has it, and the base64 form git sends it in, replaced with ``***``.
 
 Importable API: ``main``, ``GitHubClient`` and the ``Transport`` it sends through. A test passes a
 fake transport and a recording ``sleep`` to ``main``, so the tool runs with no network and no waiting;
@@ -142,6 +142,8 @@ GIT_TIMEOUT_SECONDS = 300
 API_VERSION = "2022-11-28"
 SHA_DISPLAY_LENGTH = 7
 MASK = "***"
+# The user name actions/checkout pairs with the token in the credential header it configures for git.
+CHECKOUT_USER = "x-access-token"
 NO_MESSAGE = "no message in the response"
 
 HTTP_OK = 200
@@ -189,7 +191,9 @@ LOCK_FILE = "uv.lock"
 RELEASE_TABLE = "[tool.semantic_release]"
 PROJECT_TABLE = "[project]"
 CHANGELOG_KEY = "changelog.default_templates.changelog_file"
-NUMSTAT_ONE_LINE = ["1", "1"]
+# The git modes a tracked file may have: a regular file, and an executable one. A symlink is 120000, a gitlink 160000.
+REGULAR_MODES = frozenset({"100644", "100755"})
+MODE_CHANGE = "{name} (mode {old} to {new})"
 ALREADY_EXISTS = "already_exists"
 NO_TAG_TEXT = "the start of the history"
 NONE_TEXT = "none"
@@ -398,8 +402,16 @@ class HttpsTransport:
 
 
 def mask_value(text: str, value: str | None) -> str:
-    """``text`` with every occurrence of ``value`` replaced by ``MASK``; ``text`` unchanged when there is no value."""
-    return text.replace(value, MASK) if value else text
+    """``text`` with every occurrence of ``value`` and of its header form replaced by ``MASK``.
+
+    The header form is what git sends: the checkout step puts ``x-access-token:<value>`` in base64 into the
+    credential header, so a hook or a trace that echoes the header would show the token otherwise. ``text`` is
+    unchanged when there is no value.
+    """
+    if not value:
+        return text
+    header_form = base64.b64encode(f"{CHECKOUT_USER}:{value}".encode()).decode("ascii")
+    return text.replace(value, MASK).replace(header_form, MASK)
 
 
 def _decode(body: bytes) -> Any:
@@ -992,11 +1004,66 @@ def load_release_config(pyproject: Path) -> ReleaseConfig:
     return ReleaseConfig(frozenset(tracked), package)
 
 
+class RawChange(NamedTuple):
+    """One path that differs between two commits, with its git mode on each side (``000000``: no entry)."""
+
+    old_mode: str
+    new_mode: str
+    path: str
+
+    @property
+    def edits_content(self) -> bool:
+        """Whether the change is an edit of a regular file's content: the same file mode before and after.
+
+        A new or deleted file, a change of mode (the executable bit), of type (a symlink) or a gitlink (a submodule
+        entry) is not.
+        """
+        return self.old_mode == self.new_mode and self.old_mode in REGULAR_MODES
+
+
+def _raw_change(meta: str, path: str) -> RawChange:
+    """The change of ``path`` that a ``diff-tree --raw`` field (``:<old mode> <new mode> <ids> <status>``) describes."""
+    old_mode, new_mode, *_ = meta.removeprefix(":").split(" ")
+    return RawChange(old_mode, new_mode, path)
+
+
+def _listed(change: RawChange, tracked: frozenset[str]) -> str:
+    """A refused change as the E-PUB-04 message lists it: the name, with the modes when the file is a tracked one."""
+    name = _printable(change.path)
+    if change.path not in tracked:
+        return name
+    return MODE_CHANGE.format(name=name, old=change.old_mode, new=change.new_mode)
+
+
 def _package_entries(lock: Mapping[str, Any], package: str) -> list[dict[str, Any]]:
     """The ``[[package]]`` tables of a parsed uv.lock named ``package``; the dicts are the lock's own."""
     packages = lock.get("package")
     entries = packages if isinstance(packages, list) else []
     return [entry for entry in entries if isinstance(entry, dict) and entry.get("name") == package]
+
+
+def _one_line_replaced(old: str, new: str) -> bool:
+    """Whether ``new`` is ``old`` with exactly one line replaced: as many lines, and one of them is different.
+
+    Counted here, not by ``git diff --numstat``: that prints ``-`` for a file that has a ``-diff`` or ``binary``
+    attribute, and ``--text`` does not change it.
+    """
+    old_lines, new_lines = old.split("\n"), new.split("\n")
+    return len(old_lines) == len(new_lines) and sum(a != b for a, b in zip(old_lines, new_lines, strict=True)) == 1
+
+
+def _lock_differs_only_in_version(package: str, old_text: str, new_text: str, tag: str) -> bool:
+    """Whether the two locks parse and differ only in the version of ``package``, which is ``tag`` in the new one."""
+    try:
+        old, new = tomllib.loads(old_text), tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    old_entries, new_entries = _package_entries(old, package), _package_entries(new, package)
+    if len(old_entries) != 1 or len(new_entries) != 1 or new_entries[0].get("version") != tag:
+        return False
+    restored = copy.deepcopy(new)
+    _package_entries(restored, package)[0]["version"] = old_entries[0].get("version")
+    return restored == old
 
 
 def _version_key(tag: str) -> tuple[int, ...]:
@@ -1128,34 +1195,37 @@ class Publisher:
         peeled = self._git.run("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
         if peeled.out.strip() != head:
             raise RefusalError(TAG_NOT_ON_HEAD, tag=tag, head7=head[:SHA_DISPLAY_LENGTH])
-        changed = self._git.output("diff", "--name-only", "-z", "--no-renames", before, head).split("\0")
-        outside = sorted(name for name in changed if name and name not in config.tracked)
-        if outside:
-            raise RefusalError(UNTRACKED_FILES, files=", ".join(_printable(name) for name in outside))
-        if LOCK_FILE in changed:
+        changes = self._raw_changes(before, head)
+        refused = sorted(
+            (change for change in changes if change.path not in config.tracked or not change.edits_content),
+            key=lambda change: change.path,
+        )
+        if refused:
+            raise RefusalError(UNTRACKED_FILES, files=", ".join(_listed(change, config.tracked) for change in refused))
+        if any(change.path == LOCK_FILE for change in changes):
             self._guard_lock(config.package, before, head, tag)
         return tag
 
-    def _guard_lock(self, package: str, before: str, head: str, tag: str) -> None:
-        """Step 4.5: uv.lock changed by one added and one deleted line, and only the package's version differs."""
-        numstat = self._git.output("diff", "--numstat", "--no-renames", before, head, "--", LOCK_FILE)
-        if numstat.split("\t")[:2] != NUMSTAT_ONE_LINE or not self._lock_differs_only_in_version(
-            package, before, head, tag
-        ):
-            raise RefusalError(LOCK_CHANGED, package=package)
+    def _raw_changes(self, before: str, head: str) -> list[RawChange]:
+        """Every path that differs between ``before`` and ``head``, with its mode on each side.
 
-    def _lock_differs_only_in_version(self, package: str, before: str, head: str, tag: str) -> bool:
-        try:
-            old = tomllib.loads(self._git.output("show", f"{before}:{LOCK_FILE}"))
-            new = tomllib.loads(self._git.output("show", f"{head}:{LOCK_FILE}"))
-        except tomllib.TOMLDecodeError:
-            return False
-        old_entries, new_entries = _package_entries(old, package), _package_entries(new, package)
-        if len(old_entries) != 1 or len(new_entries) != 1 or new_entries[0].get("version") != tag:
-            return False
-        restored = copy.deepcopy(new)
-        _package_entries(restored, package)[0]["version"] = old_entries[0].get("version")
-        return restored == old
+        This is plumbing, so it reports a mode or type change that has no content change. ``--ignore-submodules=none``
+        is needed: otherwise git leaves out a gitlink that ``.gitmodules`` or ``diff.ignoreSubmodules`` says to ignore.
+        ``--no-renames`` pins what plumbing does by default, a rename is a delete and an add, so a change has one path.
+        """
+        output = self._git.output(
+            "diff-tree", "-r", "--raw", "-z", "--no-renames", "--ignore-submodules=none", before, head
+        )
+        # With -z each change is two NUL-ended fields: ``:<old mode> <new mode> <old id> <new id> <status>``, the path.
+        fields = output.split("\0")[:-1]
+        return [_raw_change(meta, path) for meta, path in zip(fields[0::2], fields[1::2], strict=True)]
+
+    def _guard_lock(self, package: str, before: str, head: str, tag: str) -> None:
+        """Step 4.5: uv.lock changed in exactly one line, and only the package's version differs."""
+        old = self._git.output("show", f"{before}:{LOCK_FILE}")
+        new = self._git.output("show", f"{head}:{LOCK_FILE}")
+        if not _one_line_replaced(old, new) or not _lock_differs_only_in_version(package, old, new, tag):
+            raise RefusalError(LOCK_CHANGED, package=package)
 
     def _push(self, tag: str) -> None:
         """Step 5: one atomic push of the branch and the tag, so a refusal of either leaves both as they were."""

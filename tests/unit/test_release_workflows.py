@@ -831,18 +831,13 @@ def _markdown_files() -> list[Path]:
     return sorted(path for path in paths if path.is_file())
 
 
-def _markdown_link_targets(markdown: Path) -> list[str]:
-    """Targets of every Markdown link (inline and reference style) outside code, as written."""
-    text = CODE_SPAN.sub("", CODE_FENCE.sub("", markdown.read_text(encoding="utf-8")))
-    return [m["target"] for m in INLINE_LINK.finditer(text)] + [
-        m["target"] for m in REFERENCE_DEFINITION.finditer(text)
-    ]
-
-
 def _local_link_targets(markdown: Path) -> list[str]:
     """Repo-relative targets of every local Markdown link (inline and reference style)."""
+    text = CODE_SPAN.sub("", CODE_FENCE.sub("", markdown.read_text(encoding="utf-8")))
+    raw_targets = [m["target"] for m in INLINE_LINK.finditer(text)]
+    raw_targets += [m["target"] for m in REFERENCE_DEFINITION.finditer(text)]
     resolved: list[str] = []
-    for raw in _markdown_link_targets(markdown):
+    for raw in raw_targets:
         parts = urlsplit(raw)
         if parts.scheme or parts.netloc or not parts.path:
             continue
@@ -3976,6 +3971,15 @@ STALE_PLUGIN_RELEASE_PHRASES = (
     "`version_variables` is not set yet",
     "`PR D` the planned pull request",
 )
+# What the page said about the release commit before PR D: three files, and only pyproject.toml given a version.
+STALE_RELEASE_COMMIT_PHRASES = (
+    "touching `pyproject.toml`, `uv.lock` and `CHANGELOG.md`",
+    "only `pyproject.toml`",
+    "three files",
+    "3 files",
+)
+PSR_LOG_SECTION = "What the PSR log says"
+NOP_VERSION_PATHS_LINE = "[NOP] would have updated versions in the following paths:"
 
 
 def _psr_version_matches(text: str) -> list[str]:
@@ -4040,9 +4044,9 @@ def test_ac69_readme_open_github_issues_link_is_this_repository() -> None:
     )
 
 
-def test_ac69_readme_has_no_link_to_the_caylent_issues() -> None:
-    offenders = [target for target in _markdown_link_targets(REPO_ROOT / "README.md") if CAYLENT_ISSUES_PATH in target]
-    assert not offenders, f"README.md still links {offenders}"
+def test_ac69_readme_holds_no_caylent_issues_path_in_any_form() -> None:
+    # A plain substring check: it also finds an autolink, a bare URL and an HTML anchor, which no link parser would.
+    assert CAYLENT_ISSUES_PATH not in _read_text("README.md"), f"README.md still holds {CAYLENT_ISSUES_PATH}"
 
 
 def test_releasing_doc_lists_the_four_plugin_manifests_as_tracked_files() -> None:
@@ -4060,4 +4064,35 @@ def test_releasing_doc_states_the_plugin_lockstep_rule_in_the_tracked_files_sect
 def test_releasing_doc_no_longer_says_version_variables_is_unset_or_calls_pr_d_planned() -> None:
     text = _read_text(RELEASING_DOC)
     stale = [phrase for phrase in STALE_PLUGIN_RELEASE_PHRASES if phrase in text]
+    assert not stale, f"{RELEASING_DOC} still says {stale}"
+
+
+def test_releasing_doc_psr_log_dry_run_lists_every_file_that_gets_the_version() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, PSR_LOG_SECTION)
+    blocks = re.findall(r"^```[a-z]*\n(.*?)^```", section, re.MULTILINE | re.DOTALL)
+    (excerpt,) = [block.splitlines() for block in blocks if NOP_VERSION_PATHS_LINE in block]
+    listed = []
+    for line in excerpt[excerpt.index(NOP_VERSION_PATHS_LINE) + 1 :]:
+        if not line.startswith("    "):
+            break
+        listed.append(line.strip())
+    tracked = release_ops.load_release_config(REPO_ROOT / "pyproject.toml").tracked
+    written_by_psr_versions = tracked - {"CHANGELOG.md", "uv.lock"}
+    assert sorted(listed) == sorted(written_by_psr_versions), (
+        f"the dry-run excerpt lists {listed}, but a release writes the version to {sorted(written_by_psr_versions)}"
+    )
+
+
+def test_releasing_doc_psr_log_names_every_file_the_release_commit_touches() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, PSR_LOG_SECTION)
+    (paragraph,) = [text for text in section.split("\n\n") if "annotated tag `0.6.1`" in text]
+    tracked = release_ops.load_release_config(REPO_ROOT / "pyproject.toml").tracked
+    missing = [path for path in sorted(tracked) if f"`{path}`" not in paragraph]
+    assert not missing, f"the paragraph on the release commit does not name {missing}"
+    assert len(tracked) == 7, f"the page counts seven files; the release tool tracks {sorted(tracked)}"
+
+
+def test_releasing_doc_no_longer_describes_the_release_commit_as_three_files_or_only_pyproject() -> None:
+    text = _read_text(RELEASING_DOC)
+    stale = [phrase for phrase in STALE_RELEASE_COMMIT_PHRASES if phrase in text]
     assert not stale, f"{RELEASING_DOC} still says {stale}"

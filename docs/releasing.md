@@ -188,11 +188,15 @@ The next version is: 0.6.1!
 [NOP] would have written your changelog to CHANGELOG.md
 [NOP] would have updated versions in the following paths:
     pyproject.toml
+    plugin/.claude-plugin/marketplace.json
+    plugin/devbench-orchestrate/.claude-plugin/plugin.json
+    plugin-authoring/.claude-plugin/marketplace.json
+    plugin-authoring/devbench-authoring/.claude-plugin/plugin.json
 [NOP] would have run the build_command uv lock --upgrade-package "$PACKAGE_NAME"
 git add uv.lock
 ```
 
-The same commits with `make release-version` end like this, and leave the commit `chore(release): 0.6.1` touching `pyproject.toml`, `uv.lock` and `CHANGELOG.md`, and the annotated tag `0.6.1` on it:
+The same commits with `make release-version` end like this, and leave the commit `chore(release): 0.6.1` and the annotated tag `0.6.1` on it. The commit touches exactly the seven files of [Tracked files](#tracked-files): `CHANGELOG.md`, `pyproject.toml`, `uv.lock` and the four plugin manifests `plugin/.claude-plugin/marketplace.json`, `plugin/devbench-orchestrate/.claude-plugin/plugin.json`, `plugin-authoring/.claude-plugin/marketplace.json` and `plugin-authoring/devbench-authoring/.claude-plugin/plugin.json`:
 
 ```text
 INFO     The type of the next release release is: patch
@@ -206,6 +210,8 @@ Resolved 75 packages in 9ms
 Updated devbench v0.6.0 -> v0.6.1
 Build completed successfully!
 ```
+
+The `found 'project.version'` line is the only version line in that log: PSR writes the four plugin manifests without logging a line for them, so read their new versions in the diff of the release commit.
 
 PSR prints two `WARNING` lines on every run and neither is a failure. `Token value is missing!` is expected: there is no token in the environment of the PSR step. That does not make the step unable to write to GitHub, because the checkout in step 1 leaves the App token in the git configuration, a persisted credential that every program the step runs can read. The controls are the exact PSR pin, the `--exclude-newer` date cut-off on the `uvx` install and the guards E-PUB-01 to E-PUB-05, which run before any push. `failed to detect shell, using default shell` comes from the `build_command`, and its shell name depends on the machine. Never treat a clean log as the pass condition.
 

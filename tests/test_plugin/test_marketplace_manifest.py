@@ -33,6 +33,10 @@ AUTHORING_MARKETPLACE_JSON = REPO_ROOT / "plugin-authoring" / ".claude-plugin" /
 EXPECTED_REPOSITORY_URL = "https://github.com/matthew-dresden/devbench"
 EXPECTED_LICENSE = "Apache-2.0"
 
+# Spec 1 Section 0.20 and 12: the marketplace files carry none of these fields, and their owner is not release metadata.
+PLUGIN_ONLY_FIELDS = ("repository", "homepage", "license")
+MARKETPLACE_OWNER = {"name": "Caylent", "url": "https://www.caylent.com"}
+
 REQUIRED_PLUGIN_FIELDS = (
     "name",
     "description",
@@ -175,6 +179,25 @@ class TestBothPluginJsonFilesNameThisRepositoryAndItsLicense:
         assert manifest.get(field) == expected, (
             f"{manifest_path.relative_to(REPO_ROOT)} {field} must be {expected!r} (AC-68); got {manifest.get(field)!r}"
         )
+
+
+@pytest.mark.unit
+class TestMarketplaceFilesCarryNoPluginMetadataAndKeepTheirOwner:
+    """Spec 1 Section 0.20: PR D leaves the marketplace files' metadata and owner alone; only versions move."""
+
+    @pytest.mark.parametrize("manifest_fixture", ["orchestrate_marketplace_manifest", "authoring_marketplace_manifest"])
+    @pytest.mark.parametrize("field", PLUGIN_ONLY_FIELDS)
+    def test_marketplace_carries_no_plugin_only_field(
+        self, request: pytest.FixtureRequest, manifest_fixture: str, field: str
+    ) -> None:
+        manifest = request.getfixturevalue(manifest_fixture)
+        assert field not in manifest, f"{manifest_fixture} must not carry {field!r}; got {manifest.get(field)!r}"
+
+    @pytest.mark.parametrize("manifest_fixture", ["orchestrate_marketplace_manifest", "authoring_marketplace_manifest"])
+    def test_marketplace_owner_is_unchanged(self, request: pytest.FixtureRequest, manifest_fixture: str) -> None:
+        manifest = request.getfixturevalue(manifest_fixture)
+        owner = manifest.get("owner")
+        assert owner == MARKETPLACE_OWNER, f"{manifest_fixture} owner must stay {MARKETPLACE_OWNER!r}; got {owner!r}"
 
 
 @pytest.mark.unit

@@ -1,0 +1,15 @@
+# gitleaks false positives. One fingerprint per line; the fingerprint is the `Fingerprint:` line that
+# gitleaks prints with a finding. Add an entry only in a reviewed pull request, with a comment that says
+# why the value is not a credential (docs/secret-scanning.md, "False positives").
+
+# A fake example value in a test file that has since been removed from main. The value is labelled as
+# fake and example in the surrounding test code and has low entropy. Found by the G-19 baseline scan.
+4fbbf6fc659e4561b62c089da4e6c925e77baf0a:tests/test_plugin_helpers/test_permission_flag_writepath.py:stripe-access-token:1734
+4fbbf6fc659e4561b62c089da4e6c925e77baf0a:tests/test_plugin_helpers/test_permission_flag_writepath.py:stripe-access-token:1738
+4fbbf6fc659e4561b62c089da4e6c925e77baf0a:tests/test_plugin_helpers/test_permission_flag_writepath.py:stripe-access-token:1759
+
+# The example Slack webhook URL in docs/slack-notifications.md. The text around it says "it looks like"
+# and "substitute your real URL", and its last segment is 19 characters where a real one has 24.
+# Found by the G-19 baseline scan.
+0ec8db85232963143bed1fc4983137358670f858:docs/slack-notifications.md:slack-webhook-url:85
+0ec8db85232963143bed1fc4983137358670f858:docs/slack-notifications.md:slack-webhook-url:101

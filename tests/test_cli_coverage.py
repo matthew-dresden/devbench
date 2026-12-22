@@ -43,12 +43,7 @@ class TestCleanTargetRepoOnBlock:
 
     def _repo_with_uncommitted_work(self, tmp_path: Path) -> Path:
         """Real git repo whose tree holds one committed and one uncommitted file."""
-        repo = _init_scratch_repo_for_cli(
-            tmp_path,
-            dir_name="block-repo",
-            author_email="block@example.com",
-            author_name="Block Test",
-        )
+        repo = _init_scratch_repo_for_cli(tmp_path, dir_name="block-repo")
         _tdd_gate_write(repo, "src/kept.py", "COMMITTED = 1\n")
         _tdd_gate_commit_all(repo, "baseline")
         _tdd_gate_write(repo, "src/precious.py", "FINISHED_BUT_UNCOMMITTED = 1\n")
@@ -76,12 +71,7 @@ class TestCleanTargetRepoOnBlock:
         assert cli_mod._clean_target_repo_on_block(wu, self._UNIT_ID) == 0
 
     def test_already_clean_tree_is_a_no_op(self, tmp_path: Path) -> None:
-        repo = _init_scratch_repo_for_cli(
-            tmp_path,
-            dir_name="clean-repo",
-            author_email="clean@example.com",
-            author_name="Clean Test",
-        )
+        repo = _init_scratch_repo_for_cli(tmp_path, dir_name="clean-repo")
         _tdd_gate_write(repo, "src/kept.py", "COMMITTED = 1\n")
         _tdd_gate_commit_all(repo, "baseline")
 

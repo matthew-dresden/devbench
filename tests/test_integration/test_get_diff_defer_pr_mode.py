@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench import cli
 
@@ -82,8 +83,7 @@ def _build_workspace(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "target-repo"
     repo.mkdir()
     _run_git(repo, "init", "--initial-branch=main")
-    _run_git(repo, "config", "user.email", "t@t")
-    _run_git(repo, "config", "user.name", "t")
+    ensure_identity(repo)
     (repo / "README.md").write_text("seed\n", encoding="utf-8")
     _run_git(repo, "add", "README.md")
     _run_git(repo, "commit", "-m", "seed")
@@ -252,8 +252,7 @@ def _build_two_task_workspace(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "target-repo"
     repo.mkdir()
     _run_git(repo, "init", "--initial-branch=main")
-    _run_git(repo, "config", "user.email", "t@t")
-    _run_git(repo, "config", "user.name", "t")
+    ensure_identity(repo)
     (repo / "README.md").write_text("seed\n", encoding="utf-8")
     _run_git(repo, "add", "README.md")
     _run_git(repo, "commit", "-m", "seed")

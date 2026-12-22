@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench import cli
 from devbench.backlog.amendment import (
@@ -100,8 +101,7 @@ def _build_target_repo(tmp_path: Path, staged: tuple[str, ...] = ()) -> Path:
     repo = tmp_path / "target-repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@ex.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    ensure_identity(repo)
     (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
     subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
@@ -236,8 +236,7 @@ class TestAmendmentLifecycleRejectCleansStagedFiles:
         repo = tmp_path / "repo"
         repo.mkdir()
         sp.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-        sp.run(["git", "config", "user.email", "t@ex.com"], cwd=repo, check=True, capture_output=True)
-        sp.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
         (repo / "README.md").write_text("# hi\n")
         (repo / "src").mkdir()
         (repo / "src" / "parser.py").write_text("original\n")

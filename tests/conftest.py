@@ -54,6 +54,7 @@ os.environ.pop("DEVBENCH_BEDROCK_REGION", None)
 
 import pytest
 from fixtures.data import WORK_UNIT_MARKDOWN_TEMPLATE as _WORK_UNIT_TEMPLATE
+from git_identity import ensure_identity
 
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 
@@ -122,18 +123,7 @@ def tmp_repo_dir(tmp_path: Path) -> Path:
         capture_output=True,
         check=True,
     )
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo_dir,
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo_dir,
-        capture_output=True,
-        check=True,
-    )
+    ensure_identity(repo_dir)
     # Create initial commit
     readme = repo_dir / "README.md"
     readme.write_text("# Test Repo\n")

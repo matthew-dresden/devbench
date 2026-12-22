@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
+from git_identity import ensure_identity
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
@@ -1242,12 +1243,8 @@ class TestCmdClaimQuarantinesForeignWork:
         """Create a real git repo with one committed baseline and a clean tree."""
         repo = tmp_path / "checkout"
         repo.mkdir()
-        for args in (
-            ["git", "init"],
-            ["git", "config", "user.email", "t@ex.com"],
-            ["git", "config", "user.name", "Test"],
-        ):
-            subprocess.run(args, cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
         (repo / "src").mkdir()
         (repo / "src/own.py").write_text("baseline\n")
         (repo / "src/sibling.py").write_text("baseline\n")
@@ -10148,12 +10145,8 @@ class TestCmdRequestAmendment:
 
         repo = tmp_path / "target-repo"
         repo.mkdir(exist_ok=True)
-        for cmd in (
-            ["git", "init"],
-            ["git", "config", "user.email", "t@ex.com"],
-            ["git", "config", "user.name", "Test"],
-        ):
-            subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
         (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
         subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
@@ -25098,12 +25091,7 @@ class TestDaemonizeGuard:
 # devbench.tdd_gate module level in tests/test_tdd_gate.py.
 # ---------------------------------------------------------------------------
 def _tdd_gate_init_repo(tmp_path: Path) -> Path:
-    return _init_scratch_repo_for_cli(
-        tmp_path,
-        dir_name="target-repo",
-        author_email="tdd-gate-cli-test@example.com",
-        author_name="Tdd Gate Cli Test",
-    )
+    return _init_scratch_repo_for_cli(tmp_path, dir_name="target-repo")
 
 
 def _tdd_gate_work_unit_content(unit_id: str, manifest_rows: str, red_entry: str) -> str:
@@ -25329,12 +25317,7 @@ class TestCmdTddGate:
 # (no mocked git), mirroring TestCmdTddGate's fixture discipline above.
 # ---------------------------------------------------------------------------
 def _gg_init_repo(tmp_path: Path) -> Path:
-    return _init_scratch_repo_for_cli(
-        tmp_path,
-        dir_name="gg-target-repo",
-        author_email="green-green-cli-test@example.com",
-        author_name="Green Green Cli Test",
-    )
+    return _init_scratch_repo_for_cli(tmp_path, dir_name="gg-target-repo")
 
 
 def _gg_conftest_content() -> str:

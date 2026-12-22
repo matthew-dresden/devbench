@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench import cli
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
@@ -50,8 +51,7 @@ def _seed_repo(tmp_path: Path, with_orphan: bool = False) -> Path:
     repo = tmp_path / "devbench"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "smoke@test.local"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "smoke"], cwd=repo, check=True, capture_output=True)
+    ensure_identity(repo)
     (repo / "README.md").write_text("smoke", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)

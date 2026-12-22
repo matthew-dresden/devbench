@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench.git_worktree import (
     WORKTREE_DIR_NAME,
@@ -29,12 +30,8 @@ def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
     """Create a git repo with *files* committed as the baseline."""
     repo = tmp_path / "checkout"
     repo.mkdir()
-    for args in (
-        ["git", "init", "--initial-branch=main"],
-        ["git", "config", "user.email", "t@ex.com"],
-        ["git", "config", "user.name", "Test"],
-    ):
-        subprocess.run(args, cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=repo, check=True, capture_output=True)
+    ensure_identity(repo)
     for rel, content in files.items():
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)

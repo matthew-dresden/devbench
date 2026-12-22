@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService
 
@@ -1288,11 +1289,10 @@ class TestGitHelper:
         repo.mkdir()
         for init_args in (
             ["init", "-q"],
-            ["config", "user.email", "x@y.z"],
-            ["config", "user.name", "test"],
             ["config", "commit.gpgsign", "false"],
         ):
             subprocess.run(["git", "-C", str(repo), *init_args], check=True)
+        ensure_identity(repo)
         (repo / "file.txt").write_text("hello\n")
 
         judge = GitOpsService()
@@ -1549,11 +1549,10 @@ def _real_repo(tmp_path: Path) -> Path:
     repo.mkdir()
     for args in (
         ["init", "-q"],
-        ["config", "user.email", "x@y.z"],
-        ["config", "user.name", "test"],
         ["config", "commit.gpgsign", "false"],
     ):
         subprocess.run(["git", "-C", str(repo), *args], check=True)
+    ensure_identity(repo)
     (repo / "mine.py").write_text("original\n")
     (repo / "theirs.py").write_text("original\n")
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)

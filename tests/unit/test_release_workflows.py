@@ -54,6 +54,7 @@ import conventional_title as ct
 import pytest
 import release_ops
 import yaml
+from git_identity import ensure_identity
 
 pytestmark = pytest.mark.unit
 
@@ -1666,18 +1667,12 @@ def test_pre_commit_gitleaks_push_entry_passes_redact_and_builds_log_opts_from_t
     assert "origin/main" in entry
 
 
-GIT_PROBE_IDENTITY = {
-    "GIT_AUTHOR_NAME": "Probe Author",
-    "GIT_AUTHOR_EMAIL": "probe@example.invalid",
-    "GIT_COMMITTER_NAME": "Probe Committer",
-    "GIT_COMMITTER_EMAIL": "probe@example.invalid",
-}
 ZERO_SHA = "0" * 40
 
 
 def _probe_git(repo: Path, *args: str) -> str:
-    """Run plain git in a throwaway repository; the identity comes from the subprocess env only."""
-    result = _run_command(["git", *args], cwd=repo, env={**_clean_env(), **GIT_PROBE_IDENTITY})
+    """Run plain git in a throwaway repository; any identity is the one git resolves for it."""
+    result = _run_command(["git", *args], cwd=repo, env=_clean_env())
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
     return result.stdout.strip()
 
@@ -1686,6 +1681,7 @@ def _init_probe_repo(repo: Path) -> tuple[str, str]:
     """Create a repository with two commits, built with plumbing so no hook runs; return (base, head)."""
     repo.mkdir()
     _probe_git(repo, "init", "-q")
+    ensure_identity(repo, env=_clean_env())
     tree = _probe_git(repo, "write-tree")
     base = _probe_git(repo, "commit-tree", tree, "-m", "base")
     head = _probe_git(repo, "commit-tree", tree, "-p", base, "-m", "head")

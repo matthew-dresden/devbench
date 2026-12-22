@@ -3,7 +3,7 @@
 Covers spec 1 Section 4.5 (AC-71, AC-73): the pure parser
 `parse_python_versions` (pyproject.toml text in, sorted list of "3.N" strings
 out, or a typed `PythonVersionsError` whose text is the stderr line; a caller
-such as the planned merge gate can call it on the PR head's pyproject.toml, so
+such as the merge gate (`release_ops.py merge`) calls it on the PR head's pyproject.toml, so
 no temporary file is needed), and `main()`'s two output formats (`json` prints
 the sorted list with no spaces, `lowest` prints its first entry).
 

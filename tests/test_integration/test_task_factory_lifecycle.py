@@ -31,7 +31,7 @@ from devbench.backlog.proposal import (
 
 _SOURCE_ROW = (
     "| E0-F1-S1-T1 | Source Task | Task | blocked | None "
-    "| caylent-solutions/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
+    "| example-org/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
 )
 
 _BACKLOG_TEMPLATE = (
@@ -53,7 +53,7 @@ _SOURCE_TEMPLATE = """\
 
 ## Target Repository
 
-- **Repo:** `caylent-solutions/example`
+- **Repo:** `example-org/example`
 
 ## Description
 
@@ -152,7 +152,7 @@ class TestTaskFactoryLifecycleHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert len(drafts) == 2
         backlog_text = (workspace / "BACKLOG.md").read_text()
@@ -201,7 +201,7 @@ class TestTaskFactoryLifecycleHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         # Promote both drafts (the default --all-from path).
@@ -278,7 +278,7 @@ class TestTaskFactoryLifecycleRejectPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         archive = reject_proposal(
             workspace_root=workspace,
@@ -389,11 +389,11 @@ class TestAffectedTaskIdsLifecycle:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Src | Task | blocked | None | caylent-solutions/example | "
+            "| E0-F1-S1-T1 | Src | Task | blocked | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |\n"
-            "| E0-F1-S1-T3 | Peer1 | Task | blocked | None | caylent-solutions/example | "
+            "| E0-F1-S1-T3 | Peer1 | Task | blocked | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T3.md` |\n"
-            "| E0-F1-S1-T4 | Peer2 | Task | blocked | None | caylent-solutions/example | "
+            "| E0-F1-S1-T4 | Peer2 | Task | blocked | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T4.md` |\n"
         )
         story = tmp_path / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -429,7 +429,7 @@ class TestAffectedTaskIdsLifecycle:
             backlog_root=tmp_path / "backlog",
             backlog_index=tmp_path / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         result = promote_proposal(
@@ -484,7 +484,7 @@ class TestAutoAcceptProposalsLifecycle:
         # BacklogParser resolving the source unit so the sweep reaches materialise.
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
         runtime_cfg = MagicMock()
@@ -533,7 +533,7 @@ class TestTaskFactoryLifecycleSkipWhenUnresolved:
                 "E0-F1-S1-T2",
                 "Prior unresolved task",
                 "proposed",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md",
             ),
         )
@@ -565,7 +565,7 @@ class TestTaskFactoryLifecycleSkipWhenUnresolved:
                 backlog_root=workspace / "backlog",
                 backlog_index=workspace / "BACKLOG.md",
                 proposal=second,
-                repo="caylent-solutions/example",
+                repo="example-org/example",
             )
         except Exception as exc:
             assert "unresolved" in str(exc).lower()

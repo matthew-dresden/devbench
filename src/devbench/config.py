@@ -216,7 +216,7 @@ REPO_LOCAL_PATHS: dict[str, Path] = {
 
 # Short name -> full name mapping for backlog compatibility.
 # The backlog table uses short names (e.g., "git-repo") while the allow-list
-# uses fully-qualified names (e.g., "caylent-solutions/git-repo").
+# uses fully-qualified names (e.g., "example-org/git-repo").
 REPO_SHORT_TO_FULL: dict[str, str] = {repo.split("/", maxsplit=1)[1]: repo for repo in ALLOWED_REPOS}
 
 

@@ -17,9 +17,9 @@ from devbench.config_loader import RepoConfig, RuntimeConfig
 # ---------------------------------------------------------------------------
 # Test constants derived from the test fixture (tests/fixtures/test_devbench.yaml)
 # so that test data is not embedded as inline deployment-configuration literals.
-# The fixture defines repos under "caylent-solutions"; these constants mirror that.
+# The fixture defines repos under "example-org"; these constants mirror that.
 # ---------------------------------------------------------------------------
-_FIXTURE_ORG = "caylent-solutions"
+_FIXTURE_ORG = "example-org"
 _ALLOWED_REPO_IN_FIXTURE = f"{_FIXTURE_ORG}/git-repo"
 _UNKNOWN_REPO = "test-sentinel-org/unknown-repo"  # deliberately absent from fixture
 _WRONG_ORG_REPO = "wrong-org/git-repo"  # org not matching _FIXTURE_ORG
@@ -102,7 +102,7 @@ class TestResolveRepo:
 
     def test_resolves_short_name_to_full_name(self) -> None:
         """Lines 77-79: resolves a short repo name to its fully-qualified form."""
-        # The fixture has "caylent-solutions/git-repo", so "git-repo" should resolve
+        # The fixture has "example-org/git-repo", so "git-repo" should resolve
         result = config.resolve_repo("git-repo")
         assert result == _ALLOWED_REPO_IN_FIXTURE
 
@@ -666,7 +666,7 @@ class TestUseBedrockYamlFirst:
 
     def test_use_bedrock_true_from_yaml_when_env_absent(self, tmp_path: Path) -> None:
         config_path = tmp_path / "devbench.yaml"
-        config_path.write_text("repos:\n  caylent-solutions/git-repo:\n    default_branch: main\nuse_bedrock: true\n")
+        config_path.write_text("repos:\n  example-org/git-repo:\n    default_branch: main\nuse_bedrock: true\n")
         env_copy = {k: v for k, v in os.environ.items() if k != "DEVBENCH_USE_BEDROCK"}
         env_copy["DEVBENCH_CONFIG_PATH"] = str(config_path)
         with patch.dict(os.environ, env_copy, clear=True):
@@ -676,7 +676,7 @@ class TestUseBedrockYamlFirst:
 
     def test_env_var_overrides_yaml_false(self, tmp_path: Path) -> None:
         config_path = tmp_path / "devbench.yaml"
-        config_path.write_text("repos:\n  caylent-solutions/git-repo:\n    default_branch: main\nuse_bedrock: false\n")
+        config_path.write_text("repos:\n  example-org/git-repo:\n    default_branch: main\nuse_bedrock: false\n")
         env_copy = dict(os.environ)
         env_copy["DEVBENCH_CONFIG_PATH"] = str(config_path)
         env_copy["DEVBENCH_USE_BEDROCK"] = "true"
@@ -699,7 +699,7 @@ class TestUseBedrockYamlFirst:
         config_path = tmp_path / "devbench.yaml"
         config_path.write_text(
             "repos:\n"
-            "  caylent-solutions/git-repo:\n"
+            "  example-org/git-repo:\n"
             "    default_branch: main\n"
             "use_bedrock: true\n"
             "agents:\n"
@@ -740,9 +740,9 @@ class TestAgentModelEnvOverrides:
         importlib.reload(config)
 
     def test_haiku_env_value_rejected_at_load(self) -> None:
-        """AC-198-4: haiku env rejected at config.py import (caylent-solutions/devbench#198)."""
+        """AC-198-4: haiku env rejected at config.py import."""
         with patch.dict(os.environ, {"JUDGE_AGENT_MODEL_CODE_REVIEWER": "haiku"}, clear=False):
-            with pytest.raises(ValueError, match="#198"):
+            with pytest.raises(ValueError, match="Haiku is not permitted"):
                 importlib.reload(config)
         importlib.reload(config)
 

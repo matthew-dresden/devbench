@@ -184,9 +184,9 @@ The 3-bucket split (auto-clearing via proposal / auto-recovery in flight / needs
 ## Anti-patterns
 
 - **Don't put work in a manual blocker**: the Task body must NOT contain executable instructions, ACs that test code, or a Changes Manifest with file paths. If devbench accidentally claims a malformed manual blocker, the executor wastes cycles trying to satisfy ACs that have no implementation.
-- **Don't reuse a manual blocker for unrelated dependents**: each gate should represent a single coherent external deliverable. If two unrelated external dependencies exist, create two manual blockers (e.g., `E0-F3-S2-T1: kanon int test fix` and `E0-F4-S1-T1: Backlog B terraform-modules gate`), wire each dependent to the right one.
+- **Don't reuse a manual blocker for unrelated dependents**: each gate should represent a single coherent external deliverable. If two unrelated external dependencies exist, create two manual blockers (e.g., `E0-F3-S2-T1: examplepm int test fix` and `E0-F4-S1-T1: Backlog B terraform-modules gate`), wire each dependent to the right one.
 - **Don't auto-flip a manual blocker from another agent**: the whole point is that a HUMAN verifies the external work and flips it. If an automated agent could verify the external state, the dependency could be expressed as a regular `## Dependencies` entry on a real (non-manual) Task.
 
 ## Authority
 
-This document is the source of truth for the manual-blocker pattern. The pattern is observable in production at `caylent-telemetry-spec/backlog/E0/E0-F3/E0-F3-S2/` (kanon int test gate) and `caylent-telemetry-spec/backlog/E0/E0-F4/E0-F4-S1/` (Backlog B terraform-modules gate); both follow the templates above verbatim.
+This document is the source of truth for the manual-blocker pattern. The pattern is observable in production at `example-telemetry-spec/backlog/E0/E0-F3/E0-F3-S2/` (examplepm int test gate) and `example-telemetry-spec/backlog/E0/E0-F4/E0-F4-S1/` (Backlog B terraform-modules gate); both follow the templates above verbatim.

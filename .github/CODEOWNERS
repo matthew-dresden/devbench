@@ -1,4 +1,4 @@
 # Global code owners for devbench.
 # Owners are requested for review. Merges into main run only through the merge-to-main workflow; see docs/releasing.md.
 # Documented at: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
-* @matt-dresden-caylent @pabdavis
+* @matthew-dresden

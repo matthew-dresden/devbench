@@ -1,9 +1,9 @@
-# DevBench commands for the kanon-deps-work backlog
+# DevBench commands for the examplepm-deps-work backlog
 #
 # Replace `/path/to/devbench` with the absolute path to your DevBench checkout
-# (in this workspace: /workspaces/rpm-migration/devbench).
-# Replace `/path/to/kanon-deps-work` with the absolute path to this workspace
-# (in this workspace: /workspaces/rpm-migration/kanon-deps-work).
+# (in this workspace: /workspaces/example-migration/devbench).
+# Replace `/path/to/examplepm-deps-work` with the absolute path to this workspace
+# (in this workspace: /workspaces/example-migration/examplepm-deps-work).
 #
 # DEVBENCH_WORKSPACE_ROOT must point at the directory holding BACKLOG.md (this
 # repo's root). DEVBENCH_CLAUDE_MODEL is the SDK caller's model -- it drives
@@ -19,11 +19,11 @@
 #    CI / overnight runs / unattended execution. The orchestrator will:
 #      a. Claim every in-queue task in dependency order,
 #      b. Author code + tests on a single shared branch
-#         (feat/kanon-deps-work-2026-05),
+#         (feat/examplepm-deps-work-2026-05),
 #      c. Run review judges + post-checks per work unit,
 #      d. On every-unit-terminal: push the branch, open ONE PR per repo,
 #         watch CI, retry on failure, and auto-merge (squash) on green.
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 uv run --project /path/to/devbench python -m devbench.cli start
 
@@ -34,7 +34,7 @@ uv run --project /path/to/devbench python -m devbench.cli start
 #    process the backlog". Pause with Escape, resume with `Continue`, redirect
 #    with natural-language instructions. State is saved in BACKLOG.md and the
 #    work-unit files between sessions.
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 claude --dangerously-skip-permissions \
   --plugin-dir /path/to/devbench/plugin/devbench
@@ -44,7 +44,7 @@ claude --dangerously-skip-permissions \
 #    Streams a live progress dashboard on TTY (epic-level summary, recent
 #    transitions, judge verdicts, CI status, cost estimate). Use `--once` for
 #    a single snapshot in CI logs.
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 uv run --project /path/to/devbench devbench report
 
@@ -53,7 +53,7 @@ uv run --project /path/to/devbench devbench report
 #    Pretty-tails the structured hook-event log at
 #    $DEVBENCH_WORKSPACE_ROOT/hook-logs.jsonl. Each line is one tool call,
 #    judge verdict, or status transition. Useful for live debugging.
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 uv run --project /path/to/devbench devbench hook-tail
 
@@ -61,7 +61,7 @@ uv run --project /path/to/devbench devbench hook-tail
 # 5. Backlog status
 #    One-shot summary: epic counts, totals, currently-active unit. Suitable
 #    for `watch -n 30 '...'` in a side terminal.
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 uv run --project /path/to/devbench devbench status
 
@@ -78,7 +78,7 @@ uv run --project /path/to/devbench devbench status
 #    Identical to command 1 except the orchestrator detaches into the
 #    background and returns the shell prompt immediately. Stdout/stderr go
 #    to `<workspace>/logs/orchestrator.log` (append).
-DEVBENCH_WORKSPACE_ROOT=/path/to/kanon-deps-work \
+DEVBENCH_WORKSPACE_ROOT=/path/to/examplepm-deps-work \
 DEVBENCH_CLAUDE_MODEL=us.anthropic.claude-opus-4-7-v1 \
 uv run --project /path/to/devbench python -m devbench.cli start --daemon
 

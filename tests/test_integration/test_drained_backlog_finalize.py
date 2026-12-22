@@ -46,9 +46,9 @@ from devbench.github.git_ops import CIResult
 # Fixture constants
 # ---------------------------------------------------------------------------
 
-_REPO = "caylent-solutions/devbench"
+_REPO = "example-org/devbench"
 _BRANCH = "feature/drained-backlog-e2e"
-_PR_URL = "https://github.com/caylent-solutions/devbench/pull/332"
+_PR_URL = "https://github.com/example-org/devbench/pull/332"
 
 _EPIC_ID = "E90"
 _FEATURE_ID = "E90-F1"

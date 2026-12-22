@@ -766,7 +766,7 @@
     },
     "agents": {
       "type": "object",
-      "description": "Per-agent model overrides (ADR-25). Each field defaults to null; the agent then runs on the model declared in its .md frontmatter. Set a field to override for this workspace -- devbench materialises a workspace-local shadow plugin tree under <workspace>/.devbench/plugin-shadow/devbench/ and rewrites the matching frontmatter line. JUDGE_AGENT_MODEL_<NAME> env vars override these YAML values. Use short names (opus|sonnet|fable) or full Anthropic model ids (claude-opus-5) when use_bedrock: false; use the matching Bedrock id (us.anthropic.claude-opus-5-v1) when use_bedrock: true. Note: 'haiku' is not an accepted short name -- haiku is rejected for every work agent at config-load time (caylent-solutions/devbench#198).",
+      "description": "Per-agent model overrides (ADR-25). Each field defaults to null; the agent then runs on the model declared in its .md frontmatter. Set a field to override for this workspace -- devbench materialises a workspace-local shadow plugin tree under <workspace>/.devbench/plugin-shadow/devbench/ and rewrites the matching frontmatter line. JUDGE_AGENT_MODEL_<NAME> env vars override these YAML values. Use short names (opus|sonnet|fable) or full Anthropic model ids (claude-opus-5) when use_bedrock: false; use the matching Bedrock id (us.anthropic.claude-opus-5-v1) when use_bedrock: true. Note: 'haiku' is not an accepted short name -- haiku is rejected for every work agent at config-load time.",
       "additionalProperties": false,
       "properties": {
         "executor": {

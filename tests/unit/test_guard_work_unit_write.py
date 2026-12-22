@@ -186,12 +186,12 @@ class TestGuardWorkUnitWriteContentValidation:
 
     def test_checkout_directory_prefix_in_manifest_row_rejected(self, tmp_path: Path) -> None:
         """Rule 11: a Changes Manifest row prefixed with checkout_directory is rejected."""
-        yaml_content = "repos:\n  org/kanon:\n    checkout_directory: kanon\n"
+        yaml_content = "repos:\n  org/examplepm:\n    checkout_directory: examplepm\n"
         config_dir = tmp_path / "backlog" / "config"
         config_dir.mkdir(parents=True)
         (config_dir / "devbench.yaml").write_text(yaml_content)
 
-        content = "## Changes Manifest\n| `kanon/src/foo.py` | add feature |\n"
+        content = "## Changes Manifest\n| `examplepm/src/foo.py` | add feature |\n"
         payload = {
             "tool_name": "Write",
             "tool_input": {
@@ -212,7 +212,7 @@ class TestGuardWorkUnitWriteContentValidation:
         traceback and exit 1 -- which Claude Code treats as a NON-blocking hook
         error, silently skipping Rule 11. Simulated portably by shadowing
         `yaml` with a PYTHONPATH package that raises ImportError."""
-        yaml_content = "repos:\n  org/kanon:\n    checkout_directory: kanon\n"
+        yaml_content = "repos:\n  org/examplepm:\n    checkout_directory: examplepm\n"
         config_dir = tmp_path / "backlog" / "config"
         config_dir.mkdir(parents=True)
         (config_dir / "devbench.yaml").write_text(yaml_content)
@@ -220,7 +220,7 @@ class TestGuardWorkUnitWriteContentValidation:
         shadow.mkdir(parents=True)
         (shadow / "__init__.py").write_text("raise ImportError('PyYAML deliberately unavailable in this test')\n")
 
-        content = "## Changes Manifest\n| `kanon/src/foo.py` | add feature |\n"
+        content = "## Changes Manifest\n| `examplepm/src/foo.py` | add feature |\n"
         payload = {
             "tool_name": "Write",
             "tool_input": {
@@ -301,12 +301,12 @@ class TestGuardWorkUnitWriteOrchestratorBypass:
 
     def test_orchestrator_role_still_enforces_rule_11(self, tmp_path: Path) -> None:
         """Content rule 11 (checkout_directory prefix) MUST fire even when role=orchestrator."""
-        yaml_content = "repos:\n  org/kanon:\n    checkout_directory: kanon\n"
+        yaml_content = "repos:\n  org/examplepm:\n    checkout_directory: examplepm\n"
         config_dir = tmp_path / "backlog" / "config"
         config_dir.mkdir(parents=True)
         (config_dir / "devbench.yaml").write_text(yaml_content)
 
-        content = "## Changes Manifest\n| `kanon/src/foo.py` | add feature |\n"
+        content = "## Changes Manifest\n| `examplepm/src/foo.py` | add feature |\n"
         payload = {
             "tool_name": "Write",
             "tool_input": {

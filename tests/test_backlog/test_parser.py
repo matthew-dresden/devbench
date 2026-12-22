@@ -198,7 +198,7 @@ class TestParseWorkUnitFile:
         assert wu.title == "Create Test Makefile"
         assert wu.status is WorkUnitStatus.IN_QUEUE
         assert wu.unit_type is WorkUnitType.TASK
-        assert wu.repo == "caylent-solutions/git-repo"
+        assert wu.repo == "example-org/git-repo"
         assert "E0-F1-S1" in wu.dependencies
 
     def test_parse_work_unit_file_raises_file_not_found(self, tmp_path: Path) -> None:
@@ -242,7 +242,7 @@ class TestParseWorkUnitFileBranch:
             "# E0-F1-S1-T1: My Task\n\n"
             "## Status: in-queue\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/git-repo`\n"
+            "- **Repo:** `example-org/git-repo`\n"
             "- **Branch:** `feature/remove-deprecated-env-vars`\n"
         )
         parser = BacklogParser(backlog_root=tmp_path, backlog_index=tmp_path / "B.md")
@@ -256,7 +256,7 @@ class TestParseWorkUnitFileBranch:
             "# E0-F1-S1-T1: My Task\n\n"
             "## Status: in-queue\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/git-repo`\n"
+            "- **Repo:** `example-org/git-repo`\n"
         )
         parser = BacklogParser(backlog_root=tmp_path, backlog_index=tmp_path / "B.md")
         wu = parser.parse_work_unit_file(wu_file)
@@ -276,7 +276,7 @@ class TestParseWorkUnitFileBranch:
             parser_module,
             "RUNTIME_CONFIG",
             RuntimeConfig(
-                repos={"caylent-solutions/git-repo": RepoConfig(branch_prefix="wg_004")},
+                repos={"example-org/git-repo": RepoConfig(branch_prefix="wg_004")},
                 git_ops=GitOpsConfig(),
             ),
         )
@@ -285,7 +285,7 @@ class TestParseWorkUnitFileBranch:
             "# E0-F1-S1-T1: My Task\n\n"
             "## Status: in-queue\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/git-repo`\n"
+            "- **Repo:** `example-org/git-repo`\n"
         )
         parser = BacklogParser(backlog_root=tmp_path, backlog_index=tmp_path / "B.md")
         wu = parser.parse_work_unit_file(wu_file)
@@ -298,7 +298,7 @@ class TestParseWorkUnitFileBranch:
             "# E0-F1-S1-T2: Another Task\n\n"
             "## Status: in-queue\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/git-repo`\n"
+            "- **Repo:** `example-org/git-repo`\n"
             "- **Branch:** `backlog/e0-f1-s1-t2`\n"
         )
         parser = BacklogParser(backlog_root=tmp_path, backlog_index=tmp_path / "B.md")

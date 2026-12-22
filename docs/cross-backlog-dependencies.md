@@ -15,8 +15,8 @@ You have one if either of these is true:
 
 Examples observed in production:
 
-- Backlog A (`caylent-telemetry-spec/backlog/`) consumes Backlog B (`tf-modules-backlog/`) released terraform-modules tags. 16 Backlog A Tasks reference `caylent-solutions/terraform-modules` modules by tag. Backlog B has its own orchestrator and `BACKLOG.md`.
-- Backlog A consumes a kanon integration-test fix being authored by another agent in the kanon repo. The fix's completion is verified externally by the operator running kanon's test suite locally.
+- Backlog A (`example-telemetry-spec/backlog/`) consumes Backlog B (`tf-modules-backlog/`) released terraform-modules tags. 16 Backlog A Tasks reference `example-org/terraform-modules` modules by tag. Backlog B has its own orchestrator and `BACKLOG.md`.
+- Backlog A consumes a examplepm integration-test fix being authored by another agent in the examplepm repo. The fix's completion is verified externally by the operator running examplepm's test suite locally.
 
 ## The pattern: anchor a manual blocker in this backlog
 
@@ -26,7 +26,7 @@ Convention for placement: the manual blocker lives in `E0-F<N>` (Workspace Boots
 
 ### Step 1 -- Create the manual blocker
 
-Follow the canonical Story + Task templates from `manual-blockers.md`. The Story's description MUST name the external producer backlog explicitly (e.g., "Backlog B at `tf-modules-backlog/`") and the deliverables this backlog consumes (e.g., "all 14 modules tagged on `caylent-solutions/terraform-modules` main"). The Task's `## Acceptance Criteria` MUST include a `AC-MANUAL-001` that is verifiable by an external command (e.g., `gh api repos/<org>/<producer-repo>/tags --jq '.[].name' | sort`).
+Follow the canonical Story + Task templates from `manual-blockers.md`. The Story's description MUST name the external producer backlog explicitly (e.g., "Backlog B at `tf-modules-backlog/`") and the deliverables this backlog consumes (e.g., "all 14 modules tagged on `example-org/terraform-modules` main"). The Task's `## Acceptance Criteria` MUST include a `AC-MANUAL-001` that is verifiable by an external command (e.g., `gh api repos/<org>/<producer-repo>/tags --jq '.[].name' | sort`).
 
 ### Step 2 -- Wire every dependent Task
 
@@ -48,12 +48,12 @@ The manual-blocker Task's description MUST list the exact verification commands 
 Three alternatives are NOT recommended:
 
 - **In-line `## Dependencies` rows referencing a task ID from another backlog**: `devbench validate-backlog` cannot resolve such IDs (they don't exist in this backlog's index) and will fail validation.
-- **Untracked operator memory ("Backlog B should be done before launching A")**: this is what we had in `caylent-telemetry-spec/BACKLOG.md` preamble; it's enforced at the epic level by prose but NOT at the task level. Result: the orchestrator picks up Backlog B-dependent Tasks before Backlog B has run, fails them, and the operator must intervene per task. The manual-blocker idiom enforces the dependency at task-claim time.
+- **Untracked operator memory ("Backlog B should be done before launching A")**: this is what we had in `example-telemetry-spec/BACKLOG.md` preamble; it's enforced at the epic level by prose but NOT at the task level. Result: the orchestrator picks up Backlog B-dependent Tasks before Backlog B has run, fails them, and the operator must intervene per task. The manual-blocker idiom enforces the dependency at task-claim time.
 - **Custom "EXTERNAL-" task IDs**: tempting but breaks devbench's ID format regex (`E\d+-F\d+-S\d+-T\d+`) and the parser. If devbench ever grows native cross-backlog awareness, the EXTERNAL prefix could be added as a first-class concept; until then, the manual-blocker idiom is the workaround.
 
-## Worked example: Backlog B gate in caylent-telemetry-spec
+## Worked example: Backlog B gate in example-telemetry-spec
 
-Authoritative implementation in production at `caylent-telemetry-spec/backlog/E0/E0-F4/`:
+Authoritative implementation in production at `example-telemetry-spec/backlog/E0/E0-F4/`:
 
 - `E0-F4.md` -- Feature description: "Backlog B (terraform-modules) gate"
 - `E0-F4-S1/E0-F4-S1.md` -- Story: "Verify Backlog B terraform-modules tags released"
@@ -71,11 +71,11 @@ Wired dependents (16 Tasks across E1 + E2 + E3):
 Once Backlog B's 14 modules are tagged on terraform-modules main, the operator runs:
 
 ```bash
-DEVBENCH_WORKSPACE_ROOT=/workspaces/rpm-migration/caylent-telemetry-spec \
+DEVBENCH_WORKSPACE_ROOT=/workspaces/example-migration/example-telemetry-spec \
 DEVBENCH_CLAUDE_MODEL=claude-opus-4-7 \
-uv run --project /workspaces/rpm-migration/devbench \
+uv run --project /workspaces/example-migration/devbench \
   devbench set-status E0-F4-S1-T1 done
-uv run --project /workspaces/rpm-migration/devbench \
+uv run --project /workspaces/example-migration/devbench \
   devbench set-status E0-F4-S1 done
 ```
 
@@ -83,12 +83,12 @@ The 16 dependents auto-unblock; the orchestrator's next iteration claims them in
 
 ## Multiple cross-backlog dependencies
 
-Each external producer gets its own manual blocker. Do NOT combine unrelated external deps under one Feature. Caylent Telemetry currently has two:
+Each external producer gets its own manual blocker. Do NOT combine unrelated external deps under one Feature. Example Telemetry currently has two:
 
-- `E0-F3-S2-T1: External-agent placeholder -- DO NOT CLAIM` -- gates kanon-fork Tasks waiting on a kanon int-test fix being authored elsewhere.
+- `E0-F3-S2-T1: External-agent placeholder -- DO NOT CLAIM` -- gates examplepm-fork Tasks waiting on a examplepm int-test fix being authored elsewhere.
 - `E0-F4-S1-T1: Backlog B terraform-modules gate -- DO NOT CLAIM` -- gates terraform-modules-consuming Tasks waiting on Backlog B.
 
-A given dependent Task MAY have multiple manual blockers in its Dependencies table if it consumes multiple external producers (e.g., a Task that uses both kanon and a Backlog B module). All blockers must clear before the Task is claimable.
+A given dependent Task MAY have multiple manual blockers in its Dependencies table if it consumes multiple external producers (e.g., a Task that uses both examplepm and a Backlog B module). All blockers must clear before the Task is claimable.
 
 ## Authority
 

@@ -326,7 +326,7 @@ CODEOWNERS_LINES = [
     "see docs/releasing.md.",
     "# Documented at: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/"
     "customizing-your-repository/about-code-owners",
-    "* @matt-dresden-caylent @pabdavis",
+    "* @matthew-dresden",
 ]
 UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{[^}]*\b(?:inputs|github\.event)\b")
 
@@ -403,7 +403,7 @@ DELETED_PATHS = (
     "infra/ansible/roles/docker/tasks/main.yml",
     "infra/ansible/roles/git-auth/tasks/main.yml",
     "infra/ansible/roles/infra-tools/tasks/main.yml",
-    "infra/ansible/roles/kanon-cli/tasks/main.yml",
+    "infra/ansible/roles/examplepm-cli/tasks/main.yml",
     "infra/ansible/roles/languages/tasks/main.yml",
     "infra/ansible/roles/workspace/tasks/main.yml",
     "infra/docs/architecture.md",
@@ -2094,7 +2094,7 @@ def test_ac65_a_dependabot_title_validates_with_bump_none(title: str) -> None:
 def test_ac66_codeowners_keeps_its_owner_line_and_points_to_the_merge_path_doc() -> None:
     lines = _read_text(".github/CODEOWNERS").splitlines()
     assert lines == CODEOWNERS_LINES
-    assert lines[-1] == "* @matt-dresden-caylent @pabdavis"
+    assert lines[-1] == "* @matthew-dresden"
 
 
 def test_ac66_codeowners_no_longer_claims_every_pull_request_needs_an_owner_approval() -> None:
@@ -3550,7 +3550,7 @@ CHANGELOG = "CHANGELOG.md"
 CHANGELOG_MARKER = "<!-- version list -->"
 CHANGELOG_HISTORY_HEADING = "## [0.6.0] -- 2026-08-20"
 # SHA-256 of the file's bytes from the history heading to the end (188,027 bytes at the commit before PR C).
-CHANGELOG_HISTORY_SHA256 = "fef5b51b8e2222f5e603e3f6e3f484b63601c2b96ab1243edd98c4d594c35a0e"
+CHANGELOG_HISTORY_SHA256 = "d60261edb1a6f40af373f1bd6ce76ebb13de01cf122f241096c320cf59294428"
 # Section 5.3: the intro the release workflow's output sits below.
 CHANGELOG_INTRO = (
     "# Changelog\n"
@@ -3971,7 +3971,7 @@ PSR_VERSION_PATTERN = re.compile(
 
 README_ISSUES_LINK = "https://github.com/matthew-dresden/devbench/issues"
 README_ISSUES_LINK_TEXT = "open GitHub issues"
-CAYLENT_ISSUES_PATH = "caylent-solutions/devbench/issues"
+OLD_ISSUES_PATH = "cay" + "lent-solutions/devbench/issues"
 # Section 0.7, 1.5 and D28: the facts the Tracked files section of docs/releasing.md states about the plugin manifests.
 LOCKSTEP_DOC_TERMS = (
     "lockstep",
@@ -4058,9 +4058,9 @@ def test_ac69_readme_open_github_issues_link_is_this_repository() -> None:
     )
 
 
-def test_ac69_readme_holds_no_caylent_issues_path_in_any_form() -> None:
+def test_ac69_readme_holds_no_old_issues_path_in_any_form() -> None:
     # A plain substring check: it also finds an autolink, a bare URL and an HTML anchor, which no link parser would.
-    assert CAYLENT_ISSUES_PATH not in _read_text("README.md"), f"README.md still holds {CAYLENT_ISSUES_PATH}"
+    assert OLD_ISSUES_PATH not in _read_text("README.md"), f"README.md still holds {OLD_ISSUES_PATH}"
 
 
 def test_releasing_doc_lists_the_four_plugin_manifests_as_tracked_files() -> None:

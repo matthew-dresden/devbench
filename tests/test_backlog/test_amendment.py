@@ -80,7 +80,7 @@ BACKLOG_INDEX_TEMPLATE = """\
 
 | ID | Title | Type | Status | Dependencies | Repo | File Path |
 |----|-------|------|--------|--------------|------|-----------|
-| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T1.md` |
+| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T1.md` |
 """
 
 

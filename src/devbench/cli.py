@@ -12170,8 +12170,8 @@ def cmd_write_proposal(source_task_id: str) -> int:
             )
             return 0
         # Issue #159: blocker-resolver agents sometimes prefix paths with
-        # the target repo's `checkout_directory` (e.g. `kanon/src/foo.py`
-        # when `kanon` is configured as the checkout directory). Strip
+        # the target repo's `checkout_directory` (e.g. `examplepm/src/foo.py`
+        # when `examplepm` is configured as the checkout directory). Strip
         # the prefix so the persisted JSON carries repo-relative paths
         # only, matching the manifest-path convention enforced by
         # validate-backlog rule 11 + guard-work-unit-write.sh. Paths that
@@ -12270,7 +12270,7 @@ def _file_lives_in_a_target_repo(file_path: str, source_task_id: str | None = No
     source's checkout -- previously such paths were classified as
     backlog-repo bookkeeping and the recovery cascade was silently
     skipped. The source's own ``checkout_directory`` is still consulted
-    first so explicitly-prefixed paths (``kanon/src/foo.py``) classify
+    first so explicitly-prefixed paths (``examplepm/src/foo.py``) classify
     identically.
     """
     if not file_path:
@@ -12306,8 +12306,8 @@ def _strip_checkout_directory_prefix(proposal: Proposal) -> Proposal:
     ``proposed_tasks[*].files_to_own`` entry.
 
     blocker-resolver agents occasionally emit paths prefixed with the
-    target repo's ``checkout_directory`` (e.g. ``kanon/src/foo.py`` when
-    ``kanon`` is configured as the kanon repo's ``checkout_directory``).
+    target repo's ``checkout_directory`` (e.g. ``examplepm/src/foo.py`` when
+    ``examplepm`` is configured as the examplepm repo's ``checkout_directory``).
     Persisted as-is, those paths fail validate-backlog rule 11 on every
     iteration and require operator hand-fix via ``sed``. The strip here
     makes the agent's output canonical regardless of whether it

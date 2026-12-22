@@ -917,7 +917,7 @@ class TestNoAgentFrontmatterPinsHaiku:
     """AC-198-6: No shipped agent .md file may declare 'model: haiku' in its frontmatter.
 
     This is a future-drift guard: if anyone re-pins a frontmatter model
-    default to haiku, this test fails immediately (caylent-solutions/devbench#198).
+    default to haiku, this test fails immediately.
     """
 
     @pytest.mark.parametrize(
@@ -934,7 +934,7 @@ class TestNoAgentFrontmatterPinsHaiku:
             return
         assert "haiku" not in model_value.lower(), (
             f"{agent_path.name}: frontmatter declares 'model: {model_value}'. "
-            "Haiku is rejected at config-load time (caylent-solutions/devbench#198); "
+            "Haiku is rejected at config-load time; "
             "any agent pinned to haiku will cause config-load failure when the "
             "operator's YAML explicitly selects it, and risks SDK Agent-tool "
             "drops under load. Change to 'sonnet' or 'opus'."

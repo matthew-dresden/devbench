@@ -12,7 +12,7 @@ When the run completes, this folder will be populated with:
 |---|---|
 | `BACKLOG.md` (final) | Every row's Status column flipped to `done` (or `declined` / `materialised-as-proposal` where applicable). Status Summary counts at terminal. |
 | `backlog/` (final state) | Each work-unit `.md` file as DevBench left it: TDD Cycle Log populated, judge verdicts logged, comments appended, Status promoted. |
-| `kanon/`, `caylent-private-kanon/`, `kanon-claude-marketplaces/` | The post-merge commit SHA of each target repo, as a thin `git-bundle` or a `repo-state.md` file with `git log --oneline` and a link to the merged PR. (Full repo checkouts not included to keep the example folder lightweight.) |
+| `examplepm/`, `example-private-examplepm/`, `examplepm-claude-marketplaces/` | The post-merge commit SHA of each target repo, as a thin `git-bundle` or a `repo-state.md` file with `git log --oneline` and a link to the merged PR. (Full repo checkouts not included to keep the example folder lightweight.) |
 | `run-report.md` | Final `devbench report` snapshot: wall-clock, retry counts per task, judge pass/fail per task, model token usage, dollar cost estimate. |
 | `logs/orchestrator.log` (tail) | The closing N events from the orchestrator log -- final mark-done transitions, git-ops-finalize, CI watchers, merge events. |
 | `proposals/` | Any task-factory proposals that materialised during the run (out-of-scope work the blocker-resolver decomposed into new draft tasks). |

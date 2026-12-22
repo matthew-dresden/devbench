@@ -111,7 +111,7 @@ A Task with both `*.py` source and `*.yaml` config in its Manifest has tier `Mix
 
 When a task's source repo contains a vendored third-party tree (code
 the team did not author and does not own -- e.g. AOSP-derived
-`src/kanon_cli/repo/` in caylent-solutions/kanon), the mypy and
+`src/examplepm_cli/repo/` in example-org/examplepm), the mypy and
 bandit gates MUST scope to non-vendored code only.
 
 Acceptable AC wording:

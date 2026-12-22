@@ -91,7 +91,7 @@ class TestWorkUnitCreation:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_path / "task.md",
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         assert wu.id == "E0-F1-S1-T1"
         assert wu.title == "Test Task"
@@ -103,7 +103,7 @@ class TestWorkUnitCreation:
 
     def test_full_creation(self, sample_work_unit: WorkUnit) -> None:
         assert sample_work_unit.id == "E0-F1-S1-T1"
-        assert sample_work_unit.repo == "caylent-solutions/git-repo"
+        assert sample_work_unit.repo == "example-org/git-repo"
         assert len(sample_work_unit.dependencies) == 1
         assert sample_work_unit.dependencies[0] == "E0-F1-S1"
         assert len(sample_work_unit.acceptance_criteria) == 2
@@ -119,7 +119,7 @@ class TestSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_work_unit_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         wu.set_status(WorkUnitStatus.IN_PROGRESS)
 
@@ -134,7 +134,7 @@ class TestSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_work_unit_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         wu.set_status(WorkUnitStatus.DONE)
         assert wu.status is WorkUnitStatus.DONE
@@ -151,7 +151,7 @@ class TestSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_path / "nonexistent.md",
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         with pytest.raises(FileNotFoundError):
             wu.set_status(WorkUnitStatus.DONE)
@@ -166,7 +166,7 @@ class TestSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=bad_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         with pytest.raises(ValueError, match="Could not find"):
             wu.set_status(WorkUnitStatus.DONE)
@@ -182,7 +182,7 @@ class TestLogComment:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_work_unit_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         wu.log_comment("test-agent", "START", "Beginning execution")
 
@@ -201,7 +201,7 @@ class TestLogComment:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=no_comments_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         wu.log_comment("agent-1", "ACTION", "Did something")
 
@@ -217,7 +217,7 @@ class TestLogComment:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=tmp_work_unit_file,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
         )
         wu.log_comment("agent-1", "FIRST", "First entry")
         wu.log_comment("agent-2", "SECOND", "Second entry")
@@ -319,11 +319,11 @@ class TestValidateManifestPaths:
     def test_rejects_path_prefixed_with_checkout_directory(self) -> None:
         """Rule 11: a path starting with a known checkout_directory is rejected."""
         with pytest.raises(ValueError, match="rule 11"):
-            validate_manifest_paths(["kanon/src/foo.py"], ["kanon"])
+            validate_manifest_paths(["examplepm/src/foo.py"], ["examplepm"])
 
     def test_accepts_repo_relative_path(self) -> None:
         """A plain repo-relative path is accepted regardless of checkout_directories."""
-        validate_manifest_paths(["src/foo.py"], ["kanon"])
+        validate_manifest_paths(["src/foo.py"], ["examplepm"])
 
     def test_rejects_path_containing_em_dash(self) -> None:
         """Rule 10: a path containing U+2014 is rejected."""
@@ -332,10 +332,10 @@ class TestValidateManifestPaths:
 
     def test_accepts_empty_path_list(self) -> None:
         """An empty path list passes without error."""
-        validate_manifest_paths([], ["kanon", "devbench"])
+        validate_manifest_paths([], ["examplepm", "devbench"])
 
     def test_error_message_names_first_offending_path(self) -> None:
         """The error message must include the offending path."""
-        offending = "kanon/src/bad.py"
+        offending = "examplepm/src/bad.py"
         with pytest.raises(ValueError, match=offending):
-            validate_manifest_paths([offending], ["kanon"])
+            validate_manifest_paths([offending], ["examplepm"])

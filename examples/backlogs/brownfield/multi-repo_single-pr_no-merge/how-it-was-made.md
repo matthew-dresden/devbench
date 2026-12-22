@@ -60,7 +60,7 @@ typical multi-day spec compressed into "work on a different section
 for 20-30 minutes, then come back" -- but the re-read discipline was
 the same.
 
-1. **Operator sketches the intent** in 1-3 sentences ("I want `kanon list`
+1. **Operator sketches the intent** in 1-3 sentences ("I want `examplepm list`
    to enumerate the catalog entries in the current `<catalog-source>`,
    with a `--format` flag for table / json output").
 2. **Claude re-reads the relevant spec context** (existing sections,
@@ -106,12 +106,12 @@ reproduce the dead ends that occurred inside the 5-hour window.
 
 - **Lockfile schema versioning** (Section 5). Locked spec carries an
   explicit `lockfile_version = 1` field plus forward-compatibility
-  rules, plus the `kanon_hash` deterministic hash and an explicit
+  rules, plus the `examplepm_hash` deterministic hash and an explicit
   enumeration of what is and is not part of the hash input.
 
 - **Bootstrap deprecation policy** (Section 10). Locked version uses a
   deprecation shim that prints `DEPRECATED:` on stderr and exits 3
-  with an actionable remediation line pointing at `kanon add`, giving
+  with an actionable remediation line pointing at `examplepm add`, giving
   downstream consumers a one-release migration window rather than a
   hard break.
 
@@ -127,7 +127,7 @@ reproduce the dead ends that occurred inside the 5-hour window.
   rules by number.
 
 - **Shell completion cache trust model** (Section 11.4 + Section 3.6).
-  Locked spec mandates `${KANON_CACHE_DIR}` with mode 0700 directories
+  Locked spec mandates `${EXAMPLEPM_CACHE_DIR}` with mode 0700 directories
   and 0600 files, plus an output-sanitization step that rejects shell
   metacharacters from completion candidates. This drives the
   E7-F3-S1-T1 / E7-F3-S1-T4 implementation tasks.
@@ -169,7 +169,7 @@ is documented next.
 ## Phase 0 -- spec lock
 
 **Starting point:** the operator had already authored
-`spec/kanon-list-add-lock-features-spec.md` -- 15 sections covering resolver
+`spec/examplepm-list-add-lock-features-spec.md` -- 15 sections covering resolver
 semantics, every new command, the lockfile schema, env vars, error handling,
 documentation inventory, catalog-repo migration, bootstrap deprecation, shell
 completions, acceptance criteria, open questions, CLI `--help` reference, and
@@ -193,35 +193,35 @@ work units.
 ## Phase 1 -- workspace layout
 
 DevBench requires `JUDGE_WORKSPACE_ROOT` to be the **parent directory** that
-holds both `BACKLOG.md` and the target repo clones as siblings. The kanon
+holds both `BACKLOG.md` and the target repo clones as siblings. The examplepm
 backlog drives three target repos, so the layout is:
 
 ```
-/workspaces/rpm-migration/
-├── kanon/                              # repo 1 -- cloned separately
-├── caylent-private-kanon/              # repo 2 -- cloned separately
-├── kanon-claude-marketplaces/          # repo 3 -- cloned separately
-└── kanon-deps-work/                    # JUDGE_WORKSPACE_ROOT
+/workspaces/example-migration/
+├── examplepm/                              # repo 1 -- cloned separately
+├── example-private-examplepm/              # repo 2 -- cloned separately
+├── examplepm-claude-marketplaces/          # repo 3 -- cloned separately
+└── examplepm-deps-work/                    # JUDGE_WORKSPACE_ROOT
     ├── BACKLOG.md
     ├── backlog/
     ├── spec/
     ├── templates/
-    ├── kanon -> ../kanon                              # SYMLINK
-    ├── caylent-private-kanon -> ../caylent-private-kanon  # SYMLINK
-    └── kanon-claude-marketplaces -> ../kanon-claude-marketplaces  # SYMLINK
+    ├── examplepm -> ../examplepm                              # SYMLINK
+    ├── example-private-examplepm -> ../example-private-examplepm  # SYMLINK
+    └── examplepm-claude-marketplaces -> ../examplepm-claude-marketplaces  # SYMLINK
 ```
 
 **Symlink-versus-checkout choice:** DevBench docs describe a pattern where the
 backlog lives in its own git repo and the target repos are siblings symlinked
 in. The session used symlinks so the three target repos could be edited
-independently (e.g., the user pulls latest in `kanon/` without touching
-`kanon-deps-work/`).
+independently (e.g., the user pulls latest in `examplepm/` without touching
+`examplepm-deps-work/`).
 
 ```bash
-cd kanon-deps-work
-ln -s ../kanon kanon
-ln -s ../caylent-private-kanon caylent-private-kanon
-ln -s ../kanon-claude-marketplaces kanon-claude-marketplaces
+cd examplepm-deps-work
+ln -s ../examplepm examplepm
+ln -s ../example-private-examplepm example-private-examplepm
+ln -s ../examplepm-claude-marketplaces examplepm-claude-marketplaces
 
 git init    # the backlog itself is in git; the symlinks are .gitignored
 ```
@@ -229,7 +229,7 @@ git init    # the backlog itself is in git; the symlinks are .gitignored
 `.gitignore` excludes the three symlinks, `.devbench/`, `logs/`, and Python
 cruft so the backlog repo only tracks the authored content.
 
-The operator corrected the commit author to `matthew.dresden@caylent.com` (not
+The operator corrected the commit author to `author@example.com` (not
 the `userEmail` context default). One commit was already cut with the wrong
 email; `git commit --amend --reset-author` was blocked by a `guard-destructive-git`
 hook, so the legacy commit stayed and all subsequent commits used the correct
@@ -258,7 +258,7 @@ distinguish authored values from defaults at a glance.
 automated" shape.
 
 **Explicitly ON:**
-- `git_ops.single_branch: feat/kanon-deps-work-2026-05`
+- `git_ops.single_branch: feat/examplepm-deps-work-2026-05`
 - `git_ops.defer_pr: true`
 - `git_ops.auto_finalize: true`
 - `git_ops.auto_merge: true`
@@ -273,7 +273,7 @@ automated" shape.
 - `git_ops.local_only: false` -- we want a remote PR.
 - `git_ops.update_submodule: false` -- target repos are not submodules.
 
-The `allowed_orgs` list (`caylent-solutions`, `caylent`) is belt-and-suspenders
+The `allowed_orgs` list (`example-org`) is belt-and-suspenders
 against a misconfigured `target_repo` pointing at the wrong org -- the config
 loader refuses the run rather than silently accepting it.
 
@@ -290,19 +290,19 @@ The spec has natural section boundaries. The 13 epics map onto them:
 
 | Epic | Title | Spec sections | Target repo |
 |---|---|---|---|
-| E1 | Resolver, URL canonicalization, @ splitter, shared CLI args | §3, §4.0, §4.5 | `caylent-solutions/kanon` |
-| E2 | list / add / remove | §4.1-4.3 | `caylent-solutions/kanon` |
-| E3 | Lockfile + install | §4.7, §5 | `caylent-solutions/kanon` |
-| E4 | outdated / why | §4.4-4.5 | `caylent-solutions/kanon` |
-| E5 | doctor / catalog audit / validate metadata | §4.6, §4.8, §4.9, §3.5 | `caylent-solutions/kanon` |
-| E6 | Bootstrap deprecation | §10 | `caylent-solutions/kanon` |
-| E7 | Shell completions | §11 | `caylent-solutions/kanon` |
-| E8 | Doc set | §8 | `caylent-solutions/kanon` |
-| E9 | --help snapshots | §14 | `caylent-solutions/kanon` |
-| E10 | Caylent-private-kanon engineering + CI | §9a | `caylent/caylent-private-kanon` |
-| E11 | Per-entry metadata migration | §9b Phase 1 | `caylent/caylent-private-kanon` |
-| E12 | Delete legacy `catalog/` tree | §9b Phase 2 | `caylent/caylent-private-kanon` |
-| E13 | kanon-claude-marketplaces audit + issue filing | §9c | `caylent/kanon-claude-marketplaces` |
+| E1 | Resolver, URL canonicalization, @ splitter, shared CLI args | §3, §4.0, §4.5 | `example-org/examplepm` |
+| E2 | list / add / remove | §4.1-4.3 | `example-org/examplepm` |
+| E3 | Lockfile + install | §4.7, §5 | `example-org/examplepm` |
+| E4 | outdated / why | §4.4-4.5 | `example-org/examplepm` |
+| E5 | doctor / catalog audit / validate metadata | §4.6, §4.8, §4.9, §3.5 | `example-org/examplepm` |
+| E6 | Bootstrap deprecation | §10 | `example-org/examplepm` |
+| E7 | Shell completions | §11 | `example-org/examplepm` |
+| E8 | Doc set | §8 | `example-org/examplepm` |
+| E9 | --help snapshots | §14 | `example-org/examplepm` |
+| E10 | Example-private-examplepm engineering + CI | §9a | `example-org/example-private-examplepm` |
+| E11 | Per-entry metadata migration | §9b Phase 1 | `example-org/example-private-examplepm` |
+| E12 | Delete legacy `catalog/` tree | §9b Phase 2 | `example-org/example-private-examplepm` |
+| E13 | examplepm-claude-marketplaces audit + issue filing | §9c | `example-org/examplepm-claude-marketplaces` |
 
 Two epics (E1-F5, E1-F4-S1-T2) were added later during the final
 spec-vs-backlog audit to fill gaps. See Phase 7 below.
@@ -401,10 +401,10 @@ First validate pass surfaced five categories of issue:
 
 | Category | Count | Root cause |
 |---|---|---|
-| Orphan path tokens | 100+ | AC/DoD prose referenced `docs/X.md` or `src/kanon_cli/Y.py` without listing them in the Manifest. |
-| Manifest conflicts | 29 | Multiple tasks claimed the same file (e.g., `src/kanon_cli/cli.py` updated by 8 different command-registration tasks). |
+| Orphan path tokens | 100+ | AC/DoD prose referenced `docs/X.md` or `src/examplepm_cli/Y.py` without listing them in the Manifest. |
+| Manifest conflicts | 29 | Multiple tasks claimed the same file (e.g., `src/examplepm_cli/cli.py` updated by 8 different command-registration tasks). |
 | Status Summary mismatch | 13 | Generator emitted an extra "Repo" column the validator did not recognise. |
-| Source-test atomicity violations | 48 | A task updates `src/kanon_cli/X.py` but no `tests/unit/test_X.py` in the same Manifest. |
+| Source-test atomicity violations | 48 | A task updates `src/examplepm_cli/X.py` but no `tests/unit/test_X.py` in the same Manifest. |
 | Template orphans | 4 | `backlog/templates/*.md` not in BACKLOG.md -> validator treated them as orphaned work units. |
 
 ### Fixes applied
@@ -489,14 +489,14 @@ of `--quiet` and `--verbose`. `--no-color` was mentioned per-command but no
 shared implementation.
 
 **Fix:** authored `E1-F4-S1-T2` adding `add_global_flags(parser)` to
-`src/kanon_cli/core/cli_args.py` (the module introduced by `E1-F4-S1-T1`).
+`src/examplepm_cli/core/cli_args.py` (the module introduced by `E1-F4-S1-T1`).
 The factory uses `parser.add_mutually_exclusive_group()` for mutex; an
 `_apply_global_flags(args)` helper plumbs the parsed values into Python
 logging (`WARNING` / `INFO` / `DEBUG`) and a module-level `NO_COLOR_ACTIVE`
 boolean.
 
 Integration choice: rather than re-wire 10+ existing command tasks to call
-the factory, the new T2 also updates `src/kanon_cli/cli.py` to call
+the factory, the new T2 also updates `src/examplepm_cli/cli.py` to call
 `add_global_flags(root_parser)` on the **root** argparse parser. argparse
 namespace propagation means every subcommand inherits `args.quiet`,
 `args.verbose`, `args.no_color` automatically -- zero downstream task churn.
@@ -547,7 +547,7 @@ Final inventory:
 | `BACKLOG.md` | 207 rows + 13-row status summary | Generated from disk; em-dash-free; columns match validator's 7-column shape. |
 | `backlog/` | 207 work-unit files, 14 feature files, 13 epic files | Plus story files and the per-epic rollups. |
 | `backlog/config/devbench.yaml` | ~270 lines | Every toggle explicit. |
-| `spec/kanon-list-add-lock-features-spec.md` | ~50 KB locked spec | Source of truth for every AC. |
+| `spec/examplepm-list-add-lock-features-spec.md` | ~50 KB locked spec | Source of truth for every AC. |
 | `templates/` | 4 templates | Code Standards block + 3 AC-FINAL variants (Python / Markdown / YAML). |
 | `devbench-commands.txt` | 5 commands | start (non-interactive), start (interactive), report, hook-tail, status. |
 

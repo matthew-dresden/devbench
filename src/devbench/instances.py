@@ -8,7 +8,7 @@ enumeration and targeted lifecycle commands (``devbench instances``,
 ``devbench tail <id>``, ``devbench status <id>``).
 
 Instance ID format: ``<workspace_basename>-<pid-suffix>`` (e.g.
-``kanon-deps-work-2281``).  Operators can also pass the raw PID to any
+``examplepm-deps-work-2281``).  Operators can also pass the raw PID to any
 lifecycle command; ``resolve_instance`` handles both forms.
 
 PID files are best-effort metadata -- a missing / corrupt / non-object

@@ -30,15 +30,15 @@ from devbench.instances import write_pid_file
 @pytest.mark.unit
 class TestParseStopInstanceArgs:
     def test_target_only(self) -> None:
-        target, timeout, force, rc = cli._parse_stop_instance_args(("kanon-2281",))
-        assert target == "kanon-2281"
+        target, timeout, force, rc = cli._parse_stop_instance_args(("examplepm-2281",))
+        assert target == "examplepm-2281"
         assert timeout == 30
         assert force is False
         assert rc == 0
 
     def test_with_timeout_and_force(self) -> None:
-        target, timeout, force, rc = cli._parse_stop_instance_args(("kanon-2281", "--timeout", "60", "--force"))
-        assert target == "kanon-2281"
+        target, timeout, force, rc = cli._parse_stop_instance_args(("examplepm-2281", "--timeout", "60", "--force"))
+        assert target == "examplepm-2281"
         assert timeout == 60
         assert force is True
         assert rc == 0
@@ -49,7 +49,7 @@ class TestParseStopInstanceArgs:
         assert "--timeout requires a value" in capsys.readouterr().err
 
     def test_non_integer_timeout(self, capsys: pytest.CaptureFixture[str]) -> None:
-        _, _, _, rc = cli._parse_stop_instance_args(("kanon-2281", "--timeout", "abc"))
+        _, _, _, rc = cli._parse_stop_instance_args(("examplepm-2281", "--timeout", "abc"))
         assert rc == 2
         assert "must be an integer" in capsys.readouterr().err
 
@@ -67,14 +67,14 @@ class TestParseStopInstanceArgs:
 @pytest.mark.unit
 class TestParseTailArgs:
     def test_target_only(self) -> None:
-        target, follow, lines, rc = cli._parse_tail_args(("kanon-2281",))
-        assert target == "kanon-2281"
+        target, follow, lines, rc = cli._parse_tail_args(("examplepm-2281",))
+        assert target == "examplepm-2281"
         assert follow is False
         assert lines == 50
         assert rc == 0
 
     def test_short_and_long_flags(self) -> None:
-        target, follow, lines, rc = cli._parse_tail_args(("kanon-2281", "-f", "-n", "200"))
+        target, follow, lines, rc = cli._parse_tail_args(("examplepm-2281", "-f", "-n", "200"))
         assert follow is True
         assert lines == 200
         assert rc == 0
@@ -85,7 +85,7 @@ class TestParseTailArgs:
         assert "unknown flag" in capsys.readouterr().err
 
     def test_non_integer_lines(self, capsys: pytest.CaptureFixture[str]) -> None:
-        _, _, _, rc = cli._parse_tail_args(("kanon-2281", "--lines", "abc"))
+        _, _, _, rc = cli._parse_tail_args(("examplepm-2281", "--lines", "abc"))
         assert rc == 2
         assert "must be an integer" in capsys.readouterr().err
 

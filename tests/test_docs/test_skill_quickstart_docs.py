@@ -9,7 +9,7 @@ Each quickstart doc must:
 - Contain the skill name as a heading.
 - Describe the purpose of the skill.
 - Include usage instructions (invocation example).
-- Reference the kanon exemplar as the quality bar (where applicable).
+- Reference the examplepm exemplar as the quality bar (where applicable).
 - Document the output contract (what the skill produces).
 - Include cross-references to companion docs.
 
@@ -133,19 +133,22 @@ class TestSkillDocContent:
 
 @pytest.mark.unit
 class TestCreateSpecDocSpecifics:
-    """create-spec quickstart must reference the kanon exemplar as the quality bar."""
+    """create-spec quickstart must reference the examplepm exemplar as the quality bar."""
 
-    def test_create_spec_doc_references_kanon_exemplar(self) -> None:
-        """docs/skills/create-spec.md must mention the kanon exemplar quality reference."""
+    def test_create_spec_doc_references_examplepm_exemplar(self) -> None:
+        """docs/skills/create-spec.md must mention the examplepm exemplar quality reference."""
         text = CREATE_SPEC_DOC.read_text(encoding="utf-8")
         lower = text.lower()
         has_quality_ref = (
-            "kanon" in lower or "quality" in lower or "exemplar" in lower or "quality bar" in lower.replace("-", " ")
+            "examplepm" in lower
+            or "quality" in lower
+            or "exemplar" in lower
+            or "quality bar" in lower.replace("-", " ")
         )
         assert has_quality_ref, (
-            "docs/skills/create-spec.md must reference the kanon exemplar as the "
+            "docs/skills/create-spec.md must reference the examplepm exemplar as the "
             "quality bar for spec authoring -- the SKILL.md itself mandates reading "
-            "the kanon spec (AC-191-9)."
+            "the examplepm spec (AC-191-9)."
         )
 
     def test_create_spec_doc_mentions_output_file(self) -> None:
@@ -174,15 +177,15 @@ class TestCreateSpecDocSpecifics:
 
 @pytest.mark.unit
 class TestSpecToBacklogDocSpecifics:
-    """spec-to-backlog quickstart must reference the kanon exemplar and backlog output."""
+    """spec-to-backlog quickstart must reference the examplepm exemplar and backlog output."""
 
-    def test_spec_to_backlog_doc_references_kanon_exemplar(self) -> None:
-        """docs/skills/spec-to-backlog.md must mention the kanon quality reference."""
+    def test_spec_to_backlog_doc_references_examplepm_exemplar(self) -> None:
+        """docs/skills/spec-to-backlog.md must mention the examplepm quality reference."""
         text = SPEC_TO_BACKLOG_DOC.read_text(encoding="utf-8")
         lower = text.lower()
-        has_quality_ref = "kanon" in lower or "quality" in lower or "exemplar" in lower
+        has_quality_ref = "examplepm" in lower or "quality" in lower or "exemplar" in lower
         assert has_quality_ref, (
-            "docs/skills/spec-to-backlog.md must reference the kanon exemplar as the "
+            "docs/skills/spec-to-backlog.md must reference the examplepm exemplar as the "
             "quality bar for backlog generation (AC-191-9)."
         )
 

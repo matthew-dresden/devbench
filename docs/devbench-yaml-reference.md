@@ -42,7 +42,7 @@ At least one entry is required. Each key must be in `org/repo` format.
 
 ```yaml
 repos:
-  caylent-solutions/devbench:
+  example-org/devbench:
     default_branch: main          # optional -- omit to fall back to origin/HEAD
     checkout_directory: devbench  # optional -- relative to DEVBENCH_WORKSPACE_ROOT
     merge_strategy: squash        # optional -- overrides top-level merge_strategy

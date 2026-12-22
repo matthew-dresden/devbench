@@ -78,7 +78,7 @@ applies to every other work agent that uses the `Agent` tool or any
 multi-tool-call pattern (executor, blocker-resolver, manifest-amender,
 task-factory, the five judges).
 
-**Haiku is rejected at config-load time (caylent-solutions/devbench#198).**
+**Haiku is rejected at config-load time.**
 Any `agents:` block value that contains `haiku` -- whether the short name
 `"haiku"`, a full Anthropic API id like `"claude-haiku-4-5-20251001"`, or a
 Bedrock ARN containing `haiku` -- raises a `ValueError` at config-load and

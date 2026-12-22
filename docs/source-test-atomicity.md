@@ -26,7 +26,7 @@ The atomic pattern eliminates the cascade by including the test in the source Ta
 
 ## Counter-example observed in production
 
-Caylent Telemetry's original Backlog A had:
+Example Telemetry's original Backlog A had:
 
 - `E1-F1-S1-T3` (Implement merge_properties.py) -- Manifest: `infra/scripts/merge_properties.py`, `infra/scripts/__init__.py`.
 - `E1-F1-S1-T4` (Unit tests for merge_properties.py) -- Manifest: `services/shared/tests/unit/test_merge_properties.py`, plus 2 `__init__.py` files.

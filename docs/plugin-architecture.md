@@ -125,8 +125,7 @@ Each agent specifies its own model in the frontmatter. Current shipped defaults
 | `review-supervisor.md` | sonnet | Non-spawning aggregator (ADR-33): reads the four judges' already-persisted verdicts and reports a consolidated result; no spawning and no independent judgment call |
 | `manifest-amender.md`, `blocker-resolver.md`, `task-factory.md` | opus | Judgment-heavy, fire only on unhappy paths; a wrong amendment/proposal decision costs more than the inference savings of a smaller model |
 
-**Haiku is rejected at config-load time for every work agent
-(`caylent-solutions/devbench#198`).** The Claude Agent SDK was repeatedly
+**Haiku is rejected at config-load time for every work agent.** The Claude Agent SDK was repeatedly
 observed silently dropping the `Agent` tool from Haiku's tool list mid-session,
 breaking parallel sub-agent dispatch and forcing the orchestrator to classify
 the work unit as `RUNTIME_DEGRADATION`. `validate_agent_model_value()` in

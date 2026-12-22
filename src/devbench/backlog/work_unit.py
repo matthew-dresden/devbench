@@ -26,7 +26,7 @@ def validate_manifest_paths(paths: list[str], checkout_directories: list[str]) -
     Args:
         paths: List of file paths from the Changes Manifest ``files_to_own`` field.
         checkout_directories: List of checkout directory names from the devbench
-            config (e.g. ``["kanon", "devbench"]``).
+            config (e.g. ``["examplepm", "devbench"]``).
 
     Raises:
         ValueError: If any path violates rule 10 or rule 11, with an actionable

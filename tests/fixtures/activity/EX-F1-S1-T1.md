@@ -8,7 +8,7 @@ Exercise the full integration path against a real workspace.
 
 ## Target Repository
 
-- **Repo:** `caylent-solutions/example`
+- **Repo:** `example-org/example`
 - **Branch:** `backlog/ex-f1-s1-t1`
 
 ## Dependencies

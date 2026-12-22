@@ -382,7 +382,7 @@ class TestBlockJsonSerialisationRobustness:
         serialisation failed' fallback)."""
         backlog = tmp_path / "BACKLOG.md"
         backlog.write_text("| E2-F3-S2-T1 | /health | Task | in-progress | none | repo | `backlog/t1.md` |\n")
-        # PATH=/usr/bin:/bin only -- no asdf, no kanon venv shims.
+        # PATH=/usr/bin:/bin only -- no asdf, no examplepm venv shims.
         result = _run_hook(str(tmp_path))
         output = json.loads(result.stdout)
         assert output["decision"] == "block"

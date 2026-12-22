@@ -63,8 +63,8 @@ class TestNormalizeManifestColumnCount:
 
         | Repo | Path | Action |
         |------|------|--------|
-        | caylent/cpk | .github/workflows/audit.yml | modify |
-        | caylent/cpk | docs/contributing.md | modify |
+        | example-org/example-cpk | .github/workflows/audit.yml | modify |
+        | example-org/example-cpk | docs/contributing.md | modify |
 
         ## Next Section
         """
@@ -93,7 +93,7 @@ class TestNormalizeManifestColumnCount:
 
         | Repo | Path | Action | Notes |
         |------|------|--------|-------|
-        | caylent/cpk | audit.yml | modify | install pkg fix |
+        | example-org/example-cpk | audit.yml | modify | install pkg fix |
 
         ## Next
         """
@@ -121,8 +121,8 @@ class TestNormalizeManifestColumnCount:
         assert "| File | Change |" in text
         assert "|------|--------|" in text
         # Row preserves repo + path + action.
-        assert "| `caylent/cpk -- .github/workflows/audit.yml` | modify |" in text
-        assert "| `caylent/cpk -- docs/contributing.md` | modify |" in text
+        assert "| `example-org/example-cpk -- .github/workflows/audit.yml` | modify |" in text
+        assert "| `example-org/example-cpk -- docs/contributing.md` | modify |" in text
         # Original headers gone.
         assert "| Repo | Path | Action |" not in text
 
@@ -142,7 +142,7 @@ class TestNormalizeManifestColumnCount:
         assert count == 1
         text = wu.read_text(encoding="utf-8")
         # Repo + Path merge, then Action -- Notes in Change.
-        assert "| `caylent/cpk -- audit.yml` | modify -- install pkg fix |" in text
+        assert "| `example-org/example-cpk -- audit.yml` | modify -- install pkg fix |" in text
 
     def test_canonical_unchanged(self, tmp_path: Path) -> None:
         wu = _write(tmp_path / "T.md", self._CANONICAL)
@@ -166,7 +166,7 @@ class TestNormalizeManifestColumnCount:
         bpp.normalize_manifest_column_count(tmp_path)
         rows = parse_manifest(wu.read_text(encoding="utf-8"))
         assert len(rows) == 2
-        assert rows[0].file == "caylent/cpk -- .github/workflows/audit.yml"
+        assert rows[0].file == "example-org/example-cpk -- .github/workflows/audit.yml"
         assert rows[0].change == "modify"
 
     def test_skips_files_without_manifest(self, tmp_path: Path) -> None:
@@ -767,7 +767,7 @@ class TestSuffixNAOnNonPythonTasks:
 
         ## Acceptance Criteria
 
-        - [ ] AC-FUNC-001 the workflow installs kanon-cli.
+        - [ ] AC-FUNC-001 the workflow installs examplepm-cli.
         - [ ] AC-FINAL-001 every AC-TEST-* test runs and passes.
         - [ ] AC-FINAL-002 ruff format --check exits zero.
         - [ ] AC-FINAL-003 ruff check exits zero.
@@ -846,7 +846,7 @@ class TestSuffixNAOnNonPythonTasks:
         assert "AC-FINAL-001 every AC-TEST-* test runs and passes." in text
         assert "AC-FINAL-001 every AC-TEST-* test runs and passes. -- N/A" not in text
         # AC-FUNC-001 is not an AC-FINAL line; left alone.
-        assert "AC-FUNC-001 the workflow installs kanon-cli." in text
+        assert "AC-FUNC-001 the workflow installs examplepm-cli." in text
 
     def test_python_task_untouched(self, tmp_path: Path) -> None:
         wu = _write(tmp_path / "E1-F1-S1-T1.md", self._PYTHON_TASK)
@@ -900,7 +900,7 @@ class TestSuffixNAOnNonPythonTasks:
 
             | Repo | Path | Action |
             |------|------|--------|
-            | caylent/cpk | foo.yml | modify |
+            | example-org/example-cpk | foo.yml | modify |
 
             ## Acceptance Criteria
 
@@ -957,8 +957,8 @@ class TestRegenerateBacklogIndex:
 
         | ID | Title | Type | Status | Dependencies | Repo | File Path |
         |----|-------|------|--------|--------------|------|-----------|
-        | E1 | First epic | Epic | done | None | caylent/foo | `backlog/E1-first/E1.md` |
-        | E1-F1-S1-T1 | First task | Task | done | None | caylent/foo | `backlog/E1-first/E1-F1-S1-T1.md` |
+        | E1 | First epic | Epic | done | None | example-org/foo | `backlog/E1-first/E1.md` |
+        | E1-F1-S1-T1 | First task | Task | done | None | example-org/foo | `backlog/E1-first/E1-F1-S1-T1.md` |
         """
 
     def _write_existing_workspace(self, tmp_path: Path) -> Path:

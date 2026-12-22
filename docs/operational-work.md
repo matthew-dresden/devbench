@@ -67,12 +67,12 @@ In `backlog/config/devbench.yaml`:
 
 ```yaml
 repos:
-  caylent-solutions/<your-repo-name>:
+  example-org/<your-repo-name>:
     checkout_directory: teardown-records
     default_branch: main          # required under local_only
 
 allowed_orgs:
-  - caylent-solutions
+  - example-org
 
 git_ops:
   single_branch: feat/<workspace-name>

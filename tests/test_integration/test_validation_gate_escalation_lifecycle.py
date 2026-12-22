@@ -39,7 +39,7 @@ from devbench.backlog.proposal import (
 
 _VALIDATION_GATE_ROW = (
     "| E0-F9-S2-T4 | Validation Gate Task | Task | in-progress | None "
-    "| caylent-solutions/example | `backlog/E0/E0-F9/E0-F9-S2/E0-F9-S2-T4.md` |"
+    "| example-org/example | `backlog/E0/E0-F9/E0-F9-S2/E0-F9-S2-T4.md` |"
 )
 
 _BACKLOG_TEMPLATE = (
@@ -61,7 +61,7 @@ _VALIDATION_GATE_SOURCE = """\
 
 ## Target Repository
 
-- **Repo:** `caylent-solutions/example`
+- **Repo:** `example-org/example`
 
 ## Description
 
@@ -219,7 +219,7 @@ class TestValidationGateEscalationHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert len(drafts) == 2, "Each proposed task must produce one draft .md file."
@@ -246,7 +246,7 @@ class TestValidationGateEscalationHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         backlog_text = (workspace / "BACKLOG.md").read_text()
@@ -264,7 +264,7 @@ class TestValidationGateEscalationHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         pending = list_proposals(workspace)
@@ -291,7 +291,7 @@ class TestValidationGateEscalationHappyPath:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         status_after = [line for line in source_md.read_text().splitlines() if line.startswith("## Status:")]

@@ -11,7 +11,7 @@
 # Required: at least one repo
 # ---------------------------------------------------------------------------
 repos:
-  caylent-solutions/devbench:
+  matthew-dresden/devbench:
     default_branch: main
     checkout_directory: devbench
     # Per-repo merge_strategy override; falls back to the top-level merge_strategy.
@@ -473,7 +473,7 @@ skills:
 # When use_bedrock: true, values must be full Bedrock ARNs
 # ("us.anthropic.claude-opus-4-7-v1"). Mismatches fail fast at config-load.
 #
-# HAIKU IS REJECTED AT CONFIG-LOAD (caylent-solutions/devbench#198).
+# HAIKU IS REJECTED AT CONFIG-LOAD.
 # Under load the Claude Agent SDK was observed to silently drop the Agent
 # tool from haiku's tool list mid-orchestration, breaking parallel sub-agent
 # dispatch and forcing the orchestrator to classify work units as
@@ -499,7 +499,7 @@ skills:
 #     unhappy paths, so cost is bounded.
 #   - review-supervisor: sonnet -- fan-out coordinator (spawns the
 #     five judges in parallel and merges their JSON verdicts). Haiku was
-#     tried and dropped (caylent-solutions/devbench#198): under load the
+#     tried and dropped: under load the
 #     SDK silently removed the Agent tool from haiku's tool list, breaking
 #     parallel review_team dispatch. Haiku is now rejected at config-load.
 # Uncomment + edit individual fields to retarget; absent fields stay at

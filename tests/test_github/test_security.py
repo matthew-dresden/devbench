@@ -144,7 +144,7 @@ class TestEnableSecurityFeatures:
 
         with patch("devbench.github.security._gh_api") as mock_api:
             mock_api.return_value = (0, "")
-            results = enable_security_features("caylent-solutions/git-repo")
+            results = enable_security_features("example-org/git-repo")
 
         # Should have made multiple API calls for different features
         assert mock_api.call_count >= 3
@@ -159,7 +159,7 @@ class TestEnableSecurityFeatures:
             return (0, "")
 
         with patch("devbench.github.security._gh_api", side_effect=api_side_effect):
-            results = enable_security_features("caylent-solutions/git-repo")
+            results = enable_security_features("example-org/git-repo")
 
         assert results["codeql"] is False
         assert results["dependabot_alerts"] is True
@@ -246,11 +246,11 @@ class TestGetSecurityReport:
 
         with patch("devbench.github.security._gh_api") as mock_api:
             mock_api.return_value = (0, "[]")
-            report = get_security_report("caylent-solutions/git-repo")
+            report = get_security_report("example-org/git-repo")
 
         assert isinstance(report, SecurityReport)
         assert report.is_clean is True
-        assert report.repo == "caylent-solutions/git-repo"
+        assert report.repo == "example-org/git-repo"
 
     def test_returns_findings_when_alerts_present(self) -> None:
         import json
@@ -277,7 +277,7 @@ class TestGetSecurityReport:
         )
 
         with patch("devbench.github.security._gh_api", side_effect=lambda *a, **kw: next(responses)):
-            report = get_security_report("caylent-solutions/git-repo")
+            report = get_security_report("example-org/git-repo")
 
         assert report.is_clean is False
         assert len(report.findings) == 1
@@ -287,7 +287,7 @@ class TestGetSecurityReport:
         from devbench.github.security import get_security_report
 
         with patch("devbench.github.security._gh_api", return_value=(1, "")):
-            report = get_security_report("caylent-solutions/git-repo")
+            report = get_security_report("example-org/git-repo")
 
         assert report.is_clean is True
         assert report.codeql_enabled is False
@@ -297,7 +297,7 @@ class TestGetSecurityReport:
 
         with patch("devbench.github.security._gh_api", return_value=(0, "not-json")):
             with pytest.raises(RuntimeError, match="Failed to parse"):
-                get_security_report("caylent-solutions/git-repo")
+                get_security_report("example-org/git-repo")
 
     def test_handles_dependabot_alerts(self) -> None:
         import json
@@ -321,7 +321,7 @@ class TestGetSecurityReport:
             return (1, "")  # codeql fails
 
         with patch("devbench.github.security._gh_api", side_effect=api_side_effect):
-            report = get_security_report("caylent-solutions/git-repo")
+            report = get_security_report("example-org/git-repo")
 
         assert report.dependabot_enabled is True
         assert len(report.findings) == 1
@@ -347,7 +347,7 @@ class TestGetSecurityReport:
             return (0, "[]")
 
         with patch("devbench.github.security._gh_api", side_effect=api_side_effect):
-            report = get_security_report("caylent-solutions/git-repo")
+            report = get_security_report("example-org/git-repo")
 
         assert report.secret_scanning_enabled is True
         assert any(f.source == "secret-scanning" for f in report.findings)

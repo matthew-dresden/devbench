@@ -1,9 +1,9 @@
 # DevBench test fixture config -- used by tests/conftest.py
 repos:
-  caylent-solutions/git-repo:
+  example-org/git-repo:
     default_branch: main
     merge_strategy: squash
-  caylent-solutions/devbench:
+  example-org/devbench:
     default_branch: main2
 
 merge_strategy: squash

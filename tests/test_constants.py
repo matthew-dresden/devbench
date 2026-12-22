@@ -363,8 +363,8 @@ class TestAllowedAgentModelShortNamesHaikuRemoval:
     frozenset({'opus', 'sonnet', 'fable'}).
 
     Haiku must not be present -- any value containing 'haiku' in the
-    per-agent YAML block is rejected at config-load time (caylent-solutions/devbench#198).
-    'fable' was added by caylent-solutions/devbench#233 (E3 model refresh) to
+    per-agent YAML block is rejected at config-load time.
+    'fable' was added in the E3 model refresh to
     alias the newly-priced ``claude-fable-5`` model.
     """
 
@@ -374,8 +374,7 @@ class TestAllowedAgentModelShortNamesHaikuRemoval:
         from devbench.constants import ALLOWED_AGENT_MODEL_SHORT_NAMES
 
         assert "haiku" not in ALLOWED_AGENT_MODEL_SHORT_NAMES, (
-            "ALLOWED_AGENT_MODEL_SHORT_NAMES must not contain 'haiku'. "
-            "Haiku is rejected at config-load time (caylent-solutions/devbench#198)."
+            "ALLOWED_AGENT_MODEL_SHORT_NAMES must not contain 'haiku'. Haiku is rejected at config-load time."
         )
 
     @pytest.mark.unit
@@ -387,7 +386,7 @@ class TestAllowedAgentModelShortNamesHaikuRemoval:
         expected = frozenset({"opus", "sonnet", "fable"})
         assert expected == ALLOWED_AGENT_MODEL_SHORT_NAMES, (
             f"ALLOWED_AGENT_MODEL_SHORT_NAMES must equal frozenset({{'opus', 'sonnet', 'fable'}}); "
-            f"got {ALLOWED_AGENT_MODEL_SHORT_NAMES!r} (caylent-solutions/devbench#198, #233)."
+            f"got {ALLOWED_AGENT_MODEL_SHORT_NAMES!r}."
         )
 
     @pytest.mark.unit

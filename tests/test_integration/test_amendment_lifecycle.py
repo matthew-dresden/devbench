@@ -77,7 +77,7 @@ BACKLOG_INDEX_TEMPLATE = """\
 
 | ID | Title | Type | Status | Dependencies | Repo | File Path |
 |----|-------|------|--------|--------------|------|-----------|
-| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T1.md` |
+| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T1.md` |
 """
 
 
@@ -120,8 +120,8 @@ def _amendment_cli_context(workspace: Path, repo: Path) -> Iterator[None]:
         patch("devbench.cli.WORKSPACE_ROOT", workspace),
         patch("devbench.cli.BACKLOG_ROOT", workspace / "backlog"),
         patch("devbench.cli.BACKLOG_INDEX", workspace / "BACKLOG.md"),
-        patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/example": repo}),
-        patch("devbench.cli.resolve_repo", return_value="caylent-solutions/example"),
+        patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/example": repo}),
+        patch("devbench.cli.resolve_repo", return_value="example-org/example"),
         patch("devbench.cli.validate_repo", return_value=None),
     ):
         yield

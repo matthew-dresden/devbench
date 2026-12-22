@@ -120,7 +120,7 @@ This was not possible when a single global `DEVBENCH_CLAUDE_MODEL` applied to al
 > Agent SDK repeatedly dropped the `Agent` tool from Haiku's tool list mid-
 > session, breaking parallel sub-agent dispatch -- so Haiku is now hard-
 > rejected at config-load for every work agent
-> (`caylent-solutions/devbench#198`; this ban is unconditional and not
+> (this ban is unconditional and not
 > softened by cost-optimization goals). Current shipped frontmatter: the
 > executor runs on `sonnet`, the four review judges and the security
 > reviewer all run on `opus`, and `review-supervisor` runs on `sonnet`. See

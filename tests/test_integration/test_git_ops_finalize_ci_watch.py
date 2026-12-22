@@ -29,9 +29,9 @@ from devbench.github.git_ops import CIResult
 # Helpers
 # ---------------------------------------------------------------------------
 
-_REPO = "caylent-solutions/devbench"
+_REPO = "example-org/devbench"
 _BRANCH = "feature/combined"
-_PR_URL = "https://github.com/caylent-solutions/devbench/pull/77"
+_PR_URL = "https://github.com/example-org/devbench/pull/77"
 _TASK_ID = "E7-F2-S1-T1"
 _KNOWN_TASK_ID = "E7-F1-S1-T1"
 

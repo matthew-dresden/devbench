@@ -62,8 +62,7 @@ A second, corroborating fact narrows the likely original cause: ADR-25
 2026-06-10) records: "Haiku was tried for `review-supervisor` and dropped:
 under load the SDK silently removed the Agent tool from haiku's tool list,
 breaking parallel review_team dispatch," and ADR-25 subsequently made
-`haiku` rejected at config-load time for every work agent
-(`caylent-solutions/devbench#198`). `review-supervisor.md`'s current
+`haiku` rejected at config-load time for every work agent. `review-supervisor.md`'s current
 frontmatter on `main` pins `model: sonnet`, not `haiku`. This reproduction
 was run against that current, post-ADR-25 configuration.
 

@@ -630,7 +630,7 @@ class TestRepoPrefixedManifestRows:
             "## Changes Manifest\n\n"
             "| File | Change |\n"
             "|------|--------|\n"
-            "| `caylent-solutions/devbench` -- `src/devbench/cli.py` | modify |\n\n"
+            "| `example-org/devbench` -- `src/devbench/cli.py` | modify |\n\n"
             "## End\n"
         )
         rows = parse_manifest(content)

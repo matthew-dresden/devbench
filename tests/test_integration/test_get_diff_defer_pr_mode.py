@@ -2,7 +2,7 @@
 
 Exercises the full CLI entry point against real git repositories and a
 real backlog workspace. The defer_pr-mode test is the regression pin
-against the 2026-04-20 kanon judge misread: with N prior commits on a
+against the 2026-04-20 examplepm judge misread: with N prior commits on a
 shared branch and one new staged change, get-diff must return only the
 staged change -- not the accumulated branch-vs-default diff.
 
@@ -36,7 +36,7 @@ BACKLOG_INDEX_TEMPLATE = """\
 
 | ID | Title | Type | Status | Dependencies | Repo | File Path |
 |----|-------|------|--------|--------------|------|-----------|
-| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T1.md` |
+| EX-F1-S1-T1 | Sample Task | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T1.md` |
 """
 
 WORK_UNIT_TEMPLATE = """\
@@ -124,8 +124,8 @@ class TestGetDiffDeferPrModeReturnsTaskLocalScope:
             patch("devbench.cli.WORKSPACE_ROOT", workspace),
             patch("devbench.cli.BACKLOG_ROOT", workspace / "backlog"),
             patch("devbench.cli.BACKLOG_INDEX", workspace / "BACKLOG.md"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/example": repo}),
-            patch("devbench.cli.resolve_repo", return_value="caylent-solutions/example"),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/example": repo}),
+            patch("devbench.cli.resolve_repo", return_value="example-org/example"),
             patch("devbench.cli.validate_repo", return_value=None),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.config.DEFER_PR", True),
@@ -156,8 +156,8 @@ class TestGetDiffPerBranchModeUnchanged:
             patch("devbench.cli.WORKSPACE_ROOT", workspace),
             patch("devbench.cli.BACKLOG_ROOT", workspace / "backlog"),
             patch("devbench.cli.BACKLOG_INDEX", workspace / "BACKLOG.md"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/example": repo}),
-            patch("devbench.cli.resolve_repo", return_value="caylent-solutions/example"),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/example": repo}),
+            patch("devbench.cli.resolve_repo", return_value="example-org/example"),
             patch("devbench.cli.validate_repo", return_value=None),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.config.DEFER_PR", False),
@@ -187,8 +187,8 @@ BACKLOG_INDEX_TWO_TASKS_TEMPLATE = """\
 
 | ID | Title | Type | Status | Dependencies | Repo | File Path |
 |----|-------|------|--------|--------------|------|-----------|
-| EX-F1-S1-T1 | Task A | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T1.md` |
-| EX-F1-S1-T2 | Task B | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T2.md` |
+| EX-F1-S1-T1 | Task A | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T1.md` |
+| EX-F1-S1-T2 | Task B | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T2.md` |
 """
 
 WORK_UNIT_TASK_A_TEMPLATE = """\
@@ -290,8 +290,8 @@ class TestGetDiffDeferPrPostCommitTaskAttribution:
             patch("devbench.cli.WORKSPACE_ROOT", workspace),
             patch("devbench.cli.BACKLOG_ROOT", workspace / "backlog"),
             patch("devbench.cli.BACKLOG_INDEX", workspace / "BACKLOG.md"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/example": repo}),
-            patch("devbench.cli.resolve_repo", return_value="caylent-solutions/example"),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/example": repo}),
+            patch("devbench.cli.resolve_repo", return_value="example-org/example"),
             patch("devbench.cli.validate_repo", return_value=None),
             patch("devbench.config.DEFER_PR", True),
         ):

@@ -894,8 +894,8 @@ _BACKLOG_INDEX_TEMPLATE = """\
 
 | ID | Title | Type | Status | Dependencies | Repo | File Path |
 |----|-------|------|--------|--------------|------|-----------|
-| EX-F1-S1-T1 | Progress Task | Task | in-progress | None | caylent-solutions/example | `backlog/EX-F1-S1-T1.md` |
-| EX-F1-S1-T2 | Queued Task | Task | in-queue | None | caylent-solutions/example | `backlog/EX-F1-S1-T2.md` |
+| EX-F1-S1-T1 | Progress Task | Task | in-progress | None | example-org/example | `backlog/EX-F1-S1-T1.md` |
+| EX-F1-S1-T2 | Queued Task | Task | in-queue | None | example-org/example | `backlog/EX-F1-S1-T2.md` |
 """
 
 _TASK_TEMPLATE = """\
@@ -909,7 +909,7 @@ desc
 
 ## Target Repository
 
-- **Repo:** `caylent-solutions/example`
+- **Repo:** `example-org/example`
 - **Branch:** `backlog/{task_id_lower}`
 
 ## Dependencies

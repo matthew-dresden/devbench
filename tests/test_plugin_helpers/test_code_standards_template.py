@@ -64,10 +64,10 @@ class TestEmitCodeStandardsBlock:
         block = cst.emit_code_standards_block(
             tmp_path,
             repo_specific_carve_outs={
-                "src/kanon_cli/repo/": "vendored repo-tool fork",
+                "src/examplepm_cli/repo/": "vendored repo-tool fork",
             },
         )
-        assert "- `src/kanon_cli/repo/` -- vendored repo-tool fork" in block
+        assert "- `src/examplepm_cli/repo/` -- vendored repo-tool fork" in block
         assert "<REPO_CARVE_OUTS>" not in block
 
     def test_no_carve_outs_renders_none(self, tmp_path: Path) -> None:

@@ -1109,7 +1109,7 @@ class TestRefreshOrchLogSourcesShardAware:
     def _seed_post_migration_workspace(self, tmp_path: Path) -> Path:
         """Build a workspace where the historical events live in shards
         and the live log is empty (mirrors the post-migration state we
-        hit on caylent-telemetry-spec). Returns the live log path."""
+        hit on example-telemetry-spec). Returns the live log path."""
         (tmp_path / ".devbench").mkdir()
         # Shards under logs/2026-04/ + logs/2026-05/.
         shard_apr = tmp_path / "logs" / "2026-04" / "E0-F1-S1-T1.jsonl"

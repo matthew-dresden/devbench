@@ -85,7 +85,7 @@ def _write_backlog_index(tmp_path: Path, unit_id: str, *, status: str = "in-revi
 
 
 def _setup_unit(
-    tmp_path: Path, unit_id: str, wu_body: str, *, repo: str = "caylent-solutions/devbench"
+    tmp_path: Path, unit_id: str, wu_body: str, *, repo: str = "example-org/devbench"
 ) -> tuple[Path, MagicMock]:
     """Write a work-unit file and return it plus a mock ``BacklogParser``."""
     backlog_dir = tmp_path / "backlog"
@@ -203,7 +203,7 @@ class TestJourneyJ8HonestBehaviorFix:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             rc = cli.cmd_tdd_gate(unit_id)
         assert rc == 0

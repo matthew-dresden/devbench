@@ -72,7 +72,7 @@ from devbench.plugin_helpers import backlog_post_processor as bpp
 # Scoped to the freshly-authored epic directories (the recommended form).
 result = bpp.run_all(
     Path("backlog"),
-    scope_paths=[Path("backlog/E17-compat-ci-cpk"), Path("backlog/E18-compat-ci-marketplace")],
+    scope_paths=[Path("backlog/E17-compat-ci-example-cpk"), Path("backlog/E18-compat-ci-marketplace")],
 )
 # result == {
 #     "normalize_manifest_column_count": 0,

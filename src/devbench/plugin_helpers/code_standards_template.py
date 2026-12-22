@@ -55,8 +55,8 @@ from pathlib import Path
 # ``<TASK_SPECIFIC_ERROR_PATHS>``, ``<REPO_CARVE_OUTS>``).
 #
 # The body is authored to align with the engineering standards at
-# ``/workspaces/rpm-migration/CLAUDE.md`` (the operator's source-of-truth
-# for kanon-deps-work). Other workspaces can replace this body wholesale
+# ``/workspaces/example-migration/CLAUDE.md`` (the operator's source-of-truth
+# for examplepm-deps-work). Other workspaces can replace this body wholesale
 # by shipping their own ``code-standards-canonical.md`` override.
 _CANONICAL_CODE_STANDARDS = (
     "### Code Standards\n"

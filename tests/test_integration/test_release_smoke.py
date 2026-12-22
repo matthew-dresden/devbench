@@ -39,7 +39,7 @@ def _make_unit(unit_id: str = "E0-F1-S1-T1") -> WorkUnit:
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=Path(f"backlog/{unit_id}.md"),
-        repo="caylent-solutions/devbench",
+        repo="example-org/devbench",
         branch=f"backlog/{unit_id.lower()}",
         dependencies=[],
     )
@@ -72,7 +72,7 @@ def _seed_repo(tmp_path: Path, with_orphan: bool = False) -> Path:
 
 def _make_mock_ops(
     *,
-    create_pr_url: str = "https://github.com/caylent-solutions/devbench/pull/42",
+    create_pr_url: str = "https://github.com/example-org/devbench/pull/42",
     wait_for_checks_returns: bool = True,
 ) -> MagicMock:
     from devbench.github.git_ops import CIResult
@@ -116,7 +116,7 @@ class TestReleaseSmoke:
         ops = _make_mock_ops()
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
@@ -138,7 +138,7 @@ class TestReleaseSmoke:
         ops.fetch_run_log.return_value = "ruff E501\n"
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
@@ -167,7 +167,7 @@ class TestReleaseSmoke:
         )
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
@@ -191,7 +191,7 @@ class TestReleaseSmoke:
         ops = _make_mock_ops()
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
@@ -272,7 +272,7 @@ class TestReleaseSmoke:
         with (
             patch(
                 "devbench.cli._resolve_git_ops_context",
-                return_value=(unit_in_review, "caylent-solutions/devbench", tmp_path),
+                return_value=(unit_in_review, "example-org/devbench", tmp_path),
             ),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
             patch("devbench.cli.BacklogManager", return_value=mgr),

@@ -4257,7 +4257,7 @@ class TestValidateSourceTestPairs:
             backlog_dir,
             "EX-F1-S1-T1",
             "ex/foo",
-            "| `src/kanon_cli/telemetry/event.py` | new |\n| `tests/unit/test_telemetry_event.py` | new |\n",
+            "| `src/examplepm_cli/telemetry/event.py` | new |\n| `tests/unit/test_telemetry_event.py` | new |\n",
         )
         self.H.make_index(
             tmp_path,
@@ -5399,7 +5399,7 @@ class TestValidateNoOrphanPathTokens:
         assert "Definition of Done" in orphans[0]
 
     def test_task_id_placeholder_does_not_match_resolved_manifest(self, tmp_path: Path, backlog_dir: Path) -> None:
-        """The original caylent-telemetry-teardown bug: AC says <TASK-ID>, manifest has resolved ID."""
+        """The original example-telemetry-teardown bug: AC says <TASK-ID>, manifest has resolved ID."""
         repo = "ex/foo"
         self._make_task_with_sections(
             backlog_dir,

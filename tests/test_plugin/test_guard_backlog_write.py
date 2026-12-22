@@ -171,12 +171,12 @@ class TestGuardBacklogWriteRegressionUnchanged:
         assert "rule 10" in result.stderr
 
     def test_rule_11_checkout_prefix_still_enforced(self, tmp_path: Path) -> None:
-        yaml_content = "repos:\n  org/kanon:\n    checkout_directory: kanon\n"
+        yaml_content = "repos:\n  org/examplepm:\n    checkout_directory: examplepm\n"
         config_dir = tmp_path / "backlog" / "config"
         config_dir.mkdir(parents=True)
         (config_dir / "devbench.yaml").write_text(yaml_content)
 
-        content = "## Changes Manifest\n| `kanon/src/foo.py` | add feature |\n"
+        content = "## Changes Manifest\n| `examplepm/src/foo.py` | add feature |\n"
         payload = {
             "tool_name": "Write",
             "tool_input": {"file_path": "backlog/E1-F1-S1-T2.md", "content": content},

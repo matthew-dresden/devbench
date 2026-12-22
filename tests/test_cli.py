@@ -46,7 +46,7 @@ def mock_units() -> list[WorkUnit]:
             status=WorkUnitStatus.DONE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         ),
         WorkUnit(
@@ -55,7 +55,7 @@ def mock_units() -> list[WorkUnit]:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=["E0-F1-S1-T1"],
         ),
         WorkUnit(
@@ -64,7 +64,7 @@ def mock_units() -> list[WorkUnit]:
             status=WorkUnitStatus.BLOCKED,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T3.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         ),
     ]
@@ -110,7 +110,7 @@ class TestCmdStatus:
             status=WorkUnitStatus.DONE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("t.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -149,7 +149,7 @@ class TestCmdStatus:
                     status=WorkUnitStatus.DRAFT,
                     unit_type=WorkUnitType.TASK,
                     file_path=Path(f"backlog/E0-F1-S1-T{i + 1}.md"),
-                    repo="caylent-solutions/git-repo",
+                    repo="example-org/git-repo",
                     dependencies=[],
                 ),
             )
@@ -162,7 +162,7 @@ class TestCmdStatus:
                     status=WorkUnitStatus.IN_QUEUE,
                     unit_type=WorkUnitType.TASK,
                     file_path=Path(f"backlog/E0-F1-S1-T{idx}.md"),
-                    repo="caylent-solutions/git-repo",
+                    repo="example-org/git-repo",
                     dependencies=[],
                 ),
             )
@@ -259,8 +259,7 @@ class TestCmdStatusDraftRowIntegration:
         for unit_id, unit_type, status in rows:
             file_path = f"backlog/{unit_id}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | "
-                f"caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | example-org/test-repo | `{file_path}` |"
             )
             wu_body = f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n"
             (wu_dir / f"{unit_id}.md").write_text(wu_body)
@@ -327,8 +326,7 @@ class TestCmdStatusDetail:
         for unit_id, unit_type, status, deps, basename, comments in rows:
             file_path = f"backlog/{basename}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | "
-                f"caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | example-org/test-repo | `{file_path}` |"
             )
             wu_body = f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n"
             if deps and deps != "None":
@@ -425,7 +423,7 @@ class TestCmdNext:
         # caught here rather than at a downstream parser.
         assert data["id"] == "E0-F1-S1-T2"
         assert data["title"] == "Second Task"
-        assert data["repo"] == "caylent-solutions/git-repo"
+        assert data["repo"] == "example-org/git-repo"
         assert data["file_path"] == str(Path("backlog/E0-F1-S1-T2.md"))
         assert data["dependencies"] == ["E0-F1-S1-T1"]
 
@@ -436,7 +434,7 @@ class TestCmdNext:
             status=WorkUnitStatus.DONE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("t.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -475,7 +473,7 @@ class TestCmdNext:
                 status=WorkUnitStatus.BLOCKED,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path("t1.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=["T2"],
             ),
             WorkUnit(
@@ -484,7 +482,7 @@ class TestCmdNext:
                 status=WorkUnitStatus.BLOCKED,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path("t2.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=["T1"],
             ),
             WorkUnit(
@@ -493,7 +491,7 @@ class TestCmdNext:
                 status=WorkUnitStatus.HOLD,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path("t3.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             ),
         ]
@@ -542,7 +540,7 @@ class TestCmdNext:
         data = json.loads(capsys.readouterr().out.strip())
         assert data["id"] == "E0-F1-S1-T2"
         assert data["title"] == "Second Task"
-        assert data["repo"] == "caylent-solutions/git-repo"
+        assert data["repo"] == "example-org/git-repo"
         assert "file_path" in data
         assert "dependencies" in data
 
@@ -561,7 +559,7 @@ class TestDetectUnitsDependencyCycle:
             status=WorkUnitStatus.BLOCKED,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"{unit_id}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=deps,
         )
 
@@ -603,7 +601,7 @@ class TestCmdNextScopeFilter:
                 status=WorkUnitStatus.IN_QUEUE,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path(f"backlog/{wu_id}.md"),
-                repo="caylent-solutions/devbench",
+                repo="example-org/devbench",
                 dependencies=[],
             )
             for wu_id in ids
@@ -912,9 +910,9 @@ class TestCmdNextScopeFilter:
             "# Backlog\n\n"
             "| ID | Title | Type | Status | Repo | Branch | File |\n"
             "|----|-------|------|--------|------|--------|------|\n"
-            "| E1-F1-S1-T1 | Alpha Task | Task | in-queue | caylent-solutions/devbench"
+            "| E1-F1-S1-T1 | Alpha Task | Task | in-queue | example-org/devbench"
             " | feat/test | backlog/E1-F1-S1-T1.md |\n"
-            "| E2-F1-S1-T1 | Beta Task | Task | in-queue | caylent-solutions/devbench"
+            "| E2-F1-S1-T1 | Beta Task | Task | in-queue | example-org/devbench"
             " | feat/test | backlog/E2-F1-S1-T1.md |\n"
         )
 
@@ -961,7 +959,7 @@ class TestCmdNextScopeFilter:
             "# Backlog\n\n"
             "| ID | Title | Type | Status | Repo | Branch | File |\n"
             "|----|-------|------|--------|------|--------|------|\n"
-            "| E1-F1-S1-T1 | Alpha Task | Task | in-queue | caylent-solutions/devbench"
+            "| E1-F1-S1-T1 | Alpha Task | Task | in-queue | example-org/devbench"
             " | feat/test | backlog/E1-F1-S1-T1.md |\n"
         )
         dep_header = "## Dependencies\n\n| ID | Title | Status |\n|----|-------|--------|\n"
@@ -1156,7 +1154,7 @@ class TestCmdClaim:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -1238,7 +1236,7 @@ class TestCmdClaimQuarantinesForeignWork:
     unit into a stopped run.
     """
 
-    _REPO = "caylent-solutions/git-repo"
+    _REPO = "example-org/git-repo"
 
     def _git_repo(self, tmp_path: Path) -> Path:
         """Create a real git repo with one committed baseline and a clean tree."""
@@ -1543,7 +1541,7 @@ class TestCmdClaimAtomicArbitration:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         return unit, wu_file
@@ -1733,7 +1731,7 @@ class TestCmdClaimAtomicArbitration:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_mgr = MagicMock()
@@ -2326,7 +2324,7 @@ class TestCmdSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.EPIC,
             file_path=Path("backlog/E1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -2350,7 +2348,7 @@ class TestCmdSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.FEATURE,
             file_path=Path("backlog/E1-F1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -2373,7 +2371,7 @@ class TestCmdSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.STORY,
             file_path=Path("backlog/E1-F1-S1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -2396,7 +2394,7 @@ class TestCmdSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E1-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         wu_file = backlog_dir / "E1-F1-S1-T1.md"
@@ -2427,7 +2425,7 @@ class TestCmdSetStatus:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.EPIC,
             file_path=Path("backlog/E0.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         units_with_epic = [epic_unit, *mock_units]
@@ -2500,7 +2498,7 @@ class TestCmdSetStatusBulkIntegration:
         for uid, status in units:
             file_path = f"backlog/{uid}.md"
             title_status = status.replace("-", " ").title()
-            rows += f"| {uid} | Task {uid} | Task | {title_status} | None | caylent/r | `{file_path}` |\n"
+            rows += f"| {uid} | Task {uid} | Task | {title_status} | None | example-org/r | `{file_path}` |\n"
         backlog_index = tmp_path / "BACKLOG.md"
         backlog_index.write_text(header + rows)
 
@@ -2863,7 +2861,7 @@ class TestCmdSetStatusBulkIntegration:
         for uid, status, utype in units:
             file_path = f"backlog/{uid}.md"
             title_status = status.replace("-", " ").title()
-            rows += f"| {uid} | {utype} {uid} | {utype} | {title_status} | None | caylent/r | `{file_path}` |\n"
+            rows += f"| {uid} | {utype} {uid} | {utype} | {title_status} | None | example-org/r | `{file_path}` |\n"
         backlog_index = tmp_path / "BACKLOG.md"
         backlog_index.write_text(header + rows)
 
@@ -3069,7 +3067,7 @@ class TestCmdMarkDoneGatedBlock:
             status=WorkUnitStatus.IN_REVIEW,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -3312,7 +3310,7 @@ class TestCmdDeclineCitation:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -3816,7 +3814,7 @@ class TestCmdGitOpsSubmoduleGate:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E202-F1-S1-T3.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -3842,7 +3840,7 @@ class TestCmdGitOpsSubmoduleGate:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -3867,7 +3865,7 @@ class TestCmdGitOpsSubmoduleGate:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", True),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -3875,7 +3873,7 @@ class TestCmdGitOpsSubmoduleGate:
 
         assert result == 0
         mock_ops.update_parent_submodule_ref.assert_called_once_with(
-            "caylent-solutions/devbench",
+            "example-org/devbench",
             repo_path,
             "chore: update devbench submodule after E202-F1-S1-T3",
         )
@@ -3892,7 +3890,7 @@ class TestCmdGitOpsChecksGate:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E202-F1-S1-T2.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -3916,7 +3914,7 @@ class TestCmdGitOpsChecksGate:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.config.CI_FAILURE_RETRY_ENABLED", False),
@@ -3944,7 +3942,7 @@ class TestCmdGitOpsChecksGate:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -3965,7 +3963,7 @@ class TestCmdEnsureBranch:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E202-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -3983,14 +3981,14 @@ class TestCmdEnsureBranch:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
             result = cli.cmd_ensure_branch("E202-F1-S1-T1")
 
         assert result == 0
         mock_ops.ensure_branch.assert_called_once_with(
-            "caylent-solutions/devbench",
+            "example-org/devbench",
             repo_path,
             "backlog/e202-f1-s1-t1",
         )
@@ -4021,13 +4019,13 @@ class TestCmdEnsureBranch:
         mock_ops = MagicMock()
         repo_path = tmp_path / "devbench"
         mock_runtime_cfg = RuntimeConfig(
-            repos={"caylent-solutions/devbench": RepoConfig(branch_prefix="wg_004")},
+            repos={"example-org/devbench": RepoConfig(branch_prefix="wg_004")},
             git_ops=GitOpsConfig(),
         )
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.RUNTIME_CONFIG", mock_runtime_cfg),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -4035,7 +4033,7 @@ class TestCmdEnsureBranch:
 
         assert result == 0
         mock_ops.ensure_branch.assert_called_once_with(
-            "caylent-solutions/devbench",
+            "example-org/devbench",
             repo_path,
             "backlog/wg_004/e202-f1-s1-t1",
         )
@@ -4051,13 +4049,13 @@ class TestCmdEnsureBranch:
         mock_ops = MagicMock()
         repo_path = tmp_path / "devbench"
         mock_runtime_cfg = RuntimeConfig(
-            repos={"caylent-solutions/devbench": RepoConfig(branch_prefix="wg_004")},
+            repos={"example-org/devbench": RepoConfig(branch_prefix="wg_004")},
             git_ops=GitOpsConfig(single_branch="feat/batch"),
         )
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.RUNTIME_CONFIG", mock_runtime_cfg),
             patch("devbench.config.SINGLE_BRANCH", "feat/batch"),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
@@ -4066,7 +4064,7 @@ class TestCmdEnsureBranch:
 
         assert result == 0
         mock_ops.ensure_branch.assert_called_once_with(
-            "caylent-solutions/devbench",
+            "example-org/devbench",
             repo_path,
             "wg_004/feat/batch",
         )
@@ -4083,7 +4081,7 @@ class TestCmdGitOpsPostMergeCheckout:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E224-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4105,14 +4103,14 @@ class TestCmdGitOpsPostMergeCheckout:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
             result = cli.cmd_git_ops("E224-F1-S1-T1")
 
         assert result == 0
-        mock_ops.checkout_default_branch.assert_called_once_with("caylent-solutions/devbench", repo_path)
+        mock_ops.checkout_default_branch.assert_called_once_with("example-org/devbench", repo_path)
 
     def test_cmd_git_ops_calls_checkout_before_submodule_update(self, tmp_path: Path) -> None:
         """
@@ -4135,7 +4133,7 @@ class TestCmdGitOpsPostMergeCheckout:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", True),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -4156,7 +4154,7 @@ class TestCmdGitOpsConflictingRetry:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E224-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4185,7 +4183,7 @@ class TestCmdGitOpsConflictingRetry:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -4193,7 +4191,7 @@ class TestCmdGitOpsConflictingRetry:
 
         assert result == 0
         mock_ops.rebase_and_force_push.assert_called_once_with(
-            "caylent-solutions/devbench",
+            "example-org/devbench",
             repo_path,
             "backlog/e224-f1-s1-t1",
         )
@@ -4226,7 +4224,7 @@ class TestCmdGitOpsConflictingRetry:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -4250,7 +4248,7 @@ class TestCmdGetDiff:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E225-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4277,7 +4275,7 @@ class TestCmdGetDiff:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main3"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -4312,7 +4310,7 @@ class TestCmdGetDiff:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main3"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -4352,7 +4350,7 @@ class TestCmdGetDiff:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main3"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -4377,7 +4375,7 @@ class TestCmdReadUnitStripComments:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=wu_file,
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4404,7 +4402,7 @@ class TestCmdReadUnitStripComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
         ):
             result = cli.cmd_read_unit("--strip-comments", "E216-F1-S1-T1")
 
@@ -4432,7 +4430,7 @@ class TestCmdReadUnitStripComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
         ):
             result = cli.cmd_read_unit("E216-F1-S1-T1")
 
@@ -4465,7 +4463,7 @@ class TestCmdReadUnitStripComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
         ):
             result = cli.cmd_read_unit("--strip-comments", "E216-F1-S1-T1")
 
@@ -4502,7 +4500,7 @@ class TestCmdLogComment:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=backlog_dir / "E0-F1-S1-T1.md",
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -4574,7 +4572,7 @@ def _make_git_ops_unit(unit_id: str = "E230-F1-S1-T1") -> WorkUnit:
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=Path(f"backlog/{unit_id}.md"),
-        repo="caylent-solutions/devbench",
+        repo="example-org/devbench",
         dependencies=[],
     )
 
@@ -4612,7 +4610,7 @@ class TestCmdGitOpsEventComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
@@ -4643,7 +4641,7 @@ class TestCmdGitOpsEventComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
@@ -4678,7 +4676,7 @@ class TestCmdGitOpsEventComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
@@ -4708,7 +4706,7 @@ class TestCmdGitOpsEventComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
@@ -4739,7 +4737,7 @@ class TestCmdGitOpsEventComments:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
@@ -4777,7 +4775,7 @@ class TestCmdMarkDoneEventComment:
             status=WorkUnitStatus.IN_REVIEW,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4837,7 +4835,7 @@ class TestCmdMarkDoneEventComment:
             status=WorkUnitStatus.IN_REVIEW,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4898,7 +4896,7 @@ class TestResolveUnitFile:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E230-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         wu_file = tmp_path / "backlog" / "E230-F1-S1-T1.md"
@@ -4922,7 +4920,7 @@ class TestResolveUnitFile:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E230-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         # No file is created -- both paths will be missing
@@ -4943,7 +4941,7 @@ class TestResolveUnitFile:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E230-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         # File exists only under workspace_root
@@ -4990,7 +4988,7 @@ def _make_backlog_index_for_tdd(tmp_path: Path, unit_id: str, wu_file: Path) -> 
         "## Full Work Unit Index\n\n"
         "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
         "|-----|-------|------|--------|-------------|------|----------|\n"
-        f"| {unit_id} | TDD Test | Task | in-progress | None | caylent-solutions/devbench |"
+        f"| {unit_id} | TDD Test | Task | in-progress | None | example-org/devbench |"
         f" `backlog/{unit_id}.md` |\n"
     )
     idx = tmp_path / "BACKLOG.md"
@@ -5015,7 +5013,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5045,7 +5043,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5074,7 +5072,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5103,7 +5101,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5131,7 +5129,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5166,7 +5164,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5197,7 +5195,7 @@ class TestCmdLogTdd:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E231-F2-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5244,7 +5242,7 @@ def _make_tdd_test_work_unit(unit_id: str = "E231-F2-S1-T1") -> WorkUnit:
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=Path(f"backlog/{unit_id}.md"),
-        repo="caylent-solutions/devbench",
+        repo="example-org/devbench",
         dependencies=[],
     )
 
@@ -5531,7 +5529,7 @@ class TestWriteRedObservedEntry:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5755,7 +5753,7 @@ class TestCmdStatusActiveUnits:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         in_review_unit = WorkUnit(
@@ -5764,7 +5762,7 @@ class TestCmdStatusActiveUnits:
             status=WorkUnitStatus.IN_REVIEW,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -5852,7 +5850,7 @@ class TestCmdReadUnitFileResolution:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=file_path,
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -5884,7 +5882,7 @@ class TestCmdReadUnitFileResolution:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli.BACKLOG_ROOT", tmp_path / "missing_backlog"),
             patch("devbench.cli.WORKSPACE_ROOT", workspace),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
         ):
             result = cli.cmd_read_unit("E0-F1-S1-T1")
 
@@ -5921,7 +5919,7 @@ class TestCmdGetDiffEdgeCases:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -5968,7 +5966,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.get_configured_default_branch", return_value=None),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -5993,7 +5991,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.get_configured_default_branch", return_value=None),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -6022,7 +6020,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -6052,7 +6050,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -6083,7 +6081,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -6112,7 +6110,7 @@ class TestCmdGetDiffEdgeCases:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
@@ -6136,7 +6134,7 @@ class TestCmdGetDiffManifestScoping:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -6155,7 +6153,7 @@ class TestCmdGetDiffManifestScoping:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_repo_dir}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_repo_dir}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
         ):
             result = cli.cmd_get_diff("E0-F1-S1-T1")
@@ -6192,7 +6190,7 @@ class TestCmdGetDiffManifestScoping:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_repo_dir}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_repo_dir}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
         ):
             result = cli.cmd_get_diff("E0-F1-S1-T1")
@@ -6222,7 +6220,7 @@ class TestCmdGetDiffManifestScoping:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
             result = cli.cmd_get_diff("E0-F1-S1-T1")
@@ -6247,7 +6245,7 @@ class TestCmdGetDiffManifestScoping:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
         ):
             result = cli.cmd_get_diff("E0-F1-S1-T1")
 
@@ -6270,7 +6268,7 @@ class TestCmdGetDiffTaskCommitAttribution:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -6301,7 +6299,7 @@ class TestCmdGetDiffTaskCommitAttribution:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
         ):
@@ -6341,7 +6339,7 @@ class TestCmdGetDiffTaskCommitAttribution:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
         ):
@@ -6382,7 +6380,7 @@ class TestCmdGetDiffTaskCommitAttribution:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
         ):
@@ -6408,7 +6406,7 @@ class TestCmdCheckManifestScope:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -6428,7 +6426,7 @@ class TestCmdCheckManifestScope:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_repo_dir}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_repo_dir}),
         ):
             result = cli.cmd_check_manifest_scope("E0-F1-S1-T1")
 
@@ -6451,7 +6449,7 @@ class TestCmdCheckManifestScope:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_repo_dir}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_repo_dir}),
         ):
             result = cli.cmd_check_manifest_scope("E0-F1-S1-T1")
 
@@ -6477,7 +6475,7 @@ class TestCmdCheckManifestScope:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
         ):
             result = cli.cmd_check_manifest_scope("E0-F1-S1-T1")
 
@@ -6538,7 +6536,7 @@ class TestChangesManifestJudgeAutoFailsOnManifestMismatch:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -6555,7 +6553,7 @@ class TestChangesManifestJudgeAutoFailsOnManifestMismatch:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_repo_dir}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_repo_dir}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
         ):
             diff_rc = cli.cmd_get_diff("E0-F1-S1-T1")
@@ -6592,7 +6590,7 @@ class TestCmdGetDiffModeAware:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -6624,7 +6622,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", False),
@@ -6660,7 +6658,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6697,7 +6695,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6745,7 +6743,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6785,7 +6783,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6826,7 +6824,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6861,7 +6859,7 @@ class TestCmdGetDiffModeAware:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": repo_path}),
             patch("devbench.cli.get_configured_default_branch", return_value="main"),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.config.DEFER_PR", True),
@@ -6889,7 +6887,7 @@ class TestCmdLogVerdictFileResolution:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -6925,7 +6923,7 @@ class TestCmdLogCommentNoCommentsSection:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=backlog_dir / "E0-F1-S1-T1.md",
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -6969,7 +6967,7 @@ class TestCmdRunTests:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -7015,7 +7013,7 @@ class TestCmdRunTests:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
             result = cli.cmd_run_tests("E0-F1-S1-T1")
@@ -7039,7 +7037,7 @@ class TestCmdRunTests:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
         ):
             result = cli.cmd_run_tests("E0-F1-S1-T1")
@@ -7059,7 +7057,7 @@ class TestCmdLogVerdict:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -7163,7 +7161,7 @@ class TestLogVerdictRetryBudget:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -7191,7 +7189,7 @@ class TestLogVerdictRetryBudget:
         index.write_text(
             "| ID | Title | Type | Status | Repo | Deps | File |\n"
             "|---|---|---|---|---|---|---|\n"
-            "| E0-F1-S1-T1 | Test Task | Task | in-progress | caylent-solutions/git-repo |  | "
+            "| E0-F1-S1-T1 | Test Task | Task | in-progress | example-org/git-repo |  | "
             "backlog/E0-F1-S1-T1.md |\n",
             encoding="utf-8",
         )
@@ -7329,7 +7327,7 @@ class TestCmdLogCommentFileResolution:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7367,7 +7365,7 @@ class TestCmdLogTddFileResolution:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7396,7 +7394,7 @@ class TestCmdEnsureBranchNoLocalPath:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7436,7 +7434,7 @@ class TestResolveGitOpsContext:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7463,7 +7461,7 @@ class TestCmdGitOpsDeferMode:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7474,7 +7472,7 @@ class TestCmdGitOpsDeferMode:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.config.DEFER_PR", True),
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
@@ -7497,7 +7495,7 @@ class TestCmdGitOpsBadPrNumber:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -7510,7 +7508,7 @@ class TestCmdGitOpsBadPrNumber:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):
@@ -7532,11 +7530,11 @@ class TestCmdGitOpsFinalizeHappyPath:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=0) as mock_handler,
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 0
         mock_ops.commit_and_push.assert_called_once()
@@ -7553,7 +7551,7 @@ class TestCmdGitOpsFinalizeHappyPath:
         mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/99"
         mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
         mock_runtime_cfg = RuntimeConfig(
-            repos={"caylent-solutions/git-repo": RepoConfig(branch_prefix="wg_004")},
+            repos={"example-org/git-repo": RepoConfig(branch_prefix="wg_004")},
             git_ops=GitOpsConfig(single_branch="feature/combined"),
         )
 
@@ -7561,11 +7559,11 @@ class TestCmdGitOpsFinalizeHappyPath:
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
             patch("devbench.cli.RUNTIME_CONFIG", mock_runtime_cfg),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=0),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 0
         pushed_branch = mock_ops.commit_and_push.call_args.args[2]
@@ -7578,7 +7576,7 @@ class TestCmdGitOpsFinalizeHappyPath:
             patch("devbench.config.DEFER_PR", True),
             patch("devbench.cli.REPO_LOCAL_PATHS", {}),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 1
         assert "no local path" in capsys.readouterr().err.lower()
@@ -7592,11 +7590,11 @@ class TestCmdGitOpsFinalizeHappyPath:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=0),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 0
         mock_ops.merge_pr.assert_not_called()
@@ -7610,11 +7608,11 @@ class TestCmdGitOpsFinalizeHappyPath:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=2),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 2
 
@@ -7627,11 +7625,11 @@ class TestCmdGitOpsFinalizeHappyPath:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=2),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 2
 
@@ -7644,11 +7642,11 @@ class TestCmdGitOpsFinalizeHappyPath:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=2),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 2
 
@@ -7870,8 +7868,7 @@ class TestFireOrchestratorStopNotificationProgress:
         for unit_id, unit_type, status in rows:
             file_path = f"backlog/{unit_id}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | "
-                f"caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | example-org/test-repo | `{file_path}` |"
             )
             (wu_dir / f"{unit_id}.md").write_text(f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n")
         index_path = tmp_path / "BACKLOG.md"
@@ -9214,7 +9211,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T1.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                     WorkUnit(
@@ -9223,7 +9220,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T2.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                 ],
@@ -9259,7 +9256,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T1.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                 ],
@@ -9294,7 +9291,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T1.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                 ],
@@ -9354,7 +9351,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T1.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                     WorkUnit(
@@ -9363,7 +9360,7 @@ class TestCmdStartScopeOverlap:
                         status=WorkUnitStatus.IN_QUEUE,
                         unit_type=WorkUnitType.TASK,
                         file_path=Path("backlog/E1-F1-S1-T2.md"),
-                        repo="caylent-solutions/devbench",
+                        repo="example-org/devbench",
                         dependencies=[],
                     ),
                 ],
@@ -9676,7 +9673,7 @@ class TestGitOpsDeferred:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_ops = MagicMock()
@@ -9692,14 +9689,14 @@ class TestGitOpsDeferred:
             result = cli._git_ops_deferred(
                 "E0-F1-S1-T1",
                 unit,
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
             )
 
         assert result == 0
         mock_ops.commit_local.assert_called_once_with(
-            "caylent-solutions/git-repo",
+            "example-org/git-repo",
             tmp_path,
             "feature/x",
             "E0-F1-S1-T1: Test Task",
@@ -9716,7 +9713,7 @@ class TestGitOpsDeferred:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         call_order: list[str] = []
@@ -9734,7 +9731,7 @@ class TestGitOpsDeferred:
             cli._git_ops_deferred(
                 "E0-F1-S1-T1",
                 unit,
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
             )
@@ -9752,7 +9749,7 @@ class TestGitOpsDeferred:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_ops = MagicMock()
@@ -9772,7 +9769,7 @@ class TestGitOpsDeferred:
             result = cli._git_ops_deferred(
                 "E0-F1-S1-T1",
                 unit,
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
             )
@@ -9793,7 +9790,7 @@ class TestCmdGitOpsFinalize:
     ) -> None:
         """cmd_git_ops_finalize returns 1 when SINGLE_BRANCH is not set."""
         with patch("devbench.config.SINGLE_BRANCH", None):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 1
         assert "single_branch" in capsys.readouterr().err.lower()
@@ -9807,7 +9804,7 @@ class TestCmdGitOpsFinalize:
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", False),
         ):
-            result = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            result = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert result == 1
         assert "defer_pr" in capsys.readouterr().err.lower()
@@ -9834,7 +9831,7 @@ class TestCmdGitOpsFinalizeNotifications:
             status=getattr(WorkUnitStatus, status_attr),
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -9859,18 +9856,18 @@ class TestCmdGitOpsFinalizeNotifications:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=0),
             patch("devbench.notifications.notify_pr_opened", _capture),
         ):
-            rc = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            rc = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert rc == 0
         assert captured, "notify_pr_opened must fire on fresh PR creation"
         unit_id, repo, pr_url = captured[-1]
         assert pr_url == "https://github.com/org/repo/pull/99"
-        assert repo == "caylent-solutions/git-repo"
+        assert repo == "example-org/git-repo"
         assert unit_id, "rep unit id must be non-empty"
 
     @pytest.mark.unit
@@ -9893,7 +9890,7 @@ class TestCmdGitOpsFinalizeNotifications:
         with (
             patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
             patch("devbench.config.DEFER_PR", True),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/git-repo": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
             patch("devbench.cli._handle_finalize_ci_result", return_value=0),
             patch(
@@ -9901,7 +9898,7 @@ class TestCmdGitOpsFinalizeNotifications:
                 lambda *a, **kw: captured.append(a),
             ),
         ):
-            rc = cli.cmd_git_ops_finalize("caylent-solutions/git-repo")
+            rc = cli.cmd_git_ops_finalize("example-org/git-repo")
 
         assert rc == 0
         assert not captured, f"notify_pr_opened MUST NOT fire on PR reuse (#220); captured={captured!r}"
@@ -9930,14 +9927,14 @@ class TestCmdGitOpsFinalizeNotifications:
                 ci_result=CIResult.FAILED_KNOWN_TASK(task_id="E1-F1-S1-T1"),
                 pr_url="https://github.com/org/repo/pull/99",
                 mgr=mgr,
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
             )
 
         assert rc == 2
         assert captured, "notify_ci_failure was never called on FAILED_KNOWN_TASK"
         unit_id, repo, pr_url, attempt = captured[-1]
         assert unit_id == "E1-F1-S1-T1"
-        assert repo == "caylent-solutions/git-repo"
+        assert repo == "example-org/git-repo"
         assert pr_url == "https://github.com/org/repo/pull/99"
         assert attempt == 1, "Finalize path has no retry counter today; sentinel attempt=1 documented"
 
@@ -9970,7 +9967,7 @@ class TestCmdGitOpsFinalizeNotifications:
                 ci_result=CIResult.FAILED_UNKNOWN,
                 pr_url="https://github.com/org/repo/pull/99",
                 mgr=mgr,
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
             )
 
         assert rc == 2
@@ -10009,14 +10006,14 @@ class TestCmdGitOpsFinalizeNotifications:
                 ci_result=CIResult.GREEN,
                 pr_url="https://github.com/org/repo/pull/99",
                 mgr=mgr,
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
             )
 
         assert rc == 0
         assert captured_pass, "notify_ci_pass must fire on CI GREEN (#219 Bundle C)"
         unit_id, repo, pr_url = captured_pass[-1]
         assert pr_url == "https://github.com/org/repo/pull/99"
-        assert repo == "caylent-solutions/git-repo"
+        assert repo == "example-org/git-repo"
         # No active WU -> falls back to symbolic "finalize" sentinel.
         assert unit_id == "finalize"
         assert not captured_failure, "notify_ci_failure must NOT fire on GREEN"
@@ -10041,7 +10038,7 @@ class TestCmdGitOpsFinalizeNotifications:
                 ci_result=CIResult.TIMEOUT,
                 pr_url="https://github.com/org/repo/pull/99",
                 mgr=mgr,
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
             )
 
         assert rc == 2
@@ -10102,8 +10099,8 @@ def _patched_amendment_cli(workspace: Path, repo: Path) -> Iterator[None]:
         patch("devbench.cli.WORKSPACE_ROOT", workspace),
         patch("devbench.cli.BACKLOG_ROOT", workspace / "backlog"),
         patch("devbench.cli.BACKLOG_INDEX", workspace / "BACKLOG.md"),
-        patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/example": repo}),
-        patch("devbench.cli.resolve_repo", return_value="caylent-solutions/example"),
+        patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/example": repo}),
+        patch("devbench.cli.resolve_repo", return_value="example-org/example"),
         patch("devbench.cli.validate_repo", return_value=None),
     ):
         yield
@@ -10135,7 +10132,7 @@ class TestCmdRequestAmendment:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| EX-F1-S1-T1 | Sample | Task | in-progress | None | caylent-solutions/example "
+            "| EX-F1-S1-T1 | Sample | Task | in-progress | None | example-org/example "
             "| `backlog/EX-F1-S1-T1.md` |\n",
             encoding="utf-8",
         )
@@ -11084,7 +11081,7 @@ class TestCmdSweepProposals:
         parser = MagicMock()
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser.parse_index.return_value = [unit]
 
         with (
@@ -11137,7 +11134,7 @@ class TestCmdSweepProposals:
         parser = MagicMock()
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser.parse_index.return_value = [unit]
 
         with (
@@ -11255,7 +11252,7 @@ class TestCmdSweepAutoAccept:
         write_proposal(tmp_path, proposal)
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
 
@@ -11287,7 +11284,7 @@ class TestCmdSweepAutoAccept:
         write_proposal(tmp_path, proposal)
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
 
@@ -11338,7 +11335,7 @@ class TestCmdSweepAutoAccept:
         write_proposal(tmp_path, proposal)
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
 
@@ -11367,7 +11364,7 @@ class TestCmdSweepAutoAccept:
         write_proposal(tmp_path, proposal)
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
 
@@ -11403,7 +11400,7 @@ class TestCmdSweepAutoAccept:
         write_proposal(tmp_path, proposal)
         unit = MagicMock()
         unit.id = "E0-F1-S1-T1"
-        unit.repo = "caylent-solutions/example"
+        unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [unit]
 
@@ -11468,7 +11465,7 @@ class TestCmdSweepAutoAccept:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Source | Task | blocked | None | caylent-solutions/example | "
+            "| E0-F1-S1-T1 | Source | Task | blocked | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |\n"
         )
 
@@ -11500,7 +11497,7 @@ class TestCmdSweepAutoAccept:
             backlog_root=backlog_dir,
             backlog_index=backlog_md,
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         reject_proposal(
             workspace_root=tmp_path,
@@ -11521,7 +11518,7 @@ class TestCmdSweepAutoAccept:
         # sweep's unmaterialised_before count is zero, hits the no-op branch.
         source_unit = MagicMock()
         source_unit.id = "E0-F1-S1-T1"
-        source_unit.repo = "caylent-solutions/example"
+        source_unit.repo = "example-org/example"
         parser = MagicMock()
         parser.parse_index.return_value = [source_unit]
 
@@ -11575,9 +11572,9 @@ class TestCmdAddDep:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Source | Task | blocked | None | caylent-solutions/example | "
+            "| E0-F1-S1-T1 | Source | Task | blocked | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |\n"
-            "| E0-F1-S1-T2 | Fix | Task | in-queue | None | caylent-solutions/example | "
+            "| E0-F1-S1-T2 | Fix | Task | in-queue | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md` |\n"
         )
         story = tmp_path / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -11617,9 +11614,9 @@ class TestCmdAddDep:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Src | Task | in-queue | None | caylent-solutions/example | "
+            "| E0-F1-S1-T1 | Src | Task | in-queue | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |\n"
-            "| E0-F1-S1-T2 | Fix | Task | in-queue | None | caylent-solutions/example | "
+            "| E0-F1-S1-T2 | Fix | Task | in-queue | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md` |\n"
         )
         story = tmp_path / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -11688,9 +11685,9 @@ class TestCmdAddDep:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| E0-F1-S1-T1 | Source | Task | {blocked_status} | None | caylent-solutions/example | "
+            f"| E0-F1-S1-T1 | Source | Task | {blocked_status} | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |\n"
-            f"| E0-F1-S1-T2 | {blocker_title} | Task | {blocker_status} | None | caylent-solutions/example | "
+            f"| E0-F1-S1-T2 | {blocker_title} | Task | {blocker_status} | None | example-org/example | "
             "`backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md` |\n"
         )
         story = tmp_path / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -11908,7 +11905,7 @@ class TestCmdMaterialiseProposal:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F9-S9-T9 | Other | Task | done | None | caylent-solutions/git-repo | `backlog/E0-F9-S9-T9.md` |\n"
+            "| E0-F9-S9-T9 | Other | Task | done | None | example-org/git-repo | `backlog/E0-F9-S9-T9.md` |\n"
         )
         (tmp_path / "backlog").mkdir()
         (tmp_path / "backlog" / "E0-F9-S9-T9.md").write_text("# E0-F9-S9-T9: Other\n\n## Status: done\n")
@@ -11944,7 +11941,7 @@ class TestCmdMaterialiseProposal:
 
         source_row = (
             "| E0-F1-S1-T1 | Source | Task | blocked | None "
-            "| caylent-solutions/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
+            "| example-org/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
         )
         (tmp_path / "BACKLOG.md").write_text(
             "# Backlog\n\n## Full Work Unit Index\n\n"
@@ -11956,7 +11953,7 @@ class TestCmdMaterialiseProposal:
         story_dir.mkdir(parents=True)
         (story_dir / "E0-F1-S1-T1.md").write_text(
             "# E0-F1-S1-T1: Source\n\n## Status: blocked\n\n"
-            "## Target Repository\n\n- **Repo:** `caylent-solutions/example`\n\n"
+            "## Target Repository\n\n- **Repo:** `example-org/example`\n\n"
             "## Description\n\nx\n\n"
             "## Dependencies\n\n| ID | Title | Status |\n|----|-------|--------|\n| none | | |\n\n"
             "## Acceptance Criteria\n\n- [ ] AC-TEST-001\n\n"
@@ -12124,7 +12121,7 @@ class TestCmdDecline:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Test | Task | in-queue | None | caylent-solutions/git-repo | `backlog/{unit_id}.md` |\n"
+            f"| {unit_id} | Test | Task | in-queue | None | example-org/git-repo | `backlog/{unit_id}.md` |\n"
         )
         backlog_dir = tmp_path / "backlog"
         backlog_dir.mkdir(exist_ok=True)
@@ -12219,7 +12216,7 @@ class TestCmdDecline:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -12246,7 +12243,7 @@ class TestCmdHold:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Test | Task | in-queue | None | caylent-solutions/git-repo | `backlog/{unit_id}.md` |\n"
+            f"| {unit_id} | Test | Task | in-queue | None | example-org/git-repo | `backlog/{unit_id}.md` |\n"
         )
         backlog_dir = tmp_path / "backlog"
         backlog_dir.mkdir(exist_ok=True)
@@ -12320,7 +12317,7 @@ class TestCmdUnhold:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Test | Task | hold | None | caylent-solutions/git-repo | `backlog/{unit_id}.md` |\n"
+            f"| {unit_id} | Test | Task | hold | None | example-org/git-repo | `backlog/{unit_id}.md` |\n"
         )
         backlog_dir = tmp_path / "backlog"
         backlog_dir.mkdir(exist_ok=True)
@@ -12363,7 +12360,7 @@ class TestCmdUnhold:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| EX-F1-S1-T1 | Test | Task | in-queue | None | caylent-solutions/git-repo | `backlog/EX-F1-S1-T1.md` |\n"
+            "| EX-F1-S1-T1 | Test | Task | in-queue | None | example-org/git-repo | `backlog/EX-F1-S1-T1.md` |\n"
         )
         wu_dir = tmp_path / "backlog"
         wu_dir.mkdir(exist_ok=True)
@@ -12414,7 +12411,7 @@ class TestCmdRemove:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Test | Task | in-queue | None | caylent-solutions/git-repo | `backlog/{unit_id}.md` |\n"
+            f"| {unit_id} | Test | Task | in-queue | None | example-org/git-repo | `backlog/{unit_id}.md` |\n"
         )
         backlog_dir = tmp_path / "backlog"
         backlog_dir.mkdir(exist_ok=True)
@@ -12485,7 +12482,7 @@ class TestCmdRemove:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -12517,7 +12514,7 @@ class TestCmdPromote:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Test | Task | {status} | None | caylent-solutions/git-repo | `backlog/{unit_id}.md` |\n"
+            f"| {unit_id} | Test | Task | {status} | None | example-org/git-repo | `backlog/{unit_id}.md` |\n"
         )
         backlog_dir = tmp_path / "backlog"
         backlog_dir.mkdir(exist_ok=True)
@@ -12618,7 +12615,7 @@ class TestCmdPromoteIntegration:
             "# Backlog\n\n## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            f"| {unit_id} | Real Test | Task | draft | None | caylent-solutions/git-repo "
+            f"| {unit_id} | Real Test | Task | draft | None | example-org/git-repo "
             f"| `backlog/{unit_id}.md` |\n"
         )
         wu_file = backlog_dir / f"{unit_id}.md"
@@ -12659,8 +12656,7 @@ def _build_promote_backlog_fixture(
     backlog_dir = tmp_path / "backlog"
     backlog_dir.mkdir(exist_ok=True)
     rows = "\n".join(
-        f"| {uid} | Title {uid} | Task | {st} | None | caylent-solutions/git-repo | `backlog/{uid}.md` |"
-        for uid, st in units
+        f"| {uid} | Title {uid} | Task | {st} | None | example-org/git-repo | `backlog/{uid}.md` |" for uid, st in units
     )
     backlog_md = tmp_path / "BACKLOG.md"
     backlog_md.write_text(
@@ -13619,8 +13615,7 @@ class TestCmdSyncBlocked:
         for unit_id, unit_type, status, deps, basename in rows:
             file_path = f"backlog/{basename}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | "
-                f"caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | example-org/test-repo | `{file_path}` |"
             )
             wu_file = wu_dir / f"{basename}.md"
             wu_body = f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n"
@@ -14400,7 +14395,7 @@ class TestCmdWriteProposalDedup:
         # stays in the new payload's ``files_to_own`` below so the
         # issue #146 backlog-repo filter still treats the file as
         # in-scope (the file's first segment ``git-repo`` matches the
-        # configured checkout_directory of caylent-solutions/git-repo
+        # configured checkout_directory of example-org/git-repo
         # in the test fixture).
         files_unstripped = ["git-repo/pyproject.toml"]
         files_stripped = ["pyproject.toml"]
@@ -14485,18 +14480,18 @@ class TestCmdWriteProposalBacklogRepoSkip:
 
     def _mk_runtime_config(self) -> MagicMock:
         """Build a RUNTIME_CONFIG mock with two target repos configured
-        (``caylent-telemetry`` and ``kanon``). Files outside these
+        (``example-telemetry`` and ``examplepm``). Files outside these
         directories are treated as backlog-repo bookkeeping."""
         cfg = MagicMock()
         repo_a = MagicMock()
-        repo_a.checkout_directory = "caylent-telemetry"
-        repo_a.validated_repo = "caylent-solutions/caylent-telemetry"
+        repo_a.checkout_directory = "example-telemetry"
+        repo_a.validated_repo = "example-org/example-telemetry"
         repo_b = MagicMock()
-        repo_b.checkout_directory = "kanon"
-        repo_b.validated_repo = "caylent-solutions/kanon"
+        repo_b.checkout_directory = "examplepm"
+        repo_b.validated_repo = "example-org/examplepm"
         cfg.repos = {
-            "caylent-solutions/caylent-telemetry": repo_a,
-            "caylent-solutions/kanon": repo_b,
+            "example-org/example-telemetry": repo_a,
+            "example-org/examplepm": repo_b,
         }
         cfg.task_factory.auto_accept_proposals = False
         cfg.task_factory.enabled = True
@@ -14515,7 +14510,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
                 {
                     "suggested_id": "E0-F1-S1-T2",
                     "title": "Fix X",
-                    "files_to_own": ["caylent-telemetry/src/foo.py"],
+                    "files_to_own": ["example-telemetry/src/foo.py"],
                     "linked_scenarios": [],
                     "suggested_acs": [],
                     "suggested_approach": "Add the foo helper",
@@ -14582,7 +14577,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
                     "suggested_id": "E0-F1-S1-T2",
                     "title": "Fix X with mixed files",
                     "files_to_own": [
-                        "caylent-telemetry/src/foo.py",  # target repo
+                        "example-telemetry/src/foo.py",  # target repo
                         "spec/architecture.md",  # backlog repo (pruned)
                     ],
                     "linked_scenarios": [],
@@ -14604,7 +14599,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
         # Verify the persisted proposal carries only the target-repo file.
         # Issue #159 (prefix strip): the persisted path is repo-relative
         # (``src/foo.py``) rather than the prefixed form the agent emitted
-        # (``caylent-telemetry/src/foo.py``). The strip runs after the
+        # (``example-telemetry/src/foo.py``). The strip runs after the
         # backlog-repo filter, so the target-repo classification still fires
         # on the prefixed form before the persistence step normalises it.
         persisted = json.loads((tmp_path / ".devbench" / "proposals" / "E0-F1-S1-T1.json").read_text(encoding="utf-8"))
@@ -14645,8 +14640,8 @@ class TestCmdWriteProposalBacklogRepoSkip:
         examples (target-repo paths return True; backlog-repo paths
         return False)."""
         with patch("devbench.cli.RUNTIME_CONFIG", self._mk_runtime_config()):
-            assert cli._file_lives_in_a_target_repo("caylent-telemetry/src/foo.py")
-            assert cli._file_lives_in_a_target_repo("kanon/something.py")
+            assert cli._file_lives_in_a_target_repo("example-telemetry/src/foo.py")
+            assert cli._file_lives_in_a_target_repo("examplepm/something.py")
             assert not cli._file_lives_in_a_target_repo("spec/observability.md")
             assert not cli._file_lives_in_a_target_repo("BACKLOG.md")
             assert not cli._file_lives_in_a_target_repo("backlog/E1/E1-F1/E1-F1.md")
@@ -14664,7 +14659,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
         """
         import io
 
-        # Build a backlog where E0-F1-S1-T1 targets the kanon repo.
+        # Build a backlog where E0-F1-S1-T1 targets the examplepm repo.
         backlog_root = tmp_path / "backlog"
         backlog_root.mkdir(parents=True)
         wu_dir = backlog_root / "E0-name" / "E0-F1-name" / "E0-F1-S1-name"
@@ -14674,7 +14669,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
             "# E0-F1-S1-T1: Source Task\n\n"
             "## Status: blocked\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/kanon`\n\n"
+            "- **Repo:** `example-org/examplepm`\n\n"
             "## Description\n\nFixture task.\n\n"
             "## Changes Manifest\n\n"
             "| Path | Notes |\n|------|-------|\n| src/foo.py | impl |\n\n"
@@ -14687,7 +14682,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Source Task | Task | blocked | None | caylent-solutions/kanon | "
+            "| E0-F1-S1-T1 | Source Task | Task | blocked | None | example-org/examplepm | "
             "`backlog/E0-name/E0-F1-name/E0-F1-S1-name/E0-F1-S1-T1-name.md` |\n",
             encoding="utf-8",
         )
@@ -14698,7 +14693,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
                 {
                     "suggested_id": "E0-F1-S1-T2",
                     "title": "Fix X repo-relative",
-                    # Path is repo-relative (no `kanon/` prefix). Under
+                    # Path is repo-relative (no `examplepm/` prefix). Under
                     # the pre-fix classifier, this would be misread as
                     # backlog-repo and skipped.
                     "files_to_own": ["src/bar.py"],
@@ -14744,7 +14739,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
             "# E0-F1-S1-T1: Source Task\n\n"
             "## Status: blocked\n\n"
             "## Target Repository\n\n"
-            "- **Repo:** `caylent-solutions/kanon`\n\n"
+            "- **Repo:** `example-org/examplepm`\n\n"
             "## Description\n\nFixture task.\n\n"
             "## Changes Manifest\n\n"
             "| Path | Notes |\n|------|-------|\n| src/foo.py | impl |\n\n"
@@ -14757,7 +14752,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
             "## Full Work Unit Index\n\n"
             "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
             "|----|-------|------|--------|--------------|------|-----------|\n"
-            "| E0-F1-S1-T1 | Source Task | Task | blocked | None | caylent-solutions/kanon | "
+            "| E0-F1-S1-T1 | Source Task | Task | blocked | None | example-org/examplepm | "
             "`backlog/E0-name/E0-F1-name/E0-F1-S1-name/E0-F1-S1-T1-name.md` |\n",
             encoding="utf-8",
         )
@@ -14769,7 +14764,7 @@ class TestCmdWriteProposalBacklogRepoSkip:
             # With source -> repo-relative path counts as target-repo.
             assert cli._file_lives_in_a_target_repo("src/foo.py", source_task_id="E0-F1-S1-T1")
             # With source -> still True for prefixed paths.
-            assert cli._file_lives_in_a_target_repo("kanon/src/foo.py", source_task_id="E0-F1-S1-T1")
+            assert cli._file_lives_in_a_target_repo("examplepm/src/foo.py", source_task_id="E0-F1-S1-T1")
             # Without source (back-compat) -> repo-relative path returns False.
             assert not cli._file_lives_in_a_target_repo("src/foo.py")
 
@@ -14778,8 +14773,8 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
     """Issue #159: ``cmd_write_proposal`` must strip ``<checkout_directory>/``
     prefixes from every ``proposed_tasks[*].files_to_own`` entry so the
     persisted JSON carries repo-relative paths only. Recurring failure mode
-    (verified against the live caylent-telemetry-spec workspace): blocker-
-    resolver agents emit paths like ``kanon/src/foo.py`` when ``kanon`` is
+    (verified against the live example-telemetry-spec workspace): blocker-
+    resolver agents emit paths like ``examplepm/src/foo.py`` when ``examplepm`` is
     configured as the target repo's checkout_directory; without the strip,
     every materialised work unit fails validate-backlog rule 11."""
 
@@ -14805,21 +14800,21 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
     def _mk_runtime_config(self) -> MagicMock:
         cfg = MagicMock()
         repo_a = MagicMock()
-        repo_a.checkout_directory = "caylent-telemetry"
-        repo_a.validated_repo = "caylent-solutions/caylent-telemetry"
+        repo_a.checkout_directory = "example-telemetry"
+        repo_a.validated_repo = "example-org/example-telemetry"
         repo_b = MagicMock()
-        repo_b.checkout_directory = "kanon"
-        repo_b.validated_repo = "caylent-solutions/kanon"
+        repo_b.checkout_directory = "examplepm"
+        repo_b.validated_repo = "example-org/examplepm"
         cfg.repos = {
-            "caylent-solutions/caylent-telemetry": repo_a,
-            "caylent-solutions/kanon": repo_b,
+            "example-org/example-telemetry": repo_a,
+            "example-org/examplepm": repo_b,
         }
         cfg.task_factory.auto_accept_proposals = False
         cfg.task_factory.enabled = True
         return cfg
 
-    def test_kanon_prefix_stripped_to_repo_relative(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``kanon/src/foo.py`` -> ``src/foo.py`` in the persisted JSON."""
+    def test_examplepm_prefix_stripped_to_repo_relative(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``examplepm/src/foo.py`` -> ``src/foo.py`` in the persisted JSON."""
         import io
 
         monkeypatch.setattr(
@@ -14828,8 +14823,8 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
                 self._payload(
                     "E0-F1-S1-T1",
                     [
-                        "kanon/src/kanon_cli/core/xml_validator.py",
-                        "kanon/tests/unit/test_xml_validator.py",
+                        "examplepm/src/examplepm_cli/core/xml_validator.py",
+                        "examplepm/tests/unit/test_xml_validator.py",
                     ],
                 )
             ),
@@ -14842,10 +14837,10 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
         assert rc == 0
         persisted = json.loads((tmp_path / ".devbench" / "proposals" / "E0-F1-S1-T1.json").read_text())
         files = persisted["proposed_tasks"][0]["files_to_own"]
-        assert "src/kanon_cli/core/xml_validator.py" in files
+        assert "src/examplepm_cli/core/xml_validator.py" in files
         assert "tests/unit/test_xml_validator.py" in files
         # Original prefixed forms must NOT survive.
-        assert not any(f.startswith("kanon/") for f in files)
+        assert not any(f.startswith("examplepm/") for f in files)
 
     def test_repo_relative_paths_pass_through_unchanged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Already-correct paths are not mutated by the strip pass."""
@@ -14857,7 +14852,7 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
                 self._payload(
                     "E0-F1-S1-T1",
                     [
-                        "caylent-telemetry/src/foo.py",
+                        "example-telemetry/src/foo.py",
                     ],
                 )
             ),
@@ -14870,8 +14865,8 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
         assert rc == 0
         persisted = json.loads((tmp_path / ".devbench" / "proposals" / "E0-F1-S1-T1.json").read_text())
         files = persisted["proposed_tasks"][0]["files_to_own"]
-        # caylent-telemetry IS one of the configured checkout dirs ->
-        # gets stripped to repo-relative form just like kanon does.
+        # example-telemetry IS one of the configured checkout dirs ->
+        # gets stripped to repo-relative form just like examplepm does.
         assert "src/foo.py" in files
 
     def test_ambiguous_path_matches_multiple_checkouts_rejected(
@@ -14889,13 +14884,13 @@ class TestCmdWriteProposalCheckoutPrefixStrip:
         # another checkout_directory.
         repo_a = MagicMock()
         repo_a.checkout_directory = "foo"
-        repo_a.validated_repo = "caylent-solutions/foo"
+        repo_a.validated_repo = "example-org/foo"
         repo_b = MagicMock()
         repo_b.checkout_directory = "foo"
-        repo_b.validated_repo = "caylent-solutions/foo-copy"
+        repo_b.validated_repo = "example-org/foo-copy"
         cfg.repos = {
-            "caylent-solutions/foo": repo_a,
-            "caylent-solutions/foo-copy": repo_b,
+            "example-org/foo": repo_a,
+            "example-org/foo-copy": repo_b,
         }
         cfg.task_factory.auto_accept_proposals = False
         cfg.task_factory.enabled = True
@@ -15383,7 +15378,7 @@ class TestInlineOrphanCleanup:
     pollute the task's commit.
     """
 
-    def _make_unit(self, repo: str = "caylent-solutions/git-repo") -> WorkUnit:
+    def _make_unit(self, repo: str = "example-org/git-repo") -> WorkUnit:
         return WorkUnit(
             id="E0-F1-S1-T1",
             title="Sample task",
@@ -15587,7 +15582,7 @@ class TestEmitOrphanCleanupDispatch:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -16255,7 +16250,7 @@ class TestPauseBeforeMerge:
 class TestCmdCheckMerge:
     """Issue #101: cmd_check_merge reconciles in-review work units."""
 
-    def _make_unit(self, repo: str = "caylent-solutions/devbench") -> WorkUnit:
+    def _make_unit(self, repo: str = "example-org/devbench") -> WorkUnit:
         return WorkUnit(
             id="E0-F1-S1-T1",
             title="t",
@@ -16546,7 +16541,7 @@ def _cascade_build_backlog(
     for unit_id, unit_type, status, deps, basename, comments in rows:
         file_path = f"backlog/{basename}.md"
         index_lines.append(
-            f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | caylent-solutions/test-repo | `{file_path}` |"
+            f"| {unit_id} | {unit_id} | {unit_type} | {status} | {deps} | example-org/test-repo | `{file_path}` |"
         )
         wu_body = f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n"
         if deps and deps != "None":
@@ -17718,7 +17713,7 @@ class TestInProgressAttemptDurationRender:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -17965,7 +17960,7 @@ class TestCmdStatusNextActionableFilter:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         in_queue = WorkUnit(
@@ -17974,7 +17969,7 @@ class TestCmdStatusNextActionableFilter:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T2.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -18008,7 +18003,7 @@ class TestCmdStatusNextActionableFilter:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E0-F1-S1-T1.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -18335,7 +18330,7 @@ class TestCmdGitOpsMultiPrReplay:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -18360,7 +18355,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18398,7 +18393,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18436,7 +18431,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18474,7 +18469,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18514,7 +18509,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18565,7 +18560,7 @@ class TestCmdGitOpsMultiPrReplay:
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
             patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_a_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18590,7 +18585,7 @@ class TestCmdGitOpsMultiPrReplay:
 
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser2),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": tmp_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": tmp_path}),
             patch("devbench.cli.UPDATE_SUBMODULE", False),
             patch("devbench.github.git_ops.GitOpsService", mock_ops_b_cls),
             patch("devbench.cli._resolve_unit_file", return_value=_seed_wu_file(tmp_path)),
@@ -18847,7 +18842,7 @@ class _CmdStartScopeTestBase:
                 status=WorkUnitStatus.IN_QUEUE,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path(f"backlog/{wu_id}.md"),
-                repo="caylent-solutions/devbench",
+                repo="example-org/devbench",
                 dependencies=[],
             )
             for wu_id in self._BACKLOG_IDS
@@ -19340,7 +19335,7 @@ class TestCmdStatusScopeBanner:
             status=WorkUnitStatus.IN_QUEUE,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E1-F1-S1-T1.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         parser = MagicMock()
@@ -20899,7 +20894,7 @@ class TestCmdScopeParametrised:
         for unit_id, status in unit_rows:
             file_path = f"backlog/{unit_id}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} Task | Task | {status} | None | caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} Task | Task | {status} | None | example-org/test-repo | `{file_path}` |"
             )
             wu_body = f"# {unit_id}: {unit_id} Task\n\n## Status: {status}\n\n## Description\n\nTest fixture.\n"
             (wu_dir / f"{unit_id}.md").write_text(wu_body)
@@ -22285,7 +22280,7 @@ class TestCmdStartTerminalExit:
     ResultMessage.  Without this, the SDK keeps re-invoking the model
     after the orchestrate skill prints its end-of-run summary, costing
     ~$0.07/turn (measured $8.30 over 9.5 minutes of idle re-invocation
-    on the kanon-deps-work run that motivated this fix).
+    on the examplepm-deps-work run that motivated this fix).
     """
 
     @staticmethod
@@ -22571,8 +22566,7 @@ class TestCmdStartPrematureTurnEndSlackPing:
         for unit_id, unit_type, status in rows:
             file_path = f"backlog/{unit_id}.md"
             index_lines.append(
-                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | "
-                f"caylent-solutions/test-repo | `{file_path}` |"
+                f"| {unit_id} | {unit_id} | {unit_type} | {status} | None | example-org/test-repo | `{file_path}` |"
             )
             wu_body = f"# {unit_id}: Test\n\n## Status: {status}\n\n## Description\n\nx\n"
             (wu_dir / f"{unit_id}.md").write_text(wu_body)
@@ -24742,7 +24736,7 @@ class TestCostCalibrateEndToEnd:
         (ws / "backlog" / "config").mkdir(parents=True)
         (ws / "backlog" / "config" / "devbench.yaml").write_text(
             "repos:\n"
-            "  caylent-solutions/devbench:\n"
+            "  example-org/devbench:\n"
             "    default_branch: main\n"
             "report:\n"
             "  models:\n"
@@ -25133,7 +25127,7 @@ def _tdd_gate_setup_unit(unit_id: str, wu_file: Path) -> tuple[WorkUnit, MagicMo
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=wu_file,
-        repo="caylent-solutions/devbench",
+        repo="example-org/devbench",
         dependencies=[],
     )
     mock_parser = MagicMock()
@@ -25185,7 +25179,7 @@ class TestCmdTddGate:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_tdd_gate(unit_id)
 
@@ -25222,7 +25216,7 @@ class TestCmdTddGate:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_tdd_gate(unit_id)
 
@@ -25257,7 +25251,7 @@ class TestCmdTddGate:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -25320,7 +25314,7 @@ class TestCmdTddGate:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_tdd_gate(unit_id)
 
@@ -25368,7 +25362,7 @@ def _gg_setup_unit(unit_id: str, wu_file: Path) -> tuple[WorkUnit, MagicMock]:
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=wu_file,
-        repo="caylent-solutions/devbench",
+        repo="example-org/devbench",
         dependencies=[],
     )
     mock_parser = MagicMock()
@@ -25449,7 +25443,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25489,7 +25483,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25527,7 +25521,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25558,7 +25552,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25597,7 +25591,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25636,7 +25630,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, "tests/test_calc.py::test_add")
 
@@ -25663,7 +25657,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, "tests/test_calc.py::test_noop")
 
@@ -25693,7 +25687,7 @@ class TestCmdGreenGreenCheck:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{unit_id}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
         mock_parser = MagicMock()
@@ -25755,7 +25749,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, "tests/test_x.py::test_y")
 
@@ -25796,7 +25790,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25839,7 +25833,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25880,7 +25874,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
 
@@ -25921,7 +25915,7 @@ class TestCmdGreenGreenCheck:
                 patch("devbench.cli.BACKLOG_ROOT", tmp_path),
                 patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
                 patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-                patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+                patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             ):
                 result = cli.cmd_green_green_check(unit_id, node_id)
         finally:
@@ -25973,7 +25967,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli._gg_run_named_tests", side_effect=conflicting_runner),
         ):
             result = cli.cmd_green_green_check(unit_id, node_id)
@@ -26019,7 +26013,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli._gg_run_named_tests", side_effect=flaky_runner),
             pytest.raises(RuntimeError, match="simulated crash during before-state run"),
         ):
@@ -26065,7 +26059,7 @@ class TestCmdGreenGreenCheck:
             patch("devbench.cli.BACKLOG_ROOT", tmp_path),
             patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
             patch("devbench.cli.BACKLOG_INDEX", backlog_index),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo}),
             patch("devbench.cli._gg_run_named_tests", side_effect=flaky_runner),
             # stash_pop is now imported locally from devbench.tdd_gate (the
             # shared, promoted-to-public helper -- E4-F4-S1-T2 round 4 DRY
@@ -26090,7 +26084,7 @@ class TestNonTerminalManifests:
     uncommitted residue: a done or declined unit's work is already committed.
     """
 
-    _REPO = "caylent-solutions/git-repo"
+    _REPO = "example-org/git-repo"
 
     @staticmethod
     def _unit(
@@ -26098,7 +26092,7 @@ class TestNonTerminalManifests:
         status: WorkUnitStatus,
         *,
         unit_type: WorkUnitType = WorkUnitType.TASK,
-        repo: str = "caylent-solutions/git-repo",
+        repo: str = "example-org/git-repo",
     ) -> WorkUnit:
         return WorkUnit(
             id=unit_id,
@@ -26295,7 +26289,7 @@ class TestLogQuarantineRestore:
 class TestCheckpointOwnersBeforeQuarantine:
     """The stash must never be the only copy of an interrupted attempt."""
 
-    _REPO = "caylent-solutions/devbench"
+    _REPO = "example-org/devbench"
 
     def test_no_attributable_owner_takes_no_snapshot(self, tmp_path: Path) -> None:
         """Unattributed residue has no unit to checkpoint for."""
@@ -26343,7 +26337,7 @@ class TestCheckpointInFlightWork:
     """The stop path is the last moment devbench controls before work goes unreachable."""
 
     @staticmethod
-    def _unit(repo: str = "caylent-solutions/devbench") -> MagicMock:
+    def _unit(repo: str = "example-org/devbench") -> MagicMock:
         unit = MagicMock()
         unit.id = "E0-F1-S1-T9"
         unit.repo = repo
@@ -26354,14 +26348,14 @@ class TestCheckpointInFlightWork:
             assert cli._checkpoint_in_flight_work(self._unit()) is None
 
     def test_non_git_path_yields_no_checkpoint(self, tmp_path: Path) -> None:
-        with patch.dict(cli.REPO_LOCAL_PATHS, {"caylent-solutions/devbench": tmp_path}, clear=True):
+        with patch.dict(cli.REPO_LOCAL_PATHS, {"example-org/devbench": tmp_path}, clear=True):
             assert cli._checkpoint_in_flight_work(self._unit()) is None
 
     def test_snapshot_sha_is_returned_and_logged(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         (tmp_path / ".git").mkdir()
         with (
             caplog.at_level(logging.INFO, logger="devbench.cli"),
-            patch.dict(cli.REPO_LOCAL_PATHS, {"caylent-solutions/devbench": tmp_path}, clear=True),
+            patch.dict(cli.REPO_LOCAL_PATHS, {"example-org/devbench": tmp_path}, clear=True),
             patch("devbench.git_quarantine.checkpoint_work", return_value="deadbeef"),
         ):
             assert cli._checkpoint_in_flight_work(self._unit()) == "deadbeef"
@@ -26370,7 +26364,7 @@ class TestCheckpointInFlightWork:
     def test_clean_checkout_returns_none_without_logging(self, tmp_path: Path) -> None:
         (tmp_path / ".git").mkdir()
         with (
-            patch.dict(cli.REPO_LOCAL_PATHS, {"caylent-solutions/devbench": tmp_path}, clear=True),
+            patch.dict(cli.REPO_LOCAL_PATHS, {"example-org/devbench": tmp_path}, clear=True),
             patch("devbench.git_quarantine.checkpoint_work", return_value=None),
         ):
             assert cli._checkpoint_in_flight_work(self._unit()) is None
@@ -26382,7 +26376,7 @@ class TestCheckpointInFlightWork:
         (tmp_path / ".git").mkdir()
         with (
             caplog.at_level(logging.WARNING, logger="devbench.cli"),
-            patch.dict(cli.REPO_LOCAL_PATHS, {"caylent-solutions/devbench": tmp_path}, clear=True),
+            patch.dict(cli.REPO_LOCAL_PATHS, {"example-org/devbench": tmp_path}, clear=True),
             patch("devbench.git_quarantine.checkpoint_work", side_effect=RuntimeError("git exploded")),
         ):
             assert cli._checkpoint_in_flight_work(self._unit()) is None
@@ -26511,7 +26505,7 @@ class TestCmdGitOpsNoOutputUnit:
             status=WorkUnitStatus.IN_PROGRESS,
             unit_type=WorkUnitType.TASK,
             file_path=Path("backlog/E202-F1-S1-T9.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -26532,7 +26526,7 @@ class TestCmdGitOpsNoOutputUnit:
         with (
             patch("devbench.cli.BacklogParser", return_value=mock_parser),
             patch("devbench.cli._resolve_unit_file", return_value=wu_file),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"caylent-solutions/devbench": repo_path}),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/devbench": repo_path}),
             patch("devbench.cli.run_command", side_effect=fake_run_command),
             patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
         ):

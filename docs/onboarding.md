@@ -27,7 +27,7 @@ Before running any skill in the chain, verify the following are in place:
 2. **devbench cloned** -- clone the repository and export `DEVBENCH_DIR`:
 
    ```bash
-   git clone https://github.com/caylent-solutions/devbench.git ~/devbench
+   git clone https://github.com/matthew-dresden/devbench.git ~/devbench
    export DEVBENCH_DIR=~/devbench
    make -C $DEVBENCH_DIR install
    ```
@@ -57,7 +57,7 @@ Before running any skill in the chain, verify the following are in place:
 ## Step 1: create-spec -- author a rigorous engineering spec
 
 The `create-spec` skill guides you through a structured Q&A and produces a
-`spec/<project-name>.md` file that meets the kanon quality bar (1000+ lines for
+`spec/<project-name>.md` file that meets the examplepm quality bar (1000+ lines for
 non-trivial programs, 16 top-level sections, numbered and testable acceptance criteria).
 
 **Invoke:**
@@ -74,7 +74,7 @@ run devbench:create-spec
 
 **What happens:**
 
-1. The skill reads the kanon spec exemplar to internalise the 16-section structural
+1. The skill reads the examplepm spec exemplar to internalise the 16-section structural
    skeleton and the quality bar.
 2. It asks a structured question block covering: problem statement, scope, non-goals,
    functional requirements, NFRs, acceptance criteria, and resolved design decisions.
@@ -110,7 +110,7 @@ The skill asks: "Which spec file should I decompose into a backlog?" Provide the
 
 **What happens:**
 
-1. The skill reads the kanon backlog exemplar to internalise the 7-column format and
+1. The skill reads the examplepm backlog exemplar to internalise the 7-column format and
    the ~50KB-per-task quality bar.
 2. It decomposes every functional requirement into the 4-level hierarchy and validates
    the DAG (no cycles, no skipped levels).

@@ -31,13 +31,13 @@ class TestCommitAndPush:
     def test_rejects_invalid_branch_name(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with pytest.raises(ValueError, match="Invalid branch name"):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "bad branch!", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "bad branch!", "msg", stage_all=True)
 
     def test_raises_on_git_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_git", side_effect=RuntimeError("git failed")):
             with pytest.raises(RuntimeError, match="git failed"):
-                judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "b", "m", stage_all=True)
+                judge.commit_and_push("example-org/git-repo", tmp_path, "b", "m", stage_all=True)
 
     # ------------------------------------------------------------------
     # Happy path: changes present → commit and push
@@ -57,7 +57,7 @@ class TestCommitAndPush:
             return (0, "", "")
 
         with patch.object(judge, "_git", side_effect=stub):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "commit msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "commit msg", stage_all=True)
 
         assert ["add", "-A"] in git_calls
         assert ["commit", "-m", "commit msg"] in git_calls
@@ -89,7 +89,7 @@ class TestCommitAndPush:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")),
         ):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
         assert ["push", "origin", "feature/x"] not in git_calls
@@ -114,7 +114,7 @@ class TestCommitAndPush:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
         assert ["push", "origin", "feature/x"] in git_calls
@@ -141,7 +141,7 @@ class TestCommitAndPush:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")),
         ):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
         assert ["push", "origin", "feature/x"] in git_calls
@@ -164,7 +164,7 @@ class TestCommitAndPush:
             return (0, "", "")
 
         with patch.object(judge, "_git", side_effect=stub):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         checkout_calls = [c for c in git_calls if c[0] == "checkout"]
         assert checkout_calls == [], "commit_and_push must not call git checkout"
@@ -190,7 +190,7 @@ class TestEnsureBranch:
             return (0, "", "")
 
         with patch.object(judge, "_git", side_effect=stub):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["stash"] not in git_calls
         assert not any(c[0] == "checkout" for c in git_calls)
@@ -218,7 +218,7 @@ class TestEnsureBranch:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["checkout", "feature/x"] in git_calls
         assert ["checkout", "-b", "feature/x"] not in git_calls
@@ -247,7 +247,7 @@ class TestEnsureBranch:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["stash"] in git_calls
         assert ["checkout", "feature/x"] in git_calls
@@ -280,7 +280,7 @@ class TestEnsureBranch:
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["stash"] in git_calls
         assert ["stash", "pop"] in git_calls
@@ -308,7 +308,7 @@ class TestEnsureBranch:
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "new-branch")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
         assert ["fetch", "origin"] in git_calls
         assert ["checkout", "-b", "new-branch", "origin/main"] in git_calls
@@ -322,7 +322,7 @@ class TestEnsureBranch:
         """
         judge = GitOpsService()
         with pytest.raises(ValueError, match="Invalid branch name"):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "bad branch!")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "bad branch!")
 
     def test_ensure_branch_validates_repo(self, tmp_path: Path) -> None:
         """
@@ -355,7 +355,7 @@ class TestEnsureBranch:
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
             with pytest.raises(RuntimeError, match="git status"):
-                judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+                judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
 
 class TestLocalOnlyMode:
@@ -386,7 +386,7 @@ class TestLocalOnlyMode:
             patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg,
         ):
             mock_cfg.git_ops.local_only = True
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "new-branch")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
         assert ["fetch", "origin"] not in git_calls, (
             "ensure_branch must NOT call 'git fetch origin' under local_only=true"
@@ -411,7 +411,7 @@ class TestLocalOnlyMode:
             patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg,
         ):
             mock_cfg.git_ops.local_only = True
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         # Only the rev-parse call; no fetch, no checkout.
         assert git_calls == [["rev-parse", "--abbrev-ref", "HEAD"]]
@@ -422,28 +422,28 @@ class TestLocalOnlyMode:
         with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match=r"commit_and_push is not available .*local_only"):
-                judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+                judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
     def test_create_tag_raises_when_local_only(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match=r"create_tag is not available .*local_only"):
-                judge.create_tag("caylent-solutions/git-repo", tmp_path, "v1.0", "msg")
+                judge.create_tag("example-org/git-repo", tmp_path, "v1.0", "msg")
 
     def test_checkout_default_branch_raises_when_local_only(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match=r"checkout_default_branch is not available .*local_only"):
-                judge.checkout_default_branch("caylent-solutions/git-repo", tmp_path)
+                judge.checkout_default_branch("example-org/git-repo", tmp_path)
 
     def test_rebase_and_force_push_raises_when_local_only(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match=r"rebase_and_force_push is not available .*local_only"):
-                judge.rebase_and_force_push("caylent-solutions/git-repo", tmp_path, "feature/x")
+                judge.rebase_and_force_push("example-org/git-repo", tmp_path, "feature/x")
 
     def test_get_default_branch_refuses_origin_head_fallback_when_local_only(self, tmp_path: Path) -> None:
         """When local_only is true and no YAML default_branch is configured, fail fast
@@ -455,7 +455,7 @@ class TestLocalOnlyMode:
         ):
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match=r"local_only is true but repo .* has no default_branch"):
-                judge._get_default_branch(tmp_path, repo="caylent-solutions/git-repo")
+                judge._get_default_branch(tmp_path, repo="example-org/git-repo")
 
 
 class TestCreatePr:
@@ -481,14 +481,14 @@ class TestCreatePr:
                 (0, "https://github.com/org/repo/pull/42\n", ""),
             ],
         ):
-            url = judge.create_pr("caylent-solutions/git-repo", "branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
         assert url == "https://github.com/org/repo/pull/42"
 
     def test_raises_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", side_effect=[self._LIST_NO_EXISTING, (1, "", "error msg")]):
             with pytest.raises(RuntimeError, match="Failed to create PR"):
-                judge.create_pr("caylent-solutions/git-repo", "branch", "title", "body", repo_path=tmp_path)
+                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
 
     def test_gh_called_with_repo_flag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -497,19 +497,19 @@ class TestCreatePr:
             "_gh",
             side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
         ) as mock_gh:
-            judge.create_pr("caylent-solutions/git-repo", "branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
 
         # Inspect the second call (the actual create); list-call kwargs already validated by find_open_pr coverage.
         _, create_kwargs = mock_gh.call_args_list[1]
         assert create_kwargs.get("cwd") == tmp_path
-        assert create_kwargs.get("repo") == "caylent-solutions/git-repo"
+        assert create_kwargs.get("repo") == "example-org/git-repo"
 
     def test_uses_base_branch_from_yaml_config(self, tmp_path: Path) -> None:
         """create_pr passes --base <branch> when YAML config has a default_branch."""
         from devbench.config_loader import RepoConfig, RuntimeConfig
 
         judge = GitOpsService()
-        runtime_config = RuntimeConfig(repos={"caylent-solutions/git-repo": RepoConfig(default_branch="main2")})
+        runtime_config = RuntimeConfig(repos={"example-org/git-repo": RepoConfig(default_branch="main2")})
         with (
             patch("devbench.github.git_ops.RUNTIME_CONFIG", runtime_config),
             patch.object(
@@ -518,7 +518,7 @@ class TestCreatePr:
                 side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
             ) as mock_gh,
         ):
-            judge.create_pr("caylent-solutions/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
 
         cmd_args, _ = mock_gh.call_args_list[1]
         cmd = cmd_args[0]
@@ -530,7 +530,7 @@ class TestCreatePr:
         from devbench.config_loader import RepoConfig, RuntimeConfig
 
         judge = GitOpsService()
-        runtime_config = RuntimeConfig(repos={"caylent-solutions/git-repo": RepoConfig(default_branch=None)})
+        runtime_config = RuntimeConfig(repos={"example-org/git-repo": RepoConfig(default_branch=None)})
         with (
             patch("devbench.github.git_ops.RUNTIME_CONFIG", runtime_config),
             patch.object(
@@ -539,7 +539,7 @@ class TestCreatePr:
                 side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
             ) as mock_gh,
         ):
-            judge.create_pr("caylent-solutions/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
 
         cmd_args, _ = mock_gh.call_args_list[1]
         cmd = cmd_args[0]
@@ -566,7 +566,7 @@ class TestCreatePrExistingPrReuse:
             "_gh",
             return_value=(0, '[{"url":"https://github.com/org/repo/pull/20"}]', ""),
         ) as mock_gh:
-            url = judge.find_open_pr("caylent-solutions/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
         assert url == "https://github.com/org/repo/pull/20"
         cmd_args, _ = mock_gh.call_args
         assert "pr" in cmd_args[0]
@@ -579,20 +579,20 @@ class TestCreatePrExistingPrReuse:
     def test_find_open_pr_returns_none_when_no_open_pr(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "[]", "")):
-            url = judge.find_open_pr("caylent-solutions/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
         assert url is None
 
     def test_find_open_pr_returns_none_on_gh_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "gh: not authenticated")):
-            url = judge.find_open_pr("caylent-solutions/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
         assert url is None
 
     def test_find_open_pr_returns_none_on_malformed_json(self, tmp_path: Path) -> None:
         """Defensive: future gh release that changes output format must not crash devbench."""
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "<html>", "")):
-            url = judge.find_open_pr("caylent-solutions/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
         assert url is None
 
     def test_create_pr_reuses_existing_open_pr_url(self, tmp_path: Path) -> None:
@@ -601,7 +601,7 @@ class TestCreatePrExistingPrReuse:
         judge = GitOpsService()
         list_response = (0, '[{"url":"https://github.com/org/repo/pull/20"}]', "")
         with patch.object(judge, "_gh", side_effect=[list_response]) as mock_gh:
-            url = judge.create_pr("caylent-solutions/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
         assert url == "https://github.com/org/repo/pull/20"
         # Exactly one _gh call (the list call); the create call must not run.
         assert mock_gh.call_count == 1
@@ -615,7 +615,7 @@ class TestCreatePrExistingPrReuse:
             "_gh",
             side_effect=[(0, "[]", ""), (0, "https://github.com/org/repo/pull/99\n", "")],
         ) as mock_gh:
-            url = judge.create_pr("caylent-solutions/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
         assert url == "https://github.com/org/repo/pull/99"
         assert mock_gh.call_count == 2
         # Second call must be the actual create.
@@ -634,22 +634,22 @@ class TestMergePr:
     def test_merges_successfully(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "", "")):
-            judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_raises_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "merge failed")):
             with pytest.raises(RuntimeError, match="Failed to merge PR"):
-                judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_gh_called_with_repo_flag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "", "")) as mock_gh:
-            judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
 
         _, kwargs = mock_gh.call_args
         assert kwargs.get("cwd") == tmp_path
-        assert kwargs.get("repo") == "caylent-solutions/git-repo"
+        assert kwargs.get("repo") == "example-org/git-repo"
 
     def test_merge_pr_uses_resolved_strategy_flag(self, tmp_path: Path) -> None:
         """Regression for #237: merge_pr passes the flag from the per-repo/top-level
@@ -664,9 +664,9 @@ class TestMergePr:
                 return_value=MergeStrategy.REBASE,
             ) as mock_resolve,
         ):
-            judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
 
-        mock_resolve.assert_called_once_with("caylent-solutions/git-repo")
+        mock_resolve.assert_called_once_with("example-org/git-repo")
         args, _ = mock_gh.call_args
         assert "--rebase" in args[0]
         assert "--squash" not in args[0]
@@ -683,7 +683,7 @@ class TestCreateTag:
     def test_creates_and_pushes_tag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_git") as mock_git:
-            judge.create_tag("caylent-solutions/git-repo", tmp_path, "v1.0.0", "Release 1.0")
+            judge.create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release 1.0")
 
         assert mock_git.call_count == 2
         calls = [c.args[0] for c in mock_git.call_args_list]
@@ -759,18 +759,18 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 1),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            assert judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path) is True
+            assert judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path) is True
 
     def test_returns_false_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "checks failed")):
-            assert judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path) is False
+            assert judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path) is False
 
     def test_returns_true_when_no_checks_reported(self, tmp_path: Path) -> None:
         """Returns True when gh exits non-zero with 'no checks reported' (no CI configured). AC-1"""
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "no checks reported")):
-            assert judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path) is True
+            assert judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path) is True
 
     def test_uses_custom_timeout(self, tmp_path: Path) -> None:
         from devbench.github import git_ops as git_ops_mod
@@ -782,7 +782,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 1),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, timeout=999, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, timeout=999, repo_path=tmp_path)
 
         _, kwargs = mock_gh.call_args_list[0]
         assert kwargs.get("timeout") == 999
@@ -797,10 +797,10 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 1),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         _, kwargs = mock_gh.call_args_list[0]
-        assert kwargs.get("repo") == "caylent-solutions/git-repo"
+        assert kwargs.get("repo") == "example-org/git-repo"
 
     def test_no_checks_with_workflow_files_retries_then_succeeds(self, tmp_path: Path) -> None:
         """Issue #114: workflow exists but Actions has not enqueued yet.
@@ -836,7 +836,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 1),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            assert judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path) is True
+            assert judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path) is True
 
     def test_no_checks_with_workflow_files_retry_exhausted_returns_false(self, tmp_path: Path) -> None:
         """Issue #114: workflow files exist but every retry returns 'no checks reported'.
@@ -855,7 +855,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_REGISTRATION_DELAY_SECONDS", 0),
             patch.object(git_ops_mod, "CHECK_REGISTRATION_RETRIES", 2),
         ):
-            assert judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path) is False
+            assert judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path) is False
 
     def test_wait_for_checks_pins_head_sha(self, tmp_path: Path) -> None:
         """The green verdict resolves the head SHA and queries check-runs at that SHA. AC-2"""
@@ -869,7 +869,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 1),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            result = judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            result = judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         assert result is True
         calls = mock_gh.call_args_list
@@ -878,7 +878,7 @@ class TestWaitForChecks:
         assert view_calls[0].args[0] == ["pr", "view", "42", "--json", "headRefOid"]
         api_calls = [c for c in calls if c.args[0][0] == "api"]
         assert len(api_calls) == 1
-        expected_endpoint = f"repos/caylent-solutions/git-repo/commits/{head_sha}/check-runs"
+        expected_endpoint = f"repos/example-org/git-repo/commits/{head_sha}/check-runs"
         assert api_calls[0].args[0] == ["api", expected_endpoint, "--paginate"]
 
     def test_wait_for_checks_not_green_on_partial_registration(self, tmp_path: Path) -> None:
@@ -902,7 +902,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 2),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            result = judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            result = judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         assert result is True
         api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
@@ -931,15 +931,15 @@ class TestWaitForChecks:
             patch("devbench.github.git_ops.time.monotonic", side_effect=lambda: next(monotonic_values)),
             caplog.at_level("WARNING", logger="devbench.git_ops"),
         ):
-            result = judge.wait_for_checks("caylent-solutions/git-repo", 42, timeout=15, repo_path=tmp_path)
+            result = judge.wait_for_checks("example-org/git-repo", 42, timeout=15, repo_path=tmp_path)
 
         assert result is False
         api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
         assert len(api_calls) == 2
         expected = (
-            "wait_for_checks: PR #42 on caylent-solutions/git-repo: check set never stabilized "
+            "wait_for_checks: PR #42 on example-org/git-repo: check set never stabilized "
             f"at head {head_sha} within 20s (1 check-runs, 1 still pending across the last 2 "
-            "polls). Refusing to merge. Inspect: gh api repos/caylent-solutions/git-repo/commits/"
+            "polls). Refusing to merge. Inspect: gh api repos/example-org/git-repo/commits/"
             f"{head_sha}/check-runs."
         )
         assert expected in caplog.text
@@ -957,7 +957,7 @@ class TestWaitForChecks:
             patch.object(git_ops_mod, "CHECK_QUORUM_STABLE_POLLS", 3),
             patch("devbench.github.git_ops.time.sleep"),
         ):
-            result = judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            result = judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         assert result is False
         api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
@@ -978,7 +978,7 @@ class TestWaitForChecks:
             patch.object(judge, "_gh", side_effect=fake_gh),
             pytest.raises(RuntimeError, match="failed to resolve head SHA"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_wait_for_checks_raises_when_head_sha_json_malformed(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -994,7 +994,7 @@ class TestWaitForChecks:
             patch.object(judge, "_gh", side_effect=fake_gh),
             pytest.raises(RuntimeError, match="malformed 'gh pr view"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_wait_for_checks_raises_when_head_sha_empty(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -1007,7 +1007,7 @@ class TestWaitForChecks:
             raise AssertionError(f"unexpected _gh call: {args}")
 
         with patch.object(judge, "_gh", side_effect=fake_gh), pytest.raises(RuntimeError, match="empty headRefOid"):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_wait_for_checks_raises_when_check_runs_api_fails(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -1025,7 +1025,7 @@ class TestWaitForChecks:
             patch.object(judge, "_gh", side_effect=fake_gh),
             pytest.raises(RuntimeError, match="failed to query check-runs"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_wait_for_checks_raises_when_check_runs_json_malformed(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -1043,7 +1043,7 @@ class TestWaitForChecks:
             patch.object(judge, "_gh", side_effect=fake_gh),
             pytest.raises(RuntimeError, match="malformed check-runs JSON"),
         ):
-            judge.wait_for_checks("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+            judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
 
 class TestListWorkflowFiles:
@@ -1096,7 +1096,7 @@ class TestUpdateParentSubmoduleRef:
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.WORKSPACE_ROOT", tmp_path),
         ):
-            judge.update_parent_submodule_ref("caylent-solutions/git-repo", repo_path, "update submodule")
+            judge.update_parent_submodule_ref("example-org/git-repo", repo_path, "update submodule")
 
         assert len(git_calls) == 4
         assert git_calls[0] == (["checkout", "main"], repo_path)
@@ -1115,7 +1115,7 @@ class TestUpdateParentSubmoduleRef:
             patch("devbench.github.git_ops.WORKSPACE_ROOT", tmp_path),
         ):
             with pytest.raises(RuntimeError, match="checkout failed"):
-                judge.update_parent_submodule_ref("caylent-solutions/git-repo", repo_path, "msg")
+                judge.update_parent_submodule_ref("example-org/git-repo", repo_path, "msg")
 
 
 class TestGitHelper:
@@ -1341,11 +1341,11 @@ class TestGhHelper:
 
         with patch("devbench.github.git_ops.get_gh_token", return_value="tok"):
             with patch("devbench.github.git_ops.subprocess.run", return_value=mock_result) as mock_run:
-                judge._gh(["pr", "create", "--title", "T"], repo="caylent-solutions/git-repo")
+                judge._gh(["pr", "create", "--title", "T"], repo="example-org/git-repo")
 
         cmd = mock_run.call_args.args[0]
         assert "--repo" in cmd
-        assert "caylent-solutions/git-repo" in cmd
+        assert "example-org/git-repo" in cmd
 
     def test_no_repo_flag_when_not_provided(self) -> None:
         judge = GitOpsService()
@@ -1383,7 +1383,7 @@ class TestCheckoutDefaultBranch:
             patch.object(judge, "_git", side_effect=capture_git),
             patch.object(judge, "_get_default_branch", return_value="main"),
         ):
-            judge.checkout_default_branch("caylent-solutions/git-repo", tmp_path)
+            judge.checkout_default_branch("example-org/git-repo", tmp_path)
 
         assert ["checkout", "main"] in git_calls
         assert ["pull", "origin", "main"] in git_calls
@@ -1413,10 +1413,10 @@ class TestCheckoutDefaultBranch:
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.WORKSPACE_ROOT", tmp_path),
         ):
-            judge.update_parent_submodule_ref("caylent-solutions/git-repo", repo_path, "update submodule")
+            judge.update_parent_submodule_ref("example-org/git-repo", repo_path, "update submodule")
 
         assert len(checkout_default_branch_calls) == 1
-        assert checkout_default_branch_calls[0] == ("caylent-solutions/git-repo", repo_path)
+        assert checkout_default_branch_calls[0] == ("example-org/git-repo", repo_path)
 
 
 @pytest.mark.unit
@@ -1446,7 +1446,7 @@ class TestEnsureBranchNewBranchBase:
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "new-branch")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
         assert ["fetch", "origin"] in git_calls
         assert ["checkout", "-b", "new-branch", "origin/main"] in git_calls
@@ -1475,7 +1475,7 @@ class TestEnsureBranchNewBranchBase:
             patch.object(judge, "_git", side_effect=capture_git),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
-            judge.ensure_branch("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["fetch", "origin"] not in git_calls
         assert ["checkout", "feature/x"] in git_calls
@@ -1494,7 +1494,7 @@ class TestConflictingPRError:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "GraphQL: CONFLICTING merge state")):
             with pytest.raises(ConflictingPRError):
-                judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
 
     def test_merge_pr_raises_runtime_error_on_non_conflict_failure(self, tmp_path: Path) -> None:
         """
@@ -1505,7 +1505,7 @@ class TestConflictingPRError:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "some other error")):
             with pytest.raises(RuntimeError) as exc_info:
-                judge.merge_pr("caylent-solutions/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
         # Must not be a ConflictingPRError for generic failures
         assert type(exc_info.value) is RuntimeError
 
@@ -1531,7 +1531,7 @@ class TestRebaseAndForcePush:
             patch.object(judge, "_git", side_effect=capture_git),
             patch.object(judge, "_get_default_branch", return_value="main"),
         ):
-            judge.rebase_and_force_push("caylent-solutions/git-repo", tmp_path, "feature/x")
+            judge.rebase_and_force_push("example-org/git-repo", tmp_path, "feature/x")
 
         assert ["fetch", "origin"] in git_calls
         assert ["rebase", "origin/main"] in git_calls
@@ -1597,7 +1597,7 @@ class TestCommitScopedToManifest:
         (repo / "theirs.py").write_text("their in-flight change\n")  # NOT staged
 
         GitOpsService().commit_local(
-            "caylent-solutions/git-repo", repo, "feature/x", "E0-F1-S1-T1: mine", manifest_files=["mine.py"]
+            "example-org/git-repo", repo, "feature/x", "E0-F1-S1-T1: mine", manifest_files=["mine.py"]
         )
 
         committed = _committed_files(repo)
@@ -1613,7 +1613,7 @@ class TestCommitScopedToManifest:
         (repo / "mine.py").write_text("mine change\n")  # never `git add`-ed
 
         GitOpsService().commit_local(
-            "caylent-solutions/git-repo", repo, "feature/x", "E0-F1-S1-T1: mine", manifest_files=["mine.py"]
+            "example-org/git-repo", repo, "feature/x", "E0-F1-S1-T1: mine", manifest_files=["mine.py"]
         )
 
         assert "mine.py" in _committed_files(repo)
@@ -1624,7 +1624,7 @@ class TestCommitScopedToManifest:
         (repo / "theirs.py").write_text("must not be committed\n")
 
         with pytest.raises(RuntimeError, match="cannot determine"):
-            GitOpsService().commit_local("caylent-solutions/git-repo", repo, "feature/x", "msg")
+            GitOpsService().commit_local("example-org/git-repo", repo, "feature/x", "msg")
 
         assert _committed_files(repo) == {"mine.py", "theirs.py"}  # base commit only
 
@@ -1634,7 +1634,7 @@ class TestCommitScopedToManifest:
 
         with pytest.raises(RuntimeError, match="no concrete file paths"):
             GitOpsService().commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 repo,
                 "feature/x",
                 "msg",
@@ -1646,7 +1646,7 @@ class TestCommitScopedToManifest:
         repo = _real_repo(tmp_path)
         (repo / "theirs.py").write_text("batch content\n")
 
-        GitOpsService().commit_local("caylent-solutions/git-repo", repo, "feature/x", "finalize", stage_all=True)
+        GitOpsService().commit_local("example-org/git-repo", repo, "feature/x", "finalize", stage_all=True)
 
         assert "theirs.py" in _committed_files(repo)
 
@@ -1655,7 +1655,7 @@ class TestCommitScopedToManifest:
 
         with pytest.raises(ValueError, match="mutually exclusive"):
             GitOpsService().commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 repo,
                 "feature/x",
                 "msg",
@@ -1685,7 +1685,7 @@ class TestStagedDeletionPathspecExclusion:
         (repo / "mine.py").write_text("edited by the unit\n")  # left unstaged
 
         GitOpsService().commit_local(
-            "caylent-solutions/git-repo",
+            "example-org/git-repo",
             repo,
             "feature/x",
             "E0-F1-S1-T1: delete row plus edit",
@@ -1705,7 +1705,7 @@ class TestStagedDeletionPathspecExclusion:
 
         with patch.object(judge, "_git", wraps=judge._git) as spy:
             judge.commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 repo,
                 "feature/x",
                 "E0-F1-S1-T1: deletion only",
@@ -1723,7 +1723,7 @@ class TestStagedDeletionPathspecExclusion:
 
         with pytest.raises(RuntimeError, match=r"did not match any files"):
             GitOpsService().commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 repo,
                 "feature/x",
                 "msg",
@@ -1736,7 +1736,7 @@ class TestStagedDeletionPathspecExclusion:
         (repo / "theirs.py").unlink()  # plain rm, NOT `git rm` -- deletion is not yet staged
 
         GitOpsService().commit_local(
-            "caylent-solutions/git-repo",
+            "example-org/git-repo",
             repo,
             "feature/x",
             "E0-F1-S1-T1: unstaged deletion",
@@ -1753,7 +1753,7 @@ class TestStagedDeletionPathspecExclusion:
         (repo / "theirs.py").write_text("recreated content\n")
 
         GitOpsService().commit_local(
-            "caylent-solutions/git-repo",
+            "example-org/git-repo",
             repo,
             "feature/x",
             "E0-F1-S1-T1: recreate after git rm",
@@ -1783,7 +1783,7 @@ class TestStagedDeletionPathspecExclusion:
             patch("devbench.github.git_ops.Path.exists", return_value=False),
         ):
             judge.commit_and_push(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
                 "msg",
@@ -1814,7 +1814,7 @@ class TestCommitLocal:
 
         with patch.object(judge, "_git", side_effect=stub):
             judge.commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
                 "local commit",
@@ -1843,7 +1843,7 @@ class TestCommitLocal:
 
         with patch.object(judge, "_git", side_effect=stub):
             judge.commit_local(
-                "caylent-solutions/git-repo",
+                "example-org/git-repo",
                 tmp_path,
                 "feature/x",
                 "local commit",
@@ -1860,7 +1860,7 @@ class TestCommitLocal:
         """commit_local raises ValueError for invalid branch names."""
         judge = GitOpsService()
         with pytest.raises(ValueError, match="Invalid branch name"):
-            judge.commit_local("caylent-solutions/git-repo", tmp_path, "bad branch!", "msg", stage_all=True)
+            judge.commit_local("example-org/git-repo", tmp_path, "bad branch!", "msg", stage_all=True)
 
 
 class TestAssertOnBranch:
@@ -1907,7 +1907,7 @@ class TestCommitMethodsRejectWrongBranch:
             patch.object(judge, "_git", side_effect=stub),
             pytest.raises(RuntimeError, match="HEAD is on 'backlog/wrong-branch'"),
         ):
-            judge.commit_local("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_local("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
     def test_commit_and_push_rejects_when_head_drifted(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -1921,7 +1921,7 @@ class TestCommitMethodsRejectWrongBranch:
             patch.object(judge, "_git", side_effect=stub),
             pytest.raises(RuntimeError, match="HEAD is on 'main'"),
         ):
-            judge.commit_and_push("caylent-solutions/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
 
 class TestGetDefaultBranch:
@@ -1932,9 +1932,9 @@ class TestGetDefaultBranch:
         from devbench.config_loader import RepoConfig, RuntimeConfig
 
         judge = GitOpsService()
-        runtime_config = RuntimeConfig(repos={"caylent-solutions/git-repo": RepoConfig(default_branch="main2")})
+        runtime_config = RuntimeConfig(repos={"example-org/git-repo": RepoConfig(default_branch="main2")})
         with patch("devbench.github.git_ops.RUNTIME_CONFIG", runtime_config):
-            result = judge._get_default_branch(tmp_path, repo="caylent-solutions/git-repo")
+            result = judge._get_default_branch(tmp_path, repo="example-org/git-repo")
         assert result == "main2"
 
     def test_falls_back_to_git_when_no_config(self, tmp_path: Path) -> None:
@@ -1942,12 +1942,12 @@ class TestGetDefaultBranch:
         from devbench.config_loader import RepoConfig, RuntimeConfig
 
         judge = GitOpsService()
-        runtime_config = RuntimeConfig(repos={"caylent-solutions/git-repo": RepoConfig(default_branch=None)})
+        runtime_config = RuntimeConfig(repos={"example-org/git-repo": RepoConfig(default_branch=None)})
         with (
             patch("devbench.github.git_ops.RUNTIME_CONFIG", runtime_config),
             patch("devbench.github.git_ops.run_command", return_value=(0, "origin/main\n", "")),
         ):
-            result = judge._get_default_branch(tmp_path, repo="caylent-solutions/git-repo")
+            result = judge._get_default_branch(tmp_path, repo="example-org/git-repo")
         assert result == "main"
 
     def test_raises_when_git_fallback_fails(self, tmp_path: Path) -> None:
@@ -1955,13 +1955,13 @@ class TestGetDefaultBranch:
         from devbench.config_loader import RepoConfig, RuntimeConfig
 
         judge = GitOpsService()
-        runtime_config = RuntimeConfig(repos={"caylent-solutions/git-repo": RepoConfig(default_branch=None)})
+        runtime_config = RuntimeConfig(repos={"example-org/git-repo": RepoConfig(default_branch=None)})
         with (
             patch("devbench.github.git_ops.RUNTIME_CONFIG", runtime_config),
             patch("devbench.github.git_ops.run_command", return_value=(1, "", "fatal: error")),
         ):
             with pytest.raises(RuntimeError, match="Cannot determine default branch"):
-                judge._get_default_branch(tmp_path, repo="caylent-solutions/git-repo")
+                judge._get_default_branch(tmp_path, repo="example-org/git-repo")
 
     def test_falls_back_to_git_when_no_repo_provided(self, tmp_path: Path) -> None:
         """Lines 459, 464-473: falls back to git when no repo string is provided."""
@@ -1985,31 +1985,31 @@ class TestGetLatestFailingRunId:
         judge = GitOpsService()
         gh_json = (
             '[{"name":"build","state":"SUCCESS","link":""},'
-            '{"name":"lint","state":"FAILURE","link":"https://github.com/caylent-solutions/git-repo/actions/runs/12345/job/9"}]'
+            '{"name":"lint","state":"FAILURE","link":"https://github.com/example-org/git-repo/actions/runs/12345/job/9"}]'
         )
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) == "12345"
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) == "12345"
 
     def test_returns_none_when_all_passing(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, '[{"name":"x","state":"SUCCESS","link":""}]', "")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
 
     def test_returns_none_on_subprocess_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "boom")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
 
     def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "{not json", "")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
 
     def test_returns_none_when_failure_has_no_run_id(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         gh_json = '[{"name":"x","state":"FAILURE","link":""}]'
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
 
     def test_skips_non_dict_entries_in_array(self, tmp_path: Path) -> None:
         # Defensive: gh API response may include non-dict entries (e.g. nulls).
@@ -2018,7 +2018,7 @@ class TestGetLatestFailingRunId:
             '[null, "string", {"name":"lint","state":"FAILURE","link":"https://github.com/x/y/actions/runs/77/job/9"}]'
         )
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("caylent-solutions/git-repo", 7, repo_path=tmp_path) == "77"
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) == "77"
 
 
 class TestFetchRunLog:
@@ -2027,24 +2027,24 @@ class TestFetchRunLog:
     def test_returns_full_log_when_under_cap(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "short log\n", "")):
-            assert judge.fetch_run_log("caylent-solutions/git-repo", "1", 1024, repo_path=tmp_path) == "short log\n"
+            assert judge.fetch_run_log("example-org/git-repo", "1", 1024, repo_path=tmp_path) == "short log\n"
 
     def test_trims_to_tail_when_over_cap(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         body = "head" + ("X" * 200) + "tailtail"
         with patch.object(judge, "_gh", return_value=(0, body, "")):
-            trimmed = judge.fetch_run_log("caylent-solutions/git-repo", "1", 8, repo_path=tmp_path)
+            trimmed = judge.fetch_run_log("example-org/git-repo", "1", 8, repo_path=tmp_path)
         assert trimmed == "tailtail"
 
     def test_returns_empty_on_subprocess_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(2, "", "boom")):
-            assert judge.fetch_run_log("caylent-solutions/git-repo", "1", 1024, repo_path=tmp_path) == ""
+            assert judge.fetch_run_log("example-org/git-repo", "1", 1024, repo_path=tmp_path) == ""
 
     def test_max_bytes_zero_returns_full(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "abc", "")):
-            assert judge.fetch_run_log("caylent-solutions/git-repo", "1", 0, repo_path=tmp_path) == "abc"
+            assert judge.fetch_run_log("example-org/git-repo", "1", 0, repo_path=tmp_path) == "abc"
 
 
 class TestPollPrReviewResolution:
@@ -2078,7 +2078,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, self._gh_view_pr(decision="APPROVED"), self._gh_comments()):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=("bot",),
@@ -2098,7 +2098,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, view, self._gh_comments()):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=(),
@@ -2119,7 +2119,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, self._gh_view_pr(decision="REVIEW_REQUIRED"), self._gh_comments(comments)):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=("github-copilot[bot]",),
@@ -2140,7 +2140,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, view, self._gh_comments()):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=(),
@@ -2155,7 +2155,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, "{not json", "{not json"):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=("bot",),
@@ -2184,7 +2184,7 @@ class TestPollPrReviewResolution:
                 patch("devbench.github.git_ops.time.monotonic", side_effect=lambda: next(monotonic_calls)),
             ):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=(),
@@ -2208,7 +2208,7 @@ class TestPollPrReviewResolution:
         with self._patch_gh(judge, view, self._gh_comments()):
             with patch("devbench.github.git_ops.time.sleep"):
                 resolution = judge.poll_pr_review_resolution(
-                    "caylent-solutions/git-repo",
+                    "example-org/git-repo",
                     7,
                     repo_path=tmp_path,
                     agents=("github-copilot[bot]",),
@@ -2303,7 +2303,7 @@ class TestWaitForChecksAndClassify:
                 {
                     "name": "ci",
                     "state": state,
-                    "link": f"https://github.com/caylent-solutions/devbench/actions/runs/{run_id}/job/1",
+                    "link": f"https://github.com/example-org/devbench/actions/runs/{run_id}/job/1",
                 }
             ]
         )
@@ -2347,7 +2347,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_green_when_all_checks_pass(self, tmp_path: Path) -> None:
         """wait_for_checks returns True (rc=0) => CIResult.GREEN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/42"
+        pr_url = "https://github.com/example-org/devbench/pull/42"
         with patch.object(judge, "wait_for_checks", return_value=True):
             result = judge.wait_for_checks_and_classify(pr_url, tmp_path)
         assert result is CIResult.GREEN
@@ -2355,7 +2355,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_green_for_pr_with_no_ci(self, tmp_path: Path) -> None:
         """No-CI repos: wait_for_checks returns True => CIResult.GREEN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/git-repo/pull/7"
+        pr_url = "https://github.com/example-org/git-repo/pull/7"
         with patch.object(judge, "wait_for_checks", return_value=True):
             result = judge.wait_for_checks_and_classify(pr_url, tmp_path)
         assert result is CIResult.GREEN
@@ -2367,7 +2367,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_timeout_when_gh_pr_checks_watch_times_out(self, tmp_path: Path) -> None:
         """subprocess.TimeoutExpired during wait_for_checks => CIResult.TIMEOUT."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/99"
+        pr_url = "https://github.com/example-org/devbench/pull/99"
         with patch.object(
             judge,
             "wait_for_checks",
@@ -2383,7 +2383,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_known_task_single_marker_in_log(self, tmp_path: Path) -> None:
         """Exactly one task marker in the failing job log => FAILED_KNOWN_TASK."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/10"
+        pr_url = "https://github.com/example-org/devbench/pull/10"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2399,7 +2399,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_known_task_marker_at_start_of_line(self, tmp_path: Path) -> None:
         """Marker at line start (position 0) is matched."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/11"
+        pr_url = "https://github.com/example-org/devbench/pull/11"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2415,7 +2415,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_known_task_marker_in_middle_of_log(self, tmp_path: Path) -> None:
         """Marker embedded in middle of log is still matched."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/12"
+        pr_url = "https://github.com/example-org/devbench/pull/12"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2431,7 +2431,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_known_task_marker_at_end_of_log(self, tmp_path: Path) -> None:
         """Marker at last line of log is matched."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/13"
+        pr_url = "https://github.com/example-org/devbench/pull/13"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2451,7 +2451,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_unknown_when_no_marker_in_log(self, tmp_path: Path) -> None:
         """No task marker in the log => FAILED_UNKNOWN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/20"
+        pr_url = "https://github.com/example-org/devbench/pull/20"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2466,7 +2466,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_unknown_when_multiple_distinct_markers_in_log(self, tmp_path: Path) -> None:
         """Multiple distinct task markers => FAILED_UNKNOWN (ambiguous attribution)."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/21"
+        pr_url = "https://github.com/example-org/devbench/pull/21"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2481,7 +2481,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_unknown_when_log_fetch_fails(self, tmp_path: Path) -> None:
         """gh run view returns non-zero => FAILED_UNKNOWN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/22"
+        pr_url = "https://github.com/example-org/devbench/pull/22"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2498,7 +2498,7 @@ class TestWaitForChecksAndClassify:
         import json as _json
 
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/23"
+        pr_url = "https://github.com/example-org/devbench/pull/23"
         checks_json = _json.dumps([{"name": "ci", "state": "SUCCESS", "link": ""}])
         result = self._classify_with_gh_stub(
             judge,
@@ -2511,7 +2511,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_unknown_when_pr_checks_json_fails(self, tmp_path: Path) -> None:
         """gh pr checks --json exits non-zero => FAILED_UNKNOWN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/24"
+        pr_url = "https://github.com/example-org/devbench/pull/24"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2523,7 +2523,7 @@ class TestWaitForChecksAndClassify:
     def test_returns_failed_unknown_when_pr_checks_json_is_malformed(self, tmp_path: Path) -> None:
         """gh pr checks --json returns malformed JSON => FAILED_UNKNOWN."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/25"
+        pr_url = "https://github.com/example-org/devbench/pull/25"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,
@@ -2561,7 +2561,7 @@ class TestWaitForChecksAndClassify:
     def test_duplicate_markers_count_as_one(self, tmp_path: Path) -> None:
         """Same task marker repeated multiple times counts as exactly one distinct marker."""
         judge = GitOpsService()
-        pr_url = "https://github.com/caylent-solutions/devbench/pull/30"
+        pr_url = "https://github.com/example-org/devbench/pull/30"
         result = self._classify_with_gh_stub(
             judge,
             pr_url,

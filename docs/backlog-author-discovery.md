@@ -37,7 +37,7 @@ for p in $(aws configure list-profiles); do
 done
 ```
 
-Record: every account ID the operator can reach, its profile name, and the ARN format (SSO vs IAM-user). Reference these EXACTLY in the spec; do not assume profile names like `caylent-prod` -- use whatever the operator actually has.
+Record: every account ID the operator can reach, its profile name, and the ARN format (SSO vs IAM-user). Reference these EXACTLY in the spec; do not assume profile names like `example-prod` -- use whatever the operator actually has.
 
 ### 2. AWS Route53 hosted zones (every account)
 
@@ -50,7 +50,7 @@ for p in <list of profiles>; do
 done
 ```
 
-Record: every public hosted zone the operator already owns, and its account. The spec MUST anchor any new DNS work under existing zones if a suitable parent zone already exists. Creating a new top-level zone (e.g., `<product>.caylent.com`) is appropriate ONLY when no existing zone could host the subdomain.
+Record: every public hosted zone the operator already owns, and its account. The spec MUST anchor any new DNS work under existing zones if a suitable parent zone already exists. Creating a new top-level zone (e.g., `<product>.example.com`) is appropriate ONLY when no existing zone could host the subdomain.
 
 ### 3. AWS Secrets Manager paths in scope
 
@@ -151,23 +151,23 @@ Example:
 ## Discovery
 
 Run on 2026-04-30 by claude-opus-4-7 against operator profiles
-{default, platform-root-admin, platform-qa-admin, platform-prod-admin}.
+{default, example-root-admin, example-qa-admin, example-prod-admin}.
 
-### Route53 zones (Root account 468627576856)
+### Route53 zones (Root account 123456789012)
 
-- `solutions.caylent.com` -- public, NS-delegated upstream from caylent.com.
-- `platform.solutions.caylent.com` -- public child.
-- `registry.caylent.com` -- public, separate.
+- `solutions.example.com` -- public, NS-delegated upstream from example.com.
+- `platform.solutions.example.com` -- public child.
+- `registry.example.com` -- public, separate.
 
-(Output of `aws route53 list-hosted-zones --profile platform-root-admin` truncated.)
+(Output of `aws route53 list-hosted-zones --profile example-root-admin` truncated.)
 
 ### Decisions based on discovery
 
-- DNS anchor: `telemetry.solutions.caylent.com` (NEW zone in Root account, NS-delegated
-  from existing `solutions.caylent.com` via single in-account record). RATIONALE:
-  no existing telemetry zone; `solutions.caylent.com` already in Caylent's accounts so
+- DNS anchor: `telemetry.solutions.example.com` (NEW zone in Root account, NS-delegated
+  from existing `solutions.example.com` via single in-account record). RATIONALE:
+  no existing telemetry zone; `solutions.example.com` already in Example Org's accounts so
   no external NS delegation request needed.
-- 5 per-env zones (`<env>.telemetry.solutions.caylent.com`) live in env accounts;
+- 5 per-env zones (`<env>.telemetry.solutions.example.com`) live in env accounts;
   rationale: each env's API GW + ALIAS records can be authored in the env account
   without cross-account writes.
 ```

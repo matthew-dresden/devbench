@@ -47,6 +47,8 @@ The judge / agent layer:
 
 Going from a clean machine to a running orchestrator takes ten numbered steps. The walkthrough lives in [docs/zero-to-ready.md](docs/zero-to-ready.md) -- prerequisites verification, clone + install, Claude / Bedrock auth, workspace-root setup, YAML config, minimum-viable backlog, validation, and launch. Every command in that guide has been end-to-end execution-validated against the SHA stamped at the bottom of the doc.
 
+**uv must be exactly `0.13.12`.** `pyproject.toml` pins it, and uv refuses to run in this repository under any other version, which stops every `make` target that calls uv. Install that version, not the latest: [Toolchain pins](docs/releasing.md#toolchain-pins) gives the installer, `uv self update` and `brew pin uv` commands. In a VS Code devcontainer, pin it the same way in the image; the recipe is in the same section.
+
 ### Where to go next
 
 Pick the doc closest to your role.
@@ -165,9 +167,11 @@ uv run devbench <command> [args]
 # or: python3 -m devbench <command> [args]
 ```
 
-`devbench --help` prints the full command list with one-line descriptions. `devbench <command> --help` prints usage for a specific command.
+`devbench --help` prints the full command list with one-line descriptions. `devbench <command> --help` prints usage for a specific command. `uv run` needs exactly the uv version that [Try it now](#try-it-now) names.
 
 ## Make targets
+
+Every target that calls uv needs exactly the uv version that [Try it now](#try-it-now) names.
 
 ```bash
 make install              # Install runtime and dev dependencies

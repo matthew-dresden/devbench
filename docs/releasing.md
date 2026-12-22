@@ -143,6 +143,26 @@ hint: To update the lockfile, run `uv lock`.
 
 `uv sync --locked` fails in the same state with the same `cause:` and `hint:` lines, and `--locked` in place of `--check` in the error line.
 
+#### Pin uv in a VS Code devcontainer
+
+A devcontainer builds its tools into the container, so pin the version there and everyone who opens the repository in it gets the same uv. Take `<X.Y.Z>` from `required-version` as above, and use one of these:
+
+- Build the container from a Dockerfile (the `build.dockerfile` property of `devcontainer.json`) and copy uv from the Astral image whose tag is the version:
+
+  ```dockerfile
+  COPY --from=ghcr.io/astral-sh/uv:<X.Y.Z> /uv /uvx /bin/
+  ```
+
+- Without a Dockerfile, run the standalone installer for that version once, when the container is created. The `postCreateCommand` string runs in a shell, as the container's user, so the pipe works:
+
+  ```json
+  "postCreateCommand": "curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh"
+  ```
+
+  The image needs `curl` and `ca-certificates`. The installer puts uv in the first of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin` that applies (`UV_INSTALL_DIR` overrides it), so make that directory first on `PATH`.
+
+Either way, `uv --version` in a terminal inside the container must print `uv <X.Y.Z>`.
+
 ### GitHub Actions
 
 Every `uses:` line in every workflow pins a full 40-character commit SHA and ends with a `# vX.Y.Z` comment that names the release the SHA belongs to. `actions/checkout` and `astral-sh/setup-uv` use one SHA across all workflows, and the two `github/codeql-action` steps share one. To move a pin, replace the SHA and its comment together.

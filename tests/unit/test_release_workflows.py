@@ -306,6 +306,18 @@ REMOVED_GITIGNORE_LINES = (
 README_RELEASING_ROW = "**Merging to main or cutting a release**"
 README_SECRETS_ROW = "**Secrets and secret scanning**"
 
+# D17 (Approach step 17b): wherever the docs list prerequisites, they say uv must be exactly the pinned version.
+TOOLCHAIN_PINS_DOC = "docs/releasing.md"
+TOOLCHAIN_PINS_HEADING = "Toolchain pins"
+UV_PREREQUISITE_PLACES = (("README.md", "Try it now"), ("docs/zero-to-ready.md", "Prerequisites"))
+README_SECTIONS_THAT_RUN_UV = ("CLI reference", "Make targets")
+DEVCONTAINER_HEADING = "Pin uv in a VS Code devcontainer"
+DEVCONTAINER_RECIPES = {
+    "dockerfile-copy": "COPY --from=ghcr.io/astral-sh/uv:<X.Y.Z> /uv /uvx /bin/",
+    "dockerfile-property": "`build.dockerfile`",
+    "installer-in-post-create": '"postCreateCommand": "curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh"',
+}
+
 # Compiled patterns
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<spec>\S+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 PINNED_SPEC = re.compile(r"^(?P<repo>[\w.-]+/[\w.-]+)(?P<subpath>(?:/[\w.-]+)*)@(?P<sha>[0-9a-f]{40})$")
@@ -698,6 +710,55 @@ def _heading_section(text: str, title: str) -> str:
             body.append(line)
     assert level, f"no `{title}` heading"
     return "\n".join(body)
+
+
+def _slug(title: str) -> str:
+    """GitHub's anchor for a heading title: lowercase, punctuation dropped, spaces to hyphens."""
+    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+
+
+def _heading_anchors(text: str) -> set[str]:
+    """The anchor of every Markdown heading in ``text`` (fences skipped; no duplicate-title suffixes)."""
+    anchors: set[str] = set()
+    in_fence = False
+    for line in text.splitlines():
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+        heading = None if in_fence else re.match(r"^#{1,6}\s+(?P<title>.*?)\s*$", line)
+        if heading:
+            anchors.add(_slug(heading["title"]))
+    return anchors
+
+
+def _local_links(doc: str, text: str) -> list[tuple[str, str]]:
+    """``(repo-relative path, anchor)`` of every local inline link in ``text``, a part of the file ``doc``.
+
+    A link with no path (``#anchor``) points into ``doc`` itself. External links are skipped.
+    """
+    stripped = CODE_SPAN.sub("", CODE_FENCE.sub("", text))
+    links: list[tuple[str, str]] = []
+    for match in INLINE_LINK.finditer(stripped):
+        parts = urlsplit(match["target"])
+        if parts.scheme or parts.netloc:
+            continue
+        target = (REPO_ROOT / doc).parent / unquote(parts.path) if parts.path else REPO_ROOT / doc
+        links.append((target.resolve().relative_to(REPO_ROOT).as_posix(), unquote(parts.fragment)))
+    return links
+
+
+def _pinned_uv_version() -> str:
+    """The ``X.Y.Z`` of ``[tool.uv] required-version = "==X.Y.Z"``, the one place the uv pin lives."""
+    required = _pyproject().get("tool", {}).get("uv", {}).get("required-version")
+    match = re.fullmatch(r"==(?P<version>\d+\.\d+\.\d+)", required or "")
+    assert match, f"pyproject.toml [tool.uv] required-version must be ==X.Y.Z, got {required!r}"
+    return match["version"]
+
+
+def _assert_links_to_heading(doc: str, text: str, target: str, heading: str) -> None:
+    """``text`` (a part of ``doc``) links ``target`` at the anchor of ``heading``, and ``target`` has that heading."""
+    anchor = _slug(heading)
+    assert (target, anchor) in _local_links(doc, text), f"{doc} must link {target}#{anchor} (the `{heading}` heading)"
+    assert anchor in _heading_anchors(_read_text(target)), f"{target} has no `{heading}` heading to link (#{anchor})"
 
 
 # ===========================================================================
@@ -1934,6 +1995,57 @@ def test_releasing_doc_has_the_toolchain_pins_section() -> None:
     assert "build: bump uv to" in section
     assert "uv self update" in section
     assert "docs/secret-scanning.md" in _local_link_targets(REPO_ROOT / "docs" / "releasing.md")
+
+
+@pytest.mark.parametrize(("doc", "heading"), UV_PREREQUISITE_PLACES, ids=[doc for doc, _ in UV_PREREQUISITE_PLACES])
+def test_prerequisites_say_uv_must_be_exactly_the_pinned_version_and_link_the_toolchain_pins(
+    doc: str, heading: str
+) -> None:
+    # D17: the version comes from pyproject.toml; the docs state it once and link the install instructions.
+    version = _pinned_uv_version()
+    text = _read_text(doc)
+    section = _heading_section(text, heading)
+    assert f"exactly `{version}`" in section, (
+        f"{doc} `{heading}` must say that uv is exactly `{version}` (pyproject.toml [tool.uv] required-version)"
+    )
+    stated = re.findall(rf"(?<![\d.]){re.escape(version)}(?![\d.])", text)
+    assert len(stated) == 1, f"{doc} states the pinned version {len(stated)} times; state it once and link it (DRY)"
+    _assert_links_to_heading(doc, section, TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING)
+
+
+def test_readme_try_it_now_tells_devcontainer_users_to_pin_uv_the_same_way() -> None:
+    section = _heading_section(_read_text("README.md"), "Try it now")
+    assert "devcontainer" in section, "README.md `Try it now` must tell devcontainer users to pin uv the same way (D17)"
+
+
+@pytest.mark.parametrize("heading", README_SECTIONS_THAT_RUN_UV)
+def test_readme_sections_that_run_uv_point_back_to_the_exact_uv_prerequisite(heading: str) -> None:
+    section = _heading_section(_read_text("README.md"), heading)
+    _assert_links_to_heading("README.md", section, "README.md", "Try it now")
+
+
+def test_zero_to_ready_uv_row_is_exactly_the_pinned_version_not_a_minimum() -> None:
+    version = _pinned_uv_version()
+    section = _heading_section(_read_text("docs/zero-to-ready.md"), "Prerequisites")
+    rows = [line for line in section.splitlines() if re.match(r"^\|\s*uv\s*\|", line)]
+    assert len(rows) == 1, f"docs/zero-to-ready.md needs one uv row in the Prerequisites table, found {len(rows)}"
+    cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
+    assert cells[1] == f"exactly `{version}`", f"the uv version cell must be exactly `{version}`, got {cells[1]!r}"
+
+
+def test_zero_to_ready_no_longer_tells_readers_to_install_the_latest_uv() -> None:
+    section = _heading_section(_read_text("docs/zero-to-ready.md"), "Prerequisites")
+    assert "astral.sh/uv/install.sh" not in section, (
+        "docs/zero-to-ready.md Prerequisites still gives the unversioned installer, which installs the latest uv (D17)"
+    )
+
+
+@pytest.mark.parametrize("snippet", list(DEVCONTAINER_RECIPES.values()), ids=list(DEVCONTAINER_RECIPES))
+def test_releasing_doc_toolchain_pins_documents_pinning_uv_in_a_devcontainer(snippet: str) -> None:
+    pins = _heading_section(_read_text(TOOLCHAIN_PINS_DOC), TOOLCHAIN_PINS_HEADING)
+    section = _heading_section(pins, DEVCONTAINER_HEADING)
+    assert snippet in section, f"{TOOLCHAIN_PINS_DOC} `{DEVCONTAINER_HEADING}` lacks the recipe text `{snippet}`"
+    assert _pinned_uv_version() not in section, "the devcontainer recipe names the version as <X.Y.Z>, never the number"
 
 
 def test_every_required_context_is_produced_by_a_workflow_job() -> None:

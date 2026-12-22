@@ -1,9 +1,12 @@
-"""Unit tests for `tools/release_ops.py merge`, the merge gate (spec 1 Section 4.3; AC-12 to AC-20 and AC-74).
+"""Unit and functional tests for `tools/release_ops.py`: ``merge``, the merge gate (spec 1 Section 4.3; AC-12 to
+AC-20 and AC-74) and ``publish``, the release publisher (Section 4.4; AC-27 to AC-30 and AC-38).
 
 Every test drives ``release_ops.main`` through a ``FakeTransport``: the same interface as the transport
 ``release_ops.GitHubClient`` sends through, scripted per route, with a request log. There is no network,
 no real sleeping (``sleep`` is injected and records its calls) and no real environment (``environ`` is
-injected), so a run reads and writes exactly what a test scripts.
+injected), so a run reads and writes exactly what a test scripts. The ``publish`` tests also run real git:
+a working repository under ``tmp_path`` and a bare ``origin`` next to it, with commits and tags built in the
+test (the second half of this file).
 
 The expected texts are the Section 7.2 catalog, spelled out below and never imported from the tool, so a
 reworded message fails here. Where the tool embeds another tool's text (an E-TITLE reason, a
@@ -26,6 +29,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -430,9 +434,11 @@ class TestMerge:
     def test_exactly_one_write_is_ever_made_and_it_is_the_squash_merge(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        # The module names exactly two write verbs: PUT (the merge) and POST (publish only: the notes and the release).
         source = TOOL_PATH.read_text(encoding="utf-8")
-        assert re.findall(r'"(PUT|POST|PATCH|DELETE)"', source) == ["PUT"]
-        assert gate(capsys).transport.writes[0][:2] == MERGE
+        assert re.findall(r'"(PUT|POST|PATCH|DELETE)"', source) == ["PUT", "POST"]
+        outcome = gate(capsys)
+        assert [write[:2] for write in outcome.transport.writes] == [MERGE]
 
     def test_ac13_a_title_of_exactly_100_characters_validates_with_its_suffix_and_proceeds(
         self, capsys: pytest.CaptureFixture[str]
@@ -1724,7 +1730,7 @@ class TestWarningAnnotation:
     def test_w_gate_01_escapes_percent_carriage_return_and_line_feed_and_stderr_keeps_the_text(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        ro.Reporter({"GITHUB_ACTIONS": "true"}).warn(
+        ro.Reporter({"GITHUB_ACTIONS": "true"}, ro.MERGE_HEADING).warn(
             ro.DECLARED_NOT_REQUIRED, context="Tests (100%\r\n%0A)", base="main"
         )
         captured = capsys.readouterr()
@@ -1938,16 +1944,17 @@ exit codes: 0 merged or would merge, 1 refused, 2 usage, 3 config, 4 GitHub erro
 """
 
 TOP_HELP = """\
-usage: release_ops.py [-h] {merge} ...
+usage: release_ops.py [-h] {merge,publish} ...
 
-Merge gate for main. Needs GH_TOKEN.
+Merge gate and release publisher for main. Needs GH_TOKEN.
 
 positional arguments:
-  {merge}
-    merge     validate a PR and squash-merge it into main
+  {merge,publish}
+    merge          validate a PR and squash-merge it into main
+    publish        push the release commit and tag atomically and ensure the GitHub release
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help       show this help message and exit
 """
 
 TERMINAL_WIDTHS = [
@@ -2002,9 +2009,9 @@ class TestCommandLine:
         result = run_tool("merge", "--help", columns=columns)
         assert (result.returncode, result.stdout, result.stderr) == (0, MERGE_HELP, "")
 
-    def test_the_top_level_help_lists_merge_only(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_the_top_level_help_lists_merge_and_publish(self, capsys: pytest.CaptureFixture[str]) -> None:
         assert usage_exit(["--help"], capsys) == (0, TOP_HELP, "")
-        assert "publish" not in TOP_HELP
+        assert "{merge,publish}" in TOP_HELP
 
     def test_the_script_prints_the_top_level_help(self) -> None:
         result = run_tool("-h")
@@ -2018,7 +2025,6 @@ class TestCommandLine:
         "argv",
         [
             pytest.param([], id="no-subcommand"),
-            pytest.param(["publish"], id="publish-is-not-here-yet"),
             pytest.param(["merge", "--pr", "7"], id="no-repo"),
             pytest.param(["merge", "--repo", REPO], id="no-pr"),
             pytest.param(["merge", "--repo", REPO, "--pr", "7", "--bogus"], id="unknown-option"),
@@ -2133,12 +2139,30 @@ class TestSourceContract:
         assert imported <= set(sys.stdlib_module_names) | SIBLINGS, sorted(imported - set(sys.stdlib_module_names))
         assert "devbench" not in imported, "the gate runs without the project installed"
 
-    @pytest.mark.parametrize("forbidden", ["subprocess", "os.system", "eval(", "exec(", "HTTPConnection(", "urlopen"])
-    def test_the_tool_runs_no_command_and_makes_no_plain_http_call(self, forbidden: str) -> None:
+    @pytest.mark.parametrize("forbidden", ["os.system", "eval(", "exec(", "HTTPConnection(", "urlopen", "shell=True"])
+    def test_the_tool_runs_no_shell_and_makes_no_plain_http_call(self, forbidden: str) -> None:
         code = [
             line for line in TOOL_PATH.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")
         ]
         assert not [line for line in code if forbidden in line]
+
+    def test_the_tool_starts_one_kind_of_process_and_it_is_git(self) -> None:
+        # `publish` needs git and nothing else: one subprocess.run call, whose argument list starts with "git".
+        tree = ast.parse(TOOL_PATH.read_text(encoding="utf-8"), filename=str(TOOL_PATH))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+        ]
+        assert [call.func.attr for call in calls if isinstance(call.func, ast.Attribute)] == ["run"]
+        argv = calls[0].args[0]
+        assert isinstance(argv, ast.List)
+        assert isinstance(argv.elts[0], ast.Constant)
+        assert argv.elts[0].value == "git"
+        assert not [keyword for keyword in calls[0].keywords if keyword.arg == "shell"]
 
     @pytest.mark.parametrize("name", ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE"])
     def test_the_tool_never_writes_a_runner_command_file(self, name: str) -> None:
@@ -2172,3 +2196,1727 @@ class TestSourceContract:
     def test_the_tool_uses_the_title_tools_own_escape_helper_for_annotations(self) -> None:
         assert ro.escape_annotation is ct.escape_annotation
         assert ct.escape_annotation("a%b\r\nc") == "a%25b%0D%0Ac"
+
+
+# ---------------------------------------------------------------------------
+# publish (spec 1 Section 4.4; AC-27 to AC-30 and AC-38): real git, a bare origin and a FakeTransport
+# ---------------------------------------------------------------------------
+#
+# Every scenario builds its repository with git itself: a working repository (`work`) and a bare `origin` under
+# `tmp_path`, a repository-local identity, conventional commit subjects, and both annotated and lightweight tags.
+# The tool runs in `work` (the fixture changes into it), as the workflow runs it in the checkout.
+
+PREVIOUS = "0.6.0"
+NEXT = "0.6.1"
+RELEASES = f"/repos/{REPO}/releases"
+NOTES = f"{RELEASES}/generate-notes"
+NOTES_BODY = "## What's Changed\n* fix: probe by @someone in #1\n"
+SERVER = "https://github.com"
+GIT_TIMEOUT_SECONDS = 120
+# What a hook or an outer git leaves in a test run's environment: it would send fixture git to the wrong repository.
+GIT_ENVIRONMENT = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_QUARANTINE_PATH",
+)
+PARSER_OPTIONS = tomllib.loads(HEAD_PYPROJECT_TEXT)["tool"]["semantic_release"]["commit_parser_options"]
+SEMVER_TAG = re.compile(r"\d+\.\d+\.\d+")
+
+
+def release_path(tag: str) -> str:
+    return f"{RELEASES}/tags/{tag}"
+
+
+def release_tables(
+    *,
+    version_toml: str | None = '["pyproject.toml:project.version"]',
+    version_variables: str | None = None,
+    changelog_file: str | None = '"CHANGELOG.md"',
+) -> str:
+    """The ``[tool.semantic_release]`` tables the tool reads; a ``None`` leaves that key (or its table) out."""
+    lines = ["[tool.semantic_release]"]
+    if version_toml is not None:
+        lines.append(f"version_toml = {version_toml}")
+    if version_variables is not None:
+        lines.append(f"version_variables = {version_variables}")
+    if changelog_file is not None:
+        lines += ["", "[tool.semantic_release.changelog.default_templates]", f"changelog_file = {changelog_file}"]
+    return "\n".join(lines) + "\n"
+
+
+def pyproject_text(version: str, tables: str | None = None, *, name: str | None = "devbench") -> str:
+    """A pyproject.toml with the real commit parser options, the given release tables and ``[project] name``."""
+    options = "\n".join(f"{key} = {json.dumps(value)}" for key, value in PARSER_OPTIONS.items())
+    project = (
+        f'[project]\nname = "{name}"\nversion = "{version}"\n\n' if name else f'[project]\nversion = "{version}"\n\n'
+    )
+    tables = release_tables() if tables is None else tables
+    return f"{project}{tables}\n[tool.semantic_release.commit_parser_options]\n{options}\n"
+
+
+def lock_text(version: str, *, revision: int = 3, other: str = "1.0.0", name: str = "devbench") -> str:
+    """A uv.lock whose ``devbench`` entry is at ``version``; the other keys are what a lock change can touch."""
+    return (
+        f'version = 1\nrevision = {revision}\nrequires-python = ">=3.12"\n\n'
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ editable = "." }}\n\n'
+        f'[[package]]\nname = "other"\nversion = "{other}"\n'
+    )
+
+
+def inline_lock_text(version: str, other: str) -> str:
+    """A uv.lock that holds both package entries on one line, so one changed line can change two versions."""
+    packages = f'{{ name = "devbench", version = "{version}" }}, {{ name = "other", version = "{other}" }}'
+    return f"version = 1\npackage = [{packages}]\n"
+
+
+def changelog_text(*sections: str) -> str:
+    history = "## [0.6.0] -- 2026-08-20\n\n- the hand-written history\n"
+    return "# Changelog\n\n<!-- version list -->\n\n" + "".join(f"{section}\n" for section in sections) + history
+
+
+def run_git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False, timeout=GIT_TIMEOUT_SECONDS
+    )
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
+class ReleaseRepo:
+    """A working repository and a bare ``origin``, in the state a release run starts from.
+
+    ``origin`` and ``work`` hold ``chore: start the fixture project`` tagged ``0.6.0`` (annotated, made before the
+    pipeline, so its subject is not a release subject) and ``fix: probe (#1)``, which is ``before``: the commit HEAD
+    pointed at before python-semantic-release ran. ``release()`` then makes what PSR makes: one release commit and its
+    tag, local only.
+    """
+
+    def __init__(self, root: Path, template: Path | None = None) -> None:
+        self.root = root
+        self.origin = root / "origin.git"
+        self.work = root / "work"
+        if template is None:
+            self._build()
+        else:
+            # A copy of a built fixture is far cheaper than building one: only the remote's address changes.
+            shutil.copytree(template, root, symlinks=True, dirs_exist_ok=True)
+            self.git("remote", "set-url", "origin", str(self.origin))
+        self.before = self.head()
+
+    def _build(self) -> None:
+        run_git(self.root, "init", "--quiet", "--bare", "--initial-branch=main", str(self.origin))
+        run_git(self.root, "init", "--quiet", "--initial-branch=main", str(self.work))
+        self.git("config", "user.email", "release-tests@example.com")
+        self.git("config", "user.name", "Release Tests")
+        self.git("remote", "add", "origin", str(self.origin))
+        self.commit(
+            "chore: start the fixture project",
+            {
+                "pyproject.toml": pyproject_text(PREVIOUS),
+                "uv.lock": lock_text(PREVIOUS),
+                "CHANGELOG.md": changelog_text(),
+                "README.md": "# Fixture\n",
+            },
+        )
+        self.tag(PREVIOUS)
+        self.commit("fix: probe (#1)", {"probe.txt": "1\n"})
+        self.push()
+
+    def git(self, *args: str) -> str:
+        return run_git(self.work, *args)
+
+    def commit(self, subject: str, files: Mapping[str, str] | None = None) -> str:
+        """Write ``files``, commit them (or an empty commit) with ``subject`` and return the new HEAD."""
+        paths = []
+        for name, text in (files or {}).items():
+            path = self.work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            paths.append(name)
+        if paths:
+            self.git("add", "--", *paths)
+        self.git("commit", "--quiet", "--allow-empty", "-m", subject)
+        return self.head()
+
+    def tag(self, name: str, *, annotated: bool = True, rev: str = "HEAD") -> None:
+        if annotated:
+            self.git("tag", "-a", name, "-m", name, rev)
+        else:
+            self.git("tag", name, rev)
+
+    def release(
+        self,
+        version: str = NEXT,
+        *,
+        subject: str | None = None,
+        files: Mapping[str, str] | None = None,
+        tagged: bool = True,
+        annotated: bool = True,
+    ) -> str:
+        """Make the release commit PSR makes (``pyproject.toml``, ``uv.lock``, ``CHANGELOG.md``) and its tag."""
+        written = {
+            "pyproject.toml": pyproject_text(version),
+            "uv.lock": lock_text(version),
+            "CHANGELOG.md": changelog_text(f"## v{version} (2026-12-21)\n\n- a change\n"),
+        }
+        head = self.commit(f"chore(release): {version}" if subject is None else subject, {**written, **(files or {})})
+        if tagged:
+            self.tag(version, annotated=annotated)
+        return head
+
+    def push(self) -> None:
+        self.git("push", "--quiet", "origin", "main", "--tags")
+
+    def settle(self) -> str:
+        """Release, push and make the release commit ``before``: the state of a re-run (S2)."""
+        self.release()
+        self.push()
+        self.before = self.head()
+        return self.before
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD")
+
+    def sha(self, rev: str) -> str:
+        return self.git("rev-parse", rev)
+
+    def first_commit(self) -> str:
+        return self.git("rev-list", "--max-parents=0", "HEAD")
+
+    def origin_refs(self) -> dict[str, str]:
+        listing = run_git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)")
+        return dict(line.split(" ") for line in listing.splitlines())
+
+
+@pytest.fixture(scope="module")
+def built_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The fixture repository, built once; each test works on a copy of it."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name in GIT_ENVIRONMENT:
+            patch.delenv(name, raising=False)
+        return ReleaseRepo(tmp_path_factory.mktemp("built")).root
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, built_repo: Path) -> ReleaseRepo:
+    for name in GIT_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+    fixture = ReleaseRepo(tmp_path, template=built_repo)
+    monkeypatch.chdir(fixture.work)
+    return fixture
+
+
+def new_release_routes(tag: str = NEXT) -> dict[Key, list[Reply]]:
+    """Every request that creating the release of ``tag`` makes, each answered as GitHub answers it."""
+    return {
+        ("GET", release_path(tag)): [api(404, {"message": "Not Found"})],
+        ("POST", NOTES): [api(200, {"name": tag, "body": NOTES_BODY})],
+        ("POST", RELEASES): [api(201, {"id": 1, "tag_name": tag})],
+    }
+
+
+def existing_release_routes(tag: str = NEXT) -> dict[Key, list[Reply]]:
+    return {("GET", release_path(tag)): [api(200, {"id": 1, "tag_name": tag})]}
+
+
+def publish(
+    capsys: pytest.CaptureFixture[str],
+    repo: ReleaseRepo,
+    routes: Mapping[Key, Sequence[Reply]] | None = None,
+    *,
+    extra_args: Sequence[str] = (),
+    environ: Mapping[str, str] | None = None,
+    before: str | None = None,
+) -> Outcome:
+    """Run ``release_ops.main publish`` in ``work`` as the workflow does, with a FakeTransport."""
+    transport = FakeTransport({} if routes is None else routes)
+    argv = ["publish", "--repo", REPO, "--before", repo.before if before is None else before, *extra_args]
+    code = ro.main(argv, environ={"GH_TOKEN": TOKEN} if environ is None else environ, transport=transport)
+    captured = capsys.readouterr()
+    assert TOKEN not in captured.out + captured.err, "the token reached stdout or stderr"
+    return Outcome(code, captured.out, captured.err, transport, [])
+
+
+def guard_refused(
+    outcome: Outcome,
+    repo: ReleaseRepo,
+    refs: dict[str, str],
+    message: str,
+    code: int = 1,
+    warnings: Sequence[str] = (),
+) -> None:
+    """The run stopped before any push: ``warnings`` then ``message`` on stderr, nothing on stdout, no request."""
+    assert outcome.err == "".join(f"{line}\n" for line in [*warnings, message])
+    assert outcome.code == code
+    assert outcome.out == ""
+    assert outcome.transport.sent == []
+    assert repo.origin_refs() == refs
+
+
+def released_line(tag: str = NEXT, branch: str = "main") -> str:
+    return f"released {tag}: pushed {branch} and tag {tag} atomically"
+
+
+@pytest.mark.functional
+class TestPublishRelease:
+    def test_a_release_commit_is_pushed_atomically_and_its_release_created(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        head = repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0
+        assert outcome.err == ""
+        assert outcome.stdout_lines == [released_line(), f"created GitHub release {NEXT}"]
+        assert outcome.transport.requests == [("GET", release_path(NEXT)), ("POST", NOTES), ("POST", RELEASES)]
+        refs = repo.origin_refs()
+        assert refs["refs/heads/main"] == head
+        assert repo.git("cat-file", "-t", NEXT) == "tag", "the fixture tag is annotated"
+        assert refs[f"refs/tags/{NEXT}"] == repo.sha(NEXT)
+        assert repo.sha(f"{NEXT}^{{commit}}") == head
+
+    def test_ac28_the_push_is_one_atomic_push_of_the_branch_and_the_tag(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo.release()
+        pushes: list[list[str]] = []
+        real_run = subprocess.run
+
+        def recording_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+            if argv[:2] == ["git", "push"]:
+                pushes.append(list(argv))
+            return real_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(ro.subprocess, "run", recording_run)
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0
+        assert pushes == [["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", f"refs/tags/{NEXT}"]]
+
+    def test_a_lightweight_tag_on_the_release_commit_is_accepted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        head = repo.release(annotated=False)
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0
+        assert repo.git("cat-file", "-t", NEXT) == "commit", "the fixture tag is lightweight"
+        assert repo.origin_refs()[f"refs/tags/{NEXT}"] == head
+
+    def test_ac29_the_release_is_created_with_the_generated_notes_and_the_next_older_tag(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        notes, create = outcome.transport.writes
+        assert (notes.method, notes.path) == ("POST", NOTES)
+        assert (
+            notes.body == json.dumps({"tag_name": NEXT, "previous_tag_name": PREVIOUS}, separators=(",", ":")).encode()
+        )
+        assert (create.method, create.path) == ("POST", RELEASES)
+        assert create.body is not None
+        assert create.body.decode("ascii") == json.dumps(
+            {
+                "tag_name": NEXT,
+                "name": NEXT,
+                "body": NOTES_BODY,
+                "draft": False,
+                "prerelease": False,
+                "make_latest": "true",
+            },
+            separators=(",", ":"),
+        )
+
+    def test_the_next_older_tag_is_found_by_version_not_by_name(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        # 0.10.0 sorts before 0.9.0 as text and after it as a version.
+        repo.release("0.9.0")
+        repo.push()
+        repo.before = repo.head()
+        repo.release("0.10.0")
+        outcome = publish(capsys, repo, new_release_routes("0.10.0"))
+        assert outcome.code == 0
+        notes, _ = outcome.transport.writes
+        assert notes.body is not None
+        assert json.loads(notes.body) == {"tag_name": "0.10.0", "previous_tag_name": "0.9.0"}
+
+    def test_a_sole_version_tag_has_no_previous_tag_to_name(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("tag", "--delete", PREVIOUS)
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0
+        notes, _ = outcome.transport.writes
+        assert notes.body is not None
+        assert json.loads(notes.body) == {"tag_name": NEXT}
+
+    def test_the_branch_and_the_remote_are_the_ones_given(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("remote", "add", "mirror", str(repo.origin))
+        head = repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--branch", "stable", "--remote", "mirror"])
+        assert outcome.code == 0
+        assert outcome.stdout_lines[0] == released_line(branch="stable")
+        assert repo.origin_refs()["refs/heads/stable"] == head
+        assert repo.origin_refs()["refs/heads/main"] == repo.before
+
+    def test_a_release_commit_that_touches_only_the_tracked_files_is_accepted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        assert repo.git("diff", "--name-only", repo.before, "HEAD").splitlines() == [
+            "CHANGELOG.md",
+            "pyproject.toml",
+            "uv.lock",
+        ]
+        assert publish(capsys, repo, new_release_routes()).code == 0
+
+    def test_ac38_the_release_commit_subject_is_accepted_by_the_validator_with_bump_none(self) -> None:
+        verdict = ct.validate(f"chore(release): {NEXT}", ct.load_rules(PYPROJECT))
+        assert (verdict.valid, verdict.bump) == (True, "none")
+
+    def test_github_failing_after_the_push_leaves_the_pushed_refs_and_exits_4(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        # State S3 follows: only the release is missing, and the next run creates it.
+        head = repo.release()
+        routes = new_release_routes()
+        routes[("POST", RELEASES)] = [api(500, {"message": "Server Error"})]
+        outcome = publish(capsys, repo, routes)
+        assert outcome.code == 4
+        assert outcome.err == f"GitHub API error (HTTP 500) on POST {RELEASES}: Server Error\n"
+        assert outcome.stdout_lines == [released_line()]
+        assert repo.origin_refs()["refs/heads/main"] == head
+        assert f"refs/tags/{NEXT}" in repo.origin_refs()
+
+
+@pytest.mark.functional
+class TestPublishGuards:
+    """AC-27: each refusal happens before any push, so the bare origin's refs are unchanged after it."""
+
+    def test_ac27_e_pub_01_more_than_one_commit_on_top_of_before(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.commit("fix: a second change", {"second.txt": "2\n"})
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, f"expected exactly one release commit on top of {repo.before[:7]}, found 2")
+
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            pytest.param("chore(release): 0.6.1.1", id="four-parts"),
+            pytest.param("chore(release): v0.6.1", id="v-prefix"),
+            pytest.param("chore(release): 0.6", id="two-parts"),
+            pytest.param("release: 0.6.1", id="wrong-type"),
+            pytest.param("chore: 0.6.1", id="no-scope"),
+            pytest.param("Chore(release): 0.6.1", id="capital"),
+            pytest.param("chore(release): 0.6.1 (#9)", id="suffix"),
+            pytest.param("chore(release): \u0660.\u0666.\u0661", id="arabic-indic-digits"),
+        ],
+    )
+    def test_ac27_e_pub_02_a_subject_that_is_not_the_release_subject(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, subject: str
+    ) -> None:
+        refs = repo.origin_refs()
+        head = repo.release(subject=subject)
+        outcome = publish(capsys, repo, new_release_routes())
+        # The release commit is also a commit since the last tag, so a subject that is not conventional is warned about.
+        rules = ct.load_rules(PYPROJECT)
+        warned = ct.validate(subject, rules, enforce_length=False).reason is not None
+        warnings = [warning_text(head, subject)] if warned else []
+        message = f'release commit subject "{subject}" is not "chore(release): <X.Y.Z>"'
+        guard_refused(outcome, repo, refs, message, warnings=warnings)
+
+    def test_ac27_e_pub_02_only_the_subject_is_read_so_a_body_does_not_matter(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release(subject=f"chore(release): {NEXT}\n\nsome body text")
+        assert publish(capsys, repo, new_release_routes()).code == 0
+
+    def test_ac27_e_pub_03_the_tag_is_missing(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        refs = repo.origin_refs()
+        head = repo.release(tagged=False)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, f"tag {NEXT} does not point at the release commit {head[:7]}")
+
+    @pytest.mark.parametrize("annotated", [True, False], ids=["annotated", "lightweight"])
+    def test_ac27_e_pub_03_the_tag_points_at_another_commit(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, annotated: bool
+    ) -> None:
+        refs = repo.origin_refs()
+        head = repo.release(tagged=False)
+        repo.tag(NEXT, annotated=annotated, rev="HEAD~1")
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, f"tag {NEXT} does not point at the release commit {head[:7]}")
+
+    def test_ac27_e_pub_03_the_tag_of_another_version_does_not_count(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        head = repo.release(tagged=False)
+        repo.tag("0.6.2")
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, f"tag {NEXT} does not point at the release commit {head[:7]}")
+
+    def test_ac27_e_pub_04_files_outside_the_tracked_set_are_listed_sorted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(files={"README.md": "changed\n", "docs/extra.md": "x\n"})
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome, repo, refs, "release commit touches files outside the tracked set: README.md, docs/extra.md"
+        )
+
+    def test_ac27_e_pub_04_a_deleted_file_outside_the_tracked_set_counts(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        repo.git("rm", "--quiet", "probe.txt")
+        repo.git("commit", "--quiet", "--amend", "--no-edit")
+        repo.git("tag", "--force", "-a", NEXT, "-m", NEXT)
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: probe.txt")
+
+    def test_ac27_e_pub_04_a_file_name_with_a_control_character_is_printed_escaped(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(files={"a\nb::error::x.txt": "x\n"})
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: a\\nb::error::x.txt")
+
+    def test_the_tracked_set_comes_from_the_config_it_is_given(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        tables = release_tables(
+            version_variables='["plugin/plugin.json:version", "tools/version.py:__version__:nf"]',
+            changelog_file='"docs/CHANGES.md"',
+        )
+        config = tmp_path / "config.toml"
+        config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        refs = repo.origin_refs()
+        repo.release(
+            files={"plugin/plugin.json": "{}\n", "tools/version.py": "x = 1\n", "docs/CHANGES.md": "c\n"},
+        )
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        # CHANGELOG.md is no longer the changelog file, so only it is outside the set.
+        guard_refused(outcome, repo, refs, "release commit touches files outside the tracked set: CHANGELOG.md")
+
+    def test_the_tracked_set_includes_the_version_variable_files_and_the_changelog_it_names(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        tables = release_tables(
+            version_variables='["plugin/plugin.json:version", "tools/version.py:__version__:nf"]',
+            changelog_file='"docs/CHANGES.md"',
+        )
+        config = tmp_path / "config.toml"
+        config.write_text(pyproject_text(NEXT, tables), encoding="utf-8")
+        repo.commit(
+            f"chore(release): {NEXT}",
+            {
+                "pyproject.toml": pyproject_text(NEXT),
+                "uv.lock": lock_text(NEXT),
+                "plugin/plugin.json": "{}\n",
+                "tools/version.py": "x = 1\n",
+                "docs/CHANGES.md": "c\n",
+            },
+        )
+        repo.tag(NEXT)
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        assert outcome.code == 0, outcome.err
+
+    @pytest.mark.parametrize(
+        ("lock", "package_only"),
+        [
+            pytest.param(lock_text(NEXT, revision=5), False, id="revision-line-too"),
+            pytest.param(lock_text(NEXT, other="1.0.1"), False, id="another-line-too"),
+            pytest.param(lock_text(NEXT) + "# a comment\n", False, id="comment-line-too"),
+            pytest.param(lock_text(NEXT).replace("requires-python", "\nrequires-python"), False, id="blank-line-too"),
+            pytest.param(lock_text("0.6.2"), True, id="version-is-not-the-tag"),
+            pytest.param(lock_text(PREVIOUS, other="1.0.1"), True, id="another-package-only"),
+            pytest.param(lock_text(PREVIOUS, name="devbenchx"), True, id="package-renamed"),
+            pytest.param(lock_text(PREVIOUS).replace('version = "0.6.0"', "version = "), True, id="not-toml"),
+        ],
+    )
+    def test_ac27_e_pub_05_a_lock_that_changes_more_than_the_devbench_version_line(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, lock: str, package_only: bool
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(files={"uv.lock": lock})
+        numstat = repo.git("diff", "--numstat", repo.before, "HEAD", "--", "uv.lock").split("\t")[:2]
+        assert (numstat == ["1", "1"]) is package_only, "the fixture changes the lock by the intended number of lines"
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "uv.lock changes more than the devbench version line; refresh uv.lock on main through a PR first",
+        )
+
+    def test_ac27_e_pub_05_one_changed_line_can_still_change_two_versions(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.commit("fix: an inline lock", {"uv.lock": inline_lock_text(PREVIOUS, "1.0.0")})
+        repo.push()
+        repo.before = repo.head()
+        refs = repo.origin_refs()
+        repo.release(files={"uv.lock": inline_lock_text(NEXT, "1.0.1")})
+        assert repo.git("diff", "--numstat", repo.before, "HEAD", "--", "uv.lock").split("\t")[:2] == ["1", "1"]
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "uv.lock changes more than the devbench version line; refresh uv.lock on main through a PR first",
+        )
+
+    def test_ac27_e_pub_05_a_binary_lock_is_not_a_one_line_change(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(files={"uv.lock": "\x00\x01 binary"})
+        outcome = publish(capsys, repo, new_release_routes())
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "uv.lock changes more than the devbench version line; refresh uv.lock on main through a PR first",
+        )
+
+    def test_a_release_commit_that_leaves_the_lock_alone_is_accepted(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.commit(
+            f"chore(release): {NEXT}",
+            {"pyproject.toml": pyproject_text(NEXT), "CHANGELOG.md": changelog_text(f"## v{NEXT} (2026-12-21)\n")},
+        )
+        repo.tag(NEXT)
+        assert publish(capsys, repo, new_release_routes()).code == 0
+
+    def test_the_lock_check_follows_the_project_name_of_the_config(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text(pyproject_text(NEXT, name="other"), encoding="utf-8")
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config)])
+        guard_refused(
+            outcome,
+            repo,
+            refs,
+            "uv.lock changes more than the other version line; refresh uv.lock on main through a PR first",
+        )
+
+    @pytest.mark.parametrize("kind", ["unknown", "other-branch", "not-a-commit"])
+    def test_ac27_e_pub_10_before_is_neither_head_nor_an_ancestor_of_it(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, kind: str
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        if kind == "unknown":
+            before = "d" * 40
+        elif kind == "other-branch":
+            repo.git("checkout", "--quiet", "-b", "side", PREVIOUS)
+            before = repo.commit("fix: on another branch", {"side.txt": "1\n"})
+            repo.git("checkout", "--quiet", "main")
+        else:
+            before = repo.git("rev-parse", "HEAD^{tree}")
+        outcome = publish(capsys, repo, new_release_routes(), before=before)
+        guard_refused(outcome, repo, refs, f"--before {before} is not HEAD or an ancestor of HEAD")
+
+    def test_a_short_before_is_resolved(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), before=repo.before[:12])
+        assert outcome.code == 0
+
+    def test_the_checks_run_before_any_github_request_and_the_guards_fail_in_the_documented_order(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        # Two commits and a wrong subject: E-PUB-01 comes first, as the numbering of Section 4.4 step 4 says.
+        repo.commit("fix: a second change", {"second.txt": "2\n"})
+        repo.release(subject="chore(release): nope", files={"README.md": "x\n"})
+        outcome = publish(capsys, repo)
+        assert outcome.err == f"expected exactly one release commit on top of {repo.before[:7]}, found 2\n"
+        assert outcome.transport.sent == []
+
+
+def install_hook(repo: ReleaseRepo, script: str) -> None:
+    hook = repo.origin / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+REFUSE_TAGS_HOOK = (
+    'while read old new ref; do case "$ref" in refs/tags/*) echo "tag refused by the test hook" >&2; exit 1;; '
+    "esac; done"
+)
+
+
+@pytest.mark.functional
+class TestAtomicPush:
+    def test_ac28_a_rejected_tag_leaves_both_refs_unchanged_and_is_e_pub_06(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        install_hook(repo, REFUSE_TAGS_HOOK)
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 4
+        assert outcome.out == ""
+        assert outcome.err.startswith(f"atomic push of main and tag {NEXT} failed; neither ref changed: ")
+        assert "tag refused by the test hook" in outcome.err
+        assert outcome.transport.sent == []
+        assert repo.origin_refs() == refs
+        assert refs["refs/heads/main"] == repo.before
+
+    def test_a_rejected_branch_leaves_both_refs_unchanged_and_is_e_pub_06(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        install_hook(
+            repo,
+            'while read old new ref; do case "$ref" in refs/heads/*) echo "branch refused" >&2; exit 1;; esac; done',
+        )
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 4
+        assert "branch refused" in outcome.err
+        assert repo.origin_refs() == refs
+
+    def test_a_branch_that_moved_on_origin_is_refused_and_no_tag_is_pushed(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        other = tmp_path / "other"
+        run_git(tmp_path, "clone", "--quiet", str(repo.origin), str(other))
+        run_git(other, "config", "user.email", "other@example.com")
+        run_git(other, "config", "user.name", "Other")
+        (other / "late.txt").write_text("late\n", encoding="utf-8")
+        run_git(other, "add", "--", "late.txt")
+        run_git(other, "commit", "--quiet", "-m", "fix: a merge that landed first")
+        run_git(other, "push", "--quiet", "origin", "main")
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 4
+        assert outcome.err.startswith(f"atomic push of main and tag {NEXT} failed; neither ref changed: ")
+        assert repo.origin_refs() == refs
+        assert f"refs/tags/{NEXT}" not in refs
+
+    def test_a_remote_that_does_not_exist_is_e_pub_06(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), extra_args=["--remote", "nowhere"])
+        assert outcome.code == 4
+        assert outcome.err.startswith(f"atomic push of main and tag {NEXT} failed; neither ref changed: ")
+
+    def test_the_token_is_masked_in_the_git_error_text(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        install_hook(repo, f'echo "refused for {TOKEN}" >&2; exit 1')
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 4
+        assert "refused for ***" in outcome.err
+
+    def test_e_pub_06_is_annotated_with_its_id_and_the_git_text_escaped(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        install_hook(repo, 'echo "100% refused" >&2; exit 1')
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), environ=ACTIONS)
+        annotations = annotation_lines(outcome)
+        assert len(annotations) == 1
+        assert annotations[0].startswith(f"::error::E-PUB-06 atomic push of main and tag {NEXT} failed; ")
+        assert "100%25 refused" in annotations[0]
+        assert "\n" not in annotations[0]
+
+
+def warning_text(sha: str, subject: str, tag: str = PREVIOUS, branch: str = "main") -> str:
+    return (
+        f'commit {sha[:7]} on {branch} since {tag} is not a conventional commit: "{subject}"; '
+        "it does not count toward any release"
+    )
+
+
+PRE_PIPELINE_LINES = [
+    f"No release: no releasable commits since {PREVIOUS}",
+    f"newest tag {PREVIOUS} predates the release pipeline; nothing to reconcile",
+]
+
+
+@pytest.mark.functional
+class TestSubjectWarnings:
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            pytest.param("Update README.md", id="sentence"),
+            pytest.param("Merge pull request #3 from someone/branch", id="merge-commit"),
+            pytest.param('Revert "feat: add the thing"', id="revert-sentence"),
+            pytest.param("release: 0.3.0", id="unapproved-type"),
+            pytest.param("feat:no space", id="no-space"),
+            pytest.param("Feat: capital", id="capital-type"),
+            pytest.param("fix: BREAKING CHANGE: a subject that starts that way", id="breaking-subject"),
+        ],
+    )
+    def test_ac30_a_subject_that_is_not_conventional_warns_and_the_exit_code_is_unchanged(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, subject: str
+    ) -> None:
+        repo.before = repo.commit(subject)
+        outcome = publish(capsys, repo)
+        assert outcome.err == f"{warning_text(repo.before, subject)}\n"
+        assert outcome.code == 0
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+
+    def test_ac30_every_such_commit_warns_oldest_first(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        first = repo.commit("Update the docs")
+        repo.commit("feat: a good one (#4)")
+        third = repo.commit("wip")
+        repo.before = repo.head()
+        outcome = publish(capsys, repo)
+        assert outcome.err == f"{warning_text(first, 'Update the docs')}\n{warning_text(third, 'wip')}\n"
+        assert outcome.code == 0
+
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            pytest.param("feat: add a thing (#12)", id="pull-request-suffix"),
+            pytest.param("fix(a,b)!: repair both", id="scope-list-and-bang"),
+            pytest.param("docs: " + "x" * 120, id="longer-than-a-title-may-be"),
+            pytest.param(f"chore(release): {NEXT}", id="the-bots-own-subject"),
+        ],
+    )
+    def test_a_conventional_subject_does_not_warn(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, subject: str
+    ) -> None:
+        repo.before = repo.commit(subject)
+        outcome = publish(capsys, repo)
+        assert outcome.err == ""
+        assert outcome.code == 0
+
+    def test_ac38_the_release_commit_made_in_the_run_never_warns(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.err == ""
+        assert outcome.code == 0
+
+    def test_the_warning_does_not_stop_a_release(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        sha = repo.commit("Update the docs")
+        repo.before = sha
+        head = repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.err == f"{warning_text(sha, 'Update the docs')}\n"
+        assert outcome.code == 0
+        assert outcome.stdout_lines == [released_line(), f"created GitHub release {NEXT}"]
+        assert repo.origin_refs()["refs/heads/main"] == head
+
+    def test_only_the_commits_after_the_newest_tag_reachable_from_before_are_checked(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.commit("Old sentence before the tag")
+        repo.tag("0.7.0", annotated=False)
+        late = repo.commit("Late sentence after the tag")
+        repo.before = repo.head()
+        # A newer tag on a commit that is not an ancestor of before is not the baseline.
+        repo.git("checkout", "--quiet", "-b", "side", PREVIOUS)
+        repo.commit("fix: only on the side branch", {"side.txt": "1\n"})
+        repo.tag("0.9.9")
+        repo.git("checkout", "--quiet", "main")
+        outcome = publish(capsys, repo)
+        assert outcome.err == f"{warning_text(late, 'Late sentence after the tag', tag='0.7.0')}\n"
+
+    def test_without_a_version_tag_there_is_no_baseline_and_nothing_is_checked(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("tag", "--delete", PREVIOUS)
+        repo.before = repo.commit("Update the docs")
+        outcome = publish(capsys, repo)
+        assert outcome.err == ""
+        assert outcome.code == 0
+
+    def test_a_dry_run_warns_too(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        repo.before = repo.commit("Update the docs")
+        outcome = publish(capsys, repo, extra_args=["--dry-run"])
+        assert outcome.err == f"{warning_text(repo.before, 'Update the docs')}\n"
+
+    def test_a_warning_is_an_annotation_under_github_actions(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.before = repo.commit("100% sure")
+        outcome = publish(capsys, repo, environ=ACTIONS)
+        assert annotation_lines(outcome) == [f"::warning::W-PUB-01 {warning_text(repo.before, '100%25 sure')}"]
+        assert outcome.err == f"{warning_text(repo.before, '100% sure')}\n"
+
+    def test_a_subject_with_a_control_character_is_printed_escaped_and_cannot_start_a_command(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.before = repo.commit("x\r::error::forged\x1b[31m")
+        outcome = publish(capsys, repo, environ=ACTIONS)
+        assert outcome.err == f"{warning_text(repo.before, 'x\\r::error::forged\\x1b[31m')}\n"
+        assert [line for line in outcome.stdout_lines if line.startswith("::")] == [
+            f"::warning::W-PUB-01 {warning_text(repo.before, 'x\\r::error::forged\\x1b[31m')}"
+        ]
+
+
+@pytest.mark.functional
+class TestEnsureRelease:
+    def test_ac31_a_newest_tag_that_predates_the_pipeline_gives_i_pub_05_and_no_api_call(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        outcome = publish(capsys, repo)
+        assert outcome.code == 0
+        assert outcome.err == ""
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+        assert outcome.transport.sent == []
+
+    def test_a_lightweight_tag_that_predates_the_pipeline_is_the_same(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("tag", "--delete", PREVIOUS)
+        repo.tag(PREVIOUS, annotated=False, rev=repo.first_commit())
+        outcome = publish(capsys, repo)
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+        assert outcome.transport.sent == []
+
+    def test_ac29_an_existing_release_issues_no_post(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, existing_release_routes())
+        assert outcome.code == 0
+        assert outcome.stdout_lines == [
+            f"No release: no releasable commits since {NEXT}",
+            f"GitHub release {NEXT} exists",
+        ]
+        assert outcome.transport.requests == [("GET", release_path(NEXT))]
+        assert outcome.transport.writes == []
+
+    def test_a_lightweight_release_tag_is_found_and_resolved_to_its_commit(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release(annotated=False)
+        repo.push()
+        repo.before = repo.head()
+        outcome = publish(capsys, repo, existing_release_routes())
+        assert outcome.stdout_lines[-1] == f"GitHub release {NEXT} exists"
+
+    def test_s3_a_tag_without_its_release_gets_the_release_on_a_rerun(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert outcome.code == 0
+        assert outcome.stdout_lines == [
+            f"No release: no releasable commits since {NEXT}",
+            f"created GitHub release {NEXT}",
+        ]
+        assert [(sent.method, sent.path) for sent in outcome.transport.writes] == [("POST", NOTES), ("POST", RELEASES)]
+        notes, _ = outcome.transport.writes
+        assert notes.body is not None
+        assert json.loads(notes.body) == {"tag_name": NEXT, "previous_tag_name": PREVIOUS}
+
+    def test_without_a_version_tag_the_run_ends_green_with_no_api_call(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("tag", "--delete", PREVIOUS)
+        outcome = publish(capsys, repo)
+        assert outcome.code == 0
+        assert outcome.stdout_lines == ["No release: no releasable commits since the start of the history"]
+        assert outcome.transport.sent == []
+
+    @pytest.mark.parametrize(
+        "name", ["v0.6.1", "latest", "0.6", "0.7.0-rc1", "1.2.3.4", "0.6.1+build", "\u0660.\u0660.\u0661"]
+    )
+    def test_a_tag_that_is_not_x_y_z_is_not_a_version_tag(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, name: str
+    ) -> None:
+        repo.tag(name, annotated=False)
+        outcome = publish(capsys, repo)
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+
+    def test_a_newer_tag_that_is_not_merged_into_head_is_not_the_newest(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.git("checkout", "--quiet", "-b", "side", PREVIOUS)
+        repo.commit("fix: only on the side branch", {"side.txt": "1\n"})
+        repo.tag("0.9.9")
+        repo.git("checkout", "--quiet", "main")
+        outcome = publish(capsys, repo)
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+
+    @pytest.mark.parametrize("status", [403, 500, 301])
+    def test_e_pub_07_any_status_but_200_and_404_on_the_release_lookup(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, status: int
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [api(status, {"message": "nope"})]})
+        assert outcome.code == 4
+        assert outcome.err == f"GitHub API error (HTTP {status}) on GET {release_path(NEXT)}: nope\n"
+
+    @pytest.mark.parametrize(
+        ("route", "reply", "message"),
+        [
+            pytest.param(("POST", NOTES), api(404, {"message": "Not Found"}), "Not Found", id="notes-404"),
+            pytest.param(("POST", NOTES), api(500, {}), "no message in the response", id="notes-500"),
+            pytest.param(
+                ("POST", NOTES),
+                api(200, {"name": NEXT}),
+                'unexpected response: "body" is missing or has the wrong type',
+                id="notes-without-a-body",
+            ),
+            pytest.param(("POST", RELEASES), api(403, {"message": "Forbidden"}), "Forbidden", id="create-403"),
+            pytest.param(("POST", RELEASES), api(200, {"message": "odd"}), "odd", id="create-200"),
+            pytest.param(
+                ("POST", RELEASES),
+                api(422, {"message": "Validation Failed", "errors": [{"code": "custom"}]}),
+                "Validation Failed",
+                id="create-422-another-code",
+            ),
+            pytest.param(
+                ("POST", RELEASES),
+                api(422, {"message": "Validation Failed"}),
+                "Validation Failed",
+                id="create-422-bare",
+            ),
+            pytest.param(
+                ("POST", RELEASES),
+                api(422, {"message": "Validation Failed", "errors": "already_exists"}),
+                "Validation Failed",
+                id="create-422-errors-not-a-list",
+            ),
+            pytest.param(
+                ("POST", RELEASES),
+                api(422, {"message": "Validation Failed", "errors": ["already_exists", 3]}),
+                "Validation Failed",
+                id="create-422-errors-not-objects",
+            ),
+        ],
+    )
+    def test_e_pub_07_the_other_answers_while_creating_the_release(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        repo: ReleaseRepo,
+        route: Key,
+        reply: ro.RawResponse,
+        message: str,
+    ) -> None:
+        repo.settle()
+        routes = new_release_routes()
+        routes[route] = [reply]
+        outcome = publish(capsys, repo, routes)
+        assert outcome.code == 4
+        assert outcome.err == f"GitHub API error (HTTP {reply.status}) on {route[0]} {route[1]}: {message}\n"
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(
+                {"errors": [{"resource": "Release", "code": "already_exists", "field": "tag_name"}]}, id="documented"
+            ),
+            pytest.param(
+                {"message": "Validation Failed", "errors": [{"code": "x"}, {"code": "already_exists"}]}, id="second"
+            ),
+        ],
+    )
+    def test_ac29_a_422_already_exists_is_i_pub_04(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, body: dict[str, Any]
+    ) -> None:
+        # GitHub does not document this body; it is the shape a repeated create gives in operation.
+        repo.settle()
+        routes = new_release_routes()
+        routes[("POST", RELEASES)] = [api(422, body)]
+        outcome = publish(capsys, repo, routes)
+        assert outcome.code == 0
+        assert outcome.stdout_lines[-1] == f"GitHub release {NEXT} exists"
+
+    def test_a_connection_failure_is_e_pub_07_with_http_0(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [OSError(f"no route, token {TOKEN}")]})
+        assert outcome.code == 4
+        assert (
+            outcome.err
+            == f"GitHub API error (HTTP 0) on GET {release_path(NEXT)}: request failed: no route, token ***\n"
+        )
+
+    def test_e_pub_07_is_annotated_with_its_id(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [api(500, {"message": "boom"})]}, environ=ACTIONS)
+        assert annotation_lines(outcome) == [
+            f"::error::E-PUB-07 GitHub API error (HTTP 500) on GET {release_path(NEXT)}: boom"
+        ]
+
+    def test_every_request_carries_the_token_and_the_documented_headers(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes())
+        assert len(outcome.transport.sent) == 3
+        for sent in outcome.transport.sent:
+            assert sent.headers["Authorization"] == f"Bearer {TOKEN}"
+            assert sent.headers["Accept"] == "application/vnd.github+json"
+            assert sent.headers["User-Agent"] == "release_ops.py"
+        assert [sent.headers.get("Content-Type") for sent in outcome.transport.sent] == [
+            None,
+            "application/json",
+            "application/json",
+        ]
+
+
+@pytest.mark.functional
+class TestPublishDryRun:
+    def test_ac29_a_dry_run_pushes_nothing_and_posts_nothing(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(
+            capsys, repo, {("GET", release_path(NEXT)): [api(404, {"message": "Not Found"})]}, extra_args=["--dry-run"]
+        )
+        assert outcome.code == 0
+        assert outcome.stdout_lines == [
+            f"dry run: would push main and tag {NEXT} atomically",
+            f"dry run: would create GitHub release {NEXT}",
+        ]
+        assert outcome.transport.requests == [("GET", release_path(NEXT))]
+        assert repo.origin_refs() == refs
+
+    def test_a_dry_run_that_finds_the_release_says_so(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.release()
+        outcome = publish(capsys, repo, existing_release_routes(), extra_args=["--dry-run"])
+        assert outcome.stdout_lines == [
+            f"dry run: would push main and tag {NEXT} atomically",
+            f"GitHub release {NEXT} exists",
+        ]
+
+    def test_a_dry_run_still_refuses_what_a_run_would_refuse(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release(subject="chore(release): nope")
+        outcome = publish(capsys, repo, extra_args=["--dry-run"])
+        guard_refused(
+            outcome, repo, refs, 'release commit subject "chore(release): nope" is not "chore(release): <X.Y.Z>"'
+        )
+
+    def test_nothing_to_push_has_the_dry_run_wording_of_section_4_4(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        outcome = publish(capsys, repo, extra_args=["--dry-run"])
+        assert outcome.code == 0
+        assert outcome.stdout_lines == [
+            "dry run: nothing to push; the planned version is in the PSR step log",
+            PRE_PIPELINE_LINES[1],
+        ]
+
+    def test_a_missing_release_is_only_announced_in_a_dry_run(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [api(404, {})]}, extra_args=["--dry-run"])
+        assert outcome.stdout_lines == [
+            "dry run: nothing to push; the planned version is in the PSR step log",
+            f"dry run: would create GitHub release {NEXT}",
+        ]
+        assert outcome.transport.writes == []
+
+
+@pytest.mark.functional
+class TestPublishToken:
+    @pytest.mark.parametrize("environ", [{}, {"GH_TOKEN": ""}], ids=["unset", "empty"])
+    def test_e_pub_08_a_missing_token_is_a_config_error_and_nothing_runs(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, environ: dict[str, str]
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(capsys, repo, new_release_routes(), environ=environ)
+        guard_refused(outcome, repo, refs, "GH_TOKEN is not set", code=3)
+
+    def test_e_pub_08_is_annotated_with_its_id(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
+        outcome = publish(capsys, repo, environ={"GITHUB_ACTIONS": "true"})
+        assert annotation_lines(outcome) == ["::error::E-PUB-08 GH_TOKEN is not set"]
+
+    def test_a_github_api_url_that_is_not_https_is_a_config_error(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        outcome = publish(capsys, repo, environ={"GH_TOKEN": TOKEN, "GITHUB_API_URL": "http://api.example.com"})
+        assert outcome.code == 3
+        assert (
+            outcome.err
+            == 'config error: GITHUB_API_URL must be an https URL with a host, got "http://api.example.com"\n'
+        )
+
+    def test_the_token_is_masked_in_a_failed_request(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        repo.settle()
+        outcome = publish(capsys, repo, {("GET", release_path(NEXT)): [api(422, {"message": f"bad {TOKEN}"})]})
+        assert outcome.err == f"GitHub API error (HTTP 422) on GET {release_path(NEXT)}: bad ***\n"
+
+    @pytest.mark.parametrize(
+        ("scenario", "masked"),
+        [
+            pytest.param("released", False, id="released"),
+            pytest.param("dry-run", False, id="dry-run"),
+            pytest.param("refused", True, id="refused"),
+            pytest.param("failed", True, id="failed"),
+            pytest.param("warned", True, id="warned"),
+        ],
+    )
+    def test_the_token_never_reaches_stdout_stderr_or_the_summary(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, scenario: str, masked: bool
+    ) -> None:
+        routes: dict[Key, list[Reply]] = new_release_routes()
+        args: list[str] = []
+        if scenario == "released":
+            repo.release()
+        elif scenario == "dry-run":
+            repo.release()
+            args = ["--dry-run"]
+        elif scenario == "refused":
+            repo.release(subject=f"chore(release): {TOKEN}")
+        elif scenario == "failed":
+            repo.release()
+            routes[("POST", RELEASES)] = [OSError(f"Authorization: Bearer {TOKEN}")]
+        else:
+            repo.before = repo.commit(f"wip {TOKEN}")
+        summary = tmp_path / "summary.md"
+        environ = {"GH_TOKEN": TOKEN, "GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)}
+        outcome = publish(capsys, repo, routes, extra_args=args, environ=environ)
+        everything = outcome.out + outcome.err + summary.read_text(encoding="utf-8")
+        assert TOKEN not in everything
+        assert ("***" in everything) is masked
+
+
+def config_file(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+MISSING_VERSION_TOML = "config error: [tool.semantic_release] is missing version_toml"
+MISSING_CHANGELOG = "config error: [tool.semantic_release] is missing changelog.default_templates.changelog_file"
+BAD_VERSION_TOML = 'config error: [tool.semantic_release] version_toml must be a list of "path:key" strings'
+BAD_VERSION_VARIABLES = 'config error: [tool.semantic_release] version_variables must be a list of "path:name" strings'
+BAD_CHANGELOG = (
+    "config error: [tool.semantic_release] changelog.default_templates.changelog_file must be a file path string"
+)
+NO_NAME = "config error: [project] is missing name"
+NO_ALLOWED_TAGS = "config error: [tool.semantic_release.commit_parser_options].allowed_tags is missing or empty"
+
+KEY_CASES = [
+    pytest.param(pyproject_text(NEXT, release_tables(version_toml=None)), MISSING_VERSION_TOML, id="no-version-toml"),
+    pytest.param(pyproject_text(NEXT, release_tables(changelog_file=None)), MISSING_CHANGELOG, id="no-changelog-table"),
+    pytest.param(
+        pyproject_text(NEXT, release_tables(version_toml='"pyproject.toml:project.version"')),
+        BAD_VERSION_TOML,
+        id="version-toml-not-a-list",
+    ),
+    pytest.param(pyproject_text(NEXT, release_tables(version_toml="[]")), BAD_VERSION_TOML, id="version-toml-empty"),
+    pytest.param(pyproject_text(NEXT, release_tables(version_toml='["a.toml"]')), BAD_VERSION_TOML, id="no-colon"),
+    pytest.param(pyproject_text(NEXT, release_tables(version_toml='[":a.b"]')), BAD_VERSION_TOML, id="no-path"),
+    pytest.param(pyproject_text(NEXT, release_tables(version_toml="[3]")), BAD_VERSION_TOML, id="not-a-string"),
+    pytest.param(
+        pyproject_text(NEXT, release_tables(version_variables='"a.json:version"')),
+        BAD_VERSION_VARIABLES,
+        id="version-variables-not-a-list",
+    ),
+    pytest.param(
+        pyproject_text(NEXT, release_tables(version_variables='["a.json"]')),
+        BAD_VERSION_VARIABLES,
+        id="variable-no-colon",
+    ),
+    pytest.param(pyproject_text(NEXT, release_tables(changelog_file="3")), BAD_CHANGELOG, id="changelog-not-a-string"),
+    pytest.param(pyproject_text(NEXT, release_tables(changelog_file='""')), BAD_CHANGELOG, id="changelog-empty"),
+    pytest.param(pyproject_text(NEXT, name=None), NO_NAME, id="no-project-name"),
+    pytest.param(
+        pyproject_text(NEXT).replace('name = "devbench"', "name = 3"), NO_NAME, id="project-name-not-a-string"
+    ),
+]
+NO_ALLOWED_TAGS_TEXT = (
+    "[project]\nname = 'devbench'\n" + release_tables() + "[tool.semantic_release.commit_parser_options]\n"
+)
+
+
+@pytest.mark.functional
+class TestPublishConfig:
+    @pytest.mark.parametrize(
+        ("text", "message"), [*KEY_CASES, pytest.param(NO_ALLOWED_TAGS_TEXT, NO_ALLOWED_TAGS, id="no-allowed-tags")]
+    )
+    def test_e_pub_09_a_missing_or_malformed_key_is_a_config_error_before_anything_runs(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, text: str, message: str
+    ) -> None:
+        refs = repo.origin_refs()
+        repo.release()
+        outcome = publish(
+            capsys, repo, new_release_routes(), extra_args=["--pyproject", str(config_file(tmp_path, text))]
+        )
+        guard_refused(outcome, repo, refs, message, code=3)
+
+    def test_e_pub_09_is_annotated_with_its_id(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        text = pyproject_text(NEXT, release_tables(version_toml=None))
+        outcome = publish(capsys, repo, environ=ACTIONS, extra_args=["--pyproject", str(config_file(tmp_path, text))])
+        assert annotation_lines(outcome) == [f"::error::E-PUB-09 {MISSING_VERSION_TOML}"]
+
+    @pytest.mark.parametrize(
+        ("text", "message"),
+        [
+            pytest.param(None, "config error: pyproject.toml not found", id="missing-file"),
+            pytest.param("[project", "config error: pyproject.toml is not valid TOML: ", id="invalid-toml"),
+        ],
+    )
+    def test_e_pub_09_the_title_rules_errors_are_reported_under_its_id(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, text: str | None, message: str
+    ) -> None:
+        path = tmp_path / "absent.toml" if text is None else config_file(tmp_path, text)
+        outcome = publish(capsys, repo, environ=ACTIONS, extra_args=["--pyproject", str(path)])
+        assert outcome.code == 3
+        assert outcome.err.startswith(message)
+        assert annotation_lines(outcome)[0].startswith(f"::error::E-PUB-09 {message}")
+        assert outcome.transport.sent == []
+
+
+def lock_free_config(**keys: Any) -> str:
+    return pyproject_text(NEXT, release_tables(**keys))
+
+
+@pytest.mark.functional
+class TestReleaseConfig:
+    @pytest.mark.parametrize(
+        ("tables", "expected"),
+        [
+            pytest.param(release_tables(), {"pyproject.toml", "CHANGELOG.md", "uv.lock"}, id="the-repository-today"),
+            pytest.param(
+                release_tables(version_toml='["a/b.toml:tool.x.version", "c.toml:v:with:colons"]'),
+                {"a/b.toml", "c.toml", "CHANGELOG.md", "uv.lock"},
+                id="version-toml-split-on-the-first-colon",
+            ),
+            pytest.param(
+                release_tables(version_variables='["p/m.json:version", "q/v.py:__version__:nf", "r.cfg:ver:tf"]'),
+                {"pyproject.toml", "p/m.json", "q/v.py", "r.cfg", "CHANGELOG.md", "uv.lock"},
+                id="version-variables-with-and-without-a-format",
+            ),
+            pytest.param(
+                release_tables(changelog_file='"docs/CHANGES.md"'),
+                {"pyproject.toml", "docs/CHANGES.md", "uv.lock"},
+                id="another-changelog-file",
+            ),
+            pytest.param(
+                release_tables(version_toml='["./pyproject.toml:project.version"]', changelog_file='"./CHANGELOG.md"'),
+                {"pyproject.toml", "CHANGELOG.md", "uv.lock"},
+                id="paths-are-normalised",
+            ),
+        ],
+    )
+    def test_the_tracked_set_is_read_from_the_release_tables_plus_the_lock(
+        self, tmp_path: Path, tables: str, expected: set[str]
+    ) -> None:
+        config = ro.load_release_config(config_file(tmp_path, pyproject_text(NEXT, tables)))
+        assert config.tracked == frozenset(expected)
+        assert config.package == "devbench"
+
+    def test_the_real_pyproject_names_the_files_a_release_may_touch(self) -> None:
+        # PR D adds the four plugin manifests to version_variables and this set grows with it.
+        tables = tomllib.loads(HEAD_PYPROJECT_TEXT)["tool"]["semantic_release"]
+        config = ro.load_release_config(PYPROJECT)
+        assert {"pyproject.toml", "CHANGELOG.md", "uv.lock"} <= config.tracked
+        assert tables["changelog"]["default_templates"]["changelog_file"] in config.tracked
+        assert config.package == tomllib.loads(HEAD_PYPROJECT_TEXT)["project"]["name"]
+
+    @pytest.mark.parametrize(("text", "message"), KEY_CASES)
+    def test_a_bad_config_raises_the_e_pub_09_error(self, tmp_path: Path, text: str, message: str) -> None:
+        with pytest.raises(ro.GateConfigError) as excinfo:
+            ro.load_release_config(config_file(tmp_path, text))
+        assert str(excinfo.value) == message
+        assert excinfo.value.gate_id == "E-PUB-09"
+        assert excinfo.value.exit_code == 3
+
+
+def md(text: str) -> str:
+    """``text`` as the summary writes a table cell: every Markdown special character escaped."""
+    return re.sub(r"([\\`*_\[\]<>|~])", r"\\\1", text)
+
+
+def release_summary(*rows: tuple[str, str]) -> str:
+    table = "".join(f"| {field} | {md(value)} |\n" for field, value in rows)
+    return f"### Release\n| Field | Value |\n|---|---|\n{table}\n"
+
+
+def release_url(tag: str = NEXT, server: str = SERVER) -> str:
+    return f"{server}/{REPO}/releases/tag/{tag}"
+
+
+def summarised(
+    capsys: pytest.CaptureFixture[str],
+    repo: ReleaseRepo,
+    tmp_path: Path,
+    routes: Mapping[Key, Sequence[Reply]] | None = None,
+    *,
+    extra_args: Sequence[str] = (),
+    extra_environ: Mapping[str, str] | None = None,
+) -> tuple[Outcome, str]:
+    summary = tmp_path / "summary.md"
+    environ = {"GH_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(summary), **(extra_environ or {})}
+    outcome = publish(capsys, repo, routes, extra_args=extra_args, environ=environ)
+    return outcome, summary.read_text(encoding="utf-8") if summary.exists() else ""
+
+
+@pytest.mark.functional
+class TestPublishSummary:
+    def test_ac_5_6_a_release_is_summarised(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.release()
+        _, text = summarised(capsys, repo, tmp_path, new_release_routes())
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", f"Released {NEXT}"),
+            ("Tag", NEXT),
+            ("GitHub release", release_url()),
+            ("Warnings", "none"),
+        )
+
+    def test_a_release_that_already_had_its_release_is_still_released(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.release()
+        _, text = summarised(capsys, repo, tmp_path, existing_release_routes())
+        assert f"| Result | Released {NEXT} |\n" in text
+
+    def test_no_release_with_the_release_in_place(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.settle()
+        _, text = summarised(capsys, repo, tmp_path, existing_release_routes())
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", f"No release: no releasable commits since {NEXT}"),
+            ("Tag", NEXT),
+            ("GitHub release", release_url()),
+            ("Warnings", "none"),
+        )
+
+    def test_ac31_no_release_for_a_newest_tag_that_predates_the_pipeline_adds_the_reconcile_row(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        _, text = summarised(capsys, repo, tmp_path)
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", f"No release: no releasable commits since {PREVIOUS}"),
+            ("Tag", PREVIOUS),
+            ("GitHub release", "none"),
+            ("Reconcile", f"Newest tag {PREVIOUS} predates the release pipeline; nothing to reconcile"),
+            ("Warnings", "none"),
+        )
+
+    def test_a_missing_release_that_is_created(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.settle()
+        _, text = summarised(capsys, repo, tmp_path, new_release_routes())
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", f"Created missing GitHub release {NEXT}"),
+            ("Tag", NEXT),
+            ("GitHub release", release_url()),
+            ("Warnings", "none"),
+        )
+
+    def test_no_version_tag_at_all(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path) -> None:
+        repo.git("tag", "--delete", PREVIOUS)
+        _, text = summarised(capsys, repo, tmp_path)
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", "No release: no releasable commits since the start of the history"),
+            ("Tag", "none"),
+            ("GitHub release", "none"),
+            ("Warnings", "none"),
+        )
+
+    def test_a_dry_run_that_would_release(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.release()
+        _, text = summarised(
+            capsys, repo, tmp_path, {("GET", release_path(NEXT)): [api(404, {})]}, extra_args=["--dry-run"]
+        )
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", "dry run: nothing pushed; the planned version is in the PSR step log"),
+            ("Tag", NEXT),
+            ("GitHub release", f"would create {release_url()}"),
+            ("Warnings", "none"),
+        )
+
+    def test_a_dry_run_with_nothing_to_push(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        _, text = summarised(capsys, repo, tmp_path, extra_args=["--dry-run"])
+        assert text == release_summary(
+            ("Starting commit", repo.before[:7]),
+            ("Result", "dry run: nothing pushed; the planned version is in the PSR step log"),
+            ("Tag", PREVIOUS),
+            ("GitHub release", "none"),
+            ("Reconcile", f"Newest tag {PREVIOUS} predates the release pipeline; nothing to reconcile"),
+            ("Warnings", "none"),
+        )
+
+    def test_warnings_are_counted(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path) -> None:
+        repo.commit("wip")
+        repo.before = repo.commit("Update the docs")
+        _, text = summarised(capsys, repo, tmp_path)
+        assert "| Warnings | 2 (W-PUB-01) |\n" in text
+
+    def test_a_refusal_is_summarised_with_what_was_known_by_then(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.release(subject="chore(release): nope")
+        _, text = summarised(capsys, repo, tmp_path)
+        message = 'E-PUB-02 release commit subject "chore(release): nope" is not "chore(release): <X.Y.Z>"'
+        assert text == release_summary(("Starting commit", repo.before[:7]), ("Result", f"refused: {message}"))
+
+    def test_a_before_that_cannot_be_resolved_leaves_only_the_result(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        publish(capsys, repo, environ={"GH_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(summary)}, before="e" * 40)
+        assert summary.read_text(encoding="utf-8") == release_summary(
+            ("Result", f"refused: E-PUB-10 --before {'e' * 40} is not HEAD or an ancestor of HEAD")
+        )
+
+    def test_a_push_that_failed_is_summarised_as_a_refusal(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        install_hook(repo, REFUSE_TAGS_HOOK)
+        repo.release()
+        _, text = summarised(capsys, repo, tmp_path)
+        rows = text.splitlines()
+        # Git's refusal spans several lines; the row stays one line of the table.
+        assert rows[-2].startswith(f"| Result | refused: E-PUB-06 atomic push of main and tag {NEXT} failed")
+        assert rows[-2].endswith(" |")
+        assert text.count("| Result |") == 1
+        assert [row for row in rows if not row.startswith("|")] == ["### Release", ""]
+
+    def test_the_url_follows_github_server_url(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        repo.settle()
+        _, text = summarised(
+            capsys,
+            repo,
+            tmp_path,
+            existing_release_routes(),
+            extra_environ={"GITHUB_SERVER_URL": "https://git.example.com"},
+        )
+        assert f"| GitHub release | {release_url(server='https://git.example.com')} |\n" in text
+
+    def test_nothing_is_written_to_the_working_tree_or_the_refs_when_nothing_is_to_be_released(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        refs, head = repo.origin_refs(), repo.head()
+        outcome = publish(capsys, repo)
+        assert outcome.code == 0
+        assert repo.git("status", "--porcelain") == ""
+        assert (repo.origin_refs(), repo.head()) == (refs, head)
+
+    def test_the_summary_is_appended_not_replaced(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("earlier step\n", encoding="utf-8")
+        publish(capsys, repo, environ={"GH_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(summary)})
+        assert summary.read_text(encoding="utf-8").startswith("earlier step\n### Release\n")
+
+    def test_a_summary_that_cannot_be_written_turns_a_success_into_a_config_error(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "missing" / "summary.md"
+        outcome = publish(capsys, repo, environ={"GH_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(path)})
+        assert outcome.code == 3
+        assert outcome.err == f"error: cannot write GITHUB_STEP_SUMMARY {path}: No such file or directory\n"
+
+    def test_a_summary_that_cannot_be_written_never_hides_a_refusal(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "missing" / "summary.md"
+        repo.release(subject="chore(release): nope")
+        outcome = publish(capsys, repo, environ={"GH_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(path)})
+        assert outcome.code == 1
+        assert outcome.err.endswith(f"error: cannot write GITHUB_STEP_SUMMARY {path}: No such file or directory\n")
+
+
+PUBLISH_USAGE = (
+    "usage: release_ops.py publish [-h] --repo OWNER/NAME --before SHA [--branch BRANCH] [--remote NAME] "
+    "[--dry-run] [--pyproject PATH]\n"
+)
+PUBLISH_HELP = (
+    PUBLISH_USAGE
+    + """\
+
+options:
+  -h, --help         show this help message and exit
+  --repo OWNER/NAME  repository, for example matthew-dresden/devbench
+  --before SHA       commit HEAD pointed at before python-semantic-release ran
+  --branch BRANCH    branch to push (default: main)
+  --remote NAME      git remote (default: origin)
+  --dry-run          check and print; push nothing and create nothing
+  --pyproject PATH   path to pyproject.toml (default: pyproject.toml)
+
+exit codes: 0 done, 1 guard failed, 2 usage, 3 config, 4 push or GitHub error
+"""
+)
+
+
+class TestPublishCommandLine:
+    @pytest.mark.parametrize("columns", TERMINAL_WIDTHS)
+    def test_publish_help_is_the_section_14_2_text_at_any_terminal_width(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, columns: str | None
+    ) -> None:
+        if columns is None:
+            monkeypatch.delenv("COLUMNS", raising=False)
+        else:
+            monkeypatch.setenv("COLUMNS", columns)
+        assert usage_exit(["publish", "--help"], capsys) == (0, PUBLISH_HELP, "")
+
+    @pytest.mark.parametrize("columns", TERMINAL_WIDTHS)
+    def test_the_script_prints_the_same_publish_help(self, columns: str | None) -> None:
+        result = run_tool("publish", "--help", columns=columns)
+        assert (result.returncode, result.stdout, result.stderr) == (0, PUBLISH_HELP, "")
+
+    def test_the_script_without_a_token_exits_3_before_any_git_or_network_call(self) -> None:
+        result = run_tool("publish", "--repo", REPO, "--before", "a" * 40)
+        assert (result.returncode, result.stdout, result.stderr) == (3, "", "GH_TOKEN is not set\n")
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["publish"], id="nothing"),
+            pytest.param(["publish", "--before", "a" * 40], id="no-repo"),
+            pytest.param(["publish", "--repo", REPO], id="no-before"),
+        ],
+    )
+    def test_usage_errors_exit_2_with_the_usage_line(self, capsys: pytest.CaptureFixture[str], argv: list[str]) -> None:
+        code, out, err = usage_exit(argv, capsys)
+        assert code == 2
+        assert out == ""
+        assert err.startswith("usage: release_ops.py publish")
+
+    def test_an_unknown_option_exits_2_with_the_top_level_usage_line(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code, out, err = usage_exit(["publish", "--repo", REPO, "--before", "a" * 40, "--bogus"], capsys)
+        assert (code, out) == (2, "")
+        assert err.startswith("usage: release_ops.py")
+        assert "unrecognized arguments: --bogus" in err
+
+    @pytest.mark.parametrize(
+        "before",
+        [
+            "",
+            "abc123",
+            "g" * 40,
+            "A" * 40,
+            "-" + "a" * 39,
+            "a" * 41,
+            "a" * 39 + "\n",
+            "HEAD",
+            "main",
+            "a" * 20 + " " + "b" * 20,
+        ],
+    )
+    def test_before_must_be_a_hex_commit_id_so_it_can_never_be_read_as_an_option(
+        self, capsys: pytest.CaptureFixture[str], before: str
+    ) -> None:
+        code, _, err = usage_exit(["publish", "--repo", REPO, f"--before={before}"], capsys)
+        assert code == 2
+        assert "argument --before: must be a commit id of 7 to 40 lowercase hex digits, got " in err
+
+    @pytest.mark.parametrize("remote", ["", "-x", "--upload-pack=x", "a b", "a;b", "a\nb", "/x", ".x"])
+    def test_a_remote_must_be_a_name_so_it_can_never_be_read_as_an_option(
+        self, capsys: pytest.CaptureFixture[str], remote: str
+    ) -> None:
+        code, _, err = usage_exit(["publish", "--repo", REPO, "--before", "a" * 40, f"--remote={remote}"], capsys)
+        assert code == 2
+        assert "argument --remote: must be a remote name" in err
+
+    @pytest.mark.parametrize("branch", ["", " main", "ma in", "main\n", "ma\x00in"])
+    def test_a_branch_must_be_a_name_without_whitespace_or_control_characters(
+        self, capsys: pytest.CaptureFixture[str], branch: str
+    ) -> None:
+        code, _, err = usage_exit(["publish", "--repo", REPO, "--before", "a" * 40, f"--branch={branch}"], capsys)
+        assert code == 2
+        assert "argument --branch: must be a branch name without whitespace or control characters, got " in err
+
+    @pytest.mark.parametrize("repo_name", ["devbench", "a/b/c", "o;x/n", ""])
+    def test_a_repository_that_is_not_owner_slash_name_is_a_usage_error(
+        self, capsys: pytest.CaptureFixture[str], repo_name: str
+    ) -> None:
+        code, _, err = usage_exit(["publish", "--repo", repo_name, "--before", "a" * 40], capsys)
+        assert code == 2
+        assert "argument --repo: must be OWNER/NAME, got " in err
+
+
+@pytest.mark.functional
+class TestGitFailures:
+    def test_a_directory_that_is_not_a_repository_is_a_config_error(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.chdir(empty)
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+        outcome = publish(capsys, repo, extra_args=["--pyproject", str(repo.work / "pyproject.toml")])
+        assert outcome.code == 3
+        assert outcome.err.startswith("git rev-parse failed: exit 128: ")
+        assert "not a git repository" in outcome.err
+
+    def test_a_git_that_cannot_be_started_is_a_config_error(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bare_path = tmp_path / "no-git-here"
+        bare_path.mkdir()
+        monkeypatch.setenv("PATH", str(bare_path))
+        outcome = publish(capsys, repo)
+        assert outcome.code == 3
+        assert outcome.err.startswith("git rev-parse failed: ")
+        assert "No such file or directory" in outcome.err
+
+    def test_a_git_that_does_not_answer_in_time_is_a_config_error(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def hang(argv: Any, *args: Any, **kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(ro.subprocess, "run", hang)
+        outcome = publish(capsys, repo)
+        assert outcome.code == 3
+        command = "['git', 'rev-parse', '--verify', 'HEAD^{commit}']"
+        assert outcome.err == f"git rev-parse failed: Command '{command}' timed out after 300 seconds\n"
+
+    def test_the_git_timeout_is_a_documented_constant(self) -> None:
+        assert ro.GIT_TIMEOUT_SECONDS == 300
+
+    def test_a_git_failure_is_annotated_without_an_id(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", str(repo.root))
+        outcome = publish(capsys, repo, environ=ACTIONS)
+        assert annotation_lines(outcome)[0].startswith("::error::git rev-parse failed: ")

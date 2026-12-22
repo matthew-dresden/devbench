@@ -1,13 +1,16 @@
-"""Contract tests for the release-automation files PR A and PR B deliver (spec 1, Section 10.1 row 5).
+"""Contract tests for the release-automation files PR A, PR B and PR C deliver (spec 1, Section 10.1 row 5).
 
 Static assertions over the workflows, ``Makefile``, ``pyproject.toml``,
 ``.pre-commit-config.yaml``, ``src/devbench/constants.py``, ``.github/yamllint.yml``,
 ``.github/dependabot.yml``, ``.github/CODEOWNERS`` and the docs that spec 1 PR A and PR B
 create or extend, plus the AC-75 to AC-77 regression assertions that the EC2 removal of PR R
 stays removed. PR B adds AC-21 (the ``merge-to-main`` workflow), AC-65 (Dependabot) and AC-66
-(CODEOWNERS), and extends AC-41 to AC-43, AC-45, AC-61 and AC-62 to cover its files.
+(CODEOWNERS), and extends AC-41 to AC-43, AC-45, AC-61 and AC-62 to cover its files. PR C adds AC-25
+(the ``[tool.semantic_release]`` block), AC-26 (the ``release`` workflow), AC-35 (the ``CHANGELOG.md``
+history), AC-37 (no PSR dependency) and the release Makefile targets and docs, and extends AC-43, AC-45,
+AC-56, AC-61, AC-62 and AC-64 to cover them.
 
-Every expectation comes from the spec (Sections 4.2, 4.5, 4.8, 5.1, 5.4, 5.7, 6.4, 8, 9.4,
+Every expectation comes from the spec (Sections 4.2, 4.4, 4.5, 4.8, 5.1, 5.3, 5.4, 5.7, 6.4, 7.5, 8, 9.4,
 10.7 and 14.3), cited by section or acceptance criterion (AC), never from the files under
 test. Values the spec says must be derived are derived: the supported Python versions come
 from the ``pyproject.toml`` classifiers, the gitleaks pin from ``constants.py``, the tool pins
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -69,6 +73,9 @@ PR_A_WORKFLOWS = ("ci.yml", "codeql-analysis.yml", "pr-title.yml")
 # Section 4.3 and 9.3: the workflow PR B adds.
 PR_B_WORKFLOWS = ("merge-to-main.yml",)
 MERGE_WORKFLOW = "merge-to-main.yml"
+# Section 4.4: the workflow PR C adds.
+PR_C_WORKFLOWS = ("release.yml",)
+RELEASE_WORKFLOW = "release.yml"
 
 # Sections 1.2, 4.2 and 11.1: the complete `on:` mapping of each PR A workflow. A bare event such as
 # `workflow_dispatch:` is the empty mapping; `types` lists are compared without regard to order.
@@ -86,6 +93,20 @@ EXPECTED_TRIGGERS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "pr-title.yml": {
         "pull_request": {"branches": ["main"], "types": ["edited", "opened", "reopened", "synchronize"]},
+    },
+    # Section 4.4: every push to main, and a manual dispatch that is a dry run unless told otherwise (D44).
+    "release.yml": {
+        "push": {"branches": ["main"]},
+        "workflow_dispatch": {
+            "inputs": {
+                "dry_run": {
+                    "description": "Print the planned release and change nothing",
+                    "required": False,
+                    "type": "boolean",
+                    "default": True,
+                },
+            }
+        },
     },
     # Section 4.3: manual dispatch only, with the two inputs of Section 14.4.
     "merge-to-main.yml": {
@@ -156,7 +177,8 @@ STATIC_REQUIRED_CONTEXTS = (
     "PR title",
 )
 
-# Section 4.5 and 14.3: the Makefile targets PR A adds (`.PHONY` gains every name).
+# Section 4.5 and 14.3: the Makefile targets PR A adds, and Section 4.4 and 14.3: the two PR C adds (`.PHONY` gains
+# every name).
 NEW_MAKE_TARGETS = (
     "print-gitleaks-version",
     "print-python-versions",
@@ -165,6 +187,8 @@ NEW_MAKE_TARGETS = (
     "check-title",
     "lint-workflows",
     "test-release-tools",
+    "release-dry-run",
+    "release-version",
 )
 
 # Section 14.3: the `## target: description` help lines (test-release-tools is checked separately).
@@ -177,6 +201,10 @@ HELP_DESCRIPTIONS = {
         "Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)"
     ),
     "print-lowest-python": "Print the lowest supported Python version (the one that runs the coverage gate)",
+    "release-dry-run": "Show the release python-semantic-release would make next; changes nothing",
+    "release-version": (
+        "CI only. Bump version files, write the changelog, commit and tag locally (the release workflow pushes)"
+    ),
 }
 
 # Section 14.3 and 4.5: the four release tool modules, in the order the spec names them. `test-release-tools` names
@@ -202,6 +230,9 @@ MAKE_RECIPES = {
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint",
         "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github",
     ),
+    # Section 4.4 "Make targets (normative)".
+    "release-dry-run": ("$(PSR) -v --noop version --no-push --no-vcs-release",),
+    "release-version": ("$(PSR) -v version --no-push --no-vcs-release",),
 }
 
 # Section 4.5 and D35: the full prerequisite list of `validate`.
@@ -337,8 +368,12 @@ PR_B_MODIFIED_FILES = (
     "docs/releasing.md",
     "tools/conventional_title.py",
 )
+# Section 9.3 Manifest (PR C) and AC-45: the file PR C adds and the files it modifies (tools/release_ops.py and
+# tests/unit/test_release_ops.py were added by PR B, so they stay in the added list and are not repeated here).
+PR_C_ADDED_FILES = (".github/workflows/release.yml",)
+PR_C_MODIFIED_FILES = ("pyproject.toml", "CHANGELOG.md", "Makefile", "docs/releasing.md", "README.md")
 # AC-45: lines holding U+2014 that already existed in a modified file and stay untouched.
-PRE_EXISTING_EM_DASH_LINES = {"pyproject.toml": 15}
+PRE_EXISTING_EM_DASH_LINES = {"pyproject.toml": 15, "CHANGELOG.md": 2}
 
 # Section 9.4: the 40 paths PR R deleted (AC-75).
 DELETED_PATHS = (
@@ -466,7 +501,7 @@ def _pyproject() -> dict[str, Any]:
 
 def _workflow_names() -> list[str]:
     discovered = {path.name for pattern in ("*.yml", "*.yaml") for path in WORKFLOWS_DIR.glob(pattern)}
-    return sorted(discovered | set(PR_A_WORKFLOWS) | set(PR_B_WORKFLOWS))
+    return sorted(discovered | set(PR_A_WORKFLOWS) | set(PR_B_WORKFLOWS) | set(PR_C_WORKFLOWS))
 
 
 WORKFLOW_NAMES = _workflow_names()
@@ -1460,7 +1495,7 @@ def test_codeql_action_steps_share_one_sha() -> None:
     assert len(shas) == 1, f"github/codeql-action init and analyze must share one SHA, got {sorted(shas)}"
 
 
-# AC-62 exempts the planned release.yml, which will keep the App token because it will push.
+# AC-62 exempts release.yml, which keeps the App token in the checkout's git config because it pushes with it.
 CHECKOUT_WORKFLOWS = [name for name in WORKFLOW_NAMES if name != "release.yml"]
 
 
@@ -1828,7 +1863,7 @@ def _merge_step(name: str) -> dict[str, Any]:
     return steps[0]
 
 
-@pytest.mark.parametrize("name", [*PR_A_WORKFLOWS, *PR_B_WORKFLOWS])
+@pytest.mark.parametrize("name", [*PR_A_WORKFLOWS, *PR_B_WORKFLOWS, *PR_C_WORKFLOWS])
 def test_every_workflow_the_contracts_name_exists(name: str) -> None:
     assert (WORKFLOWS_DIR / name).is_file(), f".github/workflows/{name} is missing"
     assert name in WORKFLOW_NAMES, f"the parametrised contracts skip {name}"
@@ -2348,7 +2383,7 @@ def test_readme_where_to_go_next_has_the_two_role_rows() -> None:
     assert secrets[0].rstrip().endswith("[docs/secret-scanning.md](docs/secret-scanning.md) |")
 
 
-@pytest.mark.parametrize("target", ["check-title", "lint-workflows"])
+@pytest.mark.parametrize("target", ["check-title", "lint-workflows", "release-dry-run"])
 def test_readme_make_targets_block_lists_the_new_targets(target: str) -> None:
     section = _heading_section(_read_text("README.md"), "Make targets")
     assert re.search(rf"^make {re.escape(target)}\s+# \S", section, re.MULTILINE), f"no `make {target}` line"
@@ -2404,8 +2439,8 @@ def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> No
 # ---------------------------------------------------------------------------
 
 RELEASING_DOC = "docs/releasing.md"
-# Section 10.5: the operator steps docs/releasing.md carries after PR B, in the order the table lists them.
-OPERATOR_STEPS = ("G-1", "G-2", "G-3", *(f"G-{number}" for number in range(4, 16)), "G-20", "G-21")
+# Section 10.5: the operator steps docs/releasing.md carries after PR C, in the order the table lists them.
+OPERATOR_STEPS = ("G-1", "G-2", "G-3", *(f"G-{number}" for number in range(4, 18)), "G-20", "G-21")
 DOC_MESSAGE_IDS = (*(f"E-GATE-{number:02d}" for number in range(1, 16)), "W-GATE-01")
 STEP_ROW = re.compile(r"^\|\s*(?P<step>G-\d+)\s*\|")
 MESSAGE_ROW = re.compile(r"^\|\s*(?P<id>[EW]-GATE-\d+)\s*\|")
@@ -2475,9 +2510,9 @@ def test_releasing_doc_documents_break_glass_with_its_periodic_check() -> None:
         "gh api repos/matthew-dresden/devbench/rulesets --jq '.[] | {name, enforcement}'",
     ):
         assert expected in section, f"`Break-glass` lacks `{expected}`"
-    assert not re.search(r"\brelease\.yml\b", section), (
-        "break-glass must not describe a release workflow that is not in place"
-    )
+    # The release workflow runs on the push of the hand-made merge as it does for every merge to main (Section 7.5, S7).
+    assert "(#the-release)" in section
+    assert "W-PUB-01" in section
 
 
 def test_releasing_doc_lists_every_operator_step_once_in_order() -> None:
@@ -2504,6 +2539,8 @@ def test_releasing_doc_lists_every_operator_step_once_in_order() -> None:
         ("G-13", ("main-merge-gate",)),
         ("G-14", ("Merging is blocked", "Cannot update this protected ref")),
         ("G-15", ("main-protection", "main-merge-gate", "release-tags")),
+        ("G-16", ("gh workflow run release.yml", "dry run")),
+        ("G-17", ("gh release create 0.6.0 --verify-tag --title 0.6.0 --generate-notes --notes-start-tag 0.5.0",)),
         ("G-21", ("Tests (Python X.Y)", "W-GATE-01")),
     ],
 )
@@ -2732,14 +2769,14 @@ def test_new_docs_have_no_broken_local_links_and_hold_no_makefile_pin_values(doc
         assert variables[name] not in text, f"{doc} copies {name}; docs name the variable, not the number (Section 8)"
 
 
-@pytest.mark.parametrize("rel", [*PR_A_ADDED_FILES, *PR_B_ADDED_FILES])
-def test_files_added_by_prs_a_and_b_exist_and_contain_no_em_dash(rel: str) -> None:
+@pytest.mark.parametrize("rel", [*PR_A_ADDED_FILES, *PR_B_ADDED_FILES, *PR_C_ADDED_FILES])
+def test_files_added_by_prs_a_b_and_c_exist_and_contain_no_em_dash(rel: str) -> None:
     assert EM_DASH not in _read_text(rel), f"{rel} contains U+2014 (AC-45)"
 
 
-@pytest.mark.parametrize("rel", [*PR_A_MODIFIED_FILES, *PR_B_MODIFIED_FILES])
+@pytest.mark.parametrize("rel", list(dict.fromkeys([*PR_A_MODIFIED_FILES, *PR_B_MODIFIED_FILES, *PR_C_MODIFIED_FILES])))
 def test_modified_files_gain_no_em_dash_lines(rel: str) -> None:
-    # AC-45: the pre-existing U+2014 lines (pyproject.toml has 15) stay, and none is added.
+    # AC-45: the pre-existing U+2014 lines (pyproject.toml has 15, CHANGELOG.md has 2) stay, and none is added.
     lines = [line for line in _read_text(rel).splitlines() if EM_DASH in line]
     allowed = PRE_EXISTING_EM_DASH_LINES.get(rel, 0)
     assert len(lines) <= allowed, f"{rel} has {len(lines)} lines with U+2014, at most {allowed} pre-exist (AC-45)"
@@ -2866,3 +2903,867 @@ MAKE_STDOUT_TESTS = [
 @pytest.mark.parametrize("scenario", MAKE_STDOUT_TESTS, ids=lambda scenario: scenario.__name__)
 def test_make_scenarios_answer_the_same_inside_a_make_recipe(scenario: Callable[[], None]) -> None:
     scenario()
+
+
+# ===========================================================================
+# PR C, AC-26 (and AC-43, AC-56, AC-61, AC-62 for it): .github/workflows/release.yml (Section 4.4)
+# ===========================================================================
+
+APP_TOKEN = "${{ steps.app.outputs.token }}"
+RELEASE_DRY_RUN_EXPRESSION = "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}"
+# Section 4.4: the token step asks for contents write and nothing else (actionlint does not check these inputs).
+RELEASE_APP_TOKEN_INPUTS = {
+    "client-id": "${{ vars.RELEASE_APP_CLIENT_ID }}",
+    "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+    "permission-contents": "write",
+}
+# Section 4.4 and 6.4: the actions by commit SHA and release comment. checkout and the token action share the pins of
+# merge-to-main.yml; never move a pin without the spec.
+RELEASE_WORKFLOW_PINS = {
+    **MERGE_WORKFLOW_PINS,
+    "astral-sh/setup-uv": ("36300bab3f61b84e19f32b6bd26b7897f3c7e951", "v10.4.2"),
+}
+TOKEN_STEP = "Mint the release App token"
+CHECKOUT_STEP = "Check out the tip of main"
+BOT_STEP = "Use the App's bot identity"
+START_STEP = "Record the starting commit"
+COMPUTE_STEP = "Compute the version, update files, commit and tag locally"
+PUBLISH_STEP = "Push atomically and ensure the GitHub release"
+# The setup-uv step has no name (None).
+RELEASE_STEP_NAMES = [TOKEN_STEP, CHECKOUT_STEP, None, BOT_STEP, START_STEP, COMPUTE_STEP, PUBLISH_STEP]
+RELEASE_BOT_ENV = {"GH_TOKEN": APP_TOKEN, "APP_SLUG": "${{ steps.app.outputs.app-slug }}"}
+RELEASE_START_SCRIPT = 'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"'
+RELEASE_COMPUTE_SCRIPT = 'if [ -n "$DRY_RUN" ]; then make release-dry-run; else make release-version; fi'
+RELEASE_PUBLISH_ENV = {"GH_TOKEN": APP_TOKEN, "BEFORE": "${{ steps.start.outputs.sha }}"}
+RELEASE_PUBLISH_SCRIPT = (
+    'args=(publish --repo "$GITHUB_REPOSITORY" --before "$BEFORE") '
+    'if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi python3 tools/release_ops.py "${args[@]}"'
+)
+
+
+def _release_job() -> dict[str, Any]:
+    jobs = _jobs(_workflow(RELEASE_WORKFLOW))
+    assert list(jobs) == ["release"], f"{RELEASE_WORKFLOW} must hold the one job `release`, got {list(jobs)}"
+    return jobs["release"]
+
+
+def _release_step(name: str) -> dict[str, Any]:
+    steps = [step for step in _steps(_release_job()) if step.get("name") == name]
+    assert len(steps) == 1, f"{RELEASE_WORKFLOW} needs exactly one step named {name!r}, found {len(steps)}"
+    return steps[0]
+
+
+def test_ac26_the_release_workflow_runs_on_pushes_to_main_and_manual_dispatch_and_is_named_release() -> None:
+    doc = _workflow(RELEASE_WORKFLOW)
+    assert set(_triggers(doc)) == {"push", "workflow_dispatch"}
+    assert doc["name"] == "Release"
+
+
+def test_ac26_a_manual_dispatch_is_a_dry_run_unless_told_otherwise() -> None:
+    inputs = _triggers(_workflow(RELEASE_WORKFLOW))["workflow_dispatch"]["inputs"]
+    assert inputs["dry_run"]["default"] is True
+    assert inputs["dry_run"]["type"] == "boolean"
+
+
+def test_ac26_the_release_workflow_reads_the_repository_and_serialises_with_the_other_main_writers() -> None:
+    doc = _workflow(RELEASE_WORKFLOW)
+    assert doc["permissions"] == {"contents": "read"}
+    assert doc["concurrency"] == {"group": "main-writer", "cancel-in-progress": False}
+
+
+def test_ac26_the_release_job_runs_in_the_release_environment_and_only_a_dispatch_can_make_a_dry_run() -> None:
+    job = _release_job()
+    assert job["name"] == "Release"
+    assert job["environment"] == "release"
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["timeout-minutes"] == 15
+    assert {key: _squash(value) for key, value in job["env"].items()} == {"DRY_RUN": RELEASE_DRY_RUN_EXPRESSION}
+    assert "permissions" not in job, "the job must not widen the workflow's read-only permissions"
+    assert "if" not in job, "every push to main runs the job"
+
+
+def test_the_release_job_has_the_documented_steps_in_the_documented_order() -> None:
+    assert [step.get("name") for step in _steps(_release_job())] == RELEASE_STEP_NAMES
+
+
+def test_ac26_the_app_token_step_requests_only_contents_write() -> None:
+    # A widened token (an extra permission, an owner or repositories input) passes lint, so the whole step is pinned.
+    step = _release_step(TOKEN_STEP)
+    assert step["id"] == "app"
+    assert str(step["uses"]).startswith("actions/create-github-app-token@")
+    assert {key: _squash(value) for key, value in step["with"].items()} == RELEASE_APP_TOKEN_INPUTS
+    assert set(step) == {"name", "id", "uses", "with"}
+
+
+def test_ac26_the_checkout_takes_the_tip_of_main_with_full_history_and_the_app_token() -> None:
+    step = _release_step(CHECKOUT_STEP)
+    assert str(step["uses"]).startswith("actions/checkout@")
+    assert step["with"] == {"ref": "main", "fetch-depth": 0, "token": APP_TOKEN}
+    assert set(step) == {"name", "uses", "with"}
+
+
+def test_the_checkout_keeps_the_default_credential_persistence_because_publish_pushes_with_it() -> None:
+    # AC-62 exempts this workflow: `git push --atomic` authenticates through the App token the checkout stores in the
+    # git config. Setting persist-credentials to false here would make every real release fail at the push.
+    step = _release_step(CHECKOUT_STEP)
+    assert "persist-credentials" not in step["with"]
+
+
+def test_the_setup_uv_step_reads_the_pinned_version_and_has_no_other_input() -> None:
+    steps = _steps_using(_release_job(), "astral-sh/setup-uv")
+    assert [(step.get("name"), step["with"]) for step in steps] == [
+        (None, {"version-file": "pyproject.toml", "require-checksums": "true"})
+    ]
+
+
+def test_the_app_token_reaches_only_the_checkout_the_bot_step_and_the_publish_step() -> None:
+    holders = [
+        step.get("name")
+        for step in _steps(_release_job())
+        if APP_TOKEN in [*(step.get("with") or {}).values(), *(step.get("env") or {}).values()]
+    ]
+    assert holders == [CHECKOUT_STEP, BOT_STEP, PUBLISH_STEP]
+    assert _read_text(f".github/workflows/{RELEASE_WORKFLOW}").count("steps.app.outputs.token") == 3
+
+
+@pytest.mark.parametrize(("action", "pin"), list(RELEASE_WORKFLOW_PINS.items()))
+def test_the_release_workflow_pins_each_action_to_its_documented_sha_and_release(
+    action: str, pin: tuple[str, str]
+) -> None:
+    lines = [line for line in _uses_lines(RELEASE_WORKFLOW) if line.spec.startswith(f"{action}@")]
+    assert [(line.spec, line.comment) for line in lines] == [(f"{action}@{pin[0]}", pin[1])]
+
+
+def test_the_release_workflow_uses_only_the_three_documented_actions() -> None:
+    used = {line.spec.partition("@")[0] for line in _uses_lines(RELEASE_WORKFLOW)}
+    assert used == set(RELEASE_WORKFLOW_PINS)
+
+
+def test_the_bot_identity_step_reads_the_slug_from_the_token_step_and_runs_with_bash() -> None:
+    step = _release_step(BOT_STEP)
+    assert step["shell"] == "bash"
+    assert {key: _squash(value) for key, value in step["env"].items()} == RELEASE_BOT_ENV
+
+
+def test_the_starting_commit_step_publishes_the_commit_main_was_at_before_psr_ran() -> None:
+    step = _release_step(START_STEP)
+    assert step["id"] == "start"
+    assert step["shell"] == "bash"
+    assert _squash(step["run"]) == RELEASE_START_SCRIPT
+
+
+def test_the_compute_step_runs_the_dry_run_target_or_the_release_target_and_holds_no_token() -> None:
+    step = _release_step(COMPUTE_STEP)
+    assert step["shell"] == "bash"
+    assert _squash(step["run"]) == RELEASE_COMPUTE_SCRIPT
+    assert "env" not in step, "PSR must not see the App token (the push is the publish step's)"
+
+
+def test_ac26_the_publish_step_reaches_the_tool_only_through_env_and_quoted_arguments() -> None:
+    step = _release_step(PUBLISH_STEP)
+    assert step["shell"] == "bash"
+    assert {key: _squash(value) for key, value in step["env"].items()} == RELEASE_PUBLISH_ENV
+    assert _squash(step["run"]) == RELEASE_PUBLISH_SCRIPT
+
+
+def test_no_release_step_script_holds_an_expression() -> None:
+    # Section 3.6.3: values reach a script through env: only.
+    scripts = _runs(_release_job())
+    assert len(scripts) == 4
+    assert [script for script in scripts if "${{" in script] == []
+
+
+def test_the_dispatch_input_reaches_the_job_only_through_its_env() -> None:
+    text = _read_text(f".github/workflows/{RELEASE_WORKFLOW}")
+    code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    used = [line.strip() for line in code if re.search(r"\$\{\{[^}]*\binputs\.", line)]
+    assert used == [f"DRY_RUN: {RELEASE_DRY_RUN_EXPRESSION}"]
+
+
+@pytest.mark.parametrize("token", ["--locked", "UV_LOCKED"])
+def test_ac56_the_release_workflow_sets_neither_locked_nor_uv_locked(token: str) -> None:
+    # PSR's build_command runs `uv lock --upgrade-package`, which a locked mode would refuse.
+    assert token not in _read_text(f".github/workflows/{RELEASE_WORKFLOW}")
+
+
+def test_the_release_workflow_runs_no_uv_command_of_its_own() -> None:
+    assert _commands(_all_runs(_workflow(RELEASE_WORKFLOW)), r"(?<![\w-])uvx?\s") == []
+
+
+@pytest.mark.parametrize(("name", "step"), [("GITHUB_ENV", BOT_STEP), ("GITHUB_OUTPUT", START_STEP)])
+def test_each_runner_command_file_is_written_by_exactly_one_documented_step(name: str, step: str) -> None:
+    writers = [s.get("name") for s in _steps(_release_job()) if name in str(s.get("run", ""))]
+    assert writers == [step]
+
+
+@pytest.mark.parametrize("name", ["GITHUB_PATH", "GITHUB_STATE"])
+def test_the_release_workflow_writes_no_other_runner_command_file(name: str) -> None:
+    assert name not in _read_text(f".github/workflows/{RELEASE_WORKFLOW}")
+
+
+ARGV_STUB = """\
+#!/usr/bin/env bash
+printf '%s\\0' "$@" > "$STUB_ARGV_FILE"
+exit "${STUB_EXIT:-0}"
+"""
+# A stand-in for gh: it records its arguments, then fails or prints STUB_GH_OUT.
+GH_STUB = """\
+#!/usr/bin/env bash
+printf '%s\\0' "$@" > "$STUB_GH_ARGV"
+if [ "${STUB_GH_EXIT:-0}" != 0 ]; then echo "gh: lookup failed" >&2; exit "$STUB_GH_EXIT"; fi
+printf '%s\\n' "${STUB_GH_OUT-}"
+"""
+# A stand-in for git: one line per call, the arguments joined by spaces.
+GIT_LOG_STUB = """\
+#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$STUB_GIT_LOG"
+"""
+
+
+def _run_release_script(
+    tmp_path: Path,
+    script: str,
+    *,
+    env: dict[str, str],
+    stubs: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a step script with bash -eo pipefail and the stub programs first on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name, body in (stubs or {}).items():
+        stub = bin_dir / name
+        stub.write_text(body, encoding="utf-8")
+        stub.chmod(0o755)
+    script_path = tmp_path / "step.sh"
+    script_path.write_text(script + "\n", encoding="utf-8")
+    full_env = {**_clean_env(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", **env}
+    return _run_command([*BASH_STEP_COMMAND, str(script_path)], cwd=cwd or tmp_path, env=full_env)
+
+
+def _words(path: Path) -> list[str]:
+    return path.read_bytes().decode("utf-8").split("\0")[:-1] if path.exists() else []
+
+
+def _run_publish_step(tmp_path: Path, *, before: str, dry_run: str) -> list[str]:
+    argv_file = tmp_path / "argv"
+    env = {"GITHUB_REPOSITORY": "o/r", "BEFORE": before, "DRY_RUN": dry_run, "STUB_ARGV_FILE": str(argv_file)}
+    result = _run_release_script(
+        tmp_path, str(_release_step(PUBLISH_STEP)["run"]), env=env, stubs={"python3": ARGV_STUB}
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return _words(argv_file)
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(("dry_run", "flags"), [("", []), ("1", ["--dry-run"])], ids=["release", "dry-run"])
+def test_the_publish_step_passes_the_documented_arguments_to_the_tool(
+    tmp_path: Path, dry_run: str, flags: list[str]
+) -> None:
+    before = "a" * 40
+    argv = _run_publish_step(tmp_path, before=before, dry_run=dry_run)
+    assert argv == ["tools/release_ops.py", "publish", "--repo", "o/r", "--before", before, *flags]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("kind", list(INJECTED_VALUES))
+def test_the_publish_step_hands_a_hostile_starting_commit_to_the_tool_as_one_argument_and_runs_nothing(
+    tmp_path: Path, kind: str
+) -> None:
+    marker = tmp_path / "pwned"
+    before = INJECTED_VALUES[kind].format(marker=marker)
+    argv = _run_publish_step(tmp_path, before=before, dry_run="")
+    assert argv == ["tools/release_ops.py", "publish", "--repo", "o/r", "--before", before]
+    assert not marker.exists(), "the step ran part of an input as a command"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(("dry_run", "target"), [("", "release-version"), ("1", "release-dry-run")])
+def test_the_compute_step_runs_the_release_target_unless_it_is_a_dry_run(
+    tmp_path: Path, dry_run: str, target: str
+) -> None:
+    argv_file = tmp_path / "argv"
+    env = {"DRY_RUN": dry_run, "STUB_ARGV_FILE": str(argv_file)}
+    result = _run_release_script(tmp_path, str(_release_step(COMPUTE_STEP)["run"]), env=env, stubs={"make": ARGV_STUB})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _words(argv_file) == [target]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("dry_run", ["", "1"], ids=["release", "dry-run"])
+def test_the_compute_step_fails_when_make_fails(tmp_path: Path, dry_run: str) -> None:
+    # A red PSR run must stop the job before publish: nothing may be pushed after a failed release commit.
+    env = {"DRY_RUN": dry_run, "STUB_ARGV_FILE": str(tmp_path / "argv"), "STUB_EXIT": "7"}
+    result = _run_release_script(tmp_path, str(_release_step(COMPUTE_STEP)["run"]), env=env, stubs={"make": ARGV_STUB})
+    assert result.returncode == 7
+
+
+PROBE_SLUG = "devbench-release"
+PROBE_BOT_ID = "123456"
+
+
+@dataclass(frozen=True)
+class BotRun:
+    """What the bot identity step did: its result, the lines it added to GITHUB_ENV and git, and gh's arguments."""
+
+    result: subprocess.CompletedProcess[str]
+    github_env: str
+    git_calls: list[str]
+    gh_argv: list[str]
+
+
+def _run_bot_step(tmp_path: Path, *, slug: str, bot_id: str = PROBE_BOT_ID, gh_exit: int = 0) -> BotRun:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    github_env = tmp_path / "github_env"
+    github_env.write_text("", encoding="utf-8")
+    git_log = tmp_path / "git_log"
+    gh_argv = tmp_path / "gh_argv"
+    env = {
+        "APP_SLUG": slug,
+        "GH_TOKEN": "stub-token-value",
+        "GITHUB_ENV": str(github_env),
+        "STUB_GH_ARGV": str(gh_argv),
+        "STUB_GH_OUT": bot_id,
+        "STUB_GH_EXIT": str(gh_exit),
+        "STUB_GIT_LOG": str(git_log),
+    }
+    result = _run_release_script(
+        tmp_path, str(_release_step(BOT_STEP)["run"]), env=env, stubs={"gh": GH_STUB, "git": GIT_LOG_STUB}
+    )
+    calls = git_log.read_text(encoding="utf-8").splitlines() if git_log.exists() else []
+    return BotRun(result, github_env.read_text(encoding="utf-8"), calls, _words(gh_argv))
+
+
+@pytest.mark.functional
+def test_the_bot_identity_step_sets_the_git_identity_and_exports_the_commit_author(tmp_path: Path) -> None:
+    run = _run_bot_step(tmp_path, slug=PROBE_SLUG)
+    bot = f"{PROBE_SLUG}[bot]"
+    email = f"{PROBE_BOT_ID}+{bot}@users.noreply.github.com"
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.gh_argv == ["api", f"users/{bot}", "--jq", ".id"]
+    assert run.git_calls == [f"config user.name {bot}", f"config user.email {email}"]
+    assert run.github_env == f"GIT_COMMIT_AUTHOR={bot} <{email}>\n"
+
+
+# A value of either kind that could add a line to GITHUB_ENV, or be read as something other than a login or an id.
+HOSTILE_SLUGS = ["", "A", "-x", "x-", "a b", "a\nGIT_COMMIT_AUTHOR=evil", "a[bot]", "a;b", "$(touch {marker})"]
+HOSTILE_BOT_IDS = ["", "abc", "12abc", "12 34", "1\nGIT_COMMIT_AUTHOR=evil", "-1", "1.5"]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("slug", HOSTILE_SLUGS)
+def test_the_bot_identity_step_refuses_a_slug_that_is_not_a_login_before_it_calls_anything(
+    tmp_path: Path, slug: str
+) -> None:
+    marker = tmp_path / "pwned"
+    run = _run_bot_step(tmp_path, slug=slug.format(marker=marker))
+    assert run.result.returncode != 0
+    assert (run.github_env, run.git_calls, run.gh_argv) == ("", [], [])
+    assert not marker.exists()
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("bot_id", HOSTILE_BOT_IDS)
+def test_the_bot_identity_step_refuses_an_id_that_is_not_a_number_and_writes_nothing(
+    tmp_path: Path, bot_id: str
+) -> None:
+    run = _run_bot_step(tmp_path, slug=PROBE_SLUG, bot_id=bot_id)
+    assert run.result.returncode != 0
+    assert (run.github_env, run.git_calls) == ("", [])
+
+
+@pytest.mark.functional
+def test_the_bot_identity_step_fails_when_the_lookup_fails_and_writes_nothing(tmp_path: Path) -> None:
+    run = _run_bot_step(tmp_path, slug=PROBE_SLUG, gh_exit=1)
+    assert run.result.returncode != 0
+    assert (run.github_env, run.git_calls) == ("", [])
+
+
+@pytest.mark.functional
+def test_the_bot_identity_step_never_prints_the_token(tmp_path: Path) -> None:
+    for run in (_run_bot_step(tmp_path / "ok", slug=PROBE_SLUG), _run_bot_step(tmp_path / "bad", slug="A")):
+        assert "stub-token-value" not in run.result.stdout + run.result.stderr
+
+
+@pytest.mark.functional
+def test_the_starting_commit_step_writes_the_head_commit_as_its_output(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _, head = _init_probe_repo(repo)
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+    result = _run_release_script(
+        tmp_path, str(_release_step(START_STEP)["run"]), env={"GITHUB_OUTPUT": str(output)}, cwd=repo
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text(encoding="utf-8") == f"sha={head}\n"
+
+
+# ===========================================================================
+# PR C, AC-25 and AC-37: [tool.semantic_release] in pyproject.toml (Section 5.1)
+# ===========================================================================
+
+# Section 5.1: the whole block, as tomllib reads it, except `version_variables` (PR D adds it, D28). The
+# `commit_parser_options` table is PR A's and is compared by its own test above.
+SEMANTIC_RELEASE_BLOCK = {
+    "tag_format": "{version}",
+    "version_toml": ["pyproject.toml:project.version"],
+    "allow_zero_version": True,
+    "major_on_zero": True,
+    "commit_parser": "conventional",
+    "commit_message": "chore(release): {version}",
+    "build_command": 'uv lock --upgrade-package "$PACKAGE_NAME"\ngit add uv.lock\n',
+    "branches": {"main": {"match": "main", "prerelease": False}},
+    "commit_parser_options": COMMIT_PARSER_OPTIONS,
+    "changelog": {
+        "mode": "update",
+        "insertion_flag": "<!-- version list -->",
+        "template_dir": ".github/psr-templates",
+        "exclude_commit_patterns": [r"chore\(release\): .*"],
+        "default_templates": {"changelog_file": "CHANGELOG.md", "output_format": "md"},
+    },
+    "remote": {"type": "github"},
+    "publish": {"upload_to_vcs_release": False},
+}
+PSR_PACKAGE = "python-semantic-release"
+SEMVER_VALUE = re.compile(r"\d+\.\d+\.\d+")
+
+
+def _semantic_release() -> dict[str, Any]:
+    block = _pyproject().get("tool", {}).get("semantic_release")
+    assert isinstance(block, dict), "pyproject.toml has no [tool.semantic_release] table"
+    return block
+
+
+def _version_toml_value(path: Path, dotted_key: str) -> Any:
+    """The value at ``dotted_key`` (``project.version``) of the TOML file ``path``, or None when it is absent."""
+    node: Any = tomllib.loads(path.read_text(encoding="utf-8"))
+    for key in dotted_key.split("."):
+        if not isinstance(node, dict) or key not in node:
+            return None
+        node = node[key]
+    return node
+
+
+def _version_variable_value(path: Path, name: str) -> str | None:
+    """The semver ``name`` holds in ``path``: a JSON or YAML ``name: x``, or a ``name = "x"`` line; else None."""
+    pattern = rf"""(?<![\w-])["']?{re.escape(name)}["']?\s*[:=]\s*["']?(?P<value>{SEMVER_VALUE.pattern})["',}}\]\s]*$"""
+    match = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+    return match["value"] if match else None
+
+
+def _version_variable_entries() -> list[tuple[str, str]]:
+    """``(path, name)`` of each ``version_variables`` entry (``path:name[:format]``); none before PR D."""
+    entries = _semantic_release().get("version_variables", [])
+    return [(entry.split(":")[0], entry.split(":")[1]) for entry in entries]
+
+
+def test_ac25_pyproject_holds_the_section_5_1_block_except_version_variables() -> None:
+    block = {key: value for key, value in _semantic_release().items() if key != "version_variables"}
+    assert block == SEMANTIC_RELEASE_BLOCK
+
+
+def test_ac25_the_comment_above_the_block_says_psr_runs_through_a_pinned_uvx_and_is_no_dependency() -> None:
+    lines = _read_text("pyproject.toml").splitlines()
+    header = lines.index("[tool.semantic_release]")
+    comment: list[str] = []
+    for line in reversed(lines[:header]):
+        if not line.startswith("#"):
+            break
+        comment.insert(0, line.removeprefix("#").strip())
+    text = " ".join(comment)
+    assert "uvx" in text
+    assert "Makefile" in text
+    assert "not a project dependency" in text.lower()
+    assert "docs/releasing.md" in text
+
+
+def test_ac25_the_template_directory_does_not_exist_so_psr_uses_its_built_in_templates() -> None:
+    template_dir = _semantic_release()["changelog"]["template_dir"]
+    assert not (REPO_ROOT / template_dir).exists(), f"{template_dir} exists: PSR would use it instead of its default"
+
+
+def test_ac25_every_version_toml_path_exists_and_holds_a_semver() -> None:
+    entries = _semantic_release()["version_toml"]
+    assert entries, "version_toml names no file"
+    for entry in entries:
+        path, _, key = entry.partition(":")
+        assert (REPO_ROOT / path).is_file(), f"version_toml names {path}, which does not exist"
+        value = _version_toml_value(REPO_ROOT / path, key)
+        assert isinstance(value, str) and SEMVER_VALUE.fullmatch(value), f"{entry} holds {value!r}, not a semver"
+
+
+def test_ac25_every_version_variables_path_exists_and_holds_a_semver() -> None:
+    # The key is absent until PR D adds it (D28); when it is present, every entry must name a file that holds one.
+    for path, name in _version_variable_entries():
+        assert (REPO_ROOT / path).is_file(), f"version_variables names {path}, which does not exist"
+        assert _version_variable_value(REPO_ROOT / path, name), f"{path} holds no semver for `{name}`"
+
+
+@pytest.mark.parametrize(
+    ("filename", "text", "name", "expected"),
+    [
+        ("plugin.json", '{\n  "name": "x",\n  "version": "1.2.3"\n}\n', "version", "1.2.3"),
+        ("plugin.json", '{"version": "1.2.3-rc1"}\n', "version", None),
+        ("plugin.json", '{"version": "latest"}\n', "version", None),
+        ("plugin.json", '{"name": "x"}\n', "version", None),
+        ("module.py", '__version__ = "4.5.6"\n', "__version__", "4.5.6"),
+        ("module.py", "__version__ = '4.5.6'\n", "__version__", "4.5.6"),
+        ("config.toml", 'version = "7.8.9"\n', "version", "7.8.9"),
+        ("config.yml", "version: 7.8.9\n", "version", "7.8.9"),
+        ("config.yml", "other_version: 7.8.9\n", "version", None),
+    ],
+)
+def test_the_version_variable_reader_finds_a_semver_in_each_file_kind_and_nothing_else(
+    tmp_path: Path, filename: str, text: str, name: str, expected: str | None
+) -> None:
+    path = tmp_path / filename
+    path.write_text(text, encoding="utf-8")
+    assert _version_variable_value(path, name) == expected
+
+
+@pytest.mark.parametrize("text", ['{"version": "1.2.3"}\n', 'version = "1.2.3"\n'])
+def test_a_version_variable_that_holds_no_semver_is_found_by_its_absence(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "file"
+    path.write_text(text, encoding="utf-8")
+    assert _version_variable_value(path, "other") is None
+
+
+def test_the_version_toml_reader_finds_dotted_keys_and_reports_a_missing_one_as_none(tmp_path: Path) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\nversion = "1.2.3"\n', encoding="utf-8")
+    assert _version_toml_value(path, "project.version") == "1.2.3"
+    assert _version_toml_value(path, "project.missing") is None
+    assert _version_toml_value(path, "project.version.deeper") is None
+    assert _version_toml_value(path, "tool.version") is None
+
+
+def test_the_release_tool_reads_the_tracked_files_the_contract_tests_check() -> None:
+    config = release_ops.load_release_config(REPO_ROOT / "pyproject.toml")
+    version_files = {entry.partition(":")[0] for entry in _semantic_release()["version_toml"]}
+    version_files |= {path for path, _ in _version_variable_entries()}
+    assert config.tracked == version_files | {"CHANGELOG.md", "uv.lock"}
+    assert config.package == _pyproject()["project"]["name"]
+
+
+def _declared_requirements() -> list[str]:
+    project = _pyproject()
+    groups = [*project["project"].get("dependencies", [])]
+    for requirements in project["project"].get("optional-dependencies", {}).values():
+        groups.extend(requirements)
+    for requirements in project.get("dependency-groups", {}).values():
+        groups.extend(requirement for requirement in requirements if isinstance(requirement, str))
+    return groups
+
+
+def test_ac37_no_dependency_table_names_python_semantic_release() -> None:
+    requirements = _declared_requirements()
+    assert requirements, "no dependency was read, so the check proves nothing"
+    assert [r for r in requirements if PSR_PACKAGE in r.lower().replace("_", "-")] == []
+
+
+def test_ac37_uv_lock_names_no_python_semantic_release_package() -> None:
+    lock = tomllib.loads(_read_text("uv.lock"))
+    names = {package["name"] for package in lock["package"]}
+    assert "devbench" in names
+    assert PSR_PACKAGE not in names
+    assert PSR_PACKAGE not in _read_text("uv.lock")
+
+
+# ===========================================================================
+# PR C, AC-35: CHANGELOG.md keeps its history byte for byte below the version-list marker (Section 5.3)
+# ===========================================================================
+
+CHANGELOG = "CHANGELOG.md"
+CHANGELOG_MARKER = "<!-- version list -->"
+CHANGELOG_HISTORY_HEADING = "## [0.6.0] -- 2026-08-20"
+# SHA-256 of the file's bytes from the history heading to the end (188,027 bytes at the commit before PR C).
+CHANGELOG_HISTORY_SHA256 = "fef5b51b8e2222f5e603e3f6e3f484b63601c2b96ab1243edd98c4d594c35a0e"
+# Section 5.3: the intro the release workflow's output sits below.
+CHANGELOG_INTRO = (
+    "# Changelog\n"
+    "\n"
+    "All notable changes to devbench are documented in this file. Entries above\n"
+    "the version-list marker are generated from conventional commit messages by\n"
+    "the release workflow (see docs/releasing.md); do not edit them by hand.\n"
+    "Entries from 0.6.0 down were written by hand in the\n"
+    "[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and are kept\n"
+    "as they are.\n"
+)
+# PSR's built-in Markdown template writes `## v<version> (<date>)` (the `v` is fixed in the template, so it is there
+# although the tag has none).
+GENERATED_CHANGELOG_HEADING = re.compile(r"## v\d+\.\d+\.\d+ \(\d{4}-\d{2}-\d{2}\)")
+
+
+def _line_start(data: bytes, line: str) -> int:
+    """The offset of the one line of ``data`` that is exactly ``line``."""
+    starts = [match.start() for match in re.finditer(rb"^" + re.escape(line.encode("utf-8")) + rb"$", data, re.M)]
+    assert len(starts) == 1, f"CHANGELOG.md needs exactly one line `{line}`, found {len(starts)}"
+    return starts[0]
+
+
+def _changelog_history_digest(data: bytes) -> str:
+    return hashlib.sha256(data[_line_start(data, CHANGELOG_HISTORY_HEADING) :]).hexdigest()
+
+
+def test_ac35_the_changelog_history_is_byte_for_byte_what_it_was_before_the_pipeline() -> None:
+    assert _changelog_history_digest((REPO_ROOT / CHANGELOG).read_bytes()) == CHANGELOG_HISTORY_SHA256
+
+
+def test_ac35_a_generated_section_above_the_history_does_not_change_its_digest_and_an_edit_inside_it_does() -> None:
+    data = (REPO_ROOT / CHANGELOG).read_bytes()
+    marker = _line_start(data, CHANGELOG_MARKER)
+    added = data[:marker] + b"<!-- version list -->\n\n## v9.9.9 (2030-01-01)\n\n- a change\n" + data[marker + 21 :]
+    assert _changelog_history_digest(added) == _changelog_history_digest(data)
+    history = _line_start(data, CHANGELOG_HISTORY_HEADING)
+    assert _changelog_history_digest(data[: history + 40] + b"X" + data[history + 41 :]) != CHANGELOG_HISTORY_SHA256
+    assert _changelog_history_digest(data + b"\n") != CHANGELOG_HISTORY_SHA256
+
+
+def test_the_changelog_starts_with_the_section_5_3_intro_and_the_marker() -> None:
+    text = _read_text(CHANGELOG)
+    assert text.startswith(f"{CHANGELOG_INTRO}\n{CHANGELOG_MARKER}\n\n")
+
+
+def test_ac35_the_marker_sits_once_above_the_history_and_only_generated_sections_sit_between() -> None:
+    data = (REPO_ROOT / CHANGELOG).read_bytes()
+    marker = _line_start(data, CHANGELOG_MARKER)
+    history = _line_start(data, CHANGELOG_HISTORY_HEADING)
+    assert marker < history
+    generated = data[marker:history].decode("utf-8")
+    headings = [line for line in generated.splitlines() if line.startswith("## ")]
+    assert [line for line in headings if not GENERATED_CHANGELOG_HEADING.fullmatch(line)] == []
+    assert generated.endswith("\n\n"), "a blank line separates the generated sections from the history"
+
+
+@pytest.mark.parametrize(
+    ("heading", "valid"),
+    [
+        ("## v0.6.1 (2026-12-21)", True),
+        ("## v10.20.30 (2030-01-01)", True),
+        ("## 0.6.1 (2026-12-21)", False),
+        ("## [0.6.1] -- 2026-12-21", False),
+        ("## v0.6.1", False),
+        ("### v0.6.1 (2026-12-21)", False),
+    ],
+)
+def test_the_generated_heading_pattern_accepts_only_psrs_version_heading(heading: str, valid: bool) -> None:
+    assert bool(GENERATED_CHANGELOG_HEADING.fullmatch(heading)) is valid
+
+
+# ===========================================================================
+# PR C, AC-64 and Section 4.4: the release Makefile targets and the PSR pin
+# ===========================================================================
+
+PSR_VARIABLE = (
+    "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from python-semantic-release==$(PSR_VERSION) semantic-release"
+)
+
+
+def test_makefile_holds_the_psr_pin_once_as_an_exact_version_and_runs_it_through_pinned_uvx() -> None:
+    text = _makefile_text()
+    variables = _make_variables(text)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", variables.get("PSR_VERSION", "")), variables.get("PSR_VERSION")
+    assert variables.get("PSR") == PSR_VARIABLE
+    assert text.count("python-semantic-release==") == 1, "the PSR package is pinned once, in the PSR variable"
+    assert text.count("PSR_VERSION") == 2, "PSR_VERSION is defined once and used once"
+
+
+def test_makefile_defines_the_psr_variable_after_every_variable_it_expands() -> None:
+    # `:=` expands when it is read, so PSR before its parts would run `uvx --exclude-newer  --from ...==`.
+    lines = _makefile_text().splitlines()
+    defined = {
+        name: next(i for i, line in enumerate(lines) if line.startswith(f"{name} :="))
+        for name in ("PSR_VERSION", "UVX_EXCLUDE_NEWER", "PSR")
+    }
+    assert defined["PSR"] > defined["PSR_VERSION"]
+    assert defined["PSR"] > defined["UVX_EXCLUDE_NEWER"]
+
+
+@pytest.mark.parametrize(
+    ("target", "flags"),
+    [
+        ("release-dry-run", "-v --noop version --no-push --no-vcs-release"),
+        ("release-version", "-v version --no-push --no-vcs-release"),
+    ],
+)
+def test_the_release_targets_never_push_and_never_create_a_release_and_only_the_dry_run_is_noop(
+    target: str, flags: str
+) -> None:
+    (line,) = [_strip_recipe_prefix(line) for line in _recipe(_makefile_text(), target)]
+    assert _squash(line) == f"$(PSR) {flags}"
+    assert ("--noop" in line) is (target == "release-dry-run")
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    ("target", "flags"),
+    [
+        ("release-dry-run", "-v --noop version --no-push --no-vcs-release"),
+        ("release-version", "-v version --no-push --no-vcs-release"),
+    ],
+)
+def test_make_expands_each_release_target_to_the_pinned_psr_call_without_running_it(target: str, flags: str) -> None:
+    variables = _make_variables(_makefile_text())
+    result = _make("-n", target)
+    assert result.returncode == 0, result.stderr
+    expected = (
+        f"uvx --exclude-newer {variables['UVX_EXCLUDE_NEWER']} "
+        f"--from python-semantic-release=={variables['PSR_VERSION']} semantic-release {flags}"
+    )
+    assert [_squash(line) for line in result.stdout.splitlines()] == [expected]
+
+
+# ===========================================================================
+# PR C, Section 8: docs/releasing.md carries the release flow, the tracked files, the states and the messages
+# ===========================================================================
+
+RELEASE_SECTION = "The release"
+RELEASE_MESSAGES_HEADING = "Release messages"
+PUBLISH_MESSAGE_IDS = (
+    *(f"E-PUB-{number:02d}" for number in range(1, 11)),
+    "W-PUB-01",
+    *(f"I-PUB-{number:02d}" for number in range(1, 6)),
+)
+PUBLISH_MESSAGE_ROW = re.compile(r"^\|\s*(?P<id>[EWI]-PUB-\d+)\s*\|")
+# Section 7.5: the first cell of each row of the release state table.
+RELEASE_STATES = ("S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "Concurrency")
+STATE_ROW = re.compile(r"^\|\s*(?P<state>S\d|Concurrency)\b")
+# Sentences PR C makes false: the release automation runs now.
+STALE_RELEASE_PHRASES = (
+    "No release automation runs yet",
+    "Nothing releases from `main` yet",
+    "the planned release automation",
+    "release automation, which is still planned",
+    "the planned reader",
+    "once the release automation exists",
+)
+
+
+def test_releasing_doc_no_longer_calls_the_release_automation_planned_or_missing() -> None:
+    text = _read_text(RELEASING_DOC)
+    stale = [phrase for phrase in STALE_RELEASE_PHRASES if phrase in text]
+    assert not stale, f"{RELEASING_DOC} still says {stale}"
+
+
+def test_releasing_doc_says_what_a_release_run_does_and_how_to_run_it_without_changing_anything() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION)
+    for expected in (
+        "release.yml",
+        "main-writer",
+        "chore(release): X.Y.Z",
+        "git push --atomic",
+        "make release-dry-run",
+        "gh workflow run release.yml",
+        "-f dry_run=false",
+        "`dry_run` input defaults to `true`",
+        "No release will be made",
+        "No release: no releasable commits since",
+        "<!-- version list -->",
+        "only releases from a branch named `main`",
+    ):
+        assert expected in section, f"`{RELEASE_SECTION}` lacks `{expected}`"
+
+
+def _first_position(pattern: str, text: str) -> int:
+    match = re.search(pattern, text)
+    assert match, f"the paragraph lacks `{pattern}`"
+    return match.start()
+
+
+def test_releasing_doc_states_psrs_step_order_the_non_failures_and_the_operator_cautions() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION)
+    (paragraph,) = [text for text in section.split("\n\n") if "then the `version_variables` files" in text]
+    order = [r"\bchangelog\b", "`version_toml`", "`version_variables`", "`build_command`", r"\bcommit\b", r"\btag\b"]
+    positions = [_first_position(pattern, paragraph) for pattern in order]
+    assert positions == sorted(positions), "the paragraph must list PSR's steps in the order it runs them"
+    for expected in (
+        "WARNING",  # S7: two warning lines appear on every run and are not a failure
+        "main-merge-gate",  # R2: the App must be a bypass actor or the push is refused (E-PUB-06)
+        "bypass",
+        "persist-credentials",
+        "--cleanup-tag",  # E2E-8: the tag ruleset forbids deleting a tag
+        "build: refresh uv.lock",  # S1: the first release rewrites the lock's revision line
+        "observed in operation",  # S12: the 422 already_exists shape is not documented by GitHub
+    ):
+        assert expected in section, f"`{RELEASE_SECTION}` lacks `{expected}`"
+
+
+def test_releasing_doc_lists_the_tracked_files_the_release_tool_reads_and_forbids_editing_them_by_hand() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Tracked files")
+    tracked = release_ops.load_release_config(REPO_ROOT / "pyproject.toml").tracked
+    missing = [path for path in sorted(tracked) if f"`{path}`" not in section]
+    assert not missing, f"`Tracked files` does not list {missing}"
+    assert "Do not edit `CHANGELOG.md` or any version field by hand" in section
+    assert "E-PUB-04" in section
+
+
+def test_releasing_doc_shows_the_changelog_section_psr_wrote_in_a_probe_run() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "What the changelog looks like")
+    blocks = re.findall(r"^```[a-z]*\n(.*?)^```", section, re.MULTILINE | re.DOTALL)
+    assert blocks, "no fenced block shows the rendering"
+    rendering = blocks[0].splitlines()
+    assert GENERATED_CHANGELOG_HEADING.fullmatch(rendering[0]), f"first line of the rendering is {rendering[0]!r}"
+    assert any(line.startswith("### ") for line in rendering), "the rendering shows no group heading"
+    assert "```" not in "\n".join(rendering)
+
+
+def test_releasing_doc_shows_the_wording_of_the_psr_log() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "What the PSR log says")
+    blocks = re.findall(r"^```[a-z]*\n(.*?)^```", section, re.MULTILINE | re.DOTALL)
+    assert len(blocks) >= 2, "the section shows the log of a release and the log of a run with nothing to release"
+    assert any("No release will be made" in block for block in blocks)
+    assert any(re.search(r"\b\d+\.\d+\.\d+\b", block) and "No release will be made" not in block for block in blocks)
+
+
+def test_releasing_doc_lists_each_state_of_the_release_job_once_with_its_recovery() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "States and recovery")
+    rows = _table_rows(section, STATE_ROW)
+    assert list(rows) == list(RELEASE_STATES)
+    assert [state for state, lines in rows.items() if len(lines) != 1] == []
+    assert all(row[0].count("|") >= 6 for row in rows.values()), "each row has the five columns of Section 7.5"
+
+
+def test_releasing_doc_troubleshooting_covers_every_publish_message_once_with_the_text_the_tool_prints() -> None:
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    rows = _table_rows(section, PUBLISH_MESSAGE_ROW)
+    assert list(rows) == list(PUBLISH_MESSAGE_IDS)
+    assert [message for message, lines in rows.items() if len(lines) != 1] == []
+    catalog: dict[str, list[release_ops.Entry]] = {}
+    for entry in vars(release_ops).values():
+        if isinstance(entry, release_ops.Entry) and entry.gate_id in PUBLISH_MESSAGE_IDS:
+            catalog.setdefault(str(entry.gate_id), []).append(entry)
+    assert set(catalog) == set(PUBLISH_MESSAGE_IDS)
+    for message_id in PUBLISH_MESSAGE_IDS:
+        (row,) = rows[message_id]
+        fragments = [
+            fragment.strip()
+            for entry in catalog[message_id]
+            for fragment in re.split(r"\{[a-z0-9_]+\}", entry.template)
+            if len(fragment.strip()) >= TEMPLATE_FRAGMENT_MIN_LENGTH
+        ]
+        assert fragments, f"{message_id}: no phrase of its template to look for"
+        for fragment in fragments:
+            assert fragment in row, f"{message_id}: the doc row lacks `{fragment}`"
+
+
+def test_releasing_doc_troubleshooting_states_the_exit_codes_of_publish_and_the_one_uncatalogued_error() -> None:
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    intro = section.split("| ID |", 1)[0]
+    for expected in ("tools/release_ops.py publish", "1 refused", "3 configuration", "4 the push or GitHub"):
+        assert expected in intro, f"the intro lacks `{expected}`"
+    assert "git <command> failed: <reason>" in section
+
+
+def test_releasing_doc_publish_rows_say_that_a_guard_refusal_leaves_the_remote_unchanged() -> None:
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    rows = _table_rows(section, PUBLISH_MESSAGE_ROW)
+    for message_id in ("E-PUB-01", "E-PUB-02", "E-PUB-03", "E-PUB-04", "E-PUB-05", "E-PUB-10"):
+        assert "nothing was pushed" in rows[message_id][0].lower(), message_id
+    assert "neither ref changed" in rows["E-PUB-06"][0]
+
+
+def test_releasing_doc_names_the_psr_pin_variable_not_its_value() -> None:
+    section = _doc_section(RELEASING_DOC, TOOLCHAIN_PINS_HEADING, "python-semantic-release")
+    assert "`PSR_VERSION`" in section
+    assert "never a project dependency" in section
+    assert _make_variables(_makefile_text())["PSR_VERSION"] not in _read_text(RELEASING_DOC)

@@ -1,7 +1,13 @@
 # Changelog
 
-All notable changes to devbench are documented in this file. Format is
-based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+All notable changes to devbench are documented in this file. Entries above
+the version-list marker are generated from conventional commit messages by
+the release workflow (see docs/releasing.md); do not edit them by hand.
+Entries from 0.6.0 down were written by hand in the
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and are kept
+as they are.
+
+<!-- version list -->
 
 ## [0.6.0] -- 2026-08-20
 

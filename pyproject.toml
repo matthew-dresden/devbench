@@ -151,9 +151,43 @@ markers = [
     "integration: integration tests (run with pytest -m integration)",
 ]
 
+# Run by .github/workflows/release.yml through a pinned uvx (Makefile PSR_VERSION).
+# Not a project dependency. See docs/releasing.md.
+[tool.semantic_release]
+tag_format = "{version}"
+version_toml = ["pyproject.toml:project.version"]
+allow_zero_version = true
+major_on_zero = true                                    # a breaking change on 0.x releases 1.0.0 (D16)
+commit_parser = "conventional"
+commit_message = "chore(release): {version}"
+build_command = """
+uv lock --upgrade-package "$PACKAGE_NAME"
+git add uv.lock
+"""
+
+[tool.semantic_release.branches.main]
+match = "main"
+prerelease = false
+
 [tool.semantic_release.commit_parser_options]
 allowed_tags = ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]
 minor_tags = ["feat"]
 patch_tags = ["fix", "perf", "revert"]
 parse_squash_commits = false
 ignore_merge_commits = true
+
+[tool.semantic_release.changelog]
+mode = "update"
+insertion_flag = "<!-- version list -->"
+template_dir = ".github/psr-templates"                  # intentionally absent: use PSR's built-in templates
+exclude_commit_patterns = ['''chore\(release\): .*''']
+
+[tool.semantic_release.changelog.default_templates]
+changelog_file = "CHANGELOG.md"
+output_format = "md"
+
+[tool.semantic_release.remote]
+type = "github"
+
+[tool.semantic_release.publish]
+upload_to_vcs_release = false

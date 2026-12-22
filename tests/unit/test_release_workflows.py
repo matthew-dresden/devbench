@@ -317,6 +317,14 @@ DEVCONTAINER_RECIPES = {
     "dockerfile-property": "`build.dockerfile`",
     "installer-in-post-create": '"postCreateCommand": "curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh"',
 }
+# D17 as amended after Gate 1 round 9: the docs say which uv commands the pin stops and what a uv bump edits.
+UV_PIN_REFUSAL = "`uv run`, `uv sync` and `uv lock` refuse to run in this repository"
+UV_PIN_OVERSTATEMENTS = {
+    "every-make-target": re.compile(r"every `make` target", re.IGNORECASE),
+    "every-target-that-calls-uv": re.compile(r"every target that calls uv", re.IGNORECASE),
+}
+UV_BUMP_TITLE = "build: bump uv to"
+UV_BUMP_CLAIMED_ONE_LINE = "changes only that line"
 
 # Compiled patterns
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<spec>\S+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
@@ -747,11 +755,58 @@ def _local_links(doc: str, text: str) -> list[tuple[str, str]]:
 
 
 def _pinned_uv_version() -> str:
-    """The ``X.Y.Z`` of ``[tool.uv] required-version = "==X.Y.Z"``, the one place the uv pin lives."""
+    """The ``X.Y.Z`` of ``[tool.uv] required-version = "==X.Y.Z"``, the one place the uv pin lives (AC-60, D54)."""
     required = _pyproject().get("tool", {}).get("uv", {}).get("required-version")
-    match = re.fullmatch(r"==(?P<version>\d+\.\d+\.\d+)", required or "")
-    assert match, f"pyproject.toml [tool.uv] required-version must be ==X.Y.Z, got {required!r}"
+    assert required, "pyproject.toml has no [tool.uv] required-version (AC-60, D54)"
+    match = re.fullmatch(r"==(?P<version>\d+\.\d+\.\d+)", required)
+    assert match, f"[tool.uv] required-version must be ==X.Y.Z, got {required!r}"
     return match["version"]
+
+
+def _doc_section(doc: str, *headings: str) -> str:
+    """The body of the section reached by following ``headings`` (outermost first) in the Markdown file ``doc``."""
+    body = _read_text(doc)
+    for heading in headings:
+        body = _heading_section(body, heading)
+    return body
+
+
+def _uv_pin_comment() -> str:
+    """The comment lines directly above ``required-version`` in ``pyproject.toml``, joined on single spaces."""
+    lines = _read_text("pyproject.toml").splitlines()
+    pin_lines = [index for index, line in enumerate(lines) if line.startswith("required-version")]
+    assert len(pin_lines) == 1, f"pyproject.toml needs exactly one `required-version` line, found {len(pin_lines)}"
+    comment: list[str] = []
+    for line in reversed(lines[: pin_lines[0]]):
+        if not line.startswith("#"):
+            break
+        comment.insert(0, line.removeprefix("#").strip())
+    assert comment, "pyproject.toml has no comment directly above `required-version`"
+    return " ".join(comment)
+
+
+def _uv_bump_paragraph() -> str:
+    """The one paragraph of ``docs/releasing.md`` (`Toolchain pins`, `uv`) that describes a uv bump."""
+    section = _doc_section(TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING, "uv")
+    paragraphs = [paragraph for paragraph in section.split("\n\n") if UV_BUMP_TITLE in paragraph]
+    assert len(paragraphs) == 1, (
+        f"{TOOLCHAIN_PINS_DOC} `uv` needs one paragraph that describes `{UV_BUMP_TITLE}`, found {len(paragraphs)}"
+    )
+    return paragraphs[0]
+
+
+# Where the docs and the pin's own comment say what the uv pin does, each read as the text that holds the statement.
+UV_PIN_STATEMENTS: dict[str, Callable[[], str]] = {
+    "README.md": functools.partial(_doc_section, "README.md", "Try it now"),
+    TOOLCHAIN_PINS_DOC: functools.partial(_doc_section, TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING, "uv"),
+    "pyproject.toml": _uv_pin_comment,
+}
+# The whole text of each place, because an overstatement can sit anywhere in a doc, not only beside the pin.
+UV_PIN_WHOLE_TEXTS: dict[str, Callable[[], str]] = {
+    "README.md": functools.partial(_read_text, "README.md"),
+    TOOLCHAIN_PINS_DOC: functools.partial(_read_text, TOOLCHAIN_PINS_DOC),
+    "pyproject.toml": _uv_pin_comment,
+}
 
 
 def _assert_links_to_heading(doc: str, text: str, target: str, heading: str) -> None:
@@ -1345,10 +1400,9 @@ def test_no_workflow_installs_uv_another_way(workflow: str) -> None:
 
 
 def test_uv_required_version_is_an_exact_pin() -> None:
-    # AC-60, D54. The value itself is not asserted: a uv bump is a one-line change (Section 4.5).
-    required = _pyproject().get("tool", {}).get("uv", {}).get("required-version")
-    assert required, "pyproject.toml has no [tool.uv] required-version (AC-60, D54)"
-    assert re.fullmatch(r"==\d+\.\d+\.\d+", required), f"[tool.uv] required-version must be ==X.Y.Z, got {required!r}"
+    # AC-60, D54. The helper fails with the AC-60 message when the pin is missing or is not ==X.Y.Z. The value itself
+    # is not asserted here: pyproject.toml is its one source and the D17 docs tests derive it from there.
+    assert _pinned_uv_version()
 
 
 def test_codeql_job_name_and_inputs_are_unchanged() -> None:
@@ -2008,7 +2062,7 @@ def test_prerequisites_say_uv_must_be_exactly_the_pinned_version_and_link_the_to
     assert f"exactly `{version}`" in section, (
         f"{doc} `{heading}` must say that uv is exactly `{version}` (pyproject.toml [tool.uv] required-version)"
     )
-    stated = re.findall(rf"(?<![\d.]){re.escape(version)}(?![\d.])", text)
+    stated = re.findall(rf"(?<![\d.]){re.escape(version)}(?!\.?\d)", text)
     assert len(stated) == 1, f"{doc} states the pinned version {len(stated)} times; state it once and link it (DRY)"
     _assert_links_to_heading(doc, section, TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING)
 
@@ -2046,6 +2100,37 @@ def test_releasing_doc_toolchain_pins_documents_pinning_uv_in_a_devcontainer(sni
     section = _heading_section(pins, DEVCONTAINER_HEADING)
     assert snippet in section, f"{TOOLCHAIN_PINS_DOC} `{DEVCONTAINER_HEADING}` lacks the recipe text `{snippet}`"
     assert _pinned_uv_version() not in section, "the devcontainer recipe names the version as <X.Y.Z>, never the number"
+
+
+@pytest.mark.parametrize(("doc", "heading"), UV_PREREQUISITE_PLACES, ids=[doc for doc, _ in UV_PREREQUISITE_PLACES])
+def test_releasing_doc_uv_bump_paragraph_names_every_file_that_states_the_version(doc: str, heading: str) -> None:
+    # D17 (amended): a uv bump edits the pin and the version each prerequisite place states, so the paragraph says so.
+    assert doc in _uv_bump_paragraph(), (
+        f"{TOOLCHAIN_PINS_DOC} must say that a uv bump also edits the version that `{doc}` ({heading}) states (D17)"
+    )
+
+
+def test_releasing_doc_uv_bump_paragraph_does_not_say_a_bump_changes_only_the_pin_line() -> None:
+    assert UV_BUMP_CLAIMED_ONE_LINE not in _uv_bump_paragraph(), (
+        f"{TOOLCHAIN_PINS_DOC} says a uv bump `{UV_BUMP_CLAIMED_ONE_LINE}`, "
+        "but it also edits the docs that name the version"
+    )
+
+
+@pytest.mark.parametrize(("doc", "statement"), UV_PIN_STATEMENTS.items(), ids=list(UV_PIN_STATEMENTS))
+def test_uv_pin_statements_name_the_commands_the_pin_stops(doc: str, statement: Callable[[], str]) -> None:
+    # D17 (amended): uv enforces required-version for `uv run`, `uv sync` and `uv lock`, not for `uvx` or `uv self`.
+    assert UV_PIN_REFUSAL in statement(), f"{doc} must say that {UV_PIN_REFUSAL} under any other uv version"
+
+
+@pytest.mark.parametrize(("doc", "whole_text"), UV_PIN_WHOLE_TEXTS.items(), ids=list(UV_PIN_WHOLE_TEXTS))
+@pytest.mark.parametrize("overstatement", UV_PIN_OVERSTATEMENTS.values(), ids=list(UV_PIN_OVERSTATEMENTS))
+def test_uv_pin_is_never_said_to_stop_every_make_target(
+    doc: str, whole_text: Callable[[], str], overstatement: re.Pattern[str]
+) -> None:
+    # `make lint-workflows` runs only `uvx`, which ignores the pin, so it is not stopped by a wrong uv version.
+    found = overstatement.search(whole_text())
+    assert found is None, f"{doc} overstates what the uv pin stops: `{found and found.group(0)}`"
 
 
 def test_every_required_context_is_produced_by_a_workflow_job() -> None:

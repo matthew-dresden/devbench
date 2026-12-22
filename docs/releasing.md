@@ -104,9 +104,9 @@ These steps put the checks in force. `PR A` is the pull request that introduced 
 The `[tool.uv] required-version` key in `pyproject.toml` holds the one uv pin. Two things read it:
 
 - Every `astral-sh/setup-uv` step in a workflow reads it with `version-file: pyproject.toml` and requires a bundled checksum for that version.
-- uv refuses to run in this repository under any other version.
+- `uv run`, `uv sync` and `uv lock` refuse to run in this repository under any other version (`uvx`, `uv tool` and `uv self` ignore the pin).
 
-A uv bump is one pull request, typed `build: bump uv to <X.Y.Z>`, that changes only that line. If the pinned `setup-uv` does not yet bundle a checksum for the new version, bump `setup-uv` first.
+A uv bump is one pull request, typed `build: bump uv to <X.Y.Z>`, that changes that line and the version that `README.md` ("Try it now") and `docs/zero-to-ready.md` (the prerequisites table) name; `make test-release-tools` fails until they match. If the pinned `setup-uv` does not yet bundle a checksum for the new version, bump `setup-uv` first.
 
 To install the pinned version, take `<X.Y.Z>` from `required-version` (the number after `==`) and use one of these:
 
@@ -153,7 +153,7 @@ A devcontainer builds its tools into the container, so pin the version there and
   COPY --from=ghcr.io/astral-sh/uv:<X.Y.Z> /uv /uvx /bin/
   ```
 
-- Without a Dockerfile, run the standalone installer for that version once, when the container is created. The `postCreateCommand` string runs in a shell, as the container's user, so the pipe works:
+- Without a Dockerfile, run the standalone installer for that version once, when the container is created. The `postCreateCommand` string runs in a shell, as the remote user (`remoteUser`, which defaults to the container's user), so the pipe works:
 
   ```json
   "postCreateCommand": "curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh"
@@ -161,7 +161,7 @@ A devcontainer builds its tools into the container, so pin the version there and
 
   The image needs `curl` and `ca-certificates`. The installer puts uv in the first of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin` that applies (`UV_INSTALL_DIR` overrides it), so make that directory first on `PATH`.
 
-Either way, `uv --version` in a terminal inside the container must print `uv <X.Y.Z>`.
+Either way, `uv --version` in a terminal inside the container must print a line that starts with `uv <X.Y.Z>`.
 
 ### GitHub Actions
 

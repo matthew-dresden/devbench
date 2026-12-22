@@ -42,7 +42,7 @@ You have two ways to reach a running DevBench orchestrator:
 
 Verify each tool is present before cloning.
 
-| Tool | Minimum version | Verify |
+| Tool | Version | Verify |
 |------|----------------|--------|
 | git | 2.30+ | `git --version` |
 | uv | exactly `0.13.12` | `uv --version` |

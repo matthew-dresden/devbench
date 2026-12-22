@@ -56,8 +56,8 @@ dev = [
 ]
 
 [tool.uv]
-# The single uv pin. CI's astral-sh/setup-uv reads it (version-file), and uv
-# refuses to run in this repository with any other version.
+# The single uv pin. CI's astral-sh/setup-uv reads it (version-file), and `uv run`, `uv sync` and `uv lock` refuse
+# to run in this repository with any other version.
 required-version = "==0.13.12"
 
 [tool.ruff]

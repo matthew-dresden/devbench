@@ -47,7 +47,7 @@ The judge / agent layer:
 
 Going from a clean machine to a running orchestrator takes ten numbered steps. The walkthrough lives in [docs/zero-to-ready.md](docs/zero-to-ready.md) -- prerequisites verification, clone + install, Claude / Bedrock auth, workspace-root setup, YAML config, minimum-viable backlog, validation, and launch. Every command in that guide has been end-to-end execution-validated against the SHA stamped at the bottom of the doc.
 
-**uv must be exactly `0.13.12`.** `pyproject.toml` pins it, and uv refuses to run in this repository under any other version, which stops every `make` target that calls uv. Install that version, not the latest: [Toolchain pins](docs/releasing.md#toolchain-pins) gives the installer, `uv self update` and `brew pin uv` commands. In a VS Code devcontainer, pin it the same way in the image; the recipe is in the same section.
+**uv must be exactly `0.13.12`.** `pyproject.toml` pins it, and `uv run`, `uv sync` and `uv lock` refuse to run in this repository under any other version, which stops `make validate` and every other target that runs them (`uvx` and `uv self` ignore the pin). Install that version, not the latest: [Toolchain pins](docs/releasing.md#toolchain-pins) gives the installer and `uv self update` commands, and step G-20 in the same document names `brew pin uv`. In a VS Code devcontainer, pin it there too; the recipes are in the same section.
 
 ### Where to go next
 
@@ -171,7 +171,7 @@ uv run devbench <command> [args]
 
 ## Make targets
 
-Every target that calls uv needs exactly the uv version that [Try it now](#try-it-now) names.
+Every target that runs `uv run`, `uv sync` or `uv lock` needs exactly the uv version that [Try it now](#try-it-now) names.
 
 ```bash
 make install              # Install runtime and dev dependencies

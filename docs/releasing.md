@@ -130,10 +130,12 @@ A release commit may touch only these files. `publish` reads the list from `[too
 - `pyproject.toml`: the `project.version` field, from `version_toml`.
 - `uv.lock`: the version of the `devbench` package, which PSR's `build_command` refreshes. The release commit must change this file by exactly one line (E-PUB-05).
 - `CHANGELOG.md`: the new section, from the changelog file of `[tool.semantic_release.changelog.default_templates]`.
+- `plugin/.claude-plugin/marketplace.json` and `plugin-authoring/.claude-plugin/marketplace.json`: the two `version` fields of each file, one under `metadata` and one in the plugin entry, from `version_variables`.
+- `plugin/devbench-orchestrate/.claude-plugin/plugin.json` and `plugin-authoring/devbench-authoring/.claude-plugin/plugin.json`: the `version` field of each file, from `version_variables`.
 
-`version_variables` is not set yet. When it is, the files it names join this list.
+The two plugins version in lockstep with devbench: after every release all six plugin `version` fields equal the release version, and a contract test checks that on every commit. Lockstep is how a plugin change reaches users. Claude Code keeps a user who added a marketplace from GitHub pinned to the `version` in a plugin's manifest until that value changes, so a plugin change that does not release leaves them on the old content. A plugin change therefore ships like any other change: through a pull request typed `fix` or `feat`, and the next release moves the six fields. The marketplace `owner` is not release metadata and no release touches it. PSR rewrites every `version` key followed by a semver in these four files, so keep a number that follows the word `version` out of their descriptions; a contract test fails if one appears.
 
-Do not edit `CHANGELOG.md` or any version field by hand, in any pull request. The release workflow writes the entries above the `<!-- version list -->` marker and the version in `pyproject.toml`. The entries from `## [0.6.0] -- 2026-08-20` down were written by hand and stay as they are: a contract test compares them byte for byte.
+Do not edit `CHANGELOG.md` or any version field by hand, in any pull request. The release workflow writes the entries above the `<!-- version list -->` marker and the version in every file listed above. The entries from `## [0.6.0] -- 2026-08-20` down were written by hand and stay as they are: a contract test compares them byte for byte.
 
 A stale `uv.lock` on `main` makes `uv lock` rewrite more than one line, so E-PUB-05 refuses the push. A lock written by an older uv carries an older `revision` line, and the first `uv lock --upgrade-package` with the pinned uv rewrites it, which is a second changed line. Fix it with a pull request typed `build: refresh uv.lock` whose only change is the output of `uv lock --upgrade-package devbench`; never relax the guard. With the lock refreshed, `git diff --numstat` of a release commit shows `1 1` for `uv.lock`.
 
@@ -282,7 +284,7 @@ Upgrading dependencies on purpose is a separate procedure. It belongs to spec 3'
 
 ### Operator steps
 
-These steps put the checks in force. `PR A` is the pull request that introduced the checks on this page, `PR B` the pull request that added the merge gate (the `merge-to-main` workflow and `tools/release_ops.py merge`), `PR C` the pull request that added the release (the `release` workflow, `make release-version` and `tools/release_ops.py publish`), and `PR D` the planned pull request that adds the plugin manifests to the tracked files and makes the first release. Steps [G-18](secret-scanning.md#generic-pattern-scanning-g-18) and [G-19](secret-scanning.md#baseline-scan-g-19), which cover secret scanning, are in `secret-scanning.md`.
+These steps put the checks in force. `PR A` is the pull request that introduced the checks on this page, `PR B` the pull request that added the merge gate (the `merge-to-main` workflow and `tools/release_ops.py merge`), `PR C` the pull request that added the release (the `release` workflow, `make release-version` and `tools/release_ops.py publish`), and `PR D` the pull request that added the plugin manifests to the tracked files and made the first release. Steps [G-18](secret-scanning.md#generic-pattern-scanning-g-18) and [G-19](secret-scanning.md#baseline-scan-g-19), which cover secret scanning, are in `secret-scanning.md`.
 
 | Step | When | Action | Verify |
 |---|---|---|---|

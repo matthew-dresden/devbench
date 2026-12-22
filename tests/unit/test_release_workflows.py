@@ -372,6 +372,19 @@ PR_B_MODIFIED_FILES = (
 # tests/unit/test_release_ops.py were added by PR B, so they stay in the added list and are not repeated here).
 PR_C_ADDED_FILES = (".github/workflows/release.yml",)
 PR_C_MODIFIED_FILES = ("pyproject.toml", "CHANGELOG.md", "Makefile", "docs/releasing.md", "README.md")
+# Section 1.5 and 5.1 (PR D, D28): the plugin manifests a release stamps with its version, and how many `version`
+# fields each holds. A marketplace file carries two (`metadata` and `plugins[0]`), a plugin.json one. PSR's pattern
+# rewrites every one of them (Section 1.9), so all six equal the release version.
+PLUGIN_VERSION_FIELD_COUNTS = {
+    "plugin/.claude-plugin/marketplace.json": 2,
+    "plugin/devbench-orchestrate/.claude-plugin/plugin.json": 1,
+    "plugin-authoring/.claude-plugin/marketplace.json": 2,
+    "plugin-authoring/devbench-authoring/.claude-plugin/plugin.json": 1,
+}
+# Section 5.1: the `version_variables` list, in the order the spec gives it.
+PLUGIN_VERSION_VARIABLES = [f"{path}:version" for path in PLUGIN_VERSION_FIELD_COUNTS]
+# Section 9.3 Manifest (PR D) and AC-45: the manifests PR D modifies (its other files are in the lists above).
+PR_D_MODIFIED_FILES = tuple(PLUGIN_VERSION_FIELD_COUNTS)
 # AC-45: lines holding U+2014 that already existed in a modified file and stay untouched.
 PRE_EXISTING_EM_DASH_LINES = {"pyproject.toml": 15, "CHANGELOG.md": 2}
 
@@ -818,13 +831,18 @@ def _markdown_files() -> list[Path]:
     return sorted(path for path in paths if path.is_file())
 
 
+def _markdown_link_targets(markdown: Path) -> list[str]:
+    """Targets of every Markdown link (inline and reference style) outside code, as written."""
+    text = CODE_SPAN.sub("", CODE_FENCE.sub("", markdown.read_text(encoding="utf-8")))
+    return [m["target"] for m in INLINE_LINK.finditer(text)] + [
+        m["target"] for m in REFERENCE_DEFINITION.finditer(text)
+    ]
+
+
 def _local_link_targets(markdown: Path) -> list[str]:
     """Repo-relative targets of every local Markdown link (inline and reference style)."""
-    text = CODE_SPAN.sub("", CODE_FENCE.sub("", markdown.read_text(encoding="utf-8")))
-    raw_targets = [m["target"] for m in INLINE_LINK.finditer(text)]
-    raw_targets += [m["target"] for m in REFERENCE_DEFINITION.finditer(text)]
     resolved: list[str] = []
-    for raw in raw_targets:
+    for raw in _markdown_link_targets(markdown):
         parts = urlsplit(raw)
         if parts.scheme or parts.netloc or not parts.path:
             continue
@@ -2774,7 +2792,10 @@ def test_files_added_by_prs_a_b_and_c_exist_and_contain_no_em_dash(rel: str) -> 
     assert EM_DASH not in _read_text(rel), f"{rel} contains U+2014 (AC-45)"
 
 
-@pytest.mark.parametrize("rel", list(dict.fromkeys([*PR_A_MODIFIED_FILES, *PR_B_MODIFIED_FILES, *PR_C_MODIFIED_FILES])))
+@pytest.mark.parametrize(
+    "rel",
+    list(dict.fromkeys([*PR_A_MODIFIED_FILES, *PR_B_MODIFIED_FILES, *PR_C_MODIFIED_FILES, *PR_D_MODIFIED_FILES])),
+)
 def test_modified_files_gain_no_em_dash_lines(rel: str) -> None:
     # AC-45: the pre-existing U+2014 lines (pyproject.toml has 15, CHANGELOG.md has 2) stay, and none is added.
     lines = [line for line in _read_text(rel).splitlines() if EM_DASH in line]
@@ -3302,7 +3323,7 @@ def test_the_starting_commit_step_writes_the_head_commit_as_its_output(tmp_path:
 # PR C, AC-25 and AC-37: [tool.semantic_release] in pyproject.toml (Section 5.1)
 # ===========================================================================
 
-# Section 5.1: the whole block, as tomllib reads it, except `version_variables` (PR D adds it, D28). The
+# Section 5.1: the whole block, as tomllib reads it, except `version_variables`, which AC-44 compares (PR D, D28). The
 # `commit_parser_options` table is PR A's and is compared by its own test above.
 SEMANTIC_RELEASE_BLOCK = {
     "tag_format": "{version}",
@@ -3344,17 +3365,68 @@ def _version_toml_value(path: Path, dotted_key: str) -> Any:
     return node
 
 
-def _version_variable_value(path: Path, name: str) -> str | None:
-    """The semver ``name`` holds in ``path``: a JSON or YAML ``name: x``, or a ``name = "x"`` line; else None."""
+def _version_variable_matches(path: Path, name: str) -> list[tuple[int, str]]:
+    """``(line, semver)`` of each place ``name`` holds a semver in ``path``, in file order.
+
+    A place is a JSON or YAML ``name: x``, or a ``name = "x"`` line, as in a marketplace file whose ``metadata``
+    and plugin entry both carry a ``version``.
+    """
+    text = path.read_text(encoding="utf-8")
     pattern = rf"""(?<![\w-])["']?{re.escape(name)}["']?\s*[:=]\s*["']?(?P<value>{SEMVER_VALUE.pattern})["',}}\]\s]*$"""
-    match = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
-    return match["value"] if match else None
+    return [
+        (text.count("\n", 0, match.start("value")) + 1, match["value"])
+        for match in re.finditer(pattern, text, re.MULTILINE)
+    ]
 
 
 def _version_variable_entries() -> list[tuple[str, str]]:
-    """``(path, name)`` of each ``version_variables`` entry (``path:name[:format]``); none before PR D."""
-    entries = _semantic_release().get("version_variables", [])
+    """``(path, name)`` of each ``version_variables`` entry (``path:name[:format]``)."""
+    entries = _semantic_release().get("version_variables")
+    assert entries, "[tool.semantic_release] has no version_variables (PR D, D28)"
     return [(entry.split(":")[0], entry.split(":")[1]) for entry in entries]
+
+
+@dataclass(frozen=True)
+class VersionField:
+    """One place a release writes the version: the file, where in it, and what it holds now (None when absent)."""
+
+    path: str
+    field: str
+    value: Any
+
+
+def _version_toml_fields() -> list[VersionField]:
+    fields: list[VersionField] = []
+    for entry in _semantic_release()["version_toml"]:
+        path, _, key = entry.partition(":")
+        assert (REPO_ROOT / path).is_file(), f"version_toml names {path}, which does not exist"
+        fields.append(VersionField(path, key, _version_toml_value(REPO_ROOT / path, key)))
+    return fields
+
+
+def _version_variable_fields() -> list[VersionField]:
+    fields: list[VersionField] = []
+    for path, name in _version_variable_entries():
+        assert (REPO_ROOT / path).is_file(), f"version_variables names {path}, which does not exist"
+        matches = _version_variable_matches(REPO_ROOT / path, name)
+        fields.extend(VersionField(path, f"`{name}` at line {line}", value) for line, value in matches)
+        if not matches:
+            fields.append(VersionField(path, f"`{name}`", None))
+    return fields
+
+
+def _lock_version_field() -> VersionField:
+    """The version ``uv.lock`` records for the project's own package."""
+    name = _pyproject()["project"]["name"]
+    packages = tomllib.loads(_read_text("uv.lock"))["package"]
+    versions = [package["version"] for package in packages if package["name"] == name]
+    assert len(versions) == 1, f"uv.lock must hold exactly one package named {name}, found {len(versions)}"
+    return VersionField("uv.lock", f"package {name}", versions[0])
+
+
+def _tracked_version_fields() -> list[VersionField]:
+    """Every field a release writes the version into: ``version_toml``, ``version_variables`` and the lock."""
+    return [*_version_toml_fields(), *_version_variable_fields(), _lock_version_field()]
 
 
 def test_ac25_pyproject_holds_the_section_5_1_block_except_version_variables() -> None:
@@ -3383,49 +3455,52 @@ def test_ac25_the_template_directory_does_not_exist_so_psr_uses_its_built_in_tem
 
 
 def test_ac25_every_version_toml_path_exists_and_holds_a_semver() -> None:
-    entries = _semantic_release()["version_toml"]
-    assert entries, "version_toml names no file"
-    for entry in entries:
-        path, _, key = entry.partition(":")
-        assert (REPO_ROOT / path).is_file(), f"version_toml names {path}, which does not exist"
-        value = _version_toml_value(REPO_ROOT / path, key)
-        assert isinstance(value, str) and SEMVER_VALUE.fullmatch(value), f"{entry} holds {value!r}, not a semver"
+    fields = _version_toml_fields()
+    assert fields, "version_toml names no file"
+    for field in fields:
+        assert isinstance(field.value, str) and SEMVER_VALUE.fullmatch(field.value), (
+            f"{field.path} {field.field} holds {field.value!r}, not a semver"
+        )
 
 
 def test_ac25_every_version_variables_path_exists_and_holds_a_semver() -> None:
-    # The key is absent until PR D adds it (D28); when it is present, every entry must name a file that holds one.
-    for path, name in _version_variable_entries():
-        assert (REPO_ROOT / path).is_file(), f"version_variables names {path}, which does not exist"
-        assert _version_variable_value(REPO_ROOT / path, name), f"{path} holds no semver for `{name}`"
+    for field in _version_variable_fields():
+        assert field.value is not None, f"{field.path} holds no semver for {field.field}"
 
 
 @pytest.mark.parametrize(
     ("filename", "text", "name", "expected"),
     [
-        ("plugin.json", '{\n  "name": "x",\n  "version": "1.2.3"\n}\n', "version", "1.2.3"),
-        ("plugin.json", '{"version": "1.2.3-rc1"}\n', "version", None),
-        ("plugin.json", '{"version": "latest"}\n', "version", None),
-        ("plugin.json", '{"name": "x"}\n', "version", None),
-        ("module.py", '__version__ = "4.5.6"\n', "__version__", "4.5.6"),
-        ("module.py", "__version__ = '4.5.6'\n", "__version__", "4.5.6"),
-        ("config.toml", 'version = "7.8.9"\n', "version", "7.8.9"),
-        ("config.yml", "version: 7.8.9\n", "version", "7.8.9"),
-        ("config.yml", "other_version: 7.8.9\n", "version", None),
+        ("plugin.json", '{\n  "name": "x",\n  "version": "1.2.3"\n}\n', "version", [(3, "1.2.3")]),
+        ("plugin.json", '{"version": "1.2.3-rc1"}\n', "version", []),
+        ("plugin.json", '{"version": "latest"}\n', "version", []),
+        ("plugin.json", '{"name": "x"}\n', "version", []),
+        (
+            "marketplace.json",
+            '{\n  "metadata": {\n    "version": "1.2.3"\n  },\n  "version": "4.5.6"\n}\n',
+            "version",
+            [(3, "1.2.3"), (5, "4.5.6")],
+        ),
+        ("module.py", '__version__ = "4.5.6"\n', "__version__", [(1, "4.5.6")]),
+        ("module.py", "__version__ = '4.5.6'\n", "__version__", [(1, "4.5.6")]),
+        ("config.toml", 'version = "7.8.9"\n', "version", [(1, "7.8.9")]),
+        ("config.yml", "version: 7.8.9\n", "version", [(1, "7.8.9")]),
+        ("config.yml", "other_version: 7.8.9\n", "version", []),
     ],
 )
-def test_the_version_variable_reader_finds_a_semver_in_each_file_kind_and_nothing_else(
-    tmp_path: Path, filename: str, text: str, name: str, expected: str | None
+def test_the_version_variable_reader_finds_every_semver_in_each_file_kind_and_nothing_else(
+    tmp_path: Path, filename: str, text: str, name: str, expected: list[tuple[int, str]]
 ) -> None:
     path = tmp_path / filename
     path.write_text(text, encoding="utf-8")
-    assert _version_variable_value(path, name) == expected
+    assert _version_variable_matches(path, name) == expected
 
 
 @pytest.mark.parametrize("text", ['{"version": "1.2.3"}\n', 'version = "1.2.3"\n'])
 def test_a_version_variable_that_holds_no_semver_is_found_by_its_absence(tmp_path: Path, text: str) -> None:
     path = tmp_path / "file"
     path.write_text(text, encoding="utf-8")
-    assert _version_variable_value(path, "other") is None
+    assert _version_variable_matches(path, "other") == []
 
 
 def test_the_version_toml_reader_finds_dotted_keys_and_reports_a_missing_one_as_none(tmp_path: Path) -> None:
@@ -3861,3 +3936,128 @@ def test_releasing_doc_recovers_a_merge_that_started_no_release_run_with_a_real_
     assert caution.startswith("- ")
     assert "break-glass" in caution
     assert "gh workflow run release.yml -f dry_run=false" in caution
+
+
+# ===========================================================================
+# PR D, AC-44 and AC-69: the plugin manifests track the release version, and the README names this repository
+# ===========================================================================
+
+# The pattern PSR 10.7.0 builds for a `version_variables` entry named `version`
+# (semantic_release/version/declarations/pattern.py): an optionally quoted name that is not part of a longer word,
+# one of `:`, `=`, `==`, `:=`, `@` or a space, then an optionally quoted semver. PSR rewrites every match in a file
+# wherever it sits, so a description that reads `version 1.2.3` would be rewritten by a release too (S9).
+_PSR_PRERELEASE_PART = r"(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+_PSR_SEMVER = (
+    r"(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    rf"(?:-(?P<prerelease>{_PSR_PRERELEASE_PART}(?:\.{_PSR_PRERELEASE_PART})*))?"
+    r"(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?"
+)
+PSR_VERSION_PATTERN = re.compile(
+    r"""(?P<quote1>['"])?(?<![\w.-])version(?P=quote1)?"""
+    r"""(?:\s{0,8}:\s{0,8}[^\s=:][^=:=]{0,100})?"""
+    r"""\s{0,8}(:=|==|[:=@ ])\s{0,8}"""
+    rf"""(?P<quote2>['"])?(?P<version>{_PSR_SEMVER})(?P=quote2)?""",
+    re.MULTILINE | re.VERBOSE,
+)
+
+README_ISSUES_LINK = "https://github.com/matthew-dresden/devbench/issues"
+README_ISSUES_LINK_TEXT = "open GitHub issues"
+CAYLENT_ISSUES_PATH = "caylent-solutions/devbench/issues"
+# Section 0.7, 1.5 and D28: the facts the Tracked files section of docs/releasing.md states about the plugin manifests.
+LOCKSTEP_DOC_TERMS = (
+    "lockstep",
+    "`version_variables`",
+    "Claude Code keeps",
+    "pinned to the `version`",
+    "typed `fix` or `feat`",
+    "marketplace `owner` is not release metadata",
+)
+STALE_PLUGIN_RELEASE_PHRASES = (
+    "`version_variables` is not set yet",
+    "`PR D` the planned pull request",
+)
+
+
+def _psr_version_matches(text: str) -> list[str]:
+    """The values PSR's `version_variables` pattern for the name `version` finds in ``text``."""
+    return [match["version"] for match in PSR_VERSION_PATTERN.finditer(text)]
+
+
+def test_ac44_version_variables_lists_exactly_the_four_plugin_manifests_of_section_5_1() -> None:
+    listed = _semantic_release().get("version_variables")
+    assert listed == PLUGIN_VERSION_VARIABLES, (
+        f"[tool.semantic_release] version_variables is {listed!r}, expected {PLUGIN_VERSION_VARIABLES!r} (Section 5.1)"
+    )
+
+
+def test_ac44_every_tracked_version_field_equals_the_project_version() -> None:
+    expected = _pyproject()["project"]["version"]
+    fields = _tracked_version_fields()
+    covered = {field.path for field in fields}
+    required = {"pyproject.toml", "uv.lock", *PLUGIN_VERSION_FIELD_COUNTS}
+    assert required <= covered, f"no version field was read from {sorted(required - covered)}"
+    wrong = [
+        f"{field.path} {field.field} is {field.value}, expected {expected} ([project].version)"
+        for field in fields
+        if field.value != expected
+    ]
+    assert not wrong, "\n".join(wrong)
+
+
+@pytest.mark.parametrize(("path", "count"), list(PLUGIN_VERSION_FIELD_COUNTS.items()))
+def test_ac44_psr_rewrites_exactly_the_version_fields_of_each_plugin_manifest(path: str, count: int) -> None:
+    found = _psr_version_matches(_read_text(path))
+    assert len(found) == count, (
+        f"PSR's `version` pattern matches {len(found)} places in {path}, expected the {count} `version` fields "
+        "(Section 1.5); free text such as `version 1.2.3` in it would be rewritten by every release (S9)"
+    )
+    assert len(_version_variable_matches(REPO_ROOT / path, "version")) == count, (
+        f"{path} does not hold {count} `version` fields that the contract test reads"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"version": "1.2.3"}\n', ["1.2.3"]),
+        ('{"metadata": {"version": "1.2.3"}, "plugins": [{"version": "4.5.6"}]}\n', ["1.2.3", "4.5.6"]),
+        ('{"description": "needs version 1.2.3 or later"}\n', ["1.2.3"]),
+        ('{"description": "the version: 1.2.3 plugin"}\n', ["1.2.3"]),
+        ('{"description": "the version of the plugin"}\n', []),
+        ('{"description": "pre-version 1.2.3"}\n', []),
+        ('{"other_version": "1.2.3"}\n', []),
+        ('{"version": "latest"}\n', []),
+    ],
+)
+def test_the_psr_pattern_finds_every_place_a_release_would_rewrite_and_no_other(text: str, expected: list[str]) -> None:
+    assert _psr_version_matches(text) == expected
+
+
+def test_ac69_readme_open_github_issues_link_is_this_repository() -> None:
+    links = re.findall(rf"\[{README_ISSUES_LINK_TEXT}\]\((?P<target>[^)\s]+)\)", _read_text("README.md"))
+    assert links == [README_ISSUES_LINK], (
+        f"README.md `{README_ISSUES_LINK_TEXT}` links are {links}, expected exactly [{README_ISSUES_LINK}]"
+    )
+
+
+def test_ac69_readme_has_no_link_to_the_caylent_issues() -> None:
+    offenders = [target for target in _markdown_link_targets(REPO_ROOT / "README.md") if CAYLENT_ISSUES_PATH in target]
+    assert not offenders, f"README.md still links {offenders}"
+
+
+def test_releasing_doc_lists_the_four_plugin_manifests_as_tracked_files() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Tracked files")
+    missing = [path for path in PLUGIN_VERSION_FIELD_COUNTS if f"`{path}`" not in section]
+    assert not missing, f"`Tracked files` does not list the plugin manifests {missing}"
+
+
+def test_releasing_doc_states_the_plugin_lockstep_rule_in_the_tracked_files_section() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Tracked files")
+    missing = [term for term in LOCKSTEP_DOC_TERMS if term not in section]
+    assert not missing, f"`Tracked files` lacks {missing}: the lockstep rule, why users are pinned, how a plugin ships"
+
+
+def test_releasing_doc_no_longer_says_version_variables_is_unset_or_calls_pr_d_planned() -> None:
+    text = _read_text(RELEASING_DOC)
+    stale = [phrase for phrase in STALE_PLUGIN_RELEASE_PHRASES if phrase in text]
+    assert not stale, f"{RELEASING_DOC} still says {stale}"

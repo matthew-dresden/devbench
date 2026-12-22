@@ -8,7 +8,8 @@ roots:
 
 These tests assert that each manifest has the full set of metadata
 fields required for Claude Code marketplace discovery: version (semver),
-keywords, repository, license, and homepage.
+keywords, repository, license, and homepage, and that the repository,
+homepage and license name this repository and its Apache-2.0 license.
 """
 
 from __future__ import annotations
@@ -26,6 +27,15 @@ ORCHESTRATE_PLUGIN_JSON = REPO_ROOT / "plugin" / "devbench-orchestrate" / ".clau
 ORCHESTRATE_MARKETPLACE_JSON = REPO_ROOT / "plugin" / ".claude-plugin" / "marketplace.json"
 AUTHORING_PLUGIN_JSON = REPO_ROOT / "plugin-authoring" / "devbench-authoring" / ".claude-plugin" / "plugin.json"
 AUTHORING_MARKETPLACE_JSON = REPO_ROOT / "plugin-authoring" / ".claude-plugin" / "marketplace.json"
+
+# Spec 1 Section 0.20 and D60: both plugin manifests name the repository releases are published from, under the
+# license of the shipped LICENSE file.
+EXPECTED_REPOSITORY_URL = "https://github.com/matthew-dresden/devbench"
+EXPECTED_LICENSE = "Apache-2.0"
+
+# Spec 1 Section 0.20 and 12: the marketplace files carry none of these fields, and their owner is not release metadata.
+PLUGIN_ONLY_FIELDS = ("repository", "homepage", "license")
+MARKETPLACE_OWNER = {"name": "Caylent", "url": "https://www.caylent.com"}
 
 REQUIRED_PLUGIN_FIELDS = (
     "name",
@@ -114,12 +124,6 @@ class TestOrchestratePluginJsonShape:
             f"orchestrate plugin.json version must be >= 0.4.0 (issue #224 split bump); got {version!r}"
         )
 
-    def test_repository_references_caylent_solutions(self, orchestrate_plugin_manifest: dict[str, Any]) -> None:
-        repo = orchestrate_plugin_manifest["repository"]
-        assert "caylent-solutions" in repo and "devbench" in repo, (
-            f"orchestrate plugin.json repository must reference caylent-solutions/devbench; got {repo!r}"
-        )
-
     def test_homepage_is_https(self, orchestrate_plugin_manifest: dict[str, Any]) -> None:
         assert orchestrate_plugin_manifest["homepage"].startswith("https://"), (
             f"orchestrate plugin.json homepage must be https://; got {orchestrate_plugin_manifest['homepage']!r}"
@@ -146,6 +150,54 @@ class TestAuthoringPluginJsonShape:
     def test_version_is_semver(self, authoring_plugin_manifest: dict[str, Any]) -> None:
         version = authoring_plugin_manifest["version"]
         assert re.match(r"^\d+\.\d+\.\d+$", version), f"authoring plugin.json version must be semver; got {version!r}"
+
+
+@pytest.mark.unit
+class TestBothPluginJsonFilesNameThisRepositoryAndItsLicense:
+    """Spec 1 AC-68: repository and homepage are this repository, license is Apache-2.0, in both plugin.json files."""
+
+    @pytest.mark.parametrize(
+        ("manifest_fixture", "manifest_path"),
+        [
+            ("orchestrate_plugin_manifest", ORCHESTRATE_PLUGIN_JSON),
+            ("authoring_plugin_manifest", AUTHORING_PLUGIN_JSON),
+        ],
+        ids=["orchestrate", "authoring"],
+    )
+    @pytest.mark.parametrize(
+        ("field", "expected"),
+        [
+            ("repository", EXPECTED_REPOSITORY_URL),
+            ("homepage", EXPECTED_REPOSITORY_URL),
+            ("license", EXPECTED_LICENSE),
+        ],
+    )
+    def test_field_names_this_repository_and_its_license(
+        self, request: pytest.FixtureRequest, manifest_fixture: str, manifest_path: Path, field: str, expected: str
+    ) -> None:
+        manifest = request.getfixturevalue(manifest_fixture)
+        assert manifest.get(field) == expected, (
+            f"{manifest_path.relative_to(REPO_ROOT)} {field} must be {expected!r} (AC-68); got {manifest.get(field)!r}"
+        )
+
+
+@pytest.mark.unit
+class TestMarketplaceFilesCarryNoPluginMetadataAndKeepTheirOwner:
+    """Spec 1 Section 0.20: PR D leaves the marketplace files' metadata and owner alone; only versions move."""
+
+    @pytest.mark.parametrize("manifest_fixture", ["orchestrate_marketplace_manifest", "authoring_marketplace_manifest"])
+    @pytest.mark.parametrize("field", PLUGIN_ONLY_FIELDS)
+    def test_marketplace_carries_no_plugin_only_field(
+        self, request: pytest.FixtureRequest, manifest_fixture: str, field: str
+    ) -> None:
+        manifest = request.getfixturevalue(manifest_fixture)
+        assert field not in manifest, f"{manifest_fixture} must not carry {field!r}; got {manifest.get(field)!r}"
+
+    @pytest.mark.parametrize("manifest_fixture", ["orchestrate_marketplace_manifest", "authoring_marketplace_manifest"])
+    def test_marketplace_owner_is_unchanged(self, request: pytest.FixtureRequest, manifest_fixture: str) -> None:
+        manifest = request.getfixturevalue(manifest_fixture)
+        owner = manifest.get("owner")
+        assert owner == MARKETPLACE_OWNER, f"{manifest_fixture} owner must stay {MARKETPLACE_OWNER!r}; got {owner!r}"
 
 
 @pytest.mark.unit

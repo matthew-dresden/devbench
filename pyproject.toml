@@ -156,6 +156,12 @@ markers = [
 [tool.semantic_release]
 tag_format = "{version}"
 version_toml = ["pyproject.toml:project.version"]
+version_variables = [                                   # the plugin manifests move with the release (lockstep, D28)
+    "plugin/.claude-plugin/marketplace.json:version",
+    "plugin/devbench-orchestrate/.claude-plugin/plugin.json:version",
+    "plugin-authoring/.claude-plugin/marketplace.json:version",
+    "plugin-authoring/devbench-authoring/.claude-plugin/plugin.json:version",
+]
 allow_zero_version = true
 major_on_zero = true                                    # a breaking change on 0.x releases 1.0.0 (D16)
 commit_parser = "conventional"

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """conventional_title: validate a pull request title as a conventional commit.
 
-The planned merge gate is meant to use the title of a pull request into main as the squash
-commit subject on main; no gate exists yet, so whoever merges types that subject. The
-planned release workflow is meant to read that subject with python-semantic-release (PSR)
-to choose the next version; no such workflow exists yet. This tool accepts exactly the
-titles of one fixed grammar (spec 1 section 4.1)::
+The merge-to-main workflow, through ``tools/release_ops.py merge``, uses the title of a pull
+request into main as the squash commit subject on main, and validates it with this module. A
+release workflow that will read that subject with python-semantic-release (PSR) to choose the
+next version is still planned. This tool accepts exactly the titles of one fixed grammar
+(spec 1 section 4.1)::
 
     <type>[(<scope>)][!]: <subject>
 
@@ -281,8 +281,8 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     """Validate ``title`` against ``rules``; pure, no I/O.
 
     ``enforce_length=False`` skips only the length check. It exists for a caller that validates
-    a final squash string, which carries a ``(#n)`` suffix, as the planned merge gate is
-    expected to; every other check still applies.
+    a final squash string, which carries a ``(#n)`` suffix, as ``tools/release_ops.py merge``
+    does; every other check still applies.
     """
     reason = _text_failure(title, enforce_length=enforce_length)
     if reason is not None:
@@ -305,8 +305,11 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     )
 
 
-def _escape_annotation(message: str) -> str:
-    """Escape ``message`` as workflow-command data: the percent sign first, then CR and LF."""
+def escape_annotation(message: str) -> str:
+    """Escape ``message`` as workflow-command data: the percent sign first, then CR and LF.
+
+    Public so ``release_ops.py`` escapes its annotations the same way.
+    """
     return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
@@ -323,7 +326,7 @@ def report_to_github(lines: Sequence[str], *, error: str | None = None) -> bool:
     could not be appended; the caller decides what that does to its exit code.
     """
     if error is not None and os.environ.get(ACTIONS_VARIABLE) == "true":
-        print(f"::error title={ANNOTATION_TITLE}::{_escape_annotation(error)}")
+        print(f"::error title={ANNOTATION_TITLE}::{escape_annotation(error)}")
     summary_path = os.environ.get(SUMMARY_VARIABLE)
     if not summary_path:
         return True

@@ -1,9 +1,11 @@
-"""Contract tests for the release-automation files PR A delivers (spec 1, Section 10.1 row 5).
+"""Contract tests for the release-automation files PR A and PR B deliver (spec 1, Section 10.1 row 5).
 
 Static assertions over the workflows, ``Makefile``, ``pyproject.toml``,
-``.pre-commit-config.yaml``, ``src/devbench/constants.py``, ``.github/yamllint.yml`` and the
-docs that spec 1 PR A creates, plus the AC-75 to AC-77 regression assertions that the EC2
-removal of PR R stays removed.
+``.pre-commit-config.yaml``, ``src/devbench/constants.py``, ``.github/yamllint.yml``,
+``.github/dependabot.yml``, ``.github/CODEOWNERS`` and the docs that spec 1 PR A and PR B
+create or extend, plus the AC-75 to AC-77 regression assertions that the EC2 removal of PR R
+stays removed. PR B adds AC-21 (the ``merge-to-main`` workflow), AC-65 (Dependabot) and AC-66
+(CODEOWNERS), and extends AC-41 to AC-43, AC-45, AC-61 and AC-62 to cover its files.
 
 Every expectation comes from the spec (Sections 4.2, 4.5, 4.8, 5.1, 5.4, 5.7, 6.4, 8, 9.4,
 10.7 and 14.3), cited by section or acceptance criterion (AC), never from the files under
@@ -44,7 +46,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+import conventional_title as ct
 import pytest
+import release_ops
 import yaml
 
 pytestmark = pytest.mark.unit
@@ -62,6 +66,9 @@ SUBPROCESS_TIMEOUT_SECONDS = 600
 # Section 4.2, 4.5 and 5.4: the workflow files PR A owns. Later PRs add more files, which the
 # parametrised tests below discover from the directory.
 PR_A_WORKFLOWS = ("ci.yml", "codeql-analysis.yml", "pr-title.yml")
+# Section 4.3 and 9.3: the workflow PR B adds.
+PR_B_WORKFLOWS = ("merge-to-main.yml",)
+MERGE_WORKFLOW = "merge-to-main.yml"
 
 # Sections 1.2, 4.2 and 11.1: the complete `on:` mapping of each PR A workflow. A bare event such as
 # `workflow_dispatch:` is the empty mapping; `types` lists are compared without regard to order.
@@ -79,6 +86,24 @@ EXPECTED_TRIGGERS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "pr-title.yml": {
         "pull_request": {"branches": ["main"], "types": ["edited", "opened", "reopened", "synchronize"]},
+    },
+    # Section 4.3: manual dispatch only, with the two inputs of Section 14.4.
+    "merge-to-main.yml": {
+        "workflow_dispatch": {
+            "inputs": {
+                "pr": {
+                    "description": "Number of the pull request to squash-merge into main",
+                    "required": True,
+                    "type": "number",
+                },
+                "dry_run": {
+                    "description": "Run every check and print the planned commit, without merging",
+                    "required": False,
+                    "type": "boolean",
+                    "default": False,
+                },
+            }
+        },
     },
 }
 
@@ -154,6 +179,14 @@ HELP_DESCRIPTIONS = {
     "print-lowest-python": "Print the lowest supported Python version (the one that runs the coverage gate)",
 }
 
+# Section 14.3 and 4.5: the four release tool modules, in the order the spec names them. `test-release-tools` names
+# them in this order in its help line, its test files and its --cov flags (AC-41).
+RELEASE_TOOL_MODULES = ("conventional_title", "release_ops", "read_constant", "python_versions")
+TEST_RELEASE_TOOLS_HELP = (
+    "Release tooling tests with 100% line and branch coverage of tools/conventional_title.py, "
+    "tools/release_ops.py, tools/read_constant.py and tools/python_versions.py"
+)
+
 # Section 4.5 "Make targets (normative)": the recipe of each new target, without a leading `@`.
 MAKE_RECIPES = {
     "print-gitleaks-version": ("uv run --locked --quiet python tools/read_constant.py GITLEAKS_VERSION",),
@@ -214,6 +247,58 @@ COMMIT_PARSER_OPTIONS = {
     "ignore_merge_commits": True,
 }
 
+# Section 4.3 and 6.4: the token step's inputs are exactly these (actionlint does not check them), and the
+# actions the workflow uses, by commit SHA and release comment. Never move a pin without the spec.
+APP_TOKEN_INPUTS = {
+    "client-id": "${{ vars.RELEASE_APP_CLIENT_ID }}",
+    "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+    "permission-contents": "write",
+    "permission-pull-requests": "write",
+    "permission-workflows": "write",
+    "permission-checks": "read",
+}
+MERGE_WORKFLOW_PINS = {
+    "actions/create-github-app-token": ("acaece7d8da19e4b5d04e168913c70a76932682e", "v3.5.0"),
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1"),
+}
+MERGE_STEP_ENV = {
+    "GH_TOKEN": "${{ steps.app.outputs.token }}",
+    "PR_NUMBER": "${{ inputs.pr }}",
+    "DRY_RUN": "${{ inputs.dry_run && '1' || '' }}",
+    "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+}
+MERGE_STEP_SCRIPT = (
+    'args=(merge --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --run-url "$RUN_URL") '
+    'if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi python3 tools/release_ops.py "${args[@]}"'
+)
+# Section 4.6: .github/dependabot.yml and .github/CODEOWNERS (D56, D59).
+DEPENDABOT_CONFIG = {
+    "version": 2,
+    "updates": [
+        {
+            "package-ecosystem": "github-actions",
+            "directory": "/",
+            "schedule": {"interval": "weekly"},
+            "commit-message": {"prefix": "ci", "include": "scope"},
+            "groups": {"github-actions": {"patterns": ["*"]}},
+        }
+    ],
+}
+# AC-65: titles Dependabot would give its pull requests (`ci(deps)` is the prefix plus the scope it includes).
+DEPENDABOT_TITLES = (
+    "ci(deps): bump the github-actions group with 3 updates",
+    "ci(deps): bump actions/checkout from 7.0.1 to 7.1.0",
+)
+CODEOWNERS_LINES = [
+    "# Global code owners for devbench.",
+    "# Owners are requested for review. Merges into main run only through the merge-to-main workflow; "
+    "see docs/releasing.md.",
+    "# Documented at: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/"
+    "customizing-your-repository/about-code-owners",
+    "* @matt-dresden-caylent @pabdavis",
+]
+UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{[^}]*\b(?:inputs|github\.event)\b")
+
 # Section 9.3 Manifest (PR A) and AC-45: files added and modified by PR A.
 PR_A_ADDED_FILES = (
     "tools/conventional_title.py",
@@ -236,6 +321,21 @@ PR_A_MODIFIED_FILES = (
     "pyproject.toml",
     "src/devbench/constants.py",
     "README.md",
+)
+# Section 9.3 Manifest (PR B) and AC-45: files added and modified by PR B (tools/conventional_title.py gains the
+# public escape helper, and its docstring stops describing the merge gate as planned).
+PR_B_ADDED_FILES = (
+    "tools/release_ops.py",
+    "tests/unit/test_release_ops.py",
+    ".github/workflows/merge-to-main.yml",
+    ".github/dependabot.yml",
+)
+PR_B_MODIFIED_FILES = (
+    ".github/CODEOWNERS",
+    "tests/unit/test_release_workflows.py",
+    "Makefile",
+    "docs/releasing.md",
+    "tools/conventional_title.py",
 )
 # AC-45: lines holding U+2014 that already existed in a modified file and stay untouched.
 PRE_EXISTING_EM_DASH_LINES = {"pyproject.toml": 15}
@@ -366,7 +466,7 @@ def _pyproject() -> dict[str, Any]:
 
 def _workflow_names() -> list[str]:
     discovered = {path.name for pattern in ("*.yml", "*.yaml") for path in WORKFLOWS_DIR.glob(pattern)}
-    return sorted(discovered | set(PR_A_WORKFLOWS))
+    return sorted(discovered | set(PR_A_WORKFLOWS) | set(PR_B_WORKFLOWS))
 
 
 WORKFLOW_NAMES = _workflow_names()
@@ -1712,6 +1812,251 @@ def test_pre_commit_config_validates() -> None:
 
 
 # ===========================================================================
+# AC-21, AC-43, AC-61, AC-62: .github/workflows/merge-to-main.yml (Section 4.3)
+# ===========================================================================
+
+
+def _merge_job() -> dict[str, Any]:
+    jobs = _jobs(_workflow(MERGE_WORKFLOW))
+    assert list(jobs) == ["merge"], f"{MERGE_WORKFLOW} must hold the one job `merge`, got {list(jobs)}"
+    return jobs["merge"]
+
+
+def _merge_step(name: str) -> dict[str, Any]:
+    steps = [step for step in _steps(_merge_job()) if step.get("name") == name]
+    assert len(steps) == 1, f"{MERGE_WORKFLOW} needs exactly one step named {name!r}, found {len(steps)}"
+    return steps[0]
+
+
+@pytest.mark.parametrize("name", [*PR_A_WORKFLOWS, *PR_B_WORKFLOWS])
+def test_every_workflow_the_contracts_name_exists(name: str) -> None:
+    assert (WORKFLOWS_DIR / name).is_file(), f".github/workflows/{name} is missing"
+    assert name in WORKFLOW_NAMES, f"the parametrised contracts skip {name}"
+
+
+def test_ac21_the_merge_workflow_is_dispatch_only_and_named_merge_to_main() -> None:
+    doc = _workflow(MERGE_WORKFLOW)
+    assert set(_triggers(doc)) == {"workflow_dispatch"}, "merge-to-main.yml must be workflow_dispatch only"
+    assert doc["name"] == "Merge to main"
+
+
+def test_ac21_the_merge_workflow_reads_the_repository_and_serialises_with_the_other_main_writers() -> None:
+    doc = _workflow(MERGE_WORKFLOW)
+    assert doc["permissions"] == {"contents": "read"}
+    assert doc["concurrency"] == {"group": "main-writer", "cancel-in-progress": False}
+
+
+def test_ac21_the_merge_job_runs_in_the_release_environment_with_no_permissions_of_its_own() -> None:
+    job = _merge_job()
+    assert job["name"] == "Merge to main"
+    assert job["environment"] == "release"
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["timeout-minutes"] == 10
+    assert "permissions" not in job, "the job must not widen the workflow's read-only permissions"
+    assert "if" not in job
+
+
+def test_the_merge_job_has_the_three_steps_in_the_documented_order() -> None:
+    names = [step.get("name") for step in _steps(_merge_job())]
+    assert names == [
+        "Mint the release App token",
+        "Check out main (trusted gate code and rules)",
+        "Merge through the gate",
+    ]
+
+
+def test_ac21_the_app_token_step_requests_exactly_the_four_documented_permissions() -> None:
+    # actionlint does not check the inputs of this action, so a missing, extra or typo'd key passes lint:
+    # a widened token (an owner, repositories or an extra permission) is the failure this test exists for.
+    step = _merge_step("Mint the release App token")
+    assert step["id"] == "app"
+    assert str(step["uses"]).startswith("actions/create-github-app-token@")
+    assert {key: _squash(value) for key, value in step["with"].items()} == APP_TOKEN_INPUTS
+    assert set(step) == {"name", "id", "uses", "with"}
+
+
+def test_ac21_the_gate_code_comes_from_main_and_the_checkout_keeps_no_credentials() -> None:
+    step = _merge_step("Check out main (trusted gate code and rules)")
+    assert str(step["uses"]).startswith("actions/checkout@")
+    assert step["with"] == {"ref": "main", "persist-credentials": False}
+
+
+@pytest.mark.parametrize(("action", "pin"), list(MERGE_WORKFLOW_PINS.items()))
+def test_the_merge_workflow_pins_each_action_to_its_documented_sha_and_release(
+    action: str, pin: tuple[str, str]
+) -> None:
+    lines = [line for line in _uses_lines(MERGE_WORKFLOW) if line.spec.startswith(f"{action}@")]
+    assert [(line.spec, line.comment) for line in lines] == [(f"{action}@{pin[0]}", pin[1])]
+
+
+def test_the_merge_workflow_uses_only_the_two_documented_actions() -> None:
+    used = {line.spec.partition("@")[0] for line in _uses_lines(MERGE_WORKFLOW)}
+    assert used == set(MERGE_WORKFLOW_PINS)
+
+
+def test_ac21_the_merge_step_reaches_the_tool_only_through_env_and_quoted_arguments() -> None:
+    step = _merge_step("Merge through the gate")
+    assert step["shell"] == "bash"
+    assert {key: _squash(value) for key, value in step["env"].items()} == MERGE_STEP_ENV
+    assert _squash(step["run"]) == MERGE_STEP_SCRIPT
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_no_run_script_interpolates_an_input_or_an_event_value(workflow: str) -> None:
+    # Section 3.6.3: values reach a script only through `env:`, so a title, a branch or an input never becomes shell.
+    offenders = [run for run in _all_runs(_workflow(workflow)) if UNTRUSTED_EXPRESSION.search(run)]
+    assert not offenders, f"{workflow}: run scripts interpolate an input or an event value: {offenders}"
+
+
+def test_the_inputs_of_the_merge_workflow_reach_the_job_only_through_the_env_of_its_last_step() -> None:
+    text = _read_text(f".github/workflows/{MERGE_WORKFLOW}")
+    code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    used = [line.strip() for line in code if re.search(r"\$\{\{[^}]*\binputs\.", line)]
+    assert used == [f"{key}: {value}" for key, value in MERGE_STEP_ENV.items() if "inputs." in value]
+
+
+@pytest.mark.parametrize("name", ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"])
+def test_the_merge_workflow_writes_no_runner_command_file(name: str) -> None:
+    # A step that writes these files must assign a command's result to a variable and check its shape first; this
+    # workflow has no such step, so any mention is a new risk that needs that care.
+    assert name not in _read_text(f".github/workflows/{MERGE_WORKFLOW}")
+
+
+MERGE_ARGV_STUB = """\
+#!/usr/bin/env bash
+printf '%s\\0' "$@" > "$STUB_ARGV_FILE"
+"""
+MERGE_RUN_URL = "https://github.com/o/r/actions/runs/1"
+INJECTED_VALUES = {
+    "separator": "7; touch {marker}",
+    "substitution": "$(touch {marker})",
+    "backtick": "`touch {marker}`",
+    "quote": '7" ; touch {marker} ; echo "',
+    "newline": "7\ntouch {marker}",
+    "option": "--dry-run",
+}
+
+
+def _run_merge_step(tmp_path: Path, *, pr_number: str, dry_run: str, run_url: str = MERGE_RUN_URL) -> list[str]:
+    """Run the merge step's script with bash -eo pipefail and a stub python3; return the arguments it received."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    stub = bin_dir / "python3"
+    stub.write_text(MERGE_ARGV_STUB, encoding="utf-8")
+    stub.chmod(0o755)
+    script_path = tmp_path / "step.sh"
+    script_path.write_text(str(_merge_step("Merge through the gate")["run"]) + "\n", encoding="utf-8")
+    argv_file = tmp_path / "argv"
+    env = {
+        **_clean_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_REPOSITORY": "o/r",
+        "PR_NUMBER": pr_number,
+        "DRY_RUN": dry_run,
+        "RUN_URL": run_url,
+        "STUB_ARGV_FILE": str(argv_file),
+    }
+    result = _run_command([*BASH_STEP_COMMAND, str(script_path)], cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return argv_file.read_bytes().decode("utf-8").split("\0")[:-1]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(("dry_run", "flags"), [("", []), ("1", ["--dry-run"])], ids=["merge", "dry-run"])
+def test_the_merge_step_passes_the_documented_arguments_to_the_tool(
+    tmp_path: Path, dry_run: str, flags: list[str]
+) -> None:
+    argv = _run_merge_step(tmp_path, pr_number="7", dry_run=dry_run)
+    assert argv == ["tools/release_ops.py", "merge", "--repo", "o/r", "--pr", "7", "--run-url", MERGE_RUN_URL, *flags]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("kind", list(INJECTED_VALUES))
+@pytest.mark.parametrize("field", ["pr_number", "run_url"])
+def test_the_merge_step_hands_a_hostile_input_to_the_tool_as_one_argument_and_runs_nothing(
+    tmp_path: Path, kind: str, field: str
+) -> None:
+    marker = tmp_path / "pwned"
+    value = INJECTED_VALUES[kind].format(marker=marker)
+    arguments = {"pr_number": "7", "run_url": MERGE_RUN_URL, field: value}
+    argv = _run_merge_step(tmp_path, dry_run="", **arguments)
+    assert argv == [
+        "tools/release_ops.py",
+        "merge",
+        "--repo",
+        "o/r",
+        "--pr",
+        arguments["pr_number"],
+        "--run-url",
+        arguments["run_url"],
+    ]
+    assert not marker.exists(), "the step ran part of an input as a command"
+
+
+# ===========================================================================
+# AC-65: .github/dependabot.yml (Section 4.6, D56)
+# ===========================================================================
+
+
+def _dependabot_entries() -> list[dict[str, Any]]:
+    entries = _load_yaml(".github/dependabot.yml")["updates"]
+    assert isinstance(entries, list)
+    return entries
+
+
+def test_ac65_dependabot_is_exactly_the_section_4_6_document() -> None:
+    assert _load_yaml(".github/dependabot.yml") == DEPENDABOT_CONFIG
+
+
+def test_ac65_dependabot_has_one_weekly_github_actions_entry_for_the_root_with_one_group_for_everything() -> None:
+    entries = _dependabot_entries()
+    actions = [entry for entry in entries if entry["package-ecosystem"] == "github-actions"]
+    assert len(actions) == 1
+    entry = actions[0]
+    assert entry["directory"] == "/"
+    assert entry["schedule"] == {"interval": "weekly"}
+    assert entry["commit-message"] == {"prefix": "ci", "include": "scope"}
+    assert [group["patterns"] for group in entry["groups"].values()] == [["*"]]
+
+
+def test_ac65_every_dependabot_entry_sets_an_approved_prefix_and_includes_the_scope() -> None:
+    allowed = _pyproject()["tool"]["semantic_release"]["commit_parser_options"]["allowed_tags"]
+    for entry in _dependabot_entries():
+        message = entry["commit-message"]
+        assert message["prefix"] in allowed, (
+            f"{entry['package-ecosystem']}: prefix {message['prefix']!r} is not an approved type"
+        )
+        assert message["include"] == "scope"
+
+
+@pytest.mark.parametrize("title", DEPENDABOT_TITLES)
+def test_ac65_a_dependabot_title_validates_with_bump_none(title: str) -> None:
+    prefix = _dependabot_entries()[0]["commit-message"]["prefix"]
+    assert title.startswith(f"{prefix}(deps): ")
+    verdict = ct.validate(title, ct.load_rules(REPO_ROOT / "pyproject.toml"))
+    assert verdict.valid, verdict.reason
+    assert verdict.bump == ct.BUMP_NONE
+
+
+# ===========================================================================
+# AC-66: .github/CODEOWNERS (Section 4.6, D59)
+# ===========================================================================
+
+
+def test_ac66_codeowners_keeps_its_owner_line_and_points_to_the_merge_path_doc() -> None:
+    lines = _read_text(".github/CODEOWNERS").splitlines()
+    assert lines == CODEOWNERS_LINES
+    assert lines[-1] == "* @matt-dresden-caylent @pabdavis"
+
+
+def test_ac66_codeowners_no_longer_claims_every_pull_request_needs_an_owner_approval() -> None:
+    text = _read_text(".github/CODEOWNERS")
+    assert not re.search(r"requires? approval", text, re.IGNORECASE), "the comment still claims an approval is required"
+    assert "docs/releasing.md" in text
+    assert (REPO_ROOT / "docs" / "releasing.md").is_file()
+
+
+# ===========================================================================
 # AC-42, AC-64, AC-71 and Section 14.3: the Makefile
 # ===========================================================================
 
@@ -1729,13 +2074,11 @@ def test_makefile_help_line_matches_section_14_3(target: str, description: str) 
     )
 
 
-def test_test_release_tools_help_line_names_the_release_tool_modules() -> None:
+def test_test_release_tools_help_line_is_the_section_14_3_text_naming_all_four_modules_in_order() -> None:
     description = _help_lines(_makefile_text()).get("test-release-tools", "")
-    assert description.startswith("Release tooling tests with 100% line and branch coverage of "), (
-        f"no `## test-release-tools:` help line in the Section 14.3 form, got {description!r}"
-    )
-    for module in ("tools/conventional_title.py", "tools/read_constant.py", "tools/python_versions.py"):
-        assert module in description, f"the test-release-tools help line does not name {module}"
+    assert description == TEST_RELEASE_TOOLS_HELP
+    named = [module for module in RELEASE_TOOL_MODULES if f"tools/{module}.py" in description]
+    assert named == list(RELEASE_TOOL_MODULES)
 
 
 @pytest.mark.functional
@@ -1874,12 +2217,12 @@ def test_make_test_release_tools_enforces_full_line_and_branch_coverage() -> Non
     tokens = command.split()
     assert command.startswith("uv run --locked pytest")
     assert {"--cov-branch", "--cov-fail-under=100", "--cov-precision=2"} <= set(tokens)
-    covered = {token.removeprefix("--cov=") for token in tokens if token.startswith("--cov=")}
-    test_files = {token for token in tokens if token.startswith("tests/unit/test_")}
-    expected_modules = {Path(name).stem.removeprefix("test_") for name in test_files} - {"release_workflows"}
-    assert covered == expected_modules, "--cov modules must match the release tool test files"
-    assert {"conventional_title", "read_constant", "python_versions"} <= covered
-    assert "tests/unit/test_release_workflows.py" in test_files
+    covered = [token.removeprefix("--cov=") for token in tokens if token.startswith("--cov=")]
+    test_files = [token for token in tokens if token.startswith("tests/unit/test_")]
+    expected_modules = [Path(name).stem.removeprefix("test_") for name in test_files if "release_workflows" not in name]
+    assert covered == expected_modules, "--cov modules must match the release tool test files, in the same order"
+    assert covered == list(RELEASE_TOOL_MODULES), "all four release tool modules, in the order the spec names them"
+    assert test_files[-1] == "tests/unit/test_release_workflows.py"
     for module in covered:
         assert (REPO_ROOT / "tools" / f"{module}.py").is_file(), f"tools/{module}.py is missing"
 
@@ -2044,6 +2387,167 @@ def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> No
         assert re.search(rf"\b{step}\b", text), f"docs/releasing.md lacks operator step {step}"
 
 
+# ---------------------------------------------------------------------------
+# docs/releasing.md: PR B's share (merging, break-glass, App and rulesets, operator steps, troubleshooting)
+# ---------------------------------------------------------------------------
+
+RELEASING_DOC = "docs/releasing.md"
+# Section 10.5: the operator steps docs/releasing.md carries after PR B, in the order the table lists them.
+OPERATOR_STEPS = ("G-1", "G-2", "G-3", *(f"G-{number}" for number in range(4, 16)), "G-20", "G-21")
+DOC_MESSAGE_IDS = (*(f"E-GATE-{number:02d}" for number in range(1, 16)), "W-GATE-01")
+STEP_ROW = re.compile(r"^\|\s*(?P<step>G-\d+)\s*\|")
+MESSAGE_ROW = re.compile(r"^\|\s*(?P<id>[EW]-GATE-\d+)\s*\|")
+# A literal piece of a catalog template must be long enough to be a phrase, not a placeholder's neighbour.
+TEMPLATE_FRAGMENT_MIN_LENGTH = 8
+STALE_MERGE_GATE_PHRASES = (
+    "planned merge gate",
+    "Until it exists",
+    "no gate exists yet",
+    "no such workflow exists yet",
+)
+
+
+def _table_rows(section: str, pattern: re.Pattern[str]) -> dict[str, list[str]]:
+    """The table rows of ``section`` whose first cell matches ``pattern``, by the id in that cell."""
+    rows: dict[str, list[str]] = {}
+    for line in section.splitlines():
+        match = pattern.match(line)
+        if match:
+            rows.setdefault(match.group(1), []).append(line)
+    return rows
+
+
+def test_releasing_doc_and_title_tool_no_longer_call_the_merge_gate_planned_or_missing() -> None:
+    # PR B makes those sentences false: the workflow and tools/release_ops.py exist once it merges.
+    for rel in (RELEASING_DOC, "tools/conventional_title.py"):
+        text = _read_text(rel)
+        stale = [phrase for phrase in STALE_MERGE_GATE_PHRASES if phrase in text]
+        assert not stale, f"{rel} still says {stale}"
+
+
+def test_releasing_doc_says_the_merge_gate_ruleset_is_applied_after_this_pull_request_merges() -> None:
+    # Nothing may claim the ruleset is in force: the operator applies it at G-13, after the workflow is on main.
+    merging = _doc_section(RELEASING_DOC, "Merging into main")
+    assert "G-13" in merging
+    assert "main-merge-gate" in merging
+    sentence = next(line for line in merging.splitlines() if "G-13" in line)
+    assert re.search(r"\b(?:until|before|after|once)\b", sentence, re.IGNORECASE), (
+        "the line that names G-13 must say when the ruleset starts to apply"
+    )
+    for rel in (RELEASING_DOC, "tools/conventional_title.py", "tools/release_ops.py", ".github/CODEOWNERS"):
+        assert not re.search(r"main-merge-gate[^.\n]*\bis (?:active|in force)\b", _read_text(rel)), rel
+
+
+def test_releasing_doc_documents_merging_through_the_gate() -> None:
+    section = _doc_section(RELEASING_DOC, "Merging into main")
+    for expected in (
+        "gh workflow run merge-to-main.yml -f pr=",
+        "-f dry_run=true",
+        "`dry_run`",
+        "defaults to `false`",
+        "dry run: would merge PR #",
+        "Merged by the merge-to-main workflow: <run url>",
+        "::error::E-GATE-06",
+        "main-writer",
+    ):
+        assert expected in section, f"`Merging into main` lacks `{expected}`"
+
+
+def test_releasing_doc_documents_break_glass_with_its_periodic_check() -> None:
+    section = _doc_section(RELEASING_DOC, "Break-glass")
+    for expected in (
+        "main-merge-gate",
+        "Disabled",
+        "Active",
+        "Squash and merge",
+        "gh api repos/matthew-dresden/devbench/rulesets --jq '.[] | {name, enforcement}'",
+    ):
+        assert expected in section, f"`Break-glass` lacks `{expected}`"
+    assert not re.search(r"\brelease\.yml\b", section), (
+        "break-glass must not describe a release workflow that is not in place"
+    )
+
+
+def test_releasing_doc_lists_every_operator_step_once_in_order() -> None:
+    rows = _table_rows(_doc_section(RELEASING_DOC, "Required checks", "Operator steps"), STEP_ROW)
+    assert list(rows) == list(OPERATOR_STEPS)
+    assert [step for step, lines in rows.items() if len(lines) != 1] == []
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        ("G-4", ("Only on this account", "(#the-release-app-and-the-rulesets)")),
+        ("G-6", ("matthew-dresden/devbench",)),
+        ("G-7", ("`release`", "`main`")),
+        ("G-8", ("gh secret set RELEASE_APP_PRIVATE_KEY --env release --repo matthew-dresden/devbench < <pem-path>",)),
+        (
+            "G-8",
+            ("gh variable set RELEASE_APP_CLIENT_ID --env release --repo matthew-dresden/devbench --body <client-id>",),
+        ),
+        ("G-9", ("bypass_mode: always",)),
+        ("G-10", ("release-tags",)),
+        ("G-11", ("Squash and merge", "clear the description")),
+        ("G-12", ("gh workflow run merge-to-main.yml -f pr=<any open PR into main> -f dry_run=true",)),
+        ("G-13", ("main-merge-gate",)),
+        ("G-14", ("Merging is blocked", "Cannot update this protected ref")),
+        ("G-15", ("main-protection", "main-merge-gate", "release-tags")),
+        ("G-21", ("Tests (Python X.Y)", "W-GATE-01")),
+    ],
+)
+def test_releasing_doc_operator_step_rows_carry_the_documented_commands_and_checks(
+    step: str, expected: tuple[str, ...]
+) -> None:
+    rows = _table_rows(_doc_section(RELEASING_DOC, "Required checks", "Operator steps"), STEP_ROW)
+    (row,) = rows[step]
+    for text in expected:
+        assert text in row, f"{step} lacks `{text}`"
+
+
+def test_releasing_doc_describes_the_release_app_environment_and_the_three_rulesets() -> None:
+    section = _doc_section(RELEASING_DOC, "The release App and the rulesets")
+    for expected in (
+        "devbench-release",
+        "RELEASE_APP_PRIVATE_KEY",
+        "RELEASE_APP_CLIENT_ID",
+        "`release`",
+        "Contents",
+        "Pull requests",
+        "Workflows",
+        "Checks",
+        "Metadata",
+        "main-protection",
+        "main-merge-gate",
+        "release-tags",
+        "15368",
+    ):
+        assert expected in section, f"`The release App and the rulesets` lacks `{expected}`"
+
+
+def test_releasing_doc_troubleshooting_covers_every_message_once_with_the_text_the_tool_prints() -> None:
+    rows = _table_rows(_doc_section(RELEASING_DOC, "Troubleshooting by message id"), MESSAGE_ROW)
+    assert list(rows) == list(DOC_MESSAGE_IDS)
+    assert [message for message, lines in rows.items() if len(lines) != 1] == []
+    catalog = {entry.gate_id: entry for entry in vars(release_ops).values() if isinstance(entry, release_ops.Entry)}
+    assert set(DOC_MESSAGE_IDS) <= set(catalog)
+    for message_id in DOC_MESSAGE_IDS:
+        (row,) = rows[message_id]
+        fragments = [
+            fragment.strip()
+            for fragment in re.split(r"\{[a-z0-9_]+\}", catalog[message_id].template)
+            if len(fragment.strip()) >= TEMPLATE_FRAGMENT_MIN_LENGTH
+        ]
+        assert fragments, f"{message_id}: no phrase of its template to look for"
+        for fragment in fragments:
+            assert fragment in row, f"{message_id}: the doc row lacks `{fragment}`"
+
+
+def test_releasing_doc_has_the_dependabot_paragraph_under_the_action_pins() -> None:
+    section = _doc_section(RELEASING_DOC, TOOLCHAIN_PINS_HEADING, "GitHub Actions")
+    for expected in ("Dependabot", "ci(deps):", "merge-to-main", "releases nothing", "GitHub Actions only"):
+        assert expected in section, f"`GitHub Actions` lacks `{expected}`"
+
+
 def test_releasing_doc_has_the_toolchain_pins_section() -> None:
     section = _heading_section(_read_text("docs/releasing.md"), "Toolchain pins")
     assert "build: bump uv to" in section
@@ -2197,12 +2701,12 @@ def test_new_docs_have_no_broken_local_links_and_hold_no_makefile_pin_values(doc
         assert variables[name] not in text, f"{doc} copies {name}; docs name the variable, not the number (Section 8)"
 
 
-@pytest.mark.parametrize("rel", PR_A_ADDED_FILES)
-def test_files_added_by_pr_a_exist_and_contain_no_em_dash(rel: str) -> None:
+@pytest.mark.parametrize("rel", [*PR_A_ADDED_FILES, *PR_B_ADDED_FILES])
+def test_files_added_by_prs_a_and_b_exist_and_contain_no_em_dash(rel: str) -> None:
     assert EM_DASH not in _read_text(rel), f"{rel} contains U+2014 (AC-45)"
 
 
-@pytest.mark.parametrize("rel", PR_A_MODIFIED_FILES)
+@pytest.mark.parametrize("rel", [*PR_A_MODIFIED_FILES, *PR_B_MODIFIED_FILES])
 def test_modified_files_gain_no_em_dash_lines(rel: str) -> None:
     # AC-45: the pre-existing U+2014 lines (pyproject.toml has 15) stay, and none is added.
     lines = [line for line in _read_text(rel).splitlines() if EM_DASH in line]

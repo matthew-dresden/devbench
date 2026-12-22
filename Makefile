@@ -194,8 +194,8 @@ lint-workflows:
 	uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint
 	uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github
 
-## test-release-tools: Release tooling tests with 100% line and branch coverage of tools/conventional_title.py, tools/read_constant.py and tools/python_versions.py
+## test-release-tools: Release tooling tests with 100% line and branch coverage of tools/conventional_title.py, tools/release_ops.py, tools/read_constant.py and tools/python_versions.py
 test-release-tools:
-	uv run --locked pytest tests/unit/test_conventional_title.py tests/unit/test_read_constant.py tests/unit/test_python_versions.py tests/unit/test_release_workflows.py \
-	  --cov=conventional_title --cov=read_constant --cov=python_versions --cov-branch --cov-report=term-missing \
+	uv run --locked pytest tests/unit/test_conventional_title.py tests/unit/test_release_ops.py tests/unit/test_read_constant.py tests/unit/test_python_versions.py tests/unit/test_release_workflows.py \
+	  --cov=conventional_title --cov=release_ops --cov=read_constant --cov=python_versions --cov-branch --cov-report=term-missing \
 	  --cov-fail-under=100 --cov-precision=2

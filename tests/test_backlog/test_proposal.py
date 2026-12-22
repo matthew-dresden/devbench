@@ -63,7 +63,7 @@ from devbench.constants import (
 
 _SOURCE_ROW = (
     "| E0-F1-S1-T1 | Source Task | Task | blocked | None "
-    "| caylent-solutions/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
+    "| example-org/example | `backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T1.md` |"
 )
 
 _BACKLOG_TEMPLATE = (
@@ -85,7 +85,7 @@ _SOURCE_TASK_TEMPLATE = """\
 
 ## Target Repository
 
-- **Repo:** `caylent-solutions/example`
+- **Repo:** `example-org/example`
 
 ## Description
 
@@ -533,7 +533,7 @@ class TestBacklogRowHelpers:
             "E0-F1-S1-T7",
             "New Task",
             "proposed",
-            "caylent-solutions/example",
+            "example-org/example",
             "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T7.md",
         )
         _append_backlog_row(workspace / "BACKLOG.md", new_row)
@@ -573,7 +573,7 @@ class TestRewriteStatus:
                 "E0-F1-S1-T2",
                 "A",
                 "proposed",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md",
             ),
         )
@@ -607,7 +607,7 @@ class TestMaterialiseProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert len(drafts) == 2
         for draft in drafts:
@@ -633,7 +633,7 @@ class TestMaterialiseProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert proposal_path(workspace, "E0-F1-S1-T1").is_file()
 
@@ -659,7 +659,7 @@ class TestMaterialiseProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promote_all_from_source(
             workspace_root=workspace,
@@ -697,7 +697,7 @@ class TestMaterialiseProposal:
                 "E0-F1-S1-T99",
                 "Stale",
                 "proposed",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T99.md",
             ),
         )
@@ -707,7 +707,7 @@ class TestMaterialiseProposal:
                 backlog_root=workspace / "backlog",
                 backlog_index=workspace / "BACKLOG.md",
                 proposal=_sample_proposal(),
-                repo="caylent-solutions/example",
+                repo="example-org/example",
             )
 
     def test_skips_task_when_draft_file_already_exists(self, tmp_path: Path) -> None:
@@ -723,7 +723,7 @@ class TestMaterialiseProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         # No draft was created -- the existing file classifies as PROPOSED and is skipped.
@@ -754,7 +754,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert drafts == []
@@ -777,7 +777,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=_sample_proposal(task_ids=["E0-F1-S1-T2"]),
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert drafts == []
         assert draft.read_text() == original_body
@@ -797,7 +797,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=self._two_task_proposal(),
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert len(drafts) == 1, "only T3 should be materialised; T2 stays rejected"
@@ -816,7 +816,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert len(first) == 2
 
@@ -827,7 +827,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert second == []
 
@@ -848,7 +848,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         reject_proposal(
             workspace_root=workspace,
@@ -863,7 +863,7 @@ class TestMaterialiseProposalIdempotent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         assert result == [], "rejected draft must not be resurrected on re-materialise"
         story_dir = workspace / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -898,7 +898,7 @@ class TestMaterialiseProposalDefaultStatus:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert len(drafts) == 1
@@ -925,7 +925,7 @@ class TestMaterialiseProposalDefaultStatus:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert len(drafts) == 1
@@ -949,7 +949,7 @@ class TestMaterialiseProposalDefaultStatus:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         backlog_text = (workspace / "BACKLOG.md").read_text()
@@ -988,7 +988,7 @@ class TestMaterialiseProposalDefaultStatus:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
         assert len(drafts) == 1
@@ -1027,7 +1027,7 @@ class TestMaterialiseProposalDefaultStatus:
                 backlog_root=workspace / "backlog",
                 backlog_index=workspace / "BACKLOG.md",
                 proposal=prop,
-                repo="caylent-solutions/example",
+                repo="example-org/example",
             )
         # No draft files should have been written before the error was raised.
         story_dir = workspace / "backlog" / "E0" / "E0-F1" / "E0-F1-S1"
@@ -1051,7 +1051,7 @@ class TestHasUnresolvedProposals:
                 "E0-F1-S1-T99",
                 "Stale",
                 "proposed",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T99.md",
             ),
         )
@@ -1074,7 +1074,7 @@ class TestHasUnresolvedProposals:
                 "E0-F1-S1-T2",
                 "Mine",
                 "proposed",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md",
             ),
         )
@@ -1137,7 +1137,7 @@ class TestPromoteProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         result = promote_proposal(
             workspace_root=workspace,
@@ -1165,7 +1165,7 @@ class TestPromoteProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promote_proposal(
             workspace_root=workspace,
@@ -1202,7 +1202,7 @@ class TestPromoteProposal:
             backlog_root=workspace / "backlog",
             backlog_index=index,
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promote_proposal(
             workspace_root=workspace,
@@ -1278,7 +1278,7 @@ class TestPromoteProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promote_proposal(
             workspace_root=workspace,
@@ -1307,7 +1307,7 @@ class TestPromoteProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promote_proposal(
             workspace_root=workspace,
@@ -1376,7 +1376,7 @@ class TestPromoteAllFromSource:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         promoted = promote_all_from_source(
             workspace_root=workspace,
@@ -1485,7 +1485,7 @@ class TestPromoteProposalAffectedWiring:
                     peer_id,
                     f"Peer {peer_id}",
                     "blocked",
-                    "caylent-solutions/example",
+                    "example-org/example",
                     f"backlog/E0/E0-F1/E0-F1-S1/{peer_id}.md",
                 ),
             )
@@ -1520,7 +1520,7 @@ class TestPromoteProposalAffectedWiring:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
 
     def test_promote_wires_source_only_when_affected_empty(self, tmp_path: Path) -> None:
@@ -1620,7 +1620,7 @@ class TestAddDepCoreHelper:
                 "E0-F1-S1-T2",
                 "Fix",
                 "in-queue",
-                "caylent-solutions/example",
+                "example-org/example",
                 "backlog/E0/E0-F1/E0-F1-S1/E0-F1-S1-T2.md",
             ),
         )
@@ -1727,7 +1727,7 @@ class TestAddDepCoreHelper:
                     blocker_id,
                     "Fix",
                     "in-queue",
-                    "caylent-solutions/example",
+                    "example-org/example",
                     f"backlog/E0/E0-F1/E0-F1-S1/{blocker_id}.md",
                 ),
             )
@@ -1842,7 +1842,7 @@ class TestRejectProposal:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         archive = reject_proposal(
             workspace_root=workspace,
@@ -1928,7 +1928,7 @@ class TestAppendDependencyToSource:
         source.write_text(
             "# E0-F1-S1-T1: Source Task\n\n"
             "## Status: blocked\n\n"
-            "## Target Repository\n\n- **Repo:** `caylent-solutions/example`\n\n"
+            "## Target Repository\n\n- **Repo:** `example-org/example`\n\n"
             "## Description\n\ntext\n\n"
             "## Acceptance Criteria\n\n- [ ] AC-TEST-001 cover edge\n\n"
             "## Changes Manifest\n\n| File | Change |\n|------|--------|\n| `a.py` | x |\n\n"
@@ -1970,7 +1970,7 @@ class TestSourceCommentsSectionAlreadyPresent:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         reject_proposal(
             workspace_root=workspace,
@@ -2338,7 +2338,7 @@ class TestPromoteProposalSourceFileMissing:
             backlog_root=workspace / "backlog",
             backlog_index=workspace / "BACKLOG.md",
             proposal=proposal,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
         )
         # Single-task proposal means the fail-fast loop skips _find_source_task_file
         # (targets[1:] is empty); the wire loop then calls it once for the source.

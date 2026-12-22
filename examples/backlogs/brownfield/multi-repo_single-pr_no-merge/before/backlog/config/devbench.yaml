@@ -1,4 +1,4 @@
-# DevBench runtime configuration for the kanon-deps-work backlog.
+# DevBench runtime configuration for the examplepm-deps-work backlog.
 #
 # Every field in src/devbench/config-schema.json is represented EXPLICITLY here
 # at its operator-chosen value (no hidden defaults). When a value matches
@@ -14,16 +14,16 @@
 # Required: target repos
 # ---------------------------------------------------------------------------
 repos:
-  caylent-solutions/kanon:
+  example-org/examplepm:
     default_branch: main
-    checkout_directory: kanon
+    checkout_directory: examplepm
     # No per-repo merge_strategy override; uses top-level merge_strategy.
-  caylent/caylent-private-kanon:
+  example-org/example-private-examplepm:
     default_branch: main
-    checkout_directory: caylent-private-kanon
-  caylent/kanon-claude-marketplaces:
+    checkout_directory: example-private-examplepm
+  example-org/examplepm-claude-marketplaces:
     default_branch: main
-    checkout_directory: kanon-claude-marketplaces
+    checkout_directory: examplepm-claude-marketplaces
 
 # ---------------------------------------------------------------------------
 # Top-level identity / runtime knobs
@@ -60,8 +60,7 @@ bedrock_region: us-east-1               # (built-in default; harmless when use_b
 # operations (e.g., a misconfigured target_repo silently pointing at the wrong
 # org would be refused at config-load time).
 allowed_orgs:
-  - caylent-solutions
-  - caylent
+  - example-org
 
 # Timezone for every timestamp-rendering command (report, hook-tail, watch).
 # Unset = OS local timezone.
@@ -100,7 +99,7 @@ limits:
 # ---------------------------------------------------------------------------
 #
 # Mode picked: single-branch + defer_pr + auto_finalize + auto_merge.
-#   - Every work unit commits to feat/kanon-deps-work (the shared branch).
+#   - Every work unit commits to feat/examplepm-deps-work (the shared branch).
 #   - When every work unit terminates, the orchestrator runs git-ops-finalize
 #     automatically, which pushes the branch and creates ONE PR per repo.
 #   - When CI on that PR turns green, the orchestrator auto-merges using the
@@ -116,11 +115,11 @@ limits:
 #   - local_only: false          -- we DO want a remote PR.
 git_ops:
   # When true, update parent repo's submodule pointer after PR merge.
-  # Our target repos are not submodules of kanon-deps-work; leave off.
+  # Our target repos are not submodules of examplepm-deps-work; leave off.
   update_submodule: false               # (built-in default)
 
   # Single-branch mode: every work unit commits to this branch.
-  single_branch: feat/kanon-deps-work-2026-05
+  single_branch: feat/examplepm-deps-work-2026-05
 
   # Defer-PR: commits stay local until git-ops-finalize creates the PR.
   defer_pr: true

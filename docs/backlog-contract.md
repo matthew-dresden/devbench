@@ -51,7 +51,7 @@ rollup status only.
 
 So `DEVBENCH_WORKSPACE_ROOT` is **not** the backlog repo itself; it is the *parent* directory you place the backlog inside. Pointing it at the backlog repo (so `BACKLOG.md` ends up at `<backlog-repo>/BACKLOG.md` instead of `<workspace>/BACKLOG.md`) produces a chain of `FileNotFoundError` and orphan-detection failures that all trace back to this misalignment.
 
-The recommended layout (used by every backlog in `caylent-telemetry-spec/`):
+The recommended layout (used by every backlog in `example-telemetry-spec/`):
 
 ```
 <DEVBENCH_WORKSPACE_ROOT>/
@@ -901,7 +901,7 @@ as a queued one, since its commit lands whenever its executor finishes,
 independent of queue order (db-313). The first claimant creates / modifies
 the file; the second tries to do the same and either (a) collides with the
 first claimant's commit, or (b) writes a conflicting version that triggers a
-code-review failure. In production at `caylent-telemetry-spec/`, two
+code-review failure. In production at `example-telemetry-spec/`, two
 file-ownership conflicts were observed:
 
 - `.github/actions/monorepo-check/action.yaml` -- claimed by both `E0-F2-S1-T1` (skeleton) and `E5-F1-S1-T2` (full implementation).
@@ -946,7 +946,7 @@ The companion rule for cross-cutting infrastructure (e.g., `pyproject.toml` is o
 
 Build / state artefacts have no place in version control. Terraform state files in particular contain real AWS account IDs, role ARNs, and resource attributes that trip security review on every subsequent diff. Provider binaries (~600 MB each) bloat the repo and slow every clone. Python pycache and coverage data leak host-specific paths and Python-version-specific bytecode, breaking dev/prod parity.
 
-In production at `caylent-telemetry/`, two work-unit commits (`E1-F1-S1-T5`, `E1-F1-S1-T6`) accidentally staged 13 such files (totalling ~656 MB after the `terraform-provider-aws` binary). Every later Task's security-review then failed against HEAD, forming a cascade that could not self-resolve.
+In production at `example-telemetry/`, two work-unit commits (`E1-F1-S1-T5`, `E1-F1-S1-T6`) accidentally staged 13 such files (totalling ~656 MB after the `terraform-provider-aws` binary). Every later Task's security-review then failed against HEAD, forming a cascade that could not self-resolve.
 
 ### Behaviour (default: inline cleanup commit -- Phase 1 of the orphan-cascade fix)
 

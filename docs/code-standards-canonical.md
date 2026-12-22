@@ -18,7 +18,7 @@ Workspaces that want a different canonical body place a file named `code-standar
 
 ## Canonical body (default)
 
-The default body, used when no workspace override exists, is the content below. It aligns with the engineering standards at `/workspaces/rpm-migration/CLAUDE.md` (the kanon-deps-work operator's source-of-truth). Other workspaces can fork this content.
+The default body, used when no workspace override exists, is the content below. It aligns with the engineering standards at `/workspaces/example-migration/CLAUDE.md` (the examplepm-deps-work operator's source-of-truth). Other workspaces can fork this content.
 
 ```markdown
 ### Code Standards

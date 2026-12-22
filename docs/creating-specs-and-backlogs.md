@@ -328,7 +328,7 @@ discover inventory -> plan migration -> create target infra -> migrate workload 
 provision resources -> configure security groups -> deploy application -> health check -> scale up -> scale down -> terminate
 ```
 
-**Package manager (like kanon):**
+**Package manager (like examplepm):**
 ```
 bootstrap -> install -> verify packages -> validate manifests -> clean -> verify clean
 install with marketplace -> verify plugins registered -> clean -> verify plugins removed
@@ -388,11 +388,11 @@ Fix all errors before starting execution.
 
 ## Real Example
 
-The `kanon-migration-backlog` demonstrates this process for migrating a 23,000-line multi-repo management tool into a CLI package:
+The `examplepm-migration-backlog` demonstrates this process for migrating a 23,000-line multi-repo management tool into a CLI package:
 
 ```
 specs/
-  SPEC-repo-to-kanon-migration.md    -- 800+ line spec with 14 phases
+  SPEC-repo-to-examplepm-migration.md    -- 800+ line spec with 14 phases
   BACKLOG-repo-bugs.md               -- 20 prioritized bugs found during audit
   SPEC-repo-greenfield-refactor.md   -- Future refactoring plan (out of scope)
   CODE-STANDARDS-BLOCK.md            -- Reusable code standards template

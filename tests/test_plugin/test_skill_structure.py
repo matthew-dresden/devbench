@@ -364,12 +364,12 @@ class TestCreateSpecSkillExemplarConfig:
             "create-spec/SKILL.md step 1 must reference skills.exemplar_spec_path so operators "
             "can point the skill at their workspace exemplar without modifying SKILL.md"
         )
-        assert "kanon-list-add-lock-features-spec.md" not in content, (
-            "create-spec/SKILL.md must NOT contain the literal 'kanon-list-add-lock-features-spec.md' "
+        assert "examplepm-list-add-lock-features-spec.md" not in content, (
+            "create-spec/SKILL.md must NOT contain the literal 'examplepm-list-add-lock-features-spec.md' "
             "filename -- the skill is application-agnostic (issue #221 E1-E10)"
         )
-        assert "kanon-deps-work" not in content, (
-            "create-spec/SKILL.md must NOT contain the literal 'kanon-deps-work' path -- "
+        assert "examplepm-deps-work" not in content, (
+            "create-spec/SKILL.md must NOT contain the literal 'examplepm-deps-work' path -- "
             "the skill is application-agnostic (issue #221 E1-E10)"
         )
 
@@ -384,7 +384,7 @@ class TestCreateSpecSkillExemplarConfig:
 
 @pytest.mark.unit
 class TestCreateSpecSkillOperatorQuestions:
-    """AC-191-3: Step 2 must ask structured questions covering all kanon-spec sections."""
+    """AC-191-3: Step 2 must ask structured questions covering all examplepm-spec sections."""
 
     def test_skill_asks_about_problem_or_goals(self) -> None:
         """Step 2 must ask the operator about problem statement / goals."""
@@ -592,8 +592,8 @@ class TestCreateSpecSkillQualityReference:
             "[QUALITY_REFERENCE] instruction must reference the resolved exemplar path or "
             "the <embedded-canonical-sections> sentinel so provenance is unambiguous"
         )
-        assert "kanon" not in surrounding.lower(), (
-            "[QUALITY_REFERENCE] instruction must NOT name 'kanon' literally -- "
+        assert "examplepm" not in surrounding.lower(), (
+            "[QUALITY_REFERENCE] instruction must NOT name 'examplepm' literally -- "
             "the skill is application-agnostic (issue #221 E1-E10)"
         )
 
@@ -676,8 +676,8 @@ class TestSpecToBacklogSkillTools:
 
 
 @pytest.mark.unit
-class TestSpecToBacklogSkillKanonExemplarStep:
-    """AC-191-4: Skill must read kanon BACKLOG.md and a representative task file to internalise quality bar."""
+class TestSpecToBacklogSkillExamplepmExemplarStep:
+    """AC-191-4: Skill must read examplepm BACKLOG.md and a representative task file to internalise quality bar."""
 
     def test_skill_references_backlog_output(self) -> None:
         """Step 1 must reference BACKLOG.md as the artefact the skill produces and (optionally)
@@ -700,8 +700,8 @@ class TestSpecToBacklogSkillKanonExemplarStep:
             "spec-to-backlog/SKILL.md must reference skills.exemplar_backlog_path so operators "
             "can point the skill at their workspace exemplar without modifying the SKILL.md"
         )
-        assert "kanon-deps-work" not in content, (
-            "spec-to-backlog/SKILL.md must NOT contain the literal 'kanon-deps-work' path -- "
+        assert "examplepm-deps-work" not in content, (
+            "spec-to-backlog/SKILL.md must NOT contain the literal 'examplepm-deps-work' path -- "
             "the skill is application-agnostic (issue #221 E1-E10)"
         )
 
@@ -750,8 +750,8 @@ class TestSpecToBacklogSkillDecompositionHierarchy:
 
 
 @pytest.mark.unit
-class TestSpecToBacklogSkillKanonCanonicalSections:
-    """AC-191-4: Each task file must have all kanon-canonical sections."""
+class TestSpecToBacklogSkillExamplepmCanonicalSections:
+    """AC-191-4: Each task file must have all examplepm-canonical sections."""
 
     def test_skill_mentions_8_canonical_sections(self) -> None:
         """Skill must specify that each task file includes the 8 canonical work-unit sections."""
@@ -771,7 +771,7 @@ class TestSpecToBacklogSkillKanonCanonicalSections:
         for section in required_sections:
             assert section in content, (
                 f"spec-to-backlog/SKILL.md must instruct writing '{section}' section "
-                "in every task file to match kanon task-file depth"
+                "in every task file to match examplepm task-file depth"
             )
 
     def test_skill_requires_approach_section(self) -> None:
@@ -1090,8 +1090,8 @@ class TestSpecToBacklogSkillQualityReference:
             "[QUALITY_REFERENCE] instruction must reference the resolved exemplar path or "
             "the <embedded-canonical-sections> sentinel so provenance is unambiguous"
         )
-        assert "kanon-deps-work" not in surrounding, (
-            "[QUALITY_REFERENCE] instruction must NOT name 'kanon-deps-work' literally -- "
+        assert "examplepm-deps-work" not in surrounding, (
+            "[QUALITY_REFERENCE] instruction must NOT name 'examplepm-deps-work' literally -- "
             "the skill is application-agnostic (issue #221 E1-E10)"
         )
 

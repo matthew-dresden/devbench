@@ -439,15 +439,15 @@ class TestFrontmatterExamplesMatchShippedAgents:
 
 
 # ---------------------------------------------------------------------------
-# AC-E3-F2-S1-T2-5: docs/plugin-architecture.md must retain the #198 ban
-# citation and its unconditional wording. The Model Per Role table check
+# AC-E3-F2-S1-T2-5: docs/plugin-architecture.md must retain the Haiku ban
+# rationale and its unconditional wording. The Model Per Role table check
 # above only covers the table; it enforces nothing about this separate prose
 # paragraph, which round-2 review proved could be deleted outright, or have
 # its unconditional wording softened, with the full suite still green.
 # ---------------------------------------------------------------------------
 
 _PLUGIN_ARCHITECTURE_PATH = REPO_ROOT / "docs" / "plugin-architecture.md"
-_HAIKU_BAN_ISSUE_CITATION = "caylent-solutions/devbench#198"
+_HAIKU_BAN_RATIONALE = "Haiku is rejected at config-load time for every work agent"
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -460,16 +460,15 @@ def _normalize_whitespace(text: str) -> str:
 
 @pytest.mark.unit
 class TestPluginArchitectureRetainsHaikuBanRationale:
-    """AC-E3-F2-S1-T2-5: the #198 ban citation and its unconditional wording
-    must remain present in docs/plugin-architecture.md. Softening the
-    rationale or deleting the citation is a defect distinct from (and not
+    """AC-E3-F2-S1-T2-5: the Haiku ban rationale and its unconditional wording
+    must remain present in docs/plugin-architecture.md. Softening or
+    deleting the rationale is a defect distinct from (and not
     caught by) the Model Per Role table or frontmatter-example checks above."""
 
-    def test_haiku_ban_issue_citation_present(self) -> None:
-        text = _PLUGIN_ARCHITECTURE_PATH.read_text(encoding="utf-8")
-        assert _HAIKU_BAN_ISSUE_CITATION in text, (
-            f"docs/plugin-architecture.md no longer cites '{_HAIKU_BAN_ISSUE_CITATION}' for the "
-            "Haiku ban (AC-E3-F2-S1-T2-5)."
+    def test_haiku_ban_rationale_present(self) -> None:
+        text = _normalize_whitespace(_PLUGIN_ARCHITECTURE_PATH.read_text(encoding="utf-8"))
+        assert _HAIKU_BAN_RATIONALE in text, (
+            f"docs/plugin-architecture.md no longer states '{_HAIKU_BAN_RATIONALE}' (AC-E3-F2-S1-T2-5)."
         )
 
     def test_haiku_ban_is_stated_unconditional(self) -> None:

@@ -20,7 +20,7 @@ Hunk 3 is correct in the devbench-default per-task-branch workflow, where each w
 
 It is wrong in the opt-in `git_ops.single_branch: <branch>` + `git_ops.defer_pr: true` mode, which ships tasks by committing to a shared branch without pushing until the operator invokes `git-ops-finalize`. After N completed tasks on the shared branch, hunk 3 covers N tasks' worth of work. A judge reading the output sees "this work unit staged 362 files outside its manifest" when the current task actually staged one.
 
-Two incidents on 2026-04-20 against the kanon `feat/embed-repo-tool` branch traced back to this directly:
+Two incidents on 2026-04-20 against the examplepm `feat/embed-repo-tool` branch traced back to this directly:
 
 - **E1-F1-S16-T3** (two README files, staged correctly). Tier-1 judges passed on the staged diff, but `security-reviewer` flagged HIGH-severity findings against `.github/workflows/pr-validation.yml`, `main-validation.yml`, and ASDF installer scripts: files T3 never touched. The orchestrator verified via `git diff --staged --name-only` that only the two READMEs were staged and noted the security reviewer had read the branch-vs-main accumulation.
 - **E1-F2-S12-T6** (one ruff-format fix, one staged file). All four Tier-1 judges failed with "362 files staged outside the Changes Manifest". The orchestrator re-verified the staged set was exactly the one file named by the manifest and noted the same root cause.
@@ -46,7 +46,7 @@ All five review judge prompts additionally carry a defensive "Scope contract" li
 
 ## Consequences
 
-- **Kanon (and every future `defer_pr: true` backlog) sees scope-correct review output.** The T3 / T6 failure mode does not recur.
+- **Examplepm (and every future `defer_pr: true` backlog) sees scope-correct review output.** The T3 / T6 failure mode does not recur.
 - **No behaviour change in the default posture.** Per-task-branch workflows keep the four-hunk output byte-identically (as of db-296, also Manifest-scoped -- see the correction note below).
 - **Post-commit reviews work, attributed to the right task.** When the executor has committed and the working tree is clean, `get-diff` resolves and returns THIS unit's own commit(s) (`git log --grep '^<unit_id>:'` then `git show`) instead of an empty string, so security-review (which typically runs after commit) still sees the task's actual changes -- and, per the db-247 correction below, sees the RIGHT task's changes even when a sibling task committed after it on the shared branch.
 - **Regression surface shrinks.** Three plugin-structure regression pins (`TestReviewJudgesUseGetDiffForScope`) now fail any PR that drops the "use get-diff for scope" contract or reintroduces the `git diff origin/main` anti-pattern in a judge prompt.
@@ -68,7 +68,7 @@ A new companion read-only verb, `devbench check-manifest-scope <unit>`, exposes 
 
 **Cut a new branch every N completed tasks to reset the diff baseline.** Rejected: pushes operator toil to paper over a CLI bug. Leaves the underlying defect intact; every subsequent accumulation re-surfaces the same misread.
 
-**Switch kanon (and future defer_pr consumers) out of `defer_pr` mode.** Rejected: `defer_pr` is a legitimate workflow choice (one PR per batch rather than one per task) and the tool must support it correctly. Forcing every consumer onto per-task branches would invalidate the reason `defer_pr` exists.
+**Switch examplepm (and future defer_pr consumers) out of `defer_pr` mode.** Rejected: `defer_pr` is a legitimate workflow choice (one PR per batch rather than one per task) and the tool must support it correctly. Forcing every consumer onto per-task branches would invalidate the reason `defer_pr` exists.
 
 **Make get-diff return only staged + unstaged in all modes (drop branch-vs-default universally).** Rejected: changes behaviour in the default per-task-branch mode and would break consumers who rely on the current four-hunk output. The mode switch keeps the default path byte-identical.
 

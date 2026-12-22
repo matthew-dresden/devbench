@@ -1,8 +1,8 @@
 {
   "name": "devbench-authoring",
   "owner": {
-    "name": "Caylent",
-    "url": "https://www.caylent.com"
+    "name": "Matthew Dresden",
+    "url": "https://github.com/matthew-dresden"
   },
   "metadata": {
     "description": "DevBench authoring marketplace -- ships the devbench-authoring plugin (spec authoring + backlog materialization phase). The companion devbench-orchestrate marketplace lives at plugin/ in the same repo (issue #224).",

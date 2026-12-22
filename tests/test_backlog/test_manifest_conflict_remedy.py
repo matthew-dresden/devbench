@@ -98,7 +98,7 @@ def _write_conflicting_backlog(tmp_path: Path, blocked_id: str, blocker_id: str)
     """
     backlog_dir = tmp_path / "backlog"
     backlog_dir.mkdir()
-    repo = "caylent-solutions/git-repo"
+    repo = "example-org/git-repo"
     manifest_path = "docs/fixture-conflict.md"
     titles = {blocked_id: "First conflict claimant", blocker_id: "Second conflict claimant"}
     for tid in (blocked_id, blocker_id):

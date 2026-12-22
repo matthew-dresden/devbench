@@ -732,14 +732,12 @@ class TestCleanupStaleSessions:
 # ---------------------------------------------------------------------------
 
 _WU_ID = "RACE-F1-S1-T1"
-_BACKLOG_ROW_TEMPLATE = (
-    "| {wu_id} | Race Task | Task | in-queue | none | caylent-solutions/devbench | backlog/{wu_id}.md |\n"
-)
+_BACKLOG_ROW_TEMPLATE = "| {wu_id} | Race Task | Task | in-queue | none | example-org/devbench | backlog/{wu_id}.md |\n"
 _WU_FILE_TEMPLATE = (
     "# {wu_id}: Race Task\n\n"
     "## Status: in-queue\n\n"
     "## Target Repository\n\n"
-    "- **Repo:** `caylent-solutions/devbench`\n\n"
+    "- **Repo:** `example-org/devbench`\n\n"
     "## Dependencies\n\n"
     "| ID | Title | Status |\n"
     "|----|-------|--------|\n"

@@ -110,15 +110,14 @@ the leading lines to the first real bucket.
 
 The initial ship state of this ADR was migration-only -- the reader
 path was not extended to consume the sharded tree. Live verification
-on `caylent-telemetry-spec` surfaced the gap: running
+on `example-telemetry-spec` surfaced the gap: running
 `devbench upgrade --migrate-log-shards` correctly archived the source
 log and produced a byte-identical sharded tree, but `event_index`
 only read from `logs/orchestrator.log` and found it absent post-
 migration, so `devbench report` lost access to historical data
 until rollback.
 
-Issue [#168](https://github.com/caylent-solutions/devbench/issues/168)
-closed the reader-path integration:
+A follow-up issue closed the reader-path integration:
 
 - `event_index.refresh_orch_log_sources(workspace_root, live_log_path)`
   refreshes the live flat log + every shard.
@@ -139,7 +138,7 @@ closed the reader-path integration:
   immediately.
 
 Live re-verification (2026-05-04 19:50 UTC): re-ran
-`devbench upgrade --migrate-log-shards` on `caylent-telemetry-spec`
+`devbench upgrade --migrate-log-shards` on `example-telemetry-spec`
 with the integration in place. Self-test reported 18,556 events
 indexed (matching the original line count). Post-migration
 `devbench report --once` rendered the same row counts as the pre-

@@ -71,7 +71,7 @@ Clone the repository and export `DEVBENCH_DIR` so all subsequent steps can refer
 clone location without a placeholder:
 
 ```bash
-git clone https://github.com/caylent-solutions/devbench.git ~/devbench
+git clone https://github.com/matthew-dresden/devbench.git ~/devbench
 export DEVBENCH_DIR=~/devbench
 cd $DEVBENCH_DIR
 git log --oneline -1

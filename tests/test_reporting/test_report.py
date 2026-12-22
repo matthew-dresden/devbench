@@ -1202,7 +1202,7 @@ class TestActiveVsBlockedRemaining:
                     status=WorkUnitStatus.DONE,
                     unit_type=WorkUnitType.TASK,
                     file_path=Path(f"backlog/done-{i}.md"),
-                    repo="caylent-solutions/git-repo",
+                    repo="example-org/git-repo",
                     dependencies=[],
                 )
             )
@@ -1214,7 +1214,7 @@ class TestActiveVsBlockedRemaining:
                     status=WorkUnitStatus.IN_PROGRESS,
                     unit_type=WorkUnitType.TASK,
                     file_path=Path(f"backlog/active-{i}.md"),
-                    repo="caylent-solutions/git-repo",
+                    repo="example-org/git-repo",
                     dependencies=[],
                 )
             )
@@ -1226,7 +1226,7 @@ class TestActiveVsBlockedRemaining:
                     status=WorkUnitStatus.BLOCKED,
                     unit_type=WorkUnitType.TASK,
                     file_path=Path(f"backlog/blocked-{i}.md"),
-                    repo="caylent-solutions/git-repo",
+                    repo="example-org/git-repo",
                     dependencies=[],
                 )
             )
@@ -1580,7 +1580,7 @@ class TestBacklogStatusBreakdown:
                 status=status,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path(f"backlog/{uid}.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             )
 
@@ -1626,7 +1626,7 @@ class TestBacklogTotalsSixBlockedFields:
             status=status,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{uid}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -1772,7 +1772,7 @@ class TestUnitListings:
             status=status,
             unit_type=utype if utype is not None else WorkUnitType.TASK,
             file_path=Path(f"backlog/{uid}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -1858,7 +1858,7 @@ class TestUnitListings:
         from devbench.backlog.work_unit import WorkUnitStatus
         from devbench.reporting.report import _blocked_listing
 
-        units = [self._mk_unit("E0-F5-S1-T1", "kanon-main2-sync-blocker", WorkUnitStatus.HOLD)]
+        units = [self._mk_unit("E0-F5-S1-T1", "examplepm-main2-sync-blocker", WorkUnitStatus.HOLD)]
         lines = _blocked_listing(units)
         # Held panel rendered with count 1.
         assert "Blocked tasks (held) (1):" in lines
@@ -1866,7 +1866,9 @@ class TestUnitListings:
         held_idx = lines.index("Blocked tasks (held) (1):")
         assert lines[held_idx + 1] == "On hold by operator; unhold to release."
         # Row carries the [HOLD] annotation.
-        assert any(line.startswith("  - E0-F5-S1-T1: kanon-main2-sync-blocker") and "[HOLD]" in line for line in lines)
+        assert any(
+            line.startswith("  - E0-F5-S1-T1: examplepm-main2-sync-blocker") and "[HOLD]" in line for line in lines
+        )
         # Old combined "operator action required" panel does not appear for a pure HOLD fixture.
         assert not any("operator action required" in line for line in lines)
 
@@ -1876,7 +1878,7 @@ class TestUnitListings:
         from devbench.backlog.work_unit import WorkUnitStatus
         from devbench.reporting import report as report_mod
 
-        hold_unit = self._mk_unit("E0-F5-S1-T1", "kanon-main2-sync", WorkUnitStatus.HOLD)
+        hold_unit = self._mk_unit("E0-F5-S1-T1", "examplepm-main2-sync", WorkUnitStatus.HOLD)
         dep_unit = self._mk_unit("E4-F2-S4-T1", "TDD telemetry", WorkUnitStatus.BLOCKED)
 
         def fake_classify(backlog_root, backlog_index, task_id, **kwargs):
@@ -2462,7 +2464,7 @@ class TestSpanningRows:
                 status=WorkUnitStatus.DONE,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path(f"backlog/done-{i}.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             )
             for i in range(10)
@@ -2474,7 +2476,7 @@ class TestSpanningRows:
                 status=WorkUnitStatus.IN_PROGRESS,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path("backlog/active.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             )
         )
@@ -2564,7 +2566,7 @@ class TestSpanningRows:
                 status=WorkUnitStatus.DONE,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path(f"backlog/done-{i}.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             )
             for i in range(10)
@@ -2576,7 +2578,7 @@ class TestSpanningRows:
                 status=WorkUnitStatus.IN_PROGRESS,
                 unit_type=WorkUnitType.TASK,
                 file_path=Path("backlog/active.md"),
-                repo="caylent-solutions/git-repo",
+                repo="example-org/git-repo",
                 dependencies=[],
             )
         )
@@ -3707,7 +3709,7 @@ class TestBacklogTotalsDraftColumn:
             status=status,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{uid}.md"),
-            repo="caylent-solutions/git-repo",
+            repo="example-org/git-repo",
             dependencies=[],
         )
 
@@ -3841,7 +3843,7 @@ class TestGenerateReportScopeFilter:
             status=status,
             unit_type=WorkUnitType.TASK,
             file_path=Path(f"backlog/{uid}.md"),
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -4018,7 +4020,7 @@ class TestGenerateReportSessionFilter:
             status=status,
             unit_type=WorkUnitType.TASK,
             file_path=wu_file,
-            repo="caylent-solutions/devbench",
+            repo="example-org/devbench",
             dependencies=[],
         )
 
@@ -6274,7 +6276,7 @@ class TestReviewRejectionsLine:
             status=status,
             unit_type=WorkUnitType.TASK,
             file_path=wu_file,
-            repo="caylent-solutions/example",
+            repo="example-org/example",
             dependencies=[],
         )
 

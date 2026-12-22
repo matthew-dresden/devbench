@@ -2862,7 +2862,7 @@ class BacklogManager:
         ordering resolves the conflict. The check is scoped by ``(repo, path)``
         because two tasks targeting different repos can legitimately list the
         same path (e.g., ``.devcontainer/devcontainer.json`` exists in both
-        caylent-telemetry and the kanon repo's per-repo edits).
+        example-telemetry and the examplepm repo's per-repo edits).
         """
         from devbench.backlog.manifest import ManifestParseError, parse_manifest
 

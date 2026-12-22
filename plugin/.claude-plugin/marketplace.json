@@ -1,8 +1,8 @@
 {
   "name": "devbench",
   "owner": {
-    "name": "Caylent",
-    "url": "https://www.caylent.com"
+    "name": "Matthew Dresden",
+    "url": "https://github.com/matthew-dresden"
   },
   "metadata": {
     "description": "DevBench orchestrate marketplace -- ships the devbench-orchestrate plugin (autonomous execution phase). The companion devbench-authoring marketplace lives at plugin-authoring/ in the same repo (issue #224).",

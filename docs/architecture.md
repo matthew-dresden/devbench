@@ -268,10 +268,10 @@ The workspace root (`DEVBENCH_WORKSPACE_ROOT`) is the **parent directory** that 
 ```yaml
 # backlog/config/devbench.yaml
 repos:
-  caylent-solutions/repo-a:
+  example-org/repo-a:
     default_branch: main
     checkout_directory: repo-a
-  caylent-solutions/repo-b:
+  example-org/repo-b:
     default_branch: develop
     checkout_directory: repo-b
     merge_strategy: rebase    # per-repo override
@@ -300,7 +300,7 @@ Symlinks remain optional for the case where target repos cannot be cloned next t
 
 ```yaml
 repos:
-  caylent-solutions/my-repo:
+  example-org/my-repo:
     default_branch: main
     checkout_directory: my-repo
 ```
@@ -489,7 +489,7 @@ This is implemented by `_resolve_int`, `_resolve_float`, and `_resolve_str` in `
 
 # Required: at least one repo
 repos:
-  caylent-solutions/my-repo:
+  example-org/my-repo:
     default_branch: main           # optional: falls back to origin/HEAD
     checkout_directory: my-repo    # optional: relative to workspace root
     merge_strategy: squash         # optional: per-repo override
@@ -503,7 +503,7 @@ log_file: logs/orchestrator.log    # optional: shared aggregate log path for
                                    #   relative to DEVBENCH_WORKSPACE_ROOT
                                    #   when not absolute. DEVBENCH_LOG_FILE env wins.
 allowed_orgs:                      # optional: restrict to specific GH orgs
-  - caylent-solutions
+  - example-org
 use_bedrock: false                 # route LLM calls via Bedrock?
 bedrock_region: us-east-1          # AWS region if use_bedrock: true
 
@@ -643,7 +643,7 @@ Configuration is under `stop_hook:` in the YAML. Env var overrides (all optional
 
 ## 10. Current gaps (known limitations)
 
-Current gaps are tracked as GitHub issues on [caylent-solutions/devbench](https://github.com/caylent-solutions/devbench/issues) under the `enhancement` and `tech-debt` labels.
+Current gaps are tracked as GitHub issues on [matthew-dresden/devbench](https://github.com/matthew-dresden/devbench/issues) under the `enhancement` and `tech-debt` labels.
 
 **Resolved in the v-next release (this branch)**:
 - ✅ Branch uniqueness: `_check_branch_uniqueness` rule in `validate-backlog` (E219, issue #108).

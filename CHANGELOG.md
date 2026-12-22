@@ -1590,7 +1590,7 @@ since the last release. PR #119 carries every change.
 
 - **Application-agnostic `spec-to-backlog` and `create-spec` skills**
   (issue #221 E1-E10). Both bundled SKILL.md files no longer hardcode
-  the ``/workspaces/rpm-migration/kanon-deps-work/...`` exemplar path.
+  the ``/workspaces/example-migration/examplepm-deps-work/...`` exemplar path.
   Each skill now:
   - Resolves an optional workspace exemplar from a new ``skills:``
     YAML section (``skills.exemplar_backlog_path`` and
@@ -2135,7 +2135,7 @@ since the last release. PR #119 carries every change.
   -- each a paid model turn carrying the same end-of-run summary --
   because the iterator has no internal natural-exit condition and only
   unwinds on quota errors, drain-on-claim, or subprocess EOF.  The
-  kanon-deps-work run on 2026-05-20 burned **\$8.30 in 9.5 minutes**
+  examplepm-deps-work run on 2026-05-20 burned **\$8.30 in 9.5 minutes**
   ($125.60 -> $133.90 cumulative `total_cost_usd`) before the operator
   killed the daemon; extrapolates to ~\$50/hr idle re-invocation.  New
   helper `_is_terminal_orchestrate_result(text)` matches the three
@@ -2804,7 +2804,7 @@ since the last release. PR #119 carries every change.
   source files referenced inside that markdown's Manifest table.
   Listing source files in a recovery task's Manifest re-introduced
   the very Manifest Conflict the recovery task was created to
-  resolve. Live evidence: 2026-05-02 caylent-telemetry-spec
+  resolve. Live evidence: 2026-05-02 example-telemetry-spec
   E2-F3-S2-T5 was materialised to remove `pyproject.toml` +
   `Makefile` rows from E2-F3-S2-T1's Manifest table; the factory
   populated T5's own Manifest with those source files; the next

@@ -5,7 +5,7 @@ Skipped by default (CI does not have the workspace). Enable with
 ``DEVBENCH_INTEGRATION_TEST=1`` and a real ``DEVBENCH_WORKSPACE_ROOT``:
 
     DEVBENCH_INTEGRATION_TEST=1 \
-    DEVBENCH_WORKSPACE_ROOT=/workspaces/rpm-migration/kanon-migration-backlog \
+    DEVBENCH_WORKSPACE_ROOT=/workspaces/example-migration/examplepm-migration-backlog \
     DEVBENCH_CLAUDE_MODEL=claude-opus-4-7 \
         uv run pytest tests/test_integration/ -v
 

@@ -17,9 +17,9 @@ Issue #224 splits the single plugin into two:
 | `devbench-orchestrate` | `plugin/devbench-orchestrate/` (orchestrate marketplace at `plugin/`) | Autonomous execution phase |
 | `devbench-authoring` | `plugin-authoring/devbench-authoring/` (authoring marketplace at `plugin-authoring/`) | Spec / backlog authoring phase |
 
-Both ship from the same `caylent-solutions/devbench` repo (two
+Both ship from the same `matthew-dresden/devbench` repo (two
 marketplaces nested at sibling directory roots in one repo — same
-pattern as `caylent-solutions/kanon-claude-marketplaces`).
+pattern as `example-org/examplepm-claude-marketplaces`).
 
 ## Migration steps
 
@@ -64,7 +64,7 @@ claude plugin install devbench-authoring@devbench-authoring --scope project
 Or by git source (sparse-checkout):
 
 ```bash
-claude plugin marketplace add caylent-solutions/devbench --sparse plugin-authoring
+claude plugin marketplace add matthew-dresden/devbench --sparse plugin-authoring
 claude plugin install devbench-authoring@devbench-authoring --scope project
 ```
 
@@ -79,7 +79,7 @@ claude plugin install devbench-orchestrate@devbench --scope project
 Or by git source:
 
 ```bash
-claude plugin marketplace add caylent-solutions/devbench
+claude plugin marketplace add matthew-dresden/devbench
 claude plugin install devbench-orchestrate@devbench --scope project
 ```
 

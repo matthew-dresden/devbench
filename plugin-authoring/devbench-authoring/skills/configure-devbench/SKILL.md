@@ -648,7 +648,7 @@ The lifecycle commands all read `<workspace>/.devbench/orchestrator.pid`
 `DEVBENCH_WORKSPACE_ROOT`), so they work without the operator needing to
 `cd` into the target workspace.
 
-Template (substitute `/path/to/devbench` + `/path/to/kanon-deps-work`):
+Template (substitute `/path/to/devbench` + `/path/to/examplepm-deps-work`):
 
 ```text
 # 6. Non-interactive start (DAEMON -- recommended)

@@ -357,7 +357,7 @@ post-execution snapshot showing what DevBench actually produced.
 
 | Example | Mode | Repos | Work units | Status |
 |---|---|---|---|---|
-| [`examples/backlogs/brownfield/multi-repo_single-pr_no-merge/`](examples/backlogs/brownfield/multi-repo_single-pr_no-merge/) | `single_branch` + `defer_pr` + `auto_finalize` + `auto_merge` + `ci_failure_retry` (no manual merge step) | 3 (caylent-solutions/kanon, caylent/caylent-private-kanon, caylent/kanon-claude-marketplaces) | 207 across 13 epics + 14 features | `before/` ready; `after/` Coming Soon |
+| [`examples/backlogs/brownfield/multi-repo_single-pr_no-merge/`](examples/backlogs/brownfield/multi-repo_single-pr_no-merge/) | `single_branch` + `defer_pr` + `auto_finalize` + `auto_merge` + `ci_failure_retry` (no manual merge step) | 3 (example-org/examplepm, example-org/example-private-examplepm, example-org/examplepm-claude-marketplaces) | 207 across 13 epics + 14 features | `before/` ready; `after/` Coming Soon |
 
 More examples land here as backlogs are authored. Each example targets a
 distinct DevBench mode (single-repo vs multi-repo, paused-merge vs

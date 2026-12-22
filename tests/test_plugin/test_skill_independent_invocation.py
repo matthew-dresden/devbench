@@ -47,13 +47,13 @@ _ONBOARDING_SKILLS = (
 def _write_valid_spec_input(workspace: Path, project_name: str) -> Path:
     """Write a valid spec file that create-spec consumes as its quality reference input.
 
-    create-spec reads the kanon exemplar at Step 1 and then asks the operator
+    create-spec reads the examplepm exemplar at Step 1 and then asks the operator
     for their project. In isolation tests, we pre-populate the spec file that
     create-spec would author (the output contract) so that downstream skills
     can also be tested independently.
 
     For the create-spec independent-invocability test, the pre-existing input is
-    the kanon exemplar path referenced in SKILL.md Step 1. We verify that the
+    the examplepm exemplar path referenced in SKILL.md Step 1. We verify that the
     skill's SKILL.md correctly references that path -- a structural assertion on
     the skill's input contract.
     """
@@ -71,7 +71,7 @@ def _write_valid_spec_input(workspace: Path, project_name: str) -> Path:
             ## 1. Context
 
             This is a minimal test spec for independent-invocability testing.
-            Validated against the kanon quality bar referenced in create-spec SKILL.md.
+            Validated against the examplepm quality bar referenced in create-spec SKILL.md.
 
             ## 2. Goals
 
@@ -353,7 +353,7 @@ def test_skill_frontmatter_declares_model(skill_name: str) -> None:
 class TestCreateSpecIndependentInvocation:
     """AC-191-8: create-spec is independently invocable given valid input files.
 
-    create-spec's only pre-existing input is the kanon exemplar it reads in Step 1.
+    create-spec's only pre-existing input is the examplepm exemplar it reads in Step 1.
     The skill can run without spec-to-backlog, configure-devbench, or
     bootstrap-environment having run previously.
     """
@@ -370,8 +370,8 @@ class TestCreateSpecIndependentInvocation:
             "configurable optional Step 1 input -- the skill is application-agnostic and "
             "must not hardcode any exemplar path."
         )
-        assert "kanon-list-add-lock-features-spec.md" not in content, (
-            f"{self._SKILL_NAME} SKILL.md must NOT contain the literal kanon exemplar filename (issue #221 E1-E10)."
+        assert "examplepm-list-add-lock-features-spec.md" not in content, (
+            f"{self._SKILL_NAME} SKILL.md must NOT contain the literal examplepm exemplar filename (issue #221 E1-E10)."
         )
 
     def test_skill_output_contract_specifies_spec_path(self) -> None:
@@ -526,7 +526,7 @@ class TestSpecToBacklogIndependentInvocation:
         step1_content = _extract_step_content(self._SKILL_NAME, 1)
         # Step 1 must be about reading the exemplar or the spec -- not devbench.yaml
         assert "devbench.yaml" not in step1_content or "spec" in step1_content, (
-            f"{self._SKILL_NAME} SKILL.md Step 1 must focus on reading the spec or kanon exemplar, "
+            f"{self._SKILL_NAME} SKILL.md Step 1 must focus on reading the spec or examplepm exemplar, "
             "not require devbench.yaml -- the skill must be invocable before configure-devbench runs"
         )
 

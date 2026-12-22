@@ -108,7 +108,7 @@ Every field is load-bearing. In particular, `suggested_approach` MUST be a rich,
 > Always use `--` (double hyphen) where an em-dash would appear.
 >
 > **Issue #159 safety net:** if you accidentally emit a path prefixed with a configured
-> `checkout_directory` (e.g. `kanon/src/foo.py` when `kanon` is the kanon repo's
+> `checkout_directory` (e.g. `examplepm/src/foo.py` when `examplepm` is the examplepm repo's
 > `checkout_directory`), `write-proposal` strips the prefix automatically before persisting
 > the JSON so rule-11 always passes. Treat the strip as a safety net only -- the agent
 > SHOULD still emit repo-relative paths from the start, because (a) the strip rejects paths
@@ -180,7 +180,7 @@ Example populated payload (source task E1-F1-S16-T1 is blocked on 14 failing con
 
 Example of an acceptable `suggested_approach` (honest four-section structure, above the minimum-length floor):
 
-> Context: Source task E1-F1-S11-T1 exposed a bug in src/kanon_cli/core/install.py where create_source_dirs raises OSError on permission-denied but the CLI silently exits 0 instead of surfacing the error. Scope: src/kanon_cli/core/install.py plus tests/unit/test_install.py. No doc changes. TDD approach: 1. RED -- monkeypatch Path.mkdir to raise PermissionError and assert SystemExit(1) with stderr containing 'Error:'. 2. GREEN -- wrap the mkdir call in try/except OSError, print to stderr, sys.exit(1). 3. REFACTOR -- no-op. Verify: make lint && make format-check && make test-unit && make security-scan all exit zero.
+> Context: Source task E1-F1-S11-T1 exposed a bug in src/examplepm_cli/core/install.py where create_source_dirs raises OSError on permission-denied but the CLI silently exits 0 instead of surfacing the error. Scope: src/examplepm_cli/core/install.py plus tests/unit/test_install.py. No doc changes. TDD approach: 1. RED -- monkeypatch Path.mkdir to raise PermissionError and assert SystemExit(1) with stderr containing 'Error:'. 2. GREEN -- wrap the mkdir call in try/except OSError, print to stderr, sys.exit(1). 3. REFACTOR -- no-op. Verify: make lint && make format-check && make test-unit && make security-scan all exit zero.
 
 **STEP 6 -- Verify the proposal landed on disk** before logging your verdict. The orchestrator's step 4c branches on FILE EXISTENCE, not on the verdict word -- so the file existing is load-bearing. If it's missing, do NOT log `proposed`.
 

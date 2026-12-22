@@ -324,7 +324,7 @@ Now the source runs first; the test runs after; no cycle.
 
 ### Worked example
 
-Observed in production at `caylent-telemetry-spec/`: T8 owned `pyproject.toml` (build-backend + bandit config); T9 was proposed to add tests asserting `[tool.bandit].exclude_dirs` exists in pyproject.toml. Default `promote-proposal` wired `T8.depends_on(T9)`, which created a cycle (T9's test needed T8's edit; T8 was waiting on T9). Fix applied: removed T8's dep on T9; added T9's dep on T8 via `devbench add-dep E0-F1-S1-T9 E0-F1-S1-T8`. T8 ran first, applied the pyproject change; T9 ran after, asserted the change.
+Observed in production at `example-telemetry-spec/`: T8 owned `pyproject.toml` (build-backend + bandit config); T9 was proposed to add tests asserting `[tool.bandit].exclude_dirs` exists in pyproject.toml. Default `promote-proposal` wired `T8.depends_on(T9)`, which created a cycle (T9's test needed T8's edit; T8 was waiting on T9). Fix applied: removed T8's dep on T9; added T9's dep on T8 via `devbench add-dep E0-F1-S1-T9 E0-F1-S1-T8`. T8 ran first, applied the pyproject change; T9 ran after, asserted the change.
 
 ### Heuristic for `blocker-resolver` (proposal author)
 
@@ -427,5 +427,5 @@ correctly rejects an amendment because the file lives in the backlog
 repo, then `blocker-resolver` materialises a recovery task whose Target
 Repository inherits the source's repo, and every review judge passes
 but git-ops blocks because the file isn't in the target repo. Live
-example: E3-F3-S2-T2 in `caylent-telemetry-spec` (declined manually
+example: E3-F3-S2-T2 in `example-telemetry-spec` (declined manually
 before this filter shipped).

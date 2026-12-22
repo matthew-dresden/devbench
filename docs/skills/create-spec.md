@@ -1,21 +1,21 @@
 # create-spec skill quickstart
 
 The `create-spec` skill helps you author a rigorous engineering specification that
-matches the kanon quality bar. After gathering answers to structured questions about
+matches the examplepm quality bar. After gathering answers to structured questions about
 your project, the skill produces a `spec/<project-name>.md` file that the
 `spec-to-backlog` skill can consume directly.
 
 ## What create-spec produces
 
 - `spec/<project-name>.md` -- a 1000+ line spec (for non-trivial programs) covering
-  all 16 top-level sections from the kanon exemplar skeleton (Sections 0-15), or with
+  all 16 top-level sections from the examplepm exemplar skeleton (Sections 0-15), or with
   explicit N/A justification for sections not applicable to the project.
-- A `[QUALITY_REFERENCE]` audit comment naming the kanon exemplar path consulted.
+- A `[QUALITY_REFERENCE]` audit comment naming the examplepm exemplar path consulted.
 
 ## Quality bar
 
-The canonical quality reference is the kanon spec exemplar at
-`/workspaces/rpm-migration/kanon-deps-work/spec/kanon-list-add-lock-features-spec.md`.
+The canonical quality reference is the examplepm spec exemplar at
+`/workspaces/example-migration/examplepm-deps-work/spec/examplepm-list-add-lock-features-spec.md`.
 The skill reads this file in Step 1 before authoring anything, internalises the
 16-section structural skeleton, then applies that skeleton to your project.
 
@@ -55,7 +55,7 @@ run devbench:create-spec
 
 ## What the skill does (step by step)
 
-1. **Reads the kanon exemplar** -- internalises the 16-section structural skeleton
+1. **Reads the examplepm exemplar** -- internalises the 16-section structural skeleton
    and the quality bar before authoring anything.
 2. **Asks a structured question block** -- Block A (context), Block B (goals/scope),
    Block C (command surface), Block D (data formats), Block E (NFRs), Block F (testing
@@ -70,7 +70,7 @@ run devbench:create-spec
 5. **Presents for final operator review** -- shows total line count, section count,
    and AC count. Asks "Does this look good to write?"
 6. **Writes `spec/<project-name>.md`** and reads back the first 20 lines to confirm.
-7. **Emits `[QUALITY_REFERENCE]`** audit comment naming the kanon exemplar path.
+7. **Emits `[QUALITY_REFERENCE]`** audit comment naming the examplepm exemplar path.
 8. **Offers spec-to-backlog handoff** -- asks whether to invoke the `spec-to-backlog`
    skill immediately.
 
@@ -101,7 +101,7 @@ The skill scores the draft against 8 items after every revision:
 | Artefact | Location | Condition |
 |----------|----------|-----------|
 | Spec file | `spec/<project-name>.md` | Written after operator approves the draft |
-| Audit comment | stdout | `[QUALITY_REFERENCE] <kanon-spec-path>` emitted on success |
+| Audit comment | stdout | `[QUALITY_REFERENCE] <examplepm-spec-path>` emitted on success |
 
 ## Bounded self-critique loop
 

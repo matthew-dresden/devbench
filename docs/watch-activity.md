@@ -56,9 +56,9 @@ Recent devbench CLI calls (last 2):
   02:50:27  TDD RED logged for E0-F9-S2-T4  (6 failures, 40 passes)
   02:26:00  Claimed E0-F9-S2-T4 (set to in-progress)
 
-Target repo state (kanon):
-  M  src/kanon_cli/repo/project.py               (unstaged)
-  ?? src/kanon_cli/repo/subcmds/version.py       (untracked)
+Target repo state (examplepm):
+  M  src/examplepm_cli/repo/project.py               (unstaged)
+  ?? src/examplepm_cli/repo/subcmds/version.py       (untracked)
   Staged count: 0  Unstaged: 1  Untracked: 1
 
 Pending amendment request: no

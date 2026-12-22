@@ -113,7 +113,7 @@ All code in this work unit MUST comply with the following rules. These are check
 
 ### Related Specifications
 
-- **Migration spec:** `specs/SPEC-repo-to-kanon-migration.md` -- Section {X}, Phase {Y}
+- **Migration spec:** `specs/SPEC-repo-to-examplepm-migration.md` -- Section {X}, Phase {Y}
 - **Bug backlog:** `specs/BACKLOG-repo-bugs.md` -- Bug #{N} (if applicable)
 - **Greenfield spec:** `specs/SPEC-repo-greenfield-refactor.md` -- Phase R{N} (if applicable)
 

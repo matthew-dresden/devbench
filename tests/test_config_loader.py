@@ -1206,7 +1206,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1225,7 +1225,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops: {}
             """,
@@ -1245,7 +1245,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               update_submodule: true
@@ -1266,7 +1266,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               update_submodule: "yes"
@@ -1280,7 +1280,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1293,7 +1293,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               single_branch: feat/my-feature
@@ -1308,7 +1308,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               single_branch: feat/my-feature
@@ -1324,7 +1324,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               defer_pr: true
@@ -1343,7 +1343,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1367,7 +1367,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             report:
               models:
@@ -1409,7 +1409,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             report:
               token_cost_per_million_input: 5.0
@@ -1436,7 +1436,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               update_submodule: false
@@ -1461,7 +1461,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1476,7 +1476,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             stop_hook:
               max_blocks: 3
@@ -1491,7 +1491,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             stop_hook:
               window_seconds: 60
@@ -1506,7 +1506,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1521,7 +1521,7 @@ class TestGitOpsConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             stop_hook:
               stale_task_minutes: 30
@@ -1548,20 +1548,20 @@ class TestBranchPrefixConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
         result = load_runtime_config(cfg, {})
         assert result.git_ops.branch_prefix is None
-        assert result.repos["caylent-solutions/devbench"].branch_prefix is None
+        assert result.repos["example-org/devbench"].branch_prefix is None
 
     def test_top_level_branch_prefix_from_yaml(self, tmp_path: Path) -> None:
         cfg = self._write(
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               branch_prefix: wg_004
@@ -1575,20 +1575,20 @@ class TestBranchPrefixConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
                 branch_prefix: wg_004
             """,
         )
         result = load_runtime_config(cfg, {})
-        assert result.repos["caylent-solutions/devbench"].branch_prefix == "wg_004"
+        assert result.repos["example-org/devbench"].branch_prefix == "wg_004"
 
     def test_rejects_empty_branch_prefix(self, tmp_path: Path) -> None:
         cfg = self._write(
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               branch_prefix: ""
@@ -1602,7 +1602,7 @@ class TestBranchPrefixConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               branch_prefix: /wg_004
@@ -1616,7 +1616,7 @@ class TestBranchPrefixConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
                 branch_prefix: wg_004/
             """,
@@ -1629,7 +1629,7 @@ class TestBranchPrefixConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             git_ops:
               branch_prefix: "../escape"
@@ -1655,7 +1655,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1671,7 +1671,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1685,7 +1685,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1702,7 +1702,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1772,7 +1772,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1788,7 +1788,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1804,7 +1804,7 @@ class TestManifestAmendmentConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               unknown_field: true
@@ -1833,7 +1833,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             """,
         )
@@ -1896,7 +1896,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             f"""\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: false
@@ -1923,7 +1923,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1940,7 +1940,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1957,7 +1957,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1975,7 +1975,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -1993,7 +1993,7 @@ class TestTaskFactoryConfig:
             tmp_path / "cfg.yaml",
             """\
             repos:
-              caylent-solutions/devbench:
+              example-org/devbench:
                 default_branch: main
             manifest_amendment:
               enabled: true
@@ -3802,7 +3802,7 @@ class TestRealBedrockProfileIdsAccepted:
         haiku rationale, not a pattern complaint."""
         from devbench.config_loader import validate_agent_model_value
 
-        with pytest.raises(ValueError, match="devbench#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             validate_agent_model_value("yaml", "executor", "us.anthropic.claude-haiku-4-5-20251001-v1:0", True)
 
     def test_rejection_message_names_a_real_profile_id(self) -> None:
@@ -3879,11 +3879,11 @@ class TestNewLineupModelIdsAccepted:
         assert rt.agent_models.executor == "claude-opus-5"
 
     def test_haiku_still_rejected_after_fable_addition(self) -> None:
-        """AC-E3-F1-S1-T1-8: the haiku rejection (with its #198 citation) is
+        """AC-E3-F1-S1-T1-8: the haiku rejection (with its reason) is
         untouched by the fable short-name addition."""
         from devbench.config_loader import validate_agent_model_value
 
-        with pytest.raises(ValueError, match="caylent-solutions/devbench#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             validate_agent_model_value("yaml", "executor", "haiku", False)
 
 
@@ -3924,7 +3924,7 @@ class TestHaikuRejectionTopLevelFields:
     """AC-198-2: every top-level per-agent field rejects haiku values at config-load time.
 
     The validator must raise ValueError naming the offending field, the
-    rejected value, and referencing caylent-solutions/devbench#198.
+    rejected value, and the reason.
     """
 
     @staticmethod
@@ -3951,7 +3951,7 @@ class TestHaikuRejectionTopLevelFields:
               {field_name}: "{haiku_value}"
             """,
         )
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             load_runtime_config(cfg, {})
 
     @pytest.mark.parametrize("field_name", _ALL_TOP_LEVEL_AGENT_FIELDS)
@@ -3969,7 +3969,7 @@ class TestHaikuRejectionTopLevelFields:
               {field_name}: "{haiku_value}"
             """,
         )
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             load_runtime_config(cfg, {})
 
 
@@ -4002,7 +4002,7 @@ class TestHaikuRejectionReviewTeamFields:
                 {field_name}: "{haiku_value}"
             """,
         )
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             load_runtime_config(cfg, {})
 
     @pytest.mark.parametrize("field_name", _ALL_REVIEW_TEAM_FIELDS)
@@ -4023,7 +4023,7 @@ class TestHaikuRejectionReviewTeamFields:
                 {field_name}: "{haiku_value}"
             """,
         )
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             load_runtime_config(cfg, {})
 
 
@@ -4036,7 +4036,7 @@ class TestHaikuRejectionValidatorHelper:
         """validate_agent_model_value raises ValueError for haiku values when use_bedrock=False."""
         from devbench.config_loader import validate_agent_model_value
 
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             validate_agent_model_value("yaml", "executor", haiku_value, False)
 
     @pytest.mark.parametrize("haiku_value", _HAIKU_BEDROCK_INPUTS)
@@ -4044,7 +4044,7 @@ class TestHaikuRejectionValidatorHelper:
         """validate_agent_model_value raises ValueError for haiku Bedrock ARN when use_bedrock=True."""
         from devbench.config_loader import validate_agent_model_value
 
-        with pytest.raises(ValueError, match="#198"):
+        with pytest.raises(ValueError, match="Haiku is not permitted"):
             validate_agent_model_value("yaml", "executor", haiku_value, True)
 
     def test_validator_error_message_names_field(self) -> None:

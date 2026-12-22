@@ -28,7 +28,7 @@ YAML schema::
     use_bedrock: false                   # optional -- route LLM calls via AWS Bedrock
     bedrock_region: <aws-region-string>  # optional -- AWS region for Bedrock (env var override applied by config.py)
     allowed_orgs:                        # optional -- permitted GitHub organisations
-      - caylent-solutions
+      - matthew-dresden
 
     timeouts:                            # optional -- all values in seconds; env var overrides applied by config.py
       gh_api: <integer>
@@ -58,7 +58,7 @@ YAML schema::
 Example config file (``backlog/config/devbench.yaml``)::
 
     repos:
-      caylent-solutions/devbench:
+      matthew-dresden/devbench:
         default_branch: main2
         checkout_directory: devbench
 """
@@ -1294,9 +1294,8 @@ def validate_agent_model_value(
     substring match so both the short name ``haiku``, full Anthropic ids like
     ``claude-haiku-4-5-20251001``, and Bedrock ARNs containing ``haiku`` are
     all caught). The rejection raises a ``ValueError`` whose message names the
-    offending field, the rejected value, and references
-    caylent-solutions/devbench#198 so an operator who sees the error can find
-    the rationale. There is no override path; the only way to use haiku is to
+    offending field, the rejected value, and the reason, so an operator who
+    sees the error can find the rationale. There is no override path; the only way to use haiku is to
     edit the canonical constants module locally.
 
     Args:
@@ -1317,7 +1316,7 @@ def validate_agent_model_value(
             "Haiku is not permitted for any work agent -- under load the Claude "
             "Agent SDK was repeatedly observed to silently drop the Agent tool from "
             "haiku's tool list, causing RUNTIME_DEGRADATION failures. Use 'sonnet' "
-            "or 'opus' instead. See caylent-solutions/devbench#198."
+            "or 'opus' instead."
         )
     if use_bedrock:
         if not BEDROCK_AGENT_MODEL_PATTERN.match(value):

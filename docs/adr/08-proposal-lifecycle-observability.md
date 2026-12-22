@@ -7,7 +7,7 @@
 
 ## Context
 
-A 24-hour orchestration run against the kanon-migration backlog surfaced ten distinct defects, every one of them inside the same subsystem slice (proposal lifecycle + orchestration / review prompts + target-repo state management). They are recorded here because the fixes share helpers, reinforce each other, and are most coherent as a single PR.
+A 24-hour orchestration run against the examplepm-migration backlog surfaced ten distinct defects, every one of them inside the same subsystem slice (proposal lifecycle + orchestration / review prompts + target-repo state management). They are recorded here because the fixes share helpers, reinforce each other, and are most coherent as a single PR.
 
 1. **Un-materialised proposal JSONs are invisible in default reports.** `list-proposals` showed them. `devbench status` and `devbench report` did not. Five proposed tasks sat in `.devbench/proposals/*.json` with no backlog rows for hours. Operator could only discover them by running `list-proposals` explicitly.
 2. **Un-materialised JSONs never auto-retry.** Task-factory's "skip when prior unresolved proposed tasks exist" safety guard raises `ProposalError` once; the JSON persists on disk; the operator is never prompted to re-invoke `materialise-proposal`.

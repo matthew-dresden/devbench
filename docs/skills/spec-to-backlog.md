@@ -1,7 +1,7 @@
 # spec-to-backlog skill quickstart
 
 The `spec-to-backlog` skill transforms a `spec/<project-name>.md` into a complete,
-kanon-quality backlog: `BACKLOG.md` plus work-unit `.md` files under `backlog/` -- all
+examplepm-quality backlog: `BACKLOG.md` plus work-unit `.md` files under `backlog/` -- all
 at the depth and rigour of the canonical quality reference.
 
 ## What spec-to-backlog produces
@@ -10,17 +10,17 @@ at the depth and rigour of the canonical quality reference.
 - `backlog/<epic>/<feature>/<story>/<task>.md` -- one work-unit file per leaf task
   in the 4-level hierarchy (Epic -> Feature -> Story -> Task).
 - All tasks default to `draft` status so operators can review before execution.
-- A `[QUALITY_REFERENCE]` audit comment naming the kanon exemplar path consulted.
+- A `[QUALITY_REFERENCE]` audit comment naming the examplepm exemplar path consulted.
 
 The generated backlog passes `devbench validate-backlog` with zero errors before the
 skill exits.
 
 ## Quality bar
 
-The canonical quality reference is the kanon backlog exemplar at
-`/workspaces/rpm-migration/kanon-deps-work/`. The skill reads `BACKLOG.md` and a
+The canonical quality reference is the examplepm backlog exemplar at
+`/workspaces/example-migration/examplepm-deps-work/`. The skill reads `BACKLOG.md` and a
 representative leaf task file in Step 1. Target depth per task: ~50KB equivalent (the
-kanon quality bar). Sub-30KB tasks are skeleton-only and the skill iterates until they
+examplepm quality bar). Sub-30KB tasks are skeleton-only and the skill iterates until they
 reach the quality bar.
 
 ## Prerequisites
@@ -61,7 +61,7 @@ Provide the path, e.g.: `spec/my-project.md`
 
 ## What the skill does (step by step)
 
-1. **Reads the kanon backlog exemplar** -- internalises the 7-column BACKLOG.md
+1. **Reads the examplepm backlog exemplar** -- internalises the 7-column BACKLOG.md
    format and the 15 canonical task-file sections.
 2. **Asks for the input spec path** -- if not provided in the invocation message.
 3. **Reads and internalises the spec** -- extracts functional requirements, AC-N
@@ -121,7 +121,7 @@ backlog:
 |----------|----------|-----------|
 | Backlog index | `BACKLOG.md` | Written after all tasks pass the rubric |
 | Task files | `backlog/<epic>/.../<task>.md` | One per leaf task |
-| Audit comment | stdout | `[QUALITY_REFERENCE] <kanon-backlog-path>` on success |
+| Audit comment | stdout | `[QUALITY_REFERENCE] <examplepm-backlog-path>` on success |
 
 ## validate-backlog rc=0 guarantee
 

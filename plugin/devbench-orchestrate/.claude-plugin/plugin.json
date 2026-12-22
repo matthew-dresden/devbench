@@ -1,7 +1,7 @@
 {
   "name": "devbench-orchestrate",
   "description": "Autonomous backlog execution with LLM-as-judge review, guarded hooks, and the orchestrate skill. Ships the executor + review-team agents and the PreToolUse guard hooks that scope each agent's authority during the execution phase. Use during autonomous execution; pair with devbench-authoring during the planning phase.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "keywords": [
     "devbench",
     "backlog",

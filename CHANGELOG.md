@@ -9,6 +9,15 @@ as they are.
 
 <!-- version list -->
 
+## v0.6.2 (2026-12-22)
+
+### Bug Fixes
+
+- **release**: Harden the publish guards and mask the encoded token
+  ([#24](https://github.com/matthew-dresden/devbench/pull/24),
+  [`6267164`](https://github.com/matthew-dresden/devbench/commit/62671643e388de9a0fe5c4714a78616ab08bb46e))
+
+
 ## v0.6.1 (2026-12-22)
 
 ### Bug Fixes

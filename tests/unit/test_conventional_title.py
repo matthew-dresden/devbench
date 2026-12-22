@@ -21,6 +21,10 @@ read, and a ``tool`` or ``commit_parser_options`` value that is not a table are 
 config errors (exit 3), and ``load_rules`` never lets any other exception escape.
 ``--help`` is the Section 14.1 text at any terminal width.
 
+E-TITLE-10 is a second addition to the Section 4.1 catalog, in the same way: a subject that starts with
+``BREAKING CHANGE:`` or ``BREAKING-CHANGE:`` is refused, because PSR reads such a subject as a breaking
+change whatever the type, so the ``PR title`` check would print a bump that release would not use.
+
 A pyproject the TOML parser cannot cope with (nesting beyond the recursion limit, an
 integer beyond the digit limit) is the same config error as invalid TOML. A
 ``GITHUB_STEP_SUMMARY`` that cannot be written is reported on one stderr line, with
@@ -109,6 +113,12 @@ MSG_AMBIGUOUS = (
     "(release tooling would read the scope and breaking marker differently)"
 )
 
+# E-TITLE-10 (a second addition to the Section 4.1 catalog): the check after E-TITLE-09, the last.
+MSG_BREAKING_SUBJECT = (
+    'invalid PR title: the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
+    'mark a breaking change with "!" before the colon'
+)
+
 # Section 14.1, verbatim. argparse ends its help with one newline.
 HELP_TEXT = """\
 usage: conventional_title.py [-h] (--title TITLE | --title-env NAME) [--pyproject PATH]
@@ -142,6 +152,12 @@ AMBIGUITY_PATTERN = re.compile(r"\)!?:\s")
 # release 10.7.0 ConventionalCommitParser, quoted in spec 1 Section 1.9 (row
 # "conventional parser header"). ``{allowed}`` is the allowed-types alternation.
 PSR_HEADER_TEMPLATE = r"^(?P<type>{allowed})(?:\((?P<scope>[^\n]+)\))?(?P<break>!)?:\s+(?P<subject>[^\n]+)"
+
+# PSR's published breaking-change regex. Source: python-semantic-release 10.7.0,
+# semantic_release/commit_parser/util.py ``breaking_re`` (flags: UNICODE only, so it is case sensitive).
+# PSR applies it with ``.match`` to the parsed subject (after it strips a trailing ``(#n)``) and to each
+# body paragraph; a match with a description makes the commit a MAJOR bump whatever its type.
+PSR_BREAKING_PATTERN = r"BREAKING[ -]CHANGE:\s?(.*)"
 
 # Environment hygiene, applied in-process by `_hermetic_environment` and to
 # every subprocess: a CI run must not leak annotations or summaries into the
@@ -399,9 +415,26 @@ ERROR_TABLE = [
     pytest.param("feat(a,b): see (c)!: d (e): f", MSG_AMBIGUOUS, id="E-TITLE-09-several-candidates"),
 ]
 
+# E-TITLE-10: the subject starts with what PSR's breaking-change regex matches.
+BREAKING_SUBJECT_CASES = [
+    pytest.param("fix: BREAKING CHANGE: pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-fix-space"),
+    pytest.param("chore: BREAKING CHANGE: pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-chore"),
+    pytest.param("docs: BREAKING-CHANGE: pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-docs-hyphen"),
+    pytest.param("fix: BREAKING CHANGE:pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-no-space-after-colon"),
+    pytest.param("fix(core): BREAKING CHANGE: pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-with-scope"),
+    pytest.param("fix: BREAKING CHANGE: pwn (#12)", MSG_BREAKING_SUBJECT, id="E-TITLE-10-pr-number-suffix"),
+    pytest.param("build: BREAKING CHANGE: x", MSG_BREAKING_SUBJECT, id="E-TITLE-10-build"),
+    pytest.param("revert: BREAKING-CHANGE: x", MSG_BREAKING_SUBJECT, id="E-TITLE-10-revert-hyphen"),
+    pytest.param("fix(api)!: BREAKING CHANGE: x", MSG_BREAKING_SUBJECT, id="E-TITLE-10-scope-and-bang"),
+    pytest.param("feat!: BREAKING CHANGE: x", MSG_BREAKING_SUBJECT, id="E-TITLE-10-bang"),
+    pytest.param("fix: BREAKING CHANGE:", MSG_BREAKING_SUBJECT, id="E-TITLE-10-empty-description"),
+    pytest.param("fix: BREAKING CHANGE:\u00a0pwn", MSG_BREAKING_SUBJECT, id="E-TITLE-10-non-breaking-space"),
+    pytest.param("fix: BREAKING CHANGE: pwn BREAKING CHANGE: again", MSG_BREAKING_SUBJECT, id="E-TITLE-10-repeated"),
+]
+
 # The order of the checks (empty, control character, length, header shape, type
-# allowed, scope, subject, ambiguity) stops at the first failure. E-TITLE-09 is
-# last: each row below holds the ambiguous `): ` yet reports its own earlier message.
+# allowed, scope, subject, ambiguity, breaking subject) stops at the first failure. E-TITLE-09 is
+# before E-TITLE-10, which is last: each row below holds the ambiguous `): ` yet reports its own earlier message.
 ORDER_CASES = [
     pytest.param("feat(a): foo(bar): baz\n", MSG_CONTROL, id="order-control-before-ambiguity"),
     pytest.param("feat(a): foo(bar):\tbaz", MSG_CONTROL, id="order-control-tab-before-ambiguity"),
@@ -423,6 +456,14 @@ ORDER_CASES = [
     pytest.param("feat(a):foo(bar): baz", MSG_SEPARATOR, id="order-separator-before-ambiguity"),
     pytest.param("feat(a): foo(bar): baz ", MSG_WHITESPACE, id="order-trailing-whitespace-before-ambiguity"),
     pytest.param("feat(a):  foo(bar): baz", MSG_WHITESPACE, id="order-leading-whitespace-before-ambiguity"),
+    pytest.param("fix(a): BREAKING CHANGE: f(x): y", MSG_AMBIGUOUS, id="order-ambiguity-before-breaking-subject"),
+    pytest.param("fix: BREAKING CHANGE: x\n", MSG_CONTROL, id="order-control-before-breaking-subject"),
+    pytest.param(
+        _title_of_length(101, "fix: BREAKING CHANGE: "),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="order-length-before-breaking-subject",
+    ),
+    pytest.param("fix:BREAKING CHANGE: x", MSG_SEPARATOR, id="order-separator-before-breaking-subject"),
     pytest.param("hello\nworld", MSG_CONTROL, id="order-control-before-shape"),
     pytest.param(_title_of_length(200) + "\n", MSG_CONTROL, id="order-control-before-length"),
     pytest.param(
@@ -444,7 +485,7 @@ ORDER_CASES = [
     ),
 ]
 
-ALL_ERROR_CASES = [*ERROR_TABLE, *ORDER_CASES]
+ALL_ERROR_CASES = [*ERROR_TABLE, *BREAKING_SUBJECT_CASES, *ORDER_CASES]
 
 # Each row: id, pyproject text (None means the file does not exist), message.
 CONFIG_ERROR_CASES = [
@@ -691,6 +732,19 @@ VALID_TITLES = [
     pytest.param("chore(release): 0.6.1", "chore", "release", False, "none", id="edge-release-bot-commit"),
     pytest.param("feat: x (#12)", "feat", None, False, "minor", id="edge-pr-number-suffix"),
     pytest.param("docs: fix na\u00efve example", "docs", None, False, "none", id="edge-non-ascii-subject"),
+    # E-TITLE-10 reads the START of the subject, as PSR's regex does (``.match``), and it is case sensitive.
+    pytest.param("fix: x BREAKING CHANGE: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-later-in-subject"),
+    pytest.param("fix: Breaking change: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-title-case"),
+    pytest.param("fix: breaking change: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-lowercase"),
+    pytest.param("fix: BREAKING  CHANGE: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-two-spaces"),
+    pytest.param("fix: BREAKING_CHANGE: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-underscore"),
+    pytest.param("fix: BREAKING CHANGES: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-plural"),
+    pytest.param("fix: BREAKING CHANGE y", "fix", None, False, "patch", id="E-TITLE-10-decoy-no-colon"),
+    pytest.param("fix: \u200bBREAKING CHANGE: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-zero-width-prefix"),
+    pytest.param("fix: x\u2028BREAKING CHANGE: y", "fix", None, False, "patch", id="E-TITLE-10-decoy-line-separator"),
+    pytest.param(
+        "feat(api)!: add BREAKING CHANGE: y", "feat", "api", True, "breaking", id="E-TITLE-10-decoy-scope-and-bang"
+    ),
     pytest.param("docs: \u65e5\u672c\u8a9e", "docs", None, False, "none", id="non-ascii-only-subject"),
     pytest.param("feat: add \U0001f680 launch", "feat", None, False, "minor", id="astral-plane-subject"),
     pytest.param(
@@ -810,6 +864,7 @@ class TestValidate:
             pytest.param("feat: a\n" + "y" * 120, MSG_CONTROL, id="control-character"),
             pytest.param("feat:" + "y" * 120, MSG_SEPARATOR, id="separator"),
             pytest.param("feat:  " + "y" * 120, MSG_WHITESPACE, id="whitespace"),
+            pytest.param("fix: BREAKING CHANGE: " + "y" * 120, MSG_BREAKING_SUBJECT, id="breaking-subject"),
         ],
     )
     def test_enforce_length_false_still_applies_every_other_check(
@@ -1639,6 +1694,34 @@ class TestGithubActionsOutput:
         assert text.startswith("# existing\n")
         assert MSG_AMBIGUOUS in text
 
+    @pytest.mark.parametrize(
+        "title",
+        [
+            pytest.param("fix: BREAKING CHANGE: pwn", id="fix"),
+            pytest.param("docs: BREAKING-CHANGE: pwn", id="docs-hyphen"),
+            pytest.param("fix(api)!: BREAKING CHANGE: x", id="scope-and-bang"),
+        ],
+    )
+    def test_ac8_the_breaking_subject_failure_is_annotated_and_summarised_like_every_other_failure(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        title: str,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        outcome = _check(capsys, pyproject, title)
+        assert outcome.code == 1
+        assert (outcome.out + outcome.err).splitlines().count(f"::error title=PR title::{MSG_BREAKING_SUBJECT}") == 1
+        assert outcome.err == _failure_stderr(MSG_BREAKING_SUBJECT)
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert MSG_BREAKING_SUBJECT in text
+
     def test_ac8_each_run_appends_and_none_overwrites(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -1981,6 +2064,10 @@ CORPUS_SUBJECTS: tuple[str, ...] = (
     "a (b)!: c (d): e",
     "x)!: y",
     "open ( paren",
+    "BREAKING CHANGE: x",
+    "BREAKING-CHANGE: x",
+    "BREAKING CHANGE:x",
+    "x BREAKING CHANGE: y",
 )
 
 
@@ -2021,11 +2108,12 @@ class TestPsrSubsetProperty:
     scope group read another scope (and so possibly another breaking flag).
     """
 
-    def test_the_validator_accepts_exactly_the_grammar_titles_that_the_ambiguity_rule_leaves(
+    def test_the_validator_accepts_exactly_the_grammar_titles_that_the_two_subject_rules_leave(
         self, rules: ct.TitleRules
     ) -> None:
-        # The corpus holds no control character and no title over 100 characters, so
-        # the grammar and the ambiguity rule alone decide acceptance (the oracle).
+        # The corpus holds no control character and no title over 100 characters, so the grammar, the
+        # ambiguity rule and the breaking-subject rule alone decide acceptance (the oracle).
+        psr_breaking = re.compile(PSR_BREAKING_PATTERN)
         assert not any(unicodedata.category(char) == "Cc" for title in CORPUS for char in title)
         assert all(len(title) <= 100 for title in CORPUS)
         grammar = re.compile(GRAMMAR_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
@@ -2038,8 +2126,9 @@ class TestPsrSubsetProperty:
                 and match.group("scope") is not None
                 and AMBIGUITY_PATTERN.search(match.group("subject")) is not None
             )
+            breaking_subject = match is not None and psr_breaking.match(match.group("subject")) is not None
             rejected_by_rule += ambiguous
-            if ct.validate(title, rules).valid != (match is not None and not ambiguous):
+            if ct.validate(title, rules).valid != (match is not None and not ambiguous and not breaking_subject):
                 disagreements.append(title)
         assert rejected_by_rule >= 100
         assert disagreements == []
@@ -2064,6 +2153,43 @@ class TestPsrSubsetProperty:
                 violations.append(f"{title!r}: PSR reads {reading}, validator {verdict}")
         assert len(accepted) >= 200
         assert violations == []
+
+    def test_ac7_no_accepted_title_has_a_subject_that_psr_reads_as_a_breaking_change(
+        self, rules: ct.TitleRules
+    ) -> None:
+        # PSR applies its `breaking_re` with `.match` to the subject, so a subject that starts with the
+        # phrase is a MAJOR bump whatever the type; the validator must never accept such a title.
+        grammar = re.compile(GRAMMAR_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        psr_breaking = re.compile(PSR_BREAKING_PATTERN)
+        accepted_subjects: list[str] = []
+        for title in CORPUS:
+            if ct.validate(title, rules).valid:
+                match = grammar.fullmatch(title)
+                assert match is not None
+                accepted_subjects.append(match.group("subject"))
+        assert len(accepted_subjects) >= 200
+        assert [subject for subject in accepted_subjects if psr_breaking.match(subject)] == []
+        # The corpus does exercise the rule: it holds the three prefix shapes and the decoy.
+        for shape in ("BREAKING CHANGE: x", "BREAKING-CHANGE: x", "BREAKING CHANGE:x"):
+            assert shape in CORPUS_SUBJECTS
+            assert shape not in accepted_subjects
+        assert "x BREAKING CHANGE: y" in accepted_subjects
+
+    def test_every_grammar_title_whose_subject_psr_reads_as_breaking_is_rejected_with_e_title_10_or_before(
+        self, rules: ct.TitleRules
+    ) -> None:
+        grammar = re.compile(GRAMMAR_TEMPLATE.format(allowed="|".join(ALLOWED_TYPES)))
+        psr_breaking = re.compile(PSR_BREAKING_PATTERN)
+        matched = [
+            title
+            for title in CORPUS
+            if (match := grammar.fullmatch(title)) is not None and psr_breaking.match(match.group("subject"))
+        ]
+        assert len(matched) >= 100
+        reasons = {ct.validate(title, rules).reason for title in matched}
+        assert reasons == {MSG_BREAKING_SUBJECT}
+        refused_as_breaking = [title for title in CORPUS if ct.validate(title, rules).reason == MSG_BREAKING_SUBJECT]
+        assert sorted(refused_as_breaking) == sorted(matched)
 
     def test_every_corpus_title_that_psr_reads_differently_is_rejected_as_ambiguous_and_nothing_else_is(
         self, rules: ct.TitleRules

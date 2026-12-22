@@ -17,9 +17,15 @@ title matches PSR's conventional-commit header regex with the same type, scope a
 breaking flag.
 
 The checks run in this order and stop at the first failure: empty, control character,
-length, header shape, type allowed, scope, subject, ambiguity. A valid title gets a
-bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch`` for
-``patch_tags``, else ``none``.
+length, header shape, type allowed, scope, subject, ambiguity, breaking subject. A valid
+title gets a bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch``
+for ``patch_tags``, else ``none``.
+
+Two checks go beyond the section 4.1 grammar, so that PSR reads every accepted title as the
+type, scope and bump this tool reports. E-TITLE-09 (ambiguity) refuses a subject that would
+make PSR read another scope. E-TITLE-10 (breaking subject) refuses a subject that starts with
+``BREAKING CHANGE:`` or ``BREAKING-CHANGE:``, which PSR reads as a breaking change whatever
+the type.
 
 Usage:
     python3 tools/conventional_title.py (--title TITLE | --title-env NAME) [--pyproject PATH]
@@ -103,6 +109,15 @@ CONTROL_CATEGORY = "Cc"
 # the regex's optional scope group has no "(" to start from.
 AMBIGUOUS_SUBJECT = re.compile(r"\)!?:\s")
 
+# E-TITLE-10 (a second rule beyond the section 4.1 grammar). python-semantic-release 10.7.0,
+# semantic_release/commit_parser/util.py, ``breaking_re``: PSR applies it with ``.match`` to the
+# parsed subject (after it strips a trailing "(#n)") and to every body paragraph, and a match
+# makes the commit a MAJOR bump whatever its type. A subject that starts with it would release a
+# different version than the bump this tool prints, so the same pattern, applied with ``.match``,
+# refuses it. The refusal holds even when the description after the colon is empty. The pattern
+# is case sensitive (PSR compiles it with the UNICODE flag only), so "Breaking change:" is fine.
+PSR_BREAKING_CHANGE = re.compile(r"BREAKING[ -]CHANGE:\s?(.*)")
+
 # A title read loosely, only to explain why the grammar rejected it: a word, an optional
 # parenthesised scope that ends at the first ")" followed by an optional "!" and ":", an
 # optional "!", a ":", and everything after the colon.
@@ -117,6 +132,10 @@ MSG_WHITESPACE = INVALID_PREFIX + "subject must not start or end with whitespace
 MSG_AMBIGUOUS = (
     INVALID_PREFIX + 'with a scope, the subject must not contain ")" followed by ":" or "!:" '
     "(release tooling would read the scope and breaking marker differently)"
+)
+MSG_BREAKING_SUBJECT = (
+    INVALID_PREFIX + 'the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
+    'mark a breaking change with "!" before the colon'
 )
 EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
 
@@ -295,6 +314,8 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     breaking = match["breaking"] is not None
     if scope is not None and AMBIGUOUS_SUBJECT.search(match["subject"]) is not None:
         return _rejected(MSG_AMBIGUOUS)
+    if PSR_BREAKING_CHANGE.match(match["subject"]) is not None:
+        return _rejected(MSG_BREAKING_SUBJECT)
     return TitleVerdict(
         valid=True,
         reason=None,

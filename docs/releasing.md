@@ -18,6 +18,7 @@ The `merge-to-main` workflow uses the title of a pull request into `main` as the
 - A colon and one space follow, then the subject. The subject starts and ends with a character that is not whitespace.
 - The title holds at most 100 characters and no control character (newline, tab or any other).
 - With a scope, the subject must not contain `)` followed by `:` or `!:` and whitespace. python-semantic-release, the planned reader of the squash subject, ends the scope at the last such `)`, so it would read a different scope and a different breaking marker than this rule does. `fix(api): handle retry (v2): again` is rejected. `fix(api): handle retry (v2) again` is accepted.
+- The subject must not start with `BREAKING CHANGE:` or `BREAKING-CHANGE:`. python-semantic-release, the planned reader of the squash subject, reads a subject that starts that way as a breaking change whatever the type, so the next release would be a MAJOR one while the `PR title` check printed another bump. Mark a breaking change with `!` before the colon. `chore: BREAKING CHANGE: drop v1` is rejected. `chore!: drop v1` is accepted, and so is `fix: x BREAKING CHANGE: y`.
 
 ### Type to bump
 
@@ -216,7 +217,7 @@ If the key or the client id is missing, the token step fails, the run goes red a
 
 ## Troubleshooting by message id
 
-Every refusal or failure of the merge gate has an id. Placeholders such as `<n>` stand for values the gate fills in. The exit code is the one `tools/release_ops.py merge` returns: 1 refused before any write, 3 configuration error, 4 GitHub rejected the merge or an API call failed, 5 merged but the commit subject is wrong.
+Every refusal or failure of the merge gate has an id. Placeholders such as `<n>` stand for values the gate fills in. The exit code is the one `tools/release_ops.py merge` returns: 1 refused before any write, 3 configuration error, 4 GitHub rejected the merge or an API call failed, 5 merged but the commit subject is wrong. Two cases need care. A job summary that cannot be written exits 3 when everything else succeeded, and after a real merge the pull request is already merged, so do not dispatch again. A merge request that times out shows as `HTTP 0` with `request failed: <reason>` and exits 4, and the merge may or may not have happened, so check the pull request before you dispatch again.
 
 | ID | Message | Exit | Cause and fix |
 |---|---|---|---|
@@ -233,8 +234,8 @@ Every refusal or failure of the merge gate has an id. Placeholders such as `<n>`
 | E-GATE-11 | `head of PR #<n> changed after checks were verified; dispatch again after CI finishes` | 4 | A commit was pushed while the gate ran. Wait for CI on the new head and dispatch again. |
 | E-GATE-12 | `merged commit <sha7> has subject "<actual>", expected "<expected>"` | 5 | An alarm: the merge happened and the commit is on `main`, with a subject other than the one the gate set. Do not dispatch again. Inspect the commit and the repository's squash merge settings. |
 | E-GATE-13 | `GH_TOKEN is not set` | 3 | The workflow takes the token from the App token step. When you run the tool by hand, export `GH_TOKEN` first. |
-| E-GATE-14 | `GitHub API error (HTTP <status>) on <METHOD> <path>: <message>` | 4 | A GitHub call failed for a reason the gate does not name. 401 and 403 point at the App token or its permissions, and 5xx at GitHub. Dispatch again later. |
-| E-GATE-15 | `cannot derive the Python test checks from pyproject.toml at <sha7>: <reason>` | 1 | `pyproject.toml` at the pull request head could not be read, or its `Programming Language :: Python :: 3.N` classifiers do not give a list of versions. Fix the file in the pull request. |
+| E-GATE-14 | `GitHub API error (HTTP <status>) on <METHOD> <path>: <message>` | 4 | A GitHub call failed for a reason the gate does not name. 401 and 403 point at the App token or its permissions, and 5xx at GitHub. `HTTP 0` means the request got no answer. Dispatch again later, except after a merge request that timed out (see above). |
+| E-GATE-15 | `cannot derive the Python test checks from pyproject.toml at <sha7>: <reason>` | 1 | A 404 for `pyproject.toml` at the pull request head, a response that is not a file with base64 UTF-8 content, a file that is not valid TOML, or `Programming Language :: Python :: 3.N` classifiers that do not give a list of versions. Fix the file in the pull request. Any other HTTP failure while reading the file gives E-GATE-14 and exits 4. |
 | W-GATE-01 | `required check "<context>" is declared in pyproject.toml but missing from the <base> ruleset; the gate requires it anyway; add it (docs/releasing.md)` | unchanged | A pull request changed the Python classifiers. The run goes on, and the context is required anyway. Add it to `main-protection` as step G-21 says. |
 
 Two configuration errors carry no id and exit 3. A rules failure prints the `E-TITLE-2x` error that `tools/conventional_title.py` prints. A `GITHUB_API_URL` that is not an https URL with a host prints `config error: GITHUB_API_URL must be an https URL with a host, got <value>`.

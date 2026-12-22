@@ -2369,6 +2369,18 @@ def test_releasing_doc_states_the_title_rule_once_with_the_type_to_bump_table() 
     assert re.search(r"pyproject\.toml[^\n]*authoritative|authoritative[^\n]*pyproject\.toml", text, re.IGNORECASE)
 
 
+def test_releasing_doc_states_the_breaking_change_subject_rule_once_in_the_grammar() -> None:
+    # E-TITLE-10: PSR reads a subject that starts with the phrase as a MAJOR bump whatever the type.
+    text = _read_text("docs/releasing.md")
+    grammar = _doc_section("docs/releasing.md", "The PR title rule", "Grammar")
+    for phrase in ("`BREAKING CHANGE:`", "`BREAKING-CHANGE:`", "before the colon"):
+        assert grammar.count(phrase) == 1, f"the Grammar section must state `{phrase}` exactly once"
+    rule = next(line for line in grammar.splitlines() if "`BREAKING CHANGE:`" in line)
+    assert rule.startswith("- "), "the rule is one bullet of the grammar list"
+    assert "`!`" in rule, "the rule names the right way to mark a breaking change"
+    assert text.count("`BREAKING CHANGE:`") == grammar.count("`BREAKING CHANGE:`"), "the rule is stated once"
+
+
 def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> None:
     """The Required checks section names one `Tests (Python X.Y)` row per declared version.
 
@@ -2540,6 +2552,25 @@ def test_releasing_doc_troubleshooting_covers_every_message_once_with_the_text_t
         assert fragments, f"{message_id}: no phrase of its template to look for"
         for fragment in fragments:
             assert fragment in row, f"{message_id}: the doc row lacks `{fragment}`"
+
+
+def test_releasing_doc_troubleshooting_states_the_exit_codes_that_need_care() -> None:
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id")
+    intro = section.split("| ID |", 1)[0]
+    assert "job summary that cannot be written" in intro
+    assert "do not dispatch again" in intro
+    assert "times out" in intro
+    assert "`HTTP 0`" in intro
+    assert "check the pull request before you dispatch again" in intro
+
+
+def test_releasing_doc_e_gate_15_row_separates_the_unreadable_file_from_a_failed_read() -> None:
+    rows = _table_rows(_doc_section(RELEASING_DOC, "Troubleshooting by message id"), MESSAGE_ROW)
+    (row,) = rows["E-GATE-15"]
+    assert "A 404" in row
+    assert "base64" in row
+    assert "valid TOML" in row
+    assert "Any other HTTP failure while reading the file gives E-GATE-14 and exits 4" in row
 
 
 def test_releasing_doc_has_the_dependabot_paragraph_under_the_action_pins() -> None:

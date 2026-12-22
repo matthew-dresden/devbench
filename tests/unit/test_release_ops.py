@@ -537,6 +537,12 @@ class TestPullRequestState:
 # AC-13: the title
 # ---------------------------------------------------------------------------
 
+# E-TITLE-10: PSR reads a subject that starts with `BREAKING CHANGE:` as a MAJOR bump whatever the type.
+BREAKING_SUBJECT_REASON = (
+    'the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
+    'mark a breaking change with "!" before the colon'
+)
+
 INVALID_TITLES = [
     pytest.param("", "empty title", id="empty"),
     pytest.param("Add release automation", 'title does not match "<type>[(<scope>)][!]: <subject>"', id="no-type"),
@@ -551,6 +557,11 @@ INVALID_TITLES = [
     pytest.param("feat(API): x", 'scope "API" must match [a-z0-9][a-z0-9._/,-]*', id="scope"),
     pytest.param("feat:  two spaces", "subject must not start or end with whitespace", id="whitespace"),
     pytest.param("feat: " + "x" * 95, "title is 101 characters; the limit is 100", id="101-characters"),
+    pytest.param("fix: BREAKING CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject"),
+    pytest.param("chore: BREAKING CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject-chore"),
+    pytest.param("docs: BREAKING-CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject-hyphen"),
+    pytest.param("fix(core): BREAKING CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject-scope"),
+    pytest.param("fix(api)!: BREAKING CHANGE: x", BREAKING_SUBJECT_REASON, id="breaking-change-subject-scope-bang"),
 ]
 
 
@@ -562,6 +573,38 @@ class TestTitle:
         outcome = gate(capsys, with_pull_request(title=title))
         refused(outcome, f"PR #{NUMBER} title is not a conventional commit: {reason}", passed=4)
         assert outcome.transport.requests == [PULL]
+
+    def test_a_title_that_psr_would_read_as_a_breaking_change_is_refused_before_anything_is_written(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        outcome = gate(capsys, with_pull_request(title="fix: BREAKING CHANGE: pwn"), extra_args=["--dry-run"])
+        refused(
+            outcome,
+            f"PR #{NUMBER} title is not a conventional commit: {BREAKING_SUBJECT_REASON}",
+            passed=4,
+        )
+        assert "invalid PR title: invalid PR title" not in outcome.err
+        assert outcome.transport.requests == [PULL]
+        assert not [sent for sent in outcome.transport.sent if sent.method == "PUT"]
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            pytest.param("fix: x BREAKING CHANGE: y", id="phrase-later-in-the-subject"),
+            pytest.param("fix: Breaking change: y", id="title-case"),
+            pytest.param("feat!: x", id="bang"),
+        ],
+    )
+    def test_a_title_that_only_mentions_the_phrase_is_merged(
+        self, capsys: pytest.CaptureFixture[str], title: str
+    ) -> None:
+        routes = with_pull_request(title=title)
+        routes[COMMIT] = [api(200, commit_payload(f"{title} (#{NUMBER})"))]
+        outcome = gate(capsys, routes)
+        assert outcome.code == 0
+        assert outcome.err == ""
+        (write,) = outcome.transport.writes
+        assert json.loads(write.body or b"")["commit_title"] == f"{title} (#{NUMBER})"
 
     def test_e_gate_05_is_also_given_when_only_the_final_squash_string_is_invalid(
         self, capsys: pytest.CaptureFixture[str]
@@ -1096,6 +1139,21 @@ class TestMergeability:
         assert outcome.code == 1
         assert outcome.err.startswith("GitHub has not computed mergeability")
 
+    @pytest.mark.parametrize("nulls", [0, 1, 3])
+    def test_a_failing_poll_read_is_a_github_error_and_nothing_is_merged(
+        self, capsys: pytest.CaptureFixture[str], nulls: int
+    ) -> None:
+        routes = happy_routes()
+        routes[PULL] = [
+            api(200, pull_request()),
+            *[api(200, pull_request(mergeable=None))] * nulls,
+            api(500, {"message": "boom"}),
+        ]
+        outcome = gate(capsys, routes)
+        refused(outcome, f"GitHub API error (HTTP 500) on GET {PULL_PATH}: boom", code=4, passed=8)
+        assert outcome.transport.requests.count(PULL) == 1 + nulls + 1
+        assert outcome.sleeps == [3] * nulls
+
     def test_a_mergeable_that_is_not_a_boolean_is_a_github_error(self, capsys: pytest.CaptureFixture[str]) -> None:
         routes = happy_routes()
         routes[PULL] = [api(200, pull_request()), api(200, pull_request(mergeable="yes"))]
@@ -1399,6 +1457,29 @@ class TestToken:
         outcome = gate(capsys, routes)
         assert outcome.err == "merge rejected by GitHub (HTTP 422): bad credentials ***\n"
 
+    def test_the_client_masks_the_token_in_the_error_it_builds_without_the_reporter(self) -> None:
+        client = ro.GitHubClient(FakeTransport({}), TOKEN)
+        error = client.failure(500, "GET", f"/x/{TOKEN}", f"boom {TOKEN} and {TOKEN}")
+        assert str(error) == "GitHub API error (HTTP 500) on GET /x/***: boom *** and ***"
+        assert error.annotation_text == f"E-GATE-14 {error}"
+
+    def test_the_client_masks_the_token_in_a_response_message_without_the_reporter(self) -> None:
+        client = ro.GitHubClient(FakeTransport({PULL: [api(422, {"message": f"bad credentials {TOKEN}"})]}), TOKEN)
+        response = client.get(PULL_PATH)
+        assert response.message == "bad credentials ***"
+        with pytest.raises(ro.GitHubError) as excinfo:
+            response.ensure_ok()
+        assert str(excinfo.value) == f"GitHub API error (HTTP 422) on GET {PULL_PATH}: bad credentials ***"
+
+    def test_the_client_masks_the_token_in_a_failed_request_without_the_reporter(self) -> None:
+        client = ro.GitHubClient(FakeTransport({PULL: [OSError(f"cannot reach host, token {TOKEN}")]}), TOKEN)
+        with pytest.raises(ro.GitHubError) as excinfo:
+            client.get(PULL_PATH)
+        assert (
+            str(excinfo.value)
+            == f"GitHub API error (HTTP 0) on GET {PULL_PATH}: request failed: cannot reach host, token ***"
+        )
+
     @pytest.mark.parametrize("scenario", ["merged", "dry-run", "refused", "failed", "alarm"])
     def test_ac20_the_token_never_reaches_stdout_stderr_or_the_summary(
         self, capsys: pytest.CaptureFixture[str], tmp_path: Path, scenario: str
@@ -1637,6 +1718,42 @@ class TestAnnotations:
         assert annotation_lines(outcome) == [f"::warning::W-GATE-01 {message}"]
         assert outcome.err == f"{message}\n"
         assert outcome.code == 0
+
+
+class TestWarningAnnotation:
+    def test_w_gate_01_escapes_percent_carriage_return_and_line_feed_and_stderr_keeps_the_text(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ro.Reporter({"GITHUB_ACTIONS": "true"}).warn(
+            ro.DECLARED_NOT_REQUIRED, context="Tests (100%\r\n%0A)", base="main"
+        )
+        captured = capsys.readouterr()
+        message = (
+            'required check "Tests (100%\r\n%0A)" is declared in pyproject.toml but missing from the main '
+            "ruleset; the gate requires it anyway; add it (docs/releasing.md)"
+        )
+        assert captured.err == f"{message}\n"
+        assert captured.out.splitlines() == [
+            '::warning::W-GATE-01 required check "Tests (100%25%0D%0A%250A)" is declared in pyproject.toml but '
+            "missing from the main ruleset; the gate requires it anyway; add it (docs/releasing.md)"
+        ]
+
+    def test_w_gate_01_through_the_gate_escapes_a_percent_in_the_base_branch(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        base = "rel%ease"
+        routes = with_pull_request(base={"ref": base})
+        routes[("GET", f"/repos/{REPO}/rules/branches/rel%25ease?per_page={PAGE_SIZE}&page=1")] = [
+            api(200, [status_rule([*STATIC_CONTEXTS, *TESTS_CONTEXTS[:-1]])])
+        ]
+        del routes[RULES]
+        outcome = gate(capsys, routes, environ=ACTIONS, extra_args=["--base", base])
+        assert outcome.code == 0
+        assert annotation_lines(outcome) == [
+            f'::warning::W-GATE-01 required check "{NEWEST_TESTS_CONTEXT}" is declared in pyproject.toml but '
+            "missing from the rel%25ease ruleset; the gate requires it anyway; add it (docs/releasing.md)"
+        ]
+        assert f"missing from the {base} ruleset" in outcome.err
 
 
 def summary_text(*rows: tuple[str, str]) -> str:

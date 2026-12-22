@@ -297,9 +297,9 @@ class HttpsTransport:
             connection.close()
 
 
-def mask_secret(text: str, secret: str | None) -> str:
-    """``text`` with every occurrence of ``secret`` replaced by ``MASK``; ``text`` unchanged when there is no secret."""
-    return text.replace(secret, MASK) if secret else text
+def mask_value(text: str, value: str | None) -> str:
+    """``text`` with every occurrence of ``value`` replaced by ``MASK``; ``text`` unchanged when there is no value."""
+    return text.replace(value, MASK) if value else text
 
 
 def _decode(body: bytes) -> Any:
@@ -371,7 +371,7 @@ class GitHubClient:
         self._token = token
 
     def mask(self, text: str) -> str:
-        return mask_secret(text, self._token)
+        return mask_value(text, self._token)
 
     def failure(self, status: int, method: str, path: str, message: str) -> GitHubError:
         return GitHubError(API_ERROR, status=status, method=method, path=self.mask(path), message=self.mask(message))
@@ -427,11 +427,11 @@ class Reporter:
     def __init__(self, environ: Mapping[str, str]) -> None:
         self._annotate = environ.get(ACTIONS_VARIABLE) == "true"
         self._summary_path = environ.get(SUMMARY_VARIABLE) or None
-        self._secret = environ.get(TOKEN_VARIABLE)
+        self._token = environ.get(TOKEN_VARIABLE)
         self._rows: list[tuple[str, str]] = []
 
     def say(self, line: str) -> None:
-        print(mask_secret(line, self._secret))
+        print(mask_value(line, self._token))
 
     def passed(self, check: str) -> None:
         self.say(f"ok {check}")
@@ -459,7 +459,7 @@ class Reporter:
         if self._summary_path is None:
             return True
         rows = [*self._rows, ("Result", result)]
-        table = "".join(f"| {field} | {_cell(mask_secret(value, self._secret))} |\n" for field, value in rows)
+        table = "".join(f"| {field} | {_cell(mask_value(value, self._token))} |\n" for field, value in rows)
         try:
             with Path(self._summary_path).open("a", encoding="utf-8") as summary:
                 summary.write(f"{SUMMARY_HEADING}\n| Field | Value |\n|---|---|\n{table}\n")
@@ -471,7 +471,7 @@ class Reporter:
         return True
 
     def _complain(self, line: str) -> None:
-        print(mask_secret(line, self._secret), file=sys.stderr)
+        print(mask_value(line, self._token), file=sys.stderr)
 
 
 def _cell(text: str) -> str:

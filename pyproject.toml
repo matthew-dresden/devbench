@@ -21,7 +21,7 @@ dependencies = [
     "boto3>=1.35.0",
     "botocore>=1.35.0",
     "claude-agent-sdk>=0.2.136",
-    "jsonschema>=4.0.0",
+    "jsonschema>=99.0.0",
 ]
 
 # Issue #162 Phase 7 (ADR-21): opt-in Parquet cold archive. The mainline

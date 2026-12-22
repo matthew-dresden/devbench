@@ -19,6 +19,7 @@ The `merge-to-main` workflow uses the title of a pull request into `main` as the
 - The title holds at most 100 characters and no control character (newline, tab or any other).
 - With a scope, the subject must not contain `)` followed by `:` or `!:` and whitespace. python-semantic-release, the reader of the squash subject, ends the scope at the last such `)`, so it would read a different scope and a different breaking marker than this rule does. `fix(api): handle retry (v2): again` is rejected. `fix(api): handle retry (v2) again` is accepted.
 - The subject must not start with `BREAKING CHANGE:` or `BREAKING-CHANGE:`. python-semantic-release, the reader of the squash subject, reads a subject that starts that way as a breaking change whatever the type, so the next release would be a MAJOR one while the `PR title` check printed another bump. Mark a breaking change with `!` before the colon. `chore: BREAKING CHANGE: drop v1` is rejected. `chore!: drop v1` is accepted, and so is `fix: x BREAKING CHANGE: y`.
+- The title must not contain a GitHub skip directive, in any letter case: `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`. The title is the squash commit subject, and GitHub starts no `push` workflow for a commit whose message holds one, so the `release` workflow would not run for the merge and nothing would say so. The title must not contain an em dash either, because the generated `CHANGELOG.md` copies the title and this repository allows none. `fix: skip ci` and `fix: [skip] x` are accepted.
 
 ### Type to bump
 
@@ -114,7 +115,7 @@ The pinned PSR does its work in this order: it writes the changelog, then the `v
 
 ### Dry runs
 
-Three commands run the same steps and change nothing:
+Two commands run the same steps and change nothing, and a third is the real run:
 
 - `make release-dry-run` runs PSR with `--noop` in your clone. It prints the next version or `No release will be made`, and it leaves `git status --porcelain` empty and creates no tag. Run it from a clean checkout of `main`. It skips the `build_command`, so it cannot tell you that `uv.lock` is stale.
 - `gh workflow run release.yml` dispatches the workflow from `main`. The `dry_run` input defaults to `true`, so a dispatch with no inputs is a dry run: PSR runs with `--noop`, `publish` runs with `--dry-run`, nothing is pushed, nothing is created, and the summary says `dry run`.
@@ -204,7 +205,7 @@ Updated devbench v0.6.0 -> v0.6.1
 Build completed successfully!
 ```
 
-PSR prints two `WARNING` lines on every run and neither is a failure. `Token value is missing!` is expected: the PSR step has no token, so it cannot write to GitHub. `failed to detect shell, using default shell` comes from the `build_command`, and its shell name depends on the machine. Never treat a clean log as the pass condition.
+PSR prints two `WARNING` lines on every run and neither is a failure. `Token value is missing!` is expected: there is no token in the environment of the PSR step. That does not make the step unable to write to GitHub, because the checkout in step 1 leaves the App token in the git configuration, a persisted credential that every program the step runs can read. The controls are the exact PSR pin, the `--exclude-newer` date cut-off on the `uvx` install and the guards E-PUB-01 to E-PUB-05, which run before any push. `failed to detect shell, using default shell` comes from the `build_command`, and its shell name depends on the machine. Never treat a clean log as the pass condition.
 
 A breaking change (a `!` before the colon) makes PSR plan a MAJOR release even on 0.x: with `feat!: probe` on top of `0.6.0` the dry run printed `The type of the next release release is: major` and `1.0.0`, and with `feat: probe` it printed `minor` and `0.7.0`.
 
@@ -217,12 +218,12 @@ Every failure maps to one of these states, and a re-run repairs each one.
 | S0: releasable commits after the newest tag | commits and tags locally | guards, pushes atomically, creates the release | green, `Released X` | none needed |
 | S1: only non-releasable commits | `No release will be made` | pushes nothing; the release exists, or I-PUB-05 | green, `No release` | none needed |
 | S2: `HEAD` is the tagged release commit | nothing to do | the release exists | green | none needed |
-| S3: the tag exists and its GitHub release is missing (an earlier run failed after the push) | nothing to do | creates the release | green, `Created missing GitHub release X` | re-run, or any later merge |
+| S3: the tag exists and its GitHub release is missing (an earlier run failed after the push) | nothing to do | creates the release | green, `Created missing GitHub release X` | dispatch `gh workflow run release.yml -f dry_run=false`. A re-run or a later merge that releases nothing also works. A later merge that does release does not, because only the newest tag gets its release, so the older release stays missing |
 | S4: an earlier atomic push failed | recomputes the same version | pushes | green | re-run |
 | S5: a guard fails (E-PUB-01 to E-PUB-05) | made the local commit and tag | refuses, pushes nothing | red | fix the cause on `main` through a pull request, for example refresh a stale `uv.lock`; the next run returns to S0 |
 | S6: PSR or `uvx` fails (network, configuration) | error | not reached | red, nothing pushed | re-run; fix a configuration error through a pull request |
 | S7: a commit that is not conventional landed by break-glass | ignores it | W-PUB-01 | green, with a warning | the next releasable merge releases it |
-| Concurrency: a writer is already running | n/a | n/a | queued in `main-writer` | GitHub keeps one pending run per group and cancels an older pending one. A cancelled `merge-to-main` dispatch must be dispatched again. A cancelled pending `release` run is harmless, because the next run releases everything since the newest tag. Dispatch the next merge only after the previous release run ends, or the two merges are released as one version |
+| Concurrency: a writer is already running | n/a | n/a | queued in `main-writer` | GitHub keeps one pending run per group, and any newer run replaces an older pending one, a dry-run dispatch included. A replaced `merge-to-main` dispatch must be dispatched again. A replaced pending `release` run, the one a push started, does not release its merge: the next push or a `-f dry_run=false` dispatch releases everything since the newest tag, so dispatch it when no other push is coming. Dispatch the next merge only after the previous release run ends, or the two merges are released as one version |
 
 ### Cautions
 
@@ -230,6 +231,7 @@ Every failure maps to one of these states, and a re-run repairs each one.
 - To create a missing release again for a test, delete the release with `gh release delete <tag> --yes` and omit `--cleanup-tag`: the `release-tags` ruleset forbids deleting the tag. Then dispatch with `-f dry_run=false`.
 - GitHub's documentation does not describe the body of the `422` that `POST /releases` answers when the release already exists. `publish` treats a `422` whose error code is `already_exists` as I-PUB-04 and every other `422` as E-PUB-07; the `already_exists` code is observed in operation, not documented.
 - A re-run executes the code on the tip of `main`, so a merge that landed between the first run and the re-run changes what the re-run releases. Dispatch nothing else until a recovery run ends.
+- A merge whose subject holds a skip directive (see [Grammar](#grammar)) starts no `release` run. The gate and the `PR title` check refuse such a title, so this happens only through break-glass or a squash subject edited by hand. Run `gh workflow run release.yml -f dry_run=false`: it releases everything since the newest tag, that merge included.
 
 ## Break-glass
 
@@ -382,7 +384,7 @@ Two configuration errors carry no id and exit 3. A rules failure prints the `E-T
 
 ### Release messages
 
-Every refusal or failure of the release step has an id. Placeholders such as `<tag>` stand for values `publish` fills in. The exit code is the one `python3 tools/release_ops.py publish` returns: 0 done, 1 refused before any push, 2 usage error, 3 configuration error, 4 the push or GitHub failed. An `I-PUB` message goes to standard output with exit 0, and a `W-PUB` message is a warning that leaves the exit code alone. A refusal before the push leaves the remote as it was, so the run can be repeated once the cause is fixed. Under GitHub Actions a refusal or a warning is also an `::error::` or `::warning::` annotation.
+Every refusal or failure of the release step has an id. Placeholders such as `<tag>` stand for values `publish` fills in. The exit code is the one `python3 tools/release_ops.py publish` returns: 0 done, 1 refused before any push, 2 usage error, 3 configuration error, 4 the push or GitHub failed. An `I-PUB` message goes to standard output with exit 0, and a `W-PUB` message is a warning that leaves the exit code alone. A refusal before the push leaves the remote as it was, so the run can be repeated once the cause is fixed. A job summary that cannot be written after a real push exits 3 although the release is done: the release is done, so do not run it again expecting another result. Under GitHub Actions a refusal or a warning is also an `::error::` or `::warning::` annotation.
 
 | ID | Message | Exit | Cause and fix |
 |---|---|---|---|
@@ -392,7 +394,7 @@ Every refusal or failure of the release step has an id. Placeholders such as `<t
 | E-PUB-04 | `release commit touches files outside the tracked set: <files>` | 1 | The release commit changed a file that [Tracked files](#tracked-files) does not list. Nothing was pushed. Find what wrote the file, for example a `build_command` that does more than refresh `uv.lock`. |
 | E-PUB-05 | `uv.lock changes more than the <package> version line; refresh uv.lock on main through a PR first` | 1 | `uv.lock` on `main` was stale or came from an older uv, so `uv lock` rewrote more than the version line. Nothing was pushed. Merge a `build: refresh uv.lock` pull request, then run again. |
 | E-PUB-06 | `atomic push of <branch> and tag <tag> failed; neither ref changed: <git stderr>` | 4 | The remote refused the push, so neither ref moved. The usual cause is a ruleset that does not list the release App as a bypass actor (`main-protection`, `main-merge-gate` or `release-tags`), or a token that lacks contents write. Fix it and run again (state S4). |
-| E-PUB-07 | `GitHub API error (HTTP <status>) on <METHOD> <path>: <message>` | 4 | A GitHub call failed after the push. The tag exists, and the next run creates the missing release (state S3). 401 and 403 point at the App token or its permissions, and 5xx at GitHub. `HTTP 0` means the request got no answer. |
+| E-PUB-07 | `GitHub API error (HTTP <status>) on <METHOD> <path>: <message>` | 4 | A GitHub call failed. After a real push the tag exists, and the next run creates the missing release (state S3). The release lookup fails the same way in a re-run or a dry run, where nothing was pushed by that run. 401 and 403 point at the App token or its permissions, and 5xx at GitHub. `HTTP 0` means the request got no answer. |
 | E-PUB-08 | `GH_TOKEN is not set` | 3 | The workflow takes the token from the App token step. When you run the tool by hand, export `GH_TOKEN` first. |
 | E-PUB-09 | `config error: <table> is missing <key>`, `config error: <table> <key> must be <expected>`, or an `E-TITLE-2x` error from `load_rules` printed as it is | 3 | `pyproject.toml` lacks a key that the tracked-file list needs (`version_toml`, the changelog file, `project.name`), holds one of the wrong shape, or the title rules in it are malformed. Fix the file through a pull request. |
 | E-PUB-10 | `--before <sha> is not HEAD or an ancestor of HEAD` | 1 | The starting commit that the workflow passed is not in the history of `HEAD`, so something rewrote the branch during the run. Nothing was pushed. Run again. |

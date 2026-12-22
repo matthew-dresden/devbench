@@ -25,6 +25,12 @@ E-TITLE-10 is a second addition to the Section 4.1 catalog, in the same way: a s
 ``BREAKING CHANGE:`` or ``BREAKING-CHANGE:`` is refused, because PSR reads such a subject as a breaking
 change whatever the type, so the ``PR title`` check would print a bump that release would not use.
 
+E-TITLE-11 and E-TITLE-12 are a third and a fourth addition, after E-TITLE-10 and in this order. GitHub starts no
+``push`` workflow for a commit whose message holds a skip directive (``[skip ci]`` and four more), and the squash
+subject is the title, so a title that holds one would merge and never be released: E-TITLE-11 refuses it, in any
+letter case and anywhere in the title. The title is copied into the changelog, which holds no em dash, so
+E-TITLE-12 refuses a title with U+2014. Tests build that character with ``chr(0x2014)``.
+
 A pyproject the TOML parser cannot cope with (nesting beyond the recursion limit, an
 integer beyond the digit limit) is the same config error as invalid TOML. A
 ``GITHUB_STEP_SUMMARY`` that cannot be written is reported on one stderr line, with
@@ -118,6 +124,16 @@ MSG_BREAKING_SUBJECT = (
     'invalid PR title: the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
     'mark a breaking change with "!" before the colon'
 )
+
+# E-TITLE-11 and E-TITLE-12 (a third and a fourth addition to the Section 4.1 catalog): after E-TITLE-10, in this order.
+# GitHub, "Skipping workflow runs": a push whose head commit message holds one of these starts no workflow.
+SKIP_DIRECTIVES = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")
+MSG_SKIP_DIRECTIVE = (
+    'invalid PR title: the title must not contain a GitHub skip directive ("[skip ci]", "[ci skip]", "[no ci]", '
+    '"[skip actions]" or "[actions skip]"), because the release workflow would not run for the merge'
+)
+EM_DASH = chr(0x2014)
+MSG_EM_DASH = "invalid PR title: the title must not contain an em dash; it is copied into the changelog"
 
 # Section 14.1, verbatim. argparse ends its help with one newline.
 HELP_TEXT = """\
@@ -485,7 +501,87 @@ ORDER_CASES = [
     ),
 ]
 
-ALL_ERROR_CASES = [*ERROR_TABLE, *BREAKING_SUBJECT_CASES, *ORDER_CASES]
+
+def _mixed_case(text: str) -> str:
+    """``text`` with every second letter upper-cased, so the case differs from the lower and the upper form."""
+    return "".join(char.upper() if index % 2 else char for index, char in enumerate(text))
+
+
+def _skip_directive_cases() -> list[object]:
+    cases: list[object] = []
+    for directive in SKIP_DIRECTIVES:
+        name = directive.strip("[]").replace(" ", "-")
+        titles = {
+            "end": f"fix: real fix {directive}",
+            "start": f"fix: {directive} real fix",
+            "middle": f"fix: real {directive} fix",
+            "alone": f"fix: {directive}",
+            "upper": f"fix: real fix {directive.upper()}",
+            "title-case": f"fix: real fix {directive.title()}",
+            "mixed-case": f"fix: real fix {_mixed_case(directive)}",
+            "scope": f"feat(api): add a thing {directive}",
+            "bang": f"feat!: add a thing {directive}",
+            "scope-and-bang": f"fix(api)!: add a thing {directive}",
+            "pr-number-suffix": f"fix: real fix {directive} (#12)",
+            "twice": f"fix: {directive} real fix {directive}",
+        }
+        cases.extend(
+            pytest.param(title, MSG_SKIP_DIRECTIVE, id=f"E-TITLE-11-{name}-{kind}") for kind, title in titles.items()
+        )
+    return cases
+
+
+# E-TITLE-11: the title holds a skip directive. E-TITLE-12: the title holds U+2014.
+SKIP_DIRECTIVE_CASES = _skip_directive_cases()
+EM_DASH_CASES = [
+    pytest.param(f"fix: a {EM_DASH} b", MSG_EM_DASH, id="E-TITLE-12-middle"),
+    pytest.param(f"fix: {EM_DASH} b", MSG_EM_DASH, id="E-TITLE-12-start"),
+    pytest.param(f"fix: a{EM_DASH}", MSG_EM_DASH, id="E-TITLE-12-end"),
+    pytest.param(f"fix: {EM_DASH}", MSG_EM_DASH, id="E-TITLE-12-alone"),
+    pytest.param(f"feat(api): add a {EM_DASH} b", MSG_EM_DASH, id="E-TITLE-12-scope"),
+    pytest.param(f"feat!: add a {EM_DASH} b", MSG_EM_DASH, id="E-TITLE-12-bang"),
+    pytest.param(f"fix: a {EM_DASH} b (#12)", MSG_EM_DASH, id="E-TITLE-12-pr-number-suffix"),
+    pytest.param(f"fix: a {EM_DASH}{EM_DASH} b", MSG_EM_DASH, id="E-TITLE-12-twice"),
+]
+# E-TITLE-11 and E-TITLE-12 come after every other check, and E-TITLE-11 before E-TITLE-12.
+NEW_RULE_ORDER_CASES = [
+    pytest.param("fix: BREAKING CHANGE: x [skip ci]", MSG_BREAKING_SUBJECT, id="order-breaking-before-skip-directive"),
+    pytest.param(f"fix: BREAKING CHANGE: x {EM_DASH}", MSG_BREAKING_SUBJECT, id="order-breaking-before-em-dash"),
+    pytest.param("fix(a): f(x): y [skip ci]", MSG_AMBIGUOUS, id="order-ambiguity-before-skip-directive"),
+    pytest.param(f"fix(a): f(x): y {EM_DASH}", MSG_AMBIGUOUS, id="order-ambiguity-before-em-dash"),
+    pytest.param("fix: x [skip ci]\n", MSG_CONTROL, id="order-control-before-skip-directive"),
+    pytest.param(f"fix: x {EM_DASH}\n", MSG_CONTROL, id="order-control-before-em-dash"),
+    pytest.param(
+        _title_of_length(101, "fix: [skip ci] "),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="order-length-before-skip-directive",
+    ),
+    pytest.param(
+        _title_of_length(101, f"fix: {EM_DASH} "),
+        "invalid PR title: title is 101 characters; the limit is 100",
+        id="order-length-before-em-dash",
+    ),
+    pytest.param("[skip ci] fix: x", MSG_SHAPE, id="order-shape-before-skip-directive"),
+    pytest.param("Feat: x [skip ci]", 'invalid PR title: type "Feat" is not allowed', id="order-type-before-skip"),
+    pytest.param(
+        "feat(API): x [skip ci]",
+        'invalid PR title: scope "API" must match [a-z0-9][a-z0-9._/,-]*',
+        id="order-scope-before-skip-directive",
+    ),
+    pytest.param("fix:[skip ci]", MSG_SEPARATOR, id="order-separator-before-skip-directive"),
+    pytest.param("fix: x [skip ci] ", MSG_WHITESPACE, id="order-whitespace-before-skip-directive"),
+    pytest.param(f"fix: [skip ci] {EM_DASH}", MSG_SKIP_DIRECTIVE, id="order-skip-directive-before-em-dash"),
+    pytest.param(f"fix: {EM_DASH} [skip ci]", MSG_SKIP_DIRECTIVE, id="order-skip-directive-before-em-dash-reversed"),
+]
+
+ALL_ERROR_CASES = [
+    *ERROR_TABLE,
+    *BREAKING_SUBJECT_CASES,
+    *ORDER_CASES,
+    *SKIP_DIRECTIVE_CASES,
+    *EM_DASH_CASES,
+    *NEW_RULE_ORDER_CASES,
+]
 
 # Each row: id, pyproject text (None means the file does not exist), message.
 CONFIG_ERROR_CASES = [
@@ -745,6 +841,23 @@ VALID_TITLES = [
     pytest.param(
         "feat(api)!: add BREAKING CHANGE: y", "feat", "api", True, "breaking", id="E-TITLE-10-decoy-scope-and-bang"
     ),
+    # E-TITLE-11 needs the exact bracketed text, one space and a known word order; E-TITLE-12 needs U+2014 itself.
+    pytest.param("fix: skip ci", "fix", None, False, "patch", id="E-TITLE-11-decoy-no-brackets"),
+    pytest.param("fix: ci skip", "fix", None, False, "patch", id="E-TITLE-11-decoy-no-brackets-reversed"),
+    pytest.param("fix: [skip] x", "fix", None, False, "patch", id="E-TITLE-11-decoy-one-word"),
+    pytest.param("fix: [skipci]", "fix", None, False, "patch", id="E-TITLE-11-decoy-no-space"),
+    pytest.param("fix: [skip  ci]", "fix", None, False, "patch", id="E-TITLE-11-decoy-two-spaces"),
+    pytest.param("fix: [skip-ci]", "fix", None, False, "patch", id="E-TITLE-11-decoy-hyphen"),
+    pytest.param("fix: [skip ci", "fix", None, False, "patch", id="E-TITLE-11-decoy-unclosed"),
+    pytest.param("fix: skip ci]", "fix", None, False, "patch", id="E-TITLE-11-decoy-unopened"),
+    pytest.param("fix: (skip ci)", "fix", None, False, "patch", id="E-TITLE-11-decoy-parentheses"),
+    pytest.param("fix: [no  ci]", "fix", None, False, "patch", id="E-TITLE-11-decoy-no-ci-two-spaces"),
+    pytest.param("fix: [skip actions", "fix", None, False, "patch", id="E-TITLE-11-decoy-skip-actions-unclosed"),
+    pytest.param("fix: [ skip ci ]", "fix", None, False, "patch", id="E-TITLE-11-decoy-inner-spaces"),
+    pytest.param("fix: a \u2013 b", "fix", None, False, "patch", id="E-TITLE-12-decoy-en-dash"),
+    pytest.param("fix: a \u2015 b", "fix", None, False, "patch", id="E-TITLE-12-decoy-horizontal-bar"),
+    pytest.param("fix: a \u2212 b", "fix", None, False, "patch", id="E-TITLE-12-decoy-minus-sign"),
+    pytest.param("fix: a - b", "fix", None, False, "patch", id="E-TITLE-12-decoy-hyphen-minus"),
     pytest.param("docs: \u65e5\u672c\u8a9e", "docs", None, False, "none", id="non-ascii-only-subject"),
     pytest.param("feat: add \U0001f680 launch", "feat", None, False, "minor", id="astral-plane-subject"),
     pytest.param(
@@ -865,6 +978,8 @@ class TestValidate:
             pytest.param("feat:" + "y" * 120, MSG_SEPARATOR, id="separator"),
             pytest.param("feat:  " + "y" * 120, MSG_WHITESPACE, id="whitespace"),
             pytest.param("fix: BREAKING CHANGE: " + "y" * 120, MSG_BREAKING_SUBJECT, id="breaking-subject"),
+            pytest.param("fix: [skip ci] " + "y" * 120, MSG_SKIP_DIRECTIVE, id="skip-directive"),
+            pytest.param(f"fix: {EM_DASH} " + "y" * 120, MSG_EM_DASH, id="em-dash"),
         ],
     )
     def test_enforce_length_false_still_applies_every_other_check(
@@ -1722,6 +1837,37 @@ class TestGithubActionsOutput:
         assert text.startswith("# existing\n")
         assert MSG_BREAKING_SUBJECT in text
 
+    @pytest.mark.parametrize(
+        ("title", "reason"),
+        [
+            pytest.param("fix: real fix [skip ci]", MSG_SKIP_DIRECTIVE, id="skip-ci"),
+            pytest.param("feat: new thing [Skip CI]", MSG_SKIP_DIRECTIVE, id="skip-ci-mixed-case"),
+            pytest.param("fix(api)!: x [actions skip]", MSG_SKIP_DIRECTIVE, id="actions-skip-scope-and-bang"),
+            pytest.param(f"fix: a {EM_DASH} b", MSG_EM_DASH, id="em-dash"),
+            pytest.param(f"feat(api)!: a {EM_DASH} b", MSG_EM_DASH, id="em-dash-scope-and-bang"),
+        ],
+    )
+    def test_ac8_the_skip_directive_and_em_dash_failures_are_annotated_and_summarised_like_every_other_failure(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        pyproject: Path,
+        title: str,
+        reason: str,
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# existing\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        outcome = _check(capsys, pyproject, title)
+        assert outcome.code == 1
+        assert (outcome.out + outcome.err).splitlines().count(f"::error title=PR title::{reason}") == 1
+        assert outcome.err == _failure_stderr(reason)
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# existing\n")
+        assert reason in text
+
     def test_ac8_each_run_appends_and_none_overwrites(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -2068,6 +2214,16 @@ CORPUS_SUBJECTS: tuple[str, ...] = (
     "BREAKING-CHANGE: x",
     "BREAKING CHANGE:x",
     "x BREAKING CHANGE: y",
+    "x [skip ci]",
+    "[CI SKIP] x",
+    "x [No Ci] y",
+    "[skip actions]",
+    "x [Actions Skip]",
+    "x [skip] ci",
+    "x [skip  ci]",
+    f"a {EM_DASH} b",
+    f"{EM_DASH}",
+    "a \u2013 b",
 )
 
 
@@ -2108,11 +2264,12 @@ class TestPsrSubsetProperty:
     scope group read another scope (and so possibly another breaking flag).
     """
 
-    def test_the_validator_accepts_exactly_the_grammar_titles_that_the_two_subject_rules_leave(
+    def test_the_validator_accepts_exactly_the_grammar_titles_that_the_four_extra_rules_leave(
         self, rules: ct.TitleRules
     ) -> None:
         # The corpus holds no control character and no title over 100 characters, so the grammar, the
-        # ambiguity rule and the breaking-subject rule alone decide acceptance (the oracle).
+        # ambiguity rule, the breaking-subject rule, the skip-directive rule and the em dash rule alone decide
+        # acceptance (the oracle).
         psr_breaking = re.compile(PSR_BREAKING_PATTERN)
         assert not any(unicodedata.category(char) == "Cc" for title in CORPUS for char in title)
         assert all(len(title) <= 100 for title in CORPUS)
@@ -2127,8 +2284,11 @@ class TestPsrSubsetProperty:
                 and AMBIGUITY_PATTERN.search(match.group("subject")) is not None
             )
             breaking_subject = match is not None and psr_breaking.match(match.group("subject")) is not None
+            skip_directive = any(directive in title.lower() for directive in SKIP_DIRECTIVES)
+            em_dash = EM_DASH in title
             rejected_by_rule += ambiguous
-            if ct.validate(title, rules).valid != (match is not None and not ambiguous and not breaking_subject):
+            accepted = match is not None and not (ambiguous or breaking_subject or skip_directive or em_dash)
+            if ct.validate(title, rules).valid != accepted:
                 disagreements.append(title)
         assert rejected_by_rule >= 100
         assert disagreements == []
@@ -2153,6 +2313,24 @@ class TestPsrSubsetProperty:
                 violations.append(f"{title!r}: PSR reads {reading}, validator {verdict}")
         assert len(accepted) >= 200
         assert violations == []
+
+    def test_ac7_no_accepted_title_holds_a_skip_directive_or_an_em_dash(self, rules: ct.TitleRules) -> None:
+        # GitHub would start no push workflow for a squash subject with a directive, so the merge would never be
+        # released; the changelog copies the title and holds no em dash. Neither may be accepted.
+        accepted = [title for title in CORPUS if ct.validate(title, rules).valid]
+        assert len(accepted) >= 200
+        assert [title for title in accepted if any(d in title.lower() for d in SKIP_DIRECTIVES)] == []
+        assert [title for title in accepted if EM_DASH in title] == []
+        refused = [title for title in CORPUS if ct.validate(title, rules).reason == MSG_SKIP_DIRECTIVE]
+        assert len(refused) >= 100
+        assert all(any(d in title.lower() for d in SKIP_DIRECTIVES) for title in refused)
+        dashed = [title for title in CORPUS if ct.validate(title, rules).reason == MSG_EM_DASH]
+        assert len(dashed) >= 100
+        assert all(EM_DASH in title for title in dashed)
+        # The decoys stay accepted: the corpus holds them, so a rule that is too wide would be seen.
+        for decoy in ("x [skip] ci", "x [skip  ci]", "a \u2013 b"):
+            assert decoy in CORPUS_SUBJECTS
+            assert any(title.endswith(f": {decoy}") for title in accepted)
 
     def test_ac7_no_accepted_title_has_a_subject_that_psr_reads_as_a_breaking_change(
         self, rules: ct.TitleRules
@@ -2207,6 +2385,62 @@ class TestPsrSubsetProperty:
         assert not_rejected == []
         ambiguous = [title for title in CORPUS if ct.validate(title, rules).reason == MSG_AMBIGUOUS]
         assert sorted(ambiguous) == sorted(divergent)
+
+
+# ---------------------------------------------------------------------------
+# E-TITLE-11 and E-TITLE-12: the constants the rules are built from, and the real command line.
+# ---------------------------------------------------------------------------
+
+
+class TestSkipDirectiveAndEmDashRules:
+    def test_the_directive_list_is_the_five_strings_of_githubs_documentation(self) -> None:
+        assert ct.SKIP_DIRECTIVES == SKIP_DIRECTIVES
+
+    def test_the_message_is_built_from_the_directive_list_and_names_each_directive(self) -> None:
+        assert ct.MSG_SKIP_DIRECTIVE == MSG_SKIP_DIRECTIVE
+        assert all(f'"{directive}"' in ct.MSG_SKIP_DIRECTIVE for directive in ct.SKIP_DIRECTIVES)
+
+    def test_the_em_dash_message_is_pinned(self) -> None:
+        assert ct.MSG_EM_DASH == MSG_EM_DASH
+
+    def test_the_tool_source_holds_no_em_dash_character(self) -> None:
+        assert EM_DASH not in TOOL_PATH.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("directive", SKIP_DIRECTIVES)
+    def test_every_letter_case_of_every_directive_is_refused(self, rules: ct.TitleRules, directive: str) -> None:
+        forms = {directive, directive.upper(), directive.title(), directive.swapcase(), _mixed_case(directive)}
+        assert len(forms) >= 3
+        for form in forms:
+            assert ct.validate(f"fix: x {form}", rules).reason == MSG_SKIP_DIRECTIVE, form
+
+    def test_the_directive_is_found_in_a_title_the_gate_builds_with_a_pr_number(self, rules: ct.TitleRules) -> None:
+        verdict = ct.validate("fix: x [skip ci] (#12)", rules, enforce_length=False)
+        assert verdict.reason == MSG_SKIP_DIRECTIVE
+
+    def test_a_refused_title_has_no_commit_type_scope_or_bump(self, rules: ct.TitleRules) -> None:
+        for title in ("fix: x [skip ci]", f"fix: a {EM_DASH} b"):
+            verdict = ct.validate(title, rules)
+            assert (verdict.valid, verdict.commit_type, verdict.scope, verdict.breaking, verdict.bump) == (
+                False,
+                None,
+                None,
+                False,
+                None,
+            )
+
+    def test_the_script_refuses_a_skip_directive_with_exit_1(self) -> None:
+        result = _run_tool("--title", "fix: real fix [skip ci]")
+        assert (result.returncode, result.stdout) == (1, "")
+        assert result.stderr == _failure_stderr(MSG_SKIP_DIRECTIVE)
+
+    def test_the_script_refuses_an_em_dash_with_exit_1(self) -> None:
+        result = _run_tool("--title-env", "PR_TITLE", extra_env={"PR_TITLE": f"fix: a {EM_DASH} b"})
+        assert (result.returncode, result.stdout) == (1, "")
+        assert result.stderr == _failure_stderr(MSG_EM_DASH)
+
+    def test_the_script_accepts_the_decoys(self) -> None:
+        result = _run_tool("--title", "fix: skip ci")
+        assert (result.returncode, result.stdout, result.stderr) == (0, "valid: fix: skip ci\nbump: patch\n", "")
 
 
 # ---------------------------------------------------------------------------

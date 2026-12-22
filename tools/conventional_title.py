@@ -2,10 +2,9 @@
 """conventional_title: validate a pull request title as a conventional commit.
 
 The merge-to-main workflow, through ``tools/release_ops.py merge``, uses the title of a pull
-request into main as the squash commit subject on main, and validates it with this module. A
-release workflow that will read that subject with python-semantic-release (PSR) to choose the
-next version is still planned. This tool accepts exactly the titles of one fixed grammar
-(spec 1 section 4.1)::
+request into main as the squash commit subject on main, and validates it with this module. The
+release workflow reads that subject with python-semantic-release (PSR) to choose the next
+version. This tool accepts exactly the titles of one fixed grammar (spec 1 section 4.1)::
 
     <type>[(<scope>)][!]: <subject>
 
@@ -17,15 +16,19 @@ title matches PSR's conventional-commit header regex with the same type, scope a
 breaking flag.
 
 The checks run in this order and stop at the first failure: empty, control character,
-length, header shape, type allowed, scope, subject, ambiguity, breaking subject. A valid
-title gets a bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch``
-for ``patch_tags``, else ``none``.
+length, header shape, type allowed, scope, subject, ambiguity, breaking subject, skip
+directive, em dash. A valid title gets a bump: ``breaking`` for ``!``, else ``minor`` for
+``minor_tags``, else ``patch`` for ``patch_tags``, else ``none``.
 
-Two checks go beyond the section 4.1 grammar, so that PSR reads every accepted title as the
-type, scope and bump this tool reports. E-TITLE-09 (ambiguity) refuses a subject that would
-make PSR read another scope. E-TITLE-10 (breaking subject) refuses a subject that starts with
-``BREAKING CHANGE:`` or ``BREAKING-CHANGE:``, which PSR reads as a breaking change whatever
-the type.
+Four checks go beyond the section 4.1 grammar. The first two make PSR read every accepted title
+as the type, scope and bump this tool reports. E-TITLE-09 (ambiguity) refuses a subject that
+would make PSR read another scope. E-TITLE-10 (breaking subject) refuses a subject that starts
+with ``BREAKING CHANGE:`` or ``BREAKING-CHANGE:``, which PSR reads as a breaking change whatever
+the type. The last two keep the release itself intact, because the title is the squash commit
+subject. E-TITLE-11 (skip directive) refuses a title that holds a GitHub skip directive in any
+letter case, because GitHub starts no ``push`` workflow for such a commit, so the release
+workflow would not run for the merge. E-TITLE-12 (em dash) refuses a title that holds an em
+dash, because PSR copies the title into ``CHANGELOG.md``, where this repository allows none.
 
 Usage:
     python3 tools/conventional_title.py (--title TITLE | --title-env NAME) [--pyproject PATH]
@@ -118,6 +121,19 @@ AMBIGUOUS_SUBJECT = re.compile(r"\)!?:\s")
 # is case sensitive (PSR compiles it with the UNICODE flag only), so "Breaking change:" is fine.
 PSR_BREAKING_CHANGE = re.compile(r"BREAKING[ -]CHANGE:\s?(.*)")
 
+# E-TITLE-11 (a third rule beyond the section 4.1 grammar). GitHub documentation, "Skipping
+# workflow runs": a push event whose head commit message contains one of these starts no
+# workflow, and the title of a pull request into main is the squash commit subject. A merge
+# titled with one would never run the release workflow, with no failure anywhere. They are
+# matched anywhere in the title, in any letter case. This one tuple is the single source for the
+# check and for its message, and the tests import it.
+SKIP_DIRECTIVES = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")
+
+# E-TITLE-12 (a fourth rule beyond the section 4.1 grammar). The generated CHANGELOG.md copies
+# the title, and this repository allows no em dash in a tracked file. The character is built
+# from its code point so that this source holds none.
+EM_DASH = chr(0x2014)
+
 # A title read loosely, only to explain why the grammar rejected it: a word, an optional
 # parenthesised scope that ends at the first ")" followed by an optional "!" and ":", an
 # optional "!", a ":", and everything after the colon.
@@ -137,6 +153,13 @@ MSG_BREAKING_SUBJECT = (
     INVALID_PREFIX + 'the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
     'mark a breaking change with "!" before the colon'
 )
+MSG_SKIP_DIRECTIVE = (
+    INVALID_PREFIX
+    + "the title must not contain a GitHub skip directive ("
+    + ", ".join(f'"{directive}"' for directive in SKIP_DIRECTIVES[:-1])
+    + f' or "{SKIP_DIRECTIVES[-1]}"), because the release workflow would not run for the merge'
+)
+MSG_EM_DASH = INVALID_PREFIX + "the title must not contain an em dash; it is copied into the changelog"
 EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
 
 CONFIG_PREFIX = "config error: "
@@ -267,6 +290,16 @@ def _text_failure(title: str, *, enforce_length: bool) -> str | None:
     return None
 
 
+def _release_failure(title: str) -> str | None:
+    """E-TITLE-11 and E-TITLE-12, in this order: the checks that keep the release itself intact."""
+    lowered = title.lower()
+    if any(directive in lowered for directive in SKIP_DIRECTIVES):
+        return MSG_SKIP_DIRECTIVE
+    if EM_DASH in title:
+        return MSG_EM_DASH
+    return None
+
+
 def _diagnose(title: str, rules: TitleRules) -> str:
     """Why the grammar rejected ``title``: E-TITLE-04 to E-TITLE-08, the first failing check."""
     shape = HEADER_SHAPE.fullmatch(title)
@@ -316,6 +349,9 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
         return _rejected(MSG_AMBIGUOUS)
     if PSR_BREAKING_CHANGE.match(match["subject"]) is not None:
         return _rejected(MSG_BREAKING_SUBJECT)
+    reason = _release_failure(title)
+    if reason is not None:
+        return _rejected(reason)
     return TitleVerdict(
         valid=True,
         reason=None,

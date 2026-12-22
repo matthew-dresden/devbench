@@ -3767,3 +3767,97 @@ def test_releasing_doc_names_the_psr_pin_variable_not_its_value() -> None:
     assert "`PSR_VERSION`" in section
     assert "never a project dependency" in section
     assert _make_variables(_makefile_text())["PSR_VERSION"] not in _read_text(RELEASING_DOC)
+
+
+# ---------------------------------------------------------------------------
+# PR C fix round: what the reviews found false or missing in docs/releasing.md
+# ---------------------------------------------------------------------------
+
+# Sentences the reviews showed to be false; each is wrong for the reason in the comment next to it.
+FALSE_RELEASE_CLAIMS = (
+    "Three commands run the same steps and change nothing",  # the third one (dry_run=false) is a real run
+    "cannot write to GitHub",  # the checkout persists the App token, which everything the PSR step runs can read
+    "re-run, or any later merge",  # a later merge that releases never creates an older missing release
+    "is harmless, because the next run releases",  # a newer run, a dry run included, replaces a pending run
+    "A GitHub call failed after the push",  # the lookup also fails in a re-run or a dry run, before any push
+)
+
+
+@pytest.mark.parametrize("claim", FALSE_RELEASE_CLAIMS)
+def test_releasing_doc_makes_none_of_the_claims_the_reviews_found_false(claim: str) -> None:
+    assert claim not in _read_text(RELEASING_DOC)
+
+
+def test_releasing_doc_says_the_credential_the_checkout_persists_is_readable_by_the_psr_step() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "What the PSR log says")
+    (paragraph,) = [text for text in section.split("\n\n") if text.startswith("PSR prints two `WARNING` lines")]
+    assert "persisted credential" in paragraph
+    assert "no token in the environment of the PSR step" in paragraph
+    # The controls the page names are the ones that exist: the exact pin, the date cut-off and the guards.
+    for control in ("pin", "`--exclude-newer`", "E-PUB-01 to E-PUB-05"):
+        assert control in paragraph, f"the paragraph does not name the control `{control}`"
+
+
+def test_releasing_doc_dry_runs_name_two_commands_that_change_nothing_and_one_real_run() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Dry runs")
+    assert section.count("change nothing") >= 1
+    intro = section.split("\n- ", 1)[0]
+    assert "Two commands" in intro
+    assert "third" in intro and "real run" in intro
+
+
+def test_releasing_doc_s3_recovery_is_a_dispatch_because_a_later_releasing_merge_never_creates_the_old_release() -> (
+    None
+):
+    rows = _table_rows(_doc_section(RELEASING_DOC, RELEASE_SECTION, "States and recovery"), STATE_ROW)
+    (row,) = rows["S3"]
+    assert "gh workflow run release.yml -f dry_run=false" in row
+    assert "newest tag" in row
+    assert "later merge that releases" in row
+
+
+def test_releasing_doc_concurrency_row_says_any_newer_run_replaces_a_pending_one_and_how_to_recover() -> None:
+    rows = _table_rows(_doc_section(RELEASING_DOC, RELEASE_SECTION, "States and recovery"), STATE_ROW)
+    (row,) = rows["Concurrency"]
+    assert "dry-run dispatch" in row
+    assert "replaces" in row
+    assert "the next push" in row
+    assert "-f dry_run=false" in row
+
+
+def test_releasing_doc_release_messages_warn_that_a_summary_failure_after_a_push_exits_3_with_the_release_done() -> (
+    None
+):
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    intro = section.split("| ID |", 1)[0]
+    assert "job summary that cannot be written" in intro
+    assert "exits 3" in intro
+    assert "the release is done" in intro
+    assert "do not run it again expecting another result" in intro
+
+
+def test_releasing_doc_e_pub_07_row_names_the_lookup_of_a_rerun_and_of_a_dry_run() -> None:
+    section = _doc_section(RELEASING_DOC, "Troubleshooting by message id", RELEASE_MESSAGES_HEADING)
+    (row,) = _table_rows(section, PUBLISH_MESSAGE_ROW)["E-PUB-07"]
+    assert "release lookup" in row
+    assert "re-run or a dry run" in row
+    assert "nothing was pushed" in row.lower()
+
+
+def test_releasing_doc_grammar_refuses_skip_directives_and_em_dashes_in_one_bullet() -> None:
+    grammar = _doc_section(RELEASING_DOC, "The PR title rule", "Grammar")
+    (rule,) = [line for line in grammar.splitlines() if "skip directive" in line]
+    assert rule.startswith("- ")
+    assert all(f"`{directive}`" in rule for directive in ct.SKIP_DIRECTIVES)
+    assert "any letter case" in rule
+    assert "em dash" in rule
+    assert "`release` workflow" in rule
+    assert "`CHANGELOG.md`" in rule
+
+
+def test_releasing_doc_recovers_a_merge_that_started_no_release_run_with_a_real_dispatch() -> None:
+    section = _doc_section(RELEASING_DOC, RELEASE_SECTION, "Cautions")
+    (caution,) = [line for line in section.splitlines() if "skip directive" in line]
+    assert caution.startswith("- ")
+    assert "break-glass" in caution
+    assert "gh workflow run release.yml -f dry_run=false" in caution

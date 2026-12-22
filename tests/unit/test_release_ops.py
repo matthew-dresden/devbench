@@ -549,6 +549,25 @@ BREAKING_SUBJECT_REASON = (
     'mark a breaking change with "!" before the colon'
 )
 
+# E-TITLE-11 and E-TITLE-12: GitHub starts no push workflow for a commit message with a skip directive, so the
+# Release run would not exist; and the title is copied into the changelog, which holds no em dash.
+SKIP_DIRECTIVES = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")
+SKIP_DIRECTIVE_REASON = (
+    'the title must not contain a GitHub skip directive ("[skip ci]", "[ci skip]", "[no ci]", '
+    '"[skip actions]" or "[actions skip]"), because the release workflow would not run for the merge'
+)
+EM_DASH = chr(0x2014)
+EM_DASH_REASON = "the title must not contain an em dash; it is copied into the changelog"
+SKIP_TITLES = [
+    *(
+        pytest.param(f"fix: x {directive}", SKIP_DIRECTIVE_REASON, id=f"skip-{directive[1:-1]}")
+        for directive in SKIP_DIRECTIVES
+    ),
+    pytest.param("feat: new thing [Skip CI]", SKIP_DIRECTIVE_REASON, id="skip-ci-mixed-case"),
+    pytest.param("fix(api)!: x [NO CI]", SKIP_DIRECTIVE_REASON, id="no-ci-upper-case-scope-and-bang"),
+    pytest.param(f"fix: a {EM_DASH} b", EM_DASH_REASON, id="em-dash"),
+]
+
 INVALID_TITLES = [
     pytest.param("", "empty title", id="empty"),
     pytest.param("Add release automation", 'title does not match "<type>[(<scope>)][!]: <subject>"', id="no-type"),
@@ -568,6 +587,7 @@ INVALID_TITLES = [
     pytest.param("docs: BREAKING-CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject-hyphen"),
     pytest.param("fix(core): BREAKING CHANGE: pwn", BREAKING_SUBJECT_REASON, id="breaking-change-subject-scope"),
     pytest.param("fix(api)!: BREAKING CHANGE: x", BREAKING_SUBJECT_REASON, id="breaking-change-subject-scope-bang"),
+    *SKIP_TITLES,
 ]
 
 
@@ -592,6 +612,33 @@ class TestTitle:
         assert "invalid PR title: invalid PR title" not in outcome.err
         assert outcome.transport.requests == [PULL]
         assert not [sent for sent in outcome.transport.sent if sent.method == "PUT"]
+
+    @pytest.mark.parametrize(("title", "reason"), SKIP_TITLES)
+    def test_a_title_with_a_skip_directive_or_an_em_dash_is_refused_before_anything_is_written(
+        self, capsys: pytest.CaptureFixture[str], title: str, reason: str
+    ) -> None:
+        # Merged, such a title would start no Release run (a directive) or turn CI red on the release commit
+        # (an em dash in the changelog), so the gate refuses it: exit 1 and no merge request is ever sent.
+        outcome = gate(capsys, with_pull_request(title=title))
+        refused(outcome, f"PR #{NUMBER} title is not a conventional commit: {reason}", passed=4)
+        assert "invalid PR title: invalid PR title" not in outcome.err
+        assert outcome.transport.requests == [PULL]
+        assert [sent for sent in outcome.transport.sent if sent.method == "PUT"] == []
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            pytest.param("fix: skip ci", id="words-without-brackets"),
+            pytest.param("fix: [skip] x", id="one-word-in-brackets"),
+            pytest.param("fix: [skip  ci]", id="two-spaces"),
+            pytest.param("fix: a \u2013 b", id="en-dash"),
+        ],
+    )
+    def test_a_decoy_title_is_merged_in_a_dry_run(self, capsys: pytest.CaptureFixture[str], title: str) -> None:
+        outcome = gate(capsys, with_pull_request(title=title), extra_args=["--dry-run"])
+        assert outcome.code == 0
+        assert outcome.stdout_lines[-1] == f"dry run: would merge PR #{NUMBER} as: {title} (#{NUMBER})"
+        assert [sent for sent in outcome.transport.sent if sent.method == "PUT"] == []
 
     @pytest.mark.parametrize(
         "title",
@@ -2835,6 +2882,18 @@ class TestPublishGuards:
         outcome = publish(capsys, repo, new_release_routes(), before=before)
         guard_refused(outcome, repo, refs, f"--before {before} is not HEAD or an ancestor of HEAD")
 
+    def test_an_annotated_tag_object_id_as_before_is_accepted_and_read_as_the_commit_it_names(
+        self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo
+    ) -> None:
+        # The workflow passes `git rev-parse HEAD`, a commit id. A tag object id is peeled to its commit, so
+        # `HEAD == --before` still holds: nothing to push, and not E-PUB-01 or E-PUB-10.
+        repo.tag("probe-tag", rev=repo.before)
+        tag_object = repo.git("rev-parse", "probe-tag")
+        assert tag_object != repo.before
+        outcome = publish(capsys, repo, before=tag_object)
+        assert (outcome.code, outcome.err) == (0, "")
+        assert outcome.stdout_lines == PRE_PIPELINE_LINES
+
     def test_a_short_before_is_resolved(self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo) -> None:
         repo.release()
         outcome = publish(capsys, repo, new_release_routes(), before=repo.before[:12])
@@ -2968,6 +3027,8 @@ class TestSubjectWarnings:
             pytest.param("feat:no space", id="no-space"),
             pytest.param("Feat: capital", id="capital-type"),
             pytest.param("fix: BREAKING CHANGE: a subject that starts that way", id="breaking-subject"),
+            pytest.param("fix: real fix [skip ci]", id="skip-directive"),
+            pytest.param(f"fix: a {EM_DASH} b", id="em-dash"),
         ],
     )
     def test_ac30_a_subject_that_is_not_conventional_warns_and_the_exit_code_is_unchanged(
@@ -3140,7 +3201,17 @@ class TestEnsureRelease:
         assert outcome.transport.sent == []
 
     @pytest.mark.parametrize(
-        "name", ["v0.6.1", "latest", "0.6", "0.7.0-rc1", "1.2.3.4", "0.6.1+build", "\u0660.\u0660.\u0661"]
+        "name",
+        [
+            "v0.6.1",
+            "latest",
+            "0.6",
+            "0.7.0-rc1",
+            "1.2.3.4",
+            "0.6.1+build",
+            # 9.0.0 in Arabic-Indic digits: it would be the newest tag if \d (which matches them) read a tag.
+            chr(0x0669) + "." + chr(0x0660) + "." + chr(0x0660),
+        ],
     )
     def test_a_tag_that_is_not_x_y_z_is_not_a_version_tag(
         self, capsys: pytest.CaptureFixture[str], repo: ReleaseRepo, name: str
@@ -3425,6 +3496,15 @@ NO_ALLOWED_TAGS = "config error: [tool.semantic_release.commit_parser_options].a
 KEY_CASES = [
     pytest.param(pyproject_text(NEXT, release_tables(version_toml=None)), MISSING_VERSION_TOML, id="no-version-toml"),
     pytest.param(pyproject_text(NEXT, release_tables(changelog_file=None)), MISSING_CHANGELOG, id="no-changelog-table"),
+    pytest.param(
+        pyproject_text(
+            NEXT,
+            release_tables(changelog_file=None)
+            + '\n[tool.semantic_release.changelog.default_templates]\noutput_format = "md"\n',
+        ),
+        MISSING_CHANGELOG,
+        id="no-changelog-file-key",
+    ),
     pytest.param(
         pyproject_text(NEXT, release_tables(version_toml='"pyproject.toml:project.version"')),
         BAD_VERSION_TOML,

@@ -102,7 +102,7 @@ Exit code 0 means the history holds no finding. Otherwise gitleaks prints a reda
 
 ## Recorded outcomes (G-18 and G-19)
 
-This section holds the live results of the two steps above. It stays a placeholder until the operator runs them.
+This section holds the live results of the two steps above, run on 2026-12-21.
 
-- G-18, the API response and the resulting status: to be recorded after go-live.
-- G-19, the baseline result (the exit code and the number of triaged findings, never the findings): to be recorded after go-live.
+- G-18: the `PATCH` request returned HTTP 200 and `secret_scanning_non_provider_patterns.status` stayed `disabled`, so GitHub does not turn on generic pattern scanning for this user-owned repository, as the section above expected. The built-in gitleaks rules in the CI job cover the same class of secret.
+- G-19: gitleaks 8.30.1 (`gitleaks git --redact --verbose .` on `main`) exited 1 with 5 findings. All 5 were triaged as placeholder text, not credentials: 3 are a fake example value in a test file that no longer exists on `main`, and 2 are the example Slack webhook URL that `docs/slack-notifications.md` prints to show what a real URL looks like. Their fingerprints are in `.gitleaksignore`, each with a comment saying why it is a false positive.

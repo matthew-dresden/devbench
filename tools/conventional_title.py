@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """conventional_title: validate a pull request title as a conventional commit.
 
-The planned merge gate is meant to use the title of a pull request into main as the squash
-commit subject on main; no gate exists yet, so whoever merges types that subject. The
-planned release workflow is meant to read that subject with python-semantic-release (PSR)
-to choose the next version; no such workflow exists yet. This tool accepts exactly the
-titles of one fixed grammar (spec 1 section 4.1)::
+The merge-to-main workflow, through ``tools/release_ops.py merge``, uses the title of a pull
+request into main as the squash commit subject on main, and validates it with this module. A
+release workflow that will read that subject with python-semantic-release (PSR) to choose the
+next version is still planned. This tool accepts exactly the titles of one fixed grammar
+(spec 1 section 4.1)::
 
     <type>[(<scope>)][!]: <subject>
 
@@ -17,9 +17,15 @@ title matches PSR's conventional-commit header regex with the same type, scope a
 breaking flag.
 
 The checks run in this order and stop at the first failure: empty, control character,
-length, header shape, type allowed, scope, subject, ambiguity. A valid title gets a
-bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch`` for
-``patch_tags``, else ``none``.
+length, header shape, type allowed, scope, subject, ambiguity, breaking subject. A valid
+title gets a bump: ``breaking`` for ``!``, else ``minor`` for ``minor_tags``, else ``patch``
+for ``patch_tags``, else ``none``.
+
+Two checks go beyond the section 4.1 grammar, so that PSR reads every accepted title as the
+type, scope and bump this tool reports. E-TITLE-09 (ambiguity) refuses a subject that would
+make PSR read another scope. E-TITLE-10 (breaking subject) refuses a subject that starts with
+``BREAKING CHANGE:`` or ``BREAKING-CHANGE:``, which PSR reads as a breaking change whatever
+the type.
 
 Usage:
     python3 tools/conventional_title.py (--title TITLE | --title-env NAME) [--pyproject PATH]
@@ -103,6 +109,15 @@ CONTROL_CATEGORY = "Cc"
 # the regex's optional scope group has no "(" to start from.
 AMBIGUOUS_SUBJECT = re.compile(r"\)!?:\s")
 
+# E-TITLE-10 (a second rule beyond the section 4.1 grammar). python-semantic-release 10.7.0,
+# semantic_release/commit_parser/util.py, ``breaking_re``: PSR applies it with ``.match`` to the
+# parsed subject (after it strips a trailing "(#n)") and to every body paragraph, and a match
+# makes the commit a MAJOR bump whatever its type. A subject that starts with it would release a
+# different version than the bump this tool prints, so the same pattern, applied with ``.match``,
+# refuses it. The refusal holds even when the description after the colon is empty. The pattern
+# is case sensitive (PSR compiles it with the UNICODE flag only), so "Breaking change:" is fine.
+PSR_BREAKING_CHANGE = re.compile(r"BREAKING[ -]CHANGE:\s?(.*)")
+
 # A title read loosely, only to explain why the grammar rejected it: a word, an optional
 # parenthesised scope that ends at the first ")" followed by an optional "!" and ":", an
 # optional "!", a ":", and everything after the colon.
@@ -117,6 +132,10 @@ MSG_WHITESPACE = INVALID_PREFIX + "subject must not start or end with whitespace
 MSG_AMBIGUOUS = (
     INVALID_PREFIX + 'with a scope, the subject must not contain ")" followed by ":" or "!:" '
     "(release tooling would read the scope and breaking marker differently)"
+)
+MSG_BREAKING_SUBJECT = (
+    INVALID_PREFIX + 'the subject must not start with "BREAKING CHANGE:" or "BREAKING-CHANGE:"; '
+    'mark a breaking change with "!" before the colon'
 )
 EXPECTED_LINE = "expected: <type>[(<scope>)][!]: <subject>"
 
@@ -281,8 +300,8 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     """Validate ``title`` against ``rules``; pure, no I/O.
 
     ``enforce_length=False`` skips only the length check. It exists for a caller that validates
-    a final squash string, which carries a ``(#n)`` suffix, as the planned merge gate is
-    expected to; every other check still applies.
+    a final squash string, which carries a ``(#n)`` suffix, as ``tools/release_ops.py merge``
+    does; every other check still applies.
     """
     reason = _text_failure(title, enforce_length=enforce_length)
     if reason is not None:
@@ -295,6 +314,8 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     breaking = match["breaking"] is not None
     if scope is not None and AMBIGUOUS_SUBJECT.search(match["subject"]) is not None:
         return _rejected(MSG_AMBIGUOUS)
+    if PSR_BREAKING_CHANGE.match(match["subject"]) is not None:
+        return _rejected(MSG_BREAKING_SUBJECT)
     return TitleVerdict(
         valid=True,
         reason=None,
@@ -305,8 +326,11 @@ def validate(title: str, rules: TitleRules, *, enforce_length: bool = True) -> T
     )
 
 
-def _escape_annotation(message: str) -> str:
-    """Escape ``message`` as workflow-command data: the percent sign first, then CR and LF."""
+def escape_annotation(message: str) -> str:
+    """Escape ``message`` as workflow-command data: the percent sign first, then CR and LF.
+
+    Public so ``release_ops.py`` escapes its annotations the same way.
+    """
     return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
@@ -323,7 +347,7 @@ def report_to_github(lines: Sequence[str], *, error: str | None = None) -> bool:
     could not be appended; the caller decides what that does to its exit code.
     """
     if error is not None and os.environ.get(ACTIONS_VARIABLE) == "true":
-        print(f"::error title={ANNOTATION_TITLE}::{_escape_annotation(error)}")
+        print(f"::error title={ANNOTATION_TITLE}::{escape_annotation(error)}")
     summary_path = os.environ.get(SUMMARY_VARIABLE)
     if not summary_path:
         return True

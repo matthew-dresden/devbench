@@ -1,0 +1,56 @@
+---
+name: Merge to main
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request to squash-merge into main
+        required: true
+        type: number
+      dry_run:
+        description: Run every check and print the planned commit, without merging
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-writer
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge to main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - name: Mint the release App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-checks: read
+      - name: Check out main (trusted gate code and rules)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Merge through the gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=(merge --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --run-url "$RUN_URL")
+          if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
+          python3 tools/release_ops.py "${args[@]}"

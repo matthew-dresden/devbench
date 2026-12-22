@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -20,9 +20,14 @@ jobs:
     name: Lint (ruff)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --all-extras
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
         shell: bash
       - run: make lint-ruff
         shell: bash
@@ -31,9 +36,14 @@ jobs:
     name: Lint (bandit)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --all-extras
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
         shell: bash
       - run: make lint-bandit
         shell: bash
@@ -42,7 +52,9 @@ jobs:
     name: Lint (no duplicates)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: make lint-no-duplicates
         shell: bash
 
@@ -50,9 +62,14 @@ jobs:
     name: Format check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --all-extras
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
         shell: bash
       - run: make format-check
         shell: bash
@@ -61,20 +78,148 @@ jobs:
     name: Type check (mypy)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --all-extras
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
         shell: bash
       - run: make typecheck
         shell: bash
 
-  test-coverage:
-    name: Tests + coverage (>=98%)
+  python-versions:
+    name: Python versions
+    runs-on: ubuntu-24.04
+    outputs:
+      all: ${{ steps.v.outputs.all }}
+      lowest: ${{ steps.v.outputs.lowest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - id: v
+        shell: bash
+        # The values are assigned before they are echoed so that a failing make exits the step
+        # (bash -e does not see a failure inside echo "$(cmd)"). Both are shape-checked so
+        # nothing unexpected reaches GITHUB_OUTPUT.
+        run: |
+          all="$(make -s print-python-versions)"
+          lowest="$(make -s print-lowest-python)"
+          all_re='^\["3\.[0-9]+"(,"3\.[0-9]+")*\]$'
+          lowest_re='^3\.[0-9]+$'
+          if ! [[ "$all" =~ $all_re ]] || ! [[ "$lowest" =~ $lowest_re ]]; then
+            echo "print-python-versions or print-lowest-python printed an unexpected value" >&2
+            exit 1
+          fi
+          echo "all=${all}" >> "$GITHUB_OUTPUT"
+          echo "lowest=${lowest}" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    needs: python-versions
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(needs.python-versions.outputs.all) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --all-extras --python "${{ matrix.python }}"
+        shell: bash
+      - name: Tests with the 98% coverage gate (lowest supported version)
+        if: matrix.python == needs.python-versions.outputs.lowest
+        run: make test-coverage
+        shell: bash
+      - name: Tests
+        if: matrix.python != needs.python-versions.outputs.lowest
+        run: make test-unit
+        shell: bash
+
+  workflow-lint:
+    name: Workflow lint
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --all-extras
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: make lint-workflows
         shell: bash
-      - run: make test-coverage
+
+  release-tools-tests:
+    name: Release tools tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
+        shell: bash
+      - run: make test-release-tools
+        shell: bash
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - name: Read the pinned gitleaks version
+        shell: bash
+        run: |
+          version="$(make -s print-gitleaks-version)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "print-gitleaks-version did not print MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          echo "GITLEAKS_VERSION=${version}" >> "$GITHUB_ENV"
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+
+  lockfile-check:
+    name: Lockfile up to date
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: make lock-check
         shell: bash

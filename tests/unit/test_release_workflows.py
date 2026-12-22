@@ -1,0 +1,2333 @@
+"""Contract tests for the release-automation files PR A delivers (spec 1, Section 10.1 row 5).
+
+Static assertions over the workflows, ``Makefile``, ``pyproject.toml``,
+``.pre-commit-config.yaml``, ``src/devbench/constants.py``, ``.github/yamllint.yml`` and the
+docs that spec 1 PR A creates, plus the AC-75 to AC-77 regression assertions that the EC2
+removal of PR R stays removed.
+
+Every expectation comes from the spec (Sections 4.2, 4.5, 4.8, 5.1, 5.4, 5.7, 6.4, 8, 9.4,
+10.7 and 14.3), cited by section or acceptance criterion (AC), never from the files under
+test. Values the spec says must be derived are derived: the supported Python versions come
+from the ``pyproject.toml`` classifiers, the gitleaks pin from ``constants.py``, the tool pins
+from the ``Makefile``, the allowed commit types from ``pyproject.toml``.
+
+Parsing: PyYAML for workflows and the pre-commit config (YAML 1.1 loads the key ``on`` as the
+boolean ``True``, so triggers are read with ``doc.get("on", doc.get(True))``), ``tomllib`` for
+``pyproject.toml``, ``ast`` for ``constants.py``, and regular expressions for the ``Makefile``
+(its ``validate:`` prerequisite line, variables, ``.PHONY``, help lines and recipes).
+
+Network: the actionlint fixture run (AC-40) executes the pinned tool through ``uvx`` exactly as
+``make lint-workflows`` does, and like ``make validate`` its first run fetches the pinned tool.
+``make lint-workflows`` itself (yamllint and actionlint through ``uvx``) and the
+``uv run --locked`` calls behind the ``make -s print-*`` tests may also use the network on a
+cold cache. The CI step scripts, the ``check-title`` recipe and the pre-push hook entry are run
+for real against stubs and throwaway git repositories, never against the network.
+
+The character U+2014 is built with ``chr(0x2014)`` and never typed.
+"""
+
+from __future__ import annotations
+
+import ast
+import functools
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import pytest
+import yaml
+
+pytestmark = pytest.mark.unit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+CONSTANTS_REL = "src/devbench/constants.py"
+EM_DASH = chr(0x2014)
+SUBPROCESS_TIMEOUT_SECONDS = 600
+
+# ---------------------------------------------------------------------------
+# Spec constants (each one cites where the spec states it)
+# ---------------------------------------------------------------------------
+
+# Section 4.2, 4.5 and 5.4: the workflow files PR A owns. Later PRs add more files, which the
+# parametrised tests below discover from the directory.
+PR_A_WORKFLOWS = ("ci.yml", "codeql-analysis.yml", "pr-title.yml")
+
+# Sections 1.2, 4.2 and 11.1: the complete `on:` mapping of each PR A workflow. A bare event such as
+# `workflow_dispatch:` is the empty mapping; `types` lists are compared without regard to order.
+# ci.yml and codeql-analysis.yml run for pull requests into any base and for pushes to main (11.1);
+# ci.yml also runs on manual dispatch (1.2); pr-title.yml runs for pull requests into main only (4.2).
+EXPECTED_TRIGGERS: dict[str, dict[str, dict[str, Any]]] = {
+    "ci.yml": {
+        "push": {"branches": ["main"]},
+        "pull_request": {"types": ["opened", "reopened", "synchronize"]},
+        "workflow_dispatch": {},
+    },
+    "codeql-analysis.yml": {
+        "push": {"branches": ["main"]},
+        "pull_request": {"types": ["opened", "reopened", "synchronize"]},
+    },
+    "pr-title.yml": {
+        "pull_request": {"branches": ["main"], "types": ["edited", "opened", "reopened", "synchronize"]},
+    },
+}
+
+# Section 4.5 items 3 and 10: the job ids and their check names in ci.yml.
+CI_JOB_NAMES = {
+    "lint-ruff": "Lint (ruff)",
+    "lint-bandit": "Lint (bandit)",
+    "lint-no-duplicates": "Lint (no duplicates)",
+    "format-check": "Format check",
+    "typecheck": "Type check (mypy)",
+    "python-versions": "Python versions",
+    "tests": "Tests (Python ${{ matrix.python }})",
+    "workflow-lint": "Workflow lint",
+    "release-tools-tests": "Release tools tests",
+    "secret-scan": "Secret scan (gitleaks)",
+    "lockfile-check": "Lockfile up to date",
+}
+
+# Section 4.5: the make target each ci.yml job runs.
+CI_JOB_MAKE_TARGETS = {
+    "lint-ruff": ("lint-ruff",),
+    "lint-bandit": ("lint-bandit",),
+    "lint-no-duplicates": ("lint-no-duplicates",),
+    "format-check": ("format-check",),
+    "typecheck": ("typecheck",),
+    "workflow-lint": ("lint-workflows",),
+    "release-tools-tests": ("test-release-tools",),
+    "lockfile-check": ("lock-check",),
+    "tests": ("test-coverage", "test-unit"),
+}
+
+# Section 4.5 item 4 and the new jobs: the jobs that install the project with uv sync.
+SYNC_JOBS = ("lint-ruff", "lint-bandit", "format-check", "typecheck", "release-tools-tests", "tests")
+
+# Section 4.5 item 9: every ci.yml job except the duplicate-file guard installs uv with setup-uv.
+SETUP_UV_JOBS = tuple(job_id for job_id in CI_JOB_NAMES if job_id != "lint-no-duplicates")
+
+# Section 5.4: the required contexts that do not depend on the declared Python versions.
+STATIC_REQUIRED_CONTEXTS = (
+    "Lint (ruff)",
+    "Lint (bandit)",
+    "Lint (no duplicates)",
+    "Format check",
+    "Type check (mypy)",
+    "Analyze (python)",
+    "Workflow lint",
+    "Release tools tests",
+    "Secret scan (gitleaks)",
+    "Lockfile up to date",
+    "PR title",
+)
+
+# Section 4.5 and 14.3: the Makefile targets PR A adds (`.PHONY` gains every name).
+NEW_MAKE_TARGETS = (
+    "print-gitleaks-version",
+    "print-python-versions",
+    "print-lowest-python",
+    "lock-check",
+    "check-title",
+    "lint-workflows",
+    "test-release-tools",
+)
+
+# Section 14.3: the `## target: description` help lines (test-release-tools is checked separately).
+HELP_DESCRIPTIONS = {
+    "check-title": 'Validate a PR title against the conventional-commit rule (TITLE="feat: subject")',
+    "lint-workflows": "Lint GitHub workflows with actionlint and yamllint (pinned, run through uvx)",
+    "print-gitleaks-version": "Print the pinned gitleaks version (read by the CI secret-scan job)",
+    "lock-check": "Fail if uv.lock is out of date with pyproject.toml (uv lock --check)",
+    "print-python-versions": (
+        "Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)"
+    ),
+    "print-lowest-python": "Print the lowest supported Python version (the one that runs the coverage gate)",
+}
+
+# Section 4.5 "Make targets (normative)": the recipe of each new target, without a leading `@`.
+MAKE_RECIPES = {
+    "print-gitleaks-version": ("uv run --locked --quiet python tools/read_constant.py GITLEAKS_VERSION",),
+    "print-python-versions": ("uv run --locked --quiet python tools/python_versions.py --format json",),
+    "print-lowest-python": ("uv run --locked --quiet python tools/python_versions.py --format lowest",),
+    "lock-check": ("uv lock --check",),
+    # The recipe reads the title from the environment, never from a shell string such as the
+    # `--title="$(TITLE)"` of Section 4.5, where a backtick or a double quote in a title would run as
+    # code. make also expands command-line variables when it exports them, so the Makefile unexports
+    # TITLE and exports its raw text (`$(value TITLE)`) as CHECK_TITLE, which the validator reads.
+    "check-title": ("python3 tools/conventional_title.py --title-env CHECK_TITLE",),
+    "lint-workflows": (
+        "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from actionlint-py==$(ACTIONLINT_PY_VERSION) actionlint",
+        "uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github",
+    ),
+}
+
+# Section 4.5 and D35: the full prerequisite list of `validate`.
+VALIDATE_PREREQUISITES = (
+    "lint-ruff",
+    "lint-bandit",
+    "lint-no-duplicates",
+    "format-check",
+    "typecheck",
+    "test-coverage",
+    "lint-workflows",
+    "test-release-tools",
+)
+
+# Section 4.5 item 7 and Section 6.4 notes: actions that share one SHA repository-wide (AC-61).
+SINGLE_PIN_ACTIONS = ("actions/checkout", "astral-sh/setup-uv")
+
+# Section 4.8: the gitleaks hook repository and the hooks that stay in the pre-commit config.
+GITLEAKS_REPO_URL = "https://github.com/gitleaks/gitleaks"
+EXISTING_LOCAL_HOOKS = {
+    "ruff-check": "uv run ruff check .",
+    "ruff-format": "uv run ruff format --check .",
+    "pre-push-validate": "make pre-push-check",
+}
+
+# Section 5.7: the yamllint config, verbatim.
+YAMLLINT_CONFIG = {
+    "extends": "default",
+    "rules": {
+        "document-start": "disable",
+        "truthy": {"check-keys": False},
+        "line-length": {"max": 160, "allow-non-breakable-words": True},
+        "comments": {"min-spaces-from-content": 1},
+    },
+}
+
+# Section 5.1: the commit parser options PR A adds.
+COMMIT_PARSER_OPTIONS = {
+    "allowed_tags": ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"],
+    "minor_tags": ["feat"],
+    "patch_tags": ["fix", "perf", "revert"],
+    "parse_squash_commits": False,
+    "ignore_merge_commits": True,
+}
+
+# Section 9.3 Manifest (PR A) and AC-45: files added and modified by PR A.
+PR_A_ADDED_FILES = (
+    "tools/conventional_title.py",
+    "tests/unit/test_conventional_title.py",
+    "tools/read_constant.py",
+    "tests/unit/test_read_constant.py",
+    "tools/python_versions.py",
+    "tests/unit/test_python_versions.py",
+    "tests/unit/test_release_workflows.py",
+    ".github/workflows/pr-title.yml",
+    ".github/yamllint.yml",
+    "docs/releasing.md",
+    "docs/secret-scanning.md",
+)
+PR_A_MODIFIED_FILES = (
+    ".github/workflows/ci.yml",
+    ".github/workflows/codeql-analysis.yml",
+    ".pre-commit-config.yaml",
+    "Makefile",
+    "pyproject.toml",
+    "src/devbench/constants.py",
+    "README.md",
+)
+# AC-45: lines holding U+2014 that already existed in a modified file and stay untouched.
+PRE_EXISTING_EM_DASH_LINES = {"pyproject.toml": 15}
+
+# Section 9.4: the 40 paths PR R deleted (AC-75).
+DELETED_PATHS = (
+    "infra/README.md",
+    "infra/ansible/.ansible-lint",
+    "infra/ansible/.yamllint",
+    "infra/ansible/ansible.cfg",
+    "infra/ansible/inventory.aws_ec2.yml",
+    "infra/ansible/playbooks/bootstrap.yml",
+    "infra/ansible/playbooks/refresh.yml",
+    "infra/ansible/roles/base/tasks/main.yml",
+    "infra/ansible/roles/claude-cli/tasks/main.yml",
+    "infra/ansible/roles/devbench-sessions/tasks/main.yml",
+    "infra/ansible/roles/docker/tasks/main.yml",
+    "infra/ansible/roles/git-auth/tasks/main.yml",
+    "infra/ansible/roles/infra-tools/tasks/main.yml",
+    "infra/ansible/roles/kanon-cli/tasks/main.yml",
+    "infra/ansible/roles/languages/tasks/main.yml",
+    "infra/ansible/roles/workspace/tasks/main.yml",
+    "infra/docs/architecture.md",
+    "infra/docs/operator-runbook.md",
+    "infra/ssh/config.template",
+    "infra/terraform/modules/ec2-dev-instance/main.tf",
+    "infra/terraform/modules/ec2-dev-instance/outputs.tf",
+    "infra/terraform/modules/ec2-dev-instance/user_data.sh.tpl",
+    "infra/terraform/modules/ec2-dev-instance/variables.tf",
+    "infra/terraform/modules/network/main.tf",
+    "infra/terraform/modules/network/outputs.tf",
+    "infra/terraform/modules/network/variables.tf",
+    "infra/terraform/modules/state-bucket/main.tf",
+    "infra/terraform/modules/state-bucket/outputs.tf",
+    "infra/terraform/modules/state-bucket/variables.tf",
+    "infra/terragrunt/_env/account.hcl",
+    "infra/terragrunt/_env/common.hcl",
+    "infra/terragrunt/instances/.gitkeep",
+    "infra/terragrunt/instances/_template/terragrunt.hcl",
+    "infra/terragrunt/network/terragrunt.hcl",
+    "infra/terragrunt/root.hcl",
+    ".github/workflows/infra-validate.yml",
+    "tools/devbench_session.py",
+    "tests/unit/test_devbench_session.py",
+    "docs/remote-ec2-setup.md",
+    "docs/infrastructure.md",
+)
+DELETED_DOCS = ("docs/remote-ec2-setup.md", "docs/infrastructure.md")
+
+# Section 9.4: the `.gitignore` lines PR R removed (AC-77).
+REMOVED_GITIGNORE_LINES = (
+    "infra/terragrunt/instances/*",
+    "!infra/terragrunt/instances/_template/",
+    "!infra/terragrunt/instances/.gitkeep",
+    "**/.terraform/",
+    "**/.terragrunt-cache/",
+    "**/terraform.tfstate",
+    "**/terraform.tfstate.backup",
+    "**/.terraform.lock.hcl",
+    "**/crash.log",
+    "**/crash.*.log",
+    "infra/terragrunt/**/backend.tf",
+    "infra/terragrunt/**/provider.tf",
+    "infra/terragrunt/**/ami_lookup.tf",
+)
+
+# Section 8: README rows and docs content PR A owns.
+README_RELEASING_ROW = "**Merging to main or cutting a release**"
+README_SECRETS_ROW = "**Secrets and secret scanning**"
+
+# D17 (Approach step 17b): wherever the docs list prerequisites, they say uv must be exactly the pinned version.
+TOOLCHAIN_PINS_DOC = "docs/releasing.md"
+TOOLCHAIN_PINS_HEADING = "Toolchain pins"
+UV_PREREQUISITE_PLACES = (("README.md", "Try it now"), ("docs/zero-to-ready.md", "Prerequisites"))
+README_SECTIONS_THAT_RUN_UV = ("CLI reference", "Make targets")
+DEVCONTAINER_HEADING = "Pin uv in a VS Code devcontainer"
+DEVCONTAINER_RECIPES = {
+    "dockerfile-copy": "COPY --from=ghcr.io/astral-sh/uv:<X.Y.Z> /uv /uvx /bin/",
+    "dockerfile-property": "`build.dockerfile`",
+    "installer-in-post-create": '"postCreateCommand": "curl -LsSf https://astral.sh/uv/<X.Y.Z>/install.sh | sh"',
+}
+# D17 as amended after Gate 1 round 9: the docs say which uv commands the pin stops and what a uv bump edits.
+UV_PIN_REFUSAL = "`uv run`, `uv sync` and `uv lock` refuse to run in this repository"
+UV_PIN_OVERSTATEMENTS = {
+    "every-make-target": re.compile(r"every `make` target", re.IGNORECASE),
+    "every-target-that-calls-uv": re.compile(r"every target that calls uv", re.IGNORECASE),
+}
+UV_BUMP_TITLE = "build: bump uv to"
+UV_BUMP_CLAIMED_ONE_LINE = "changes only that line"
+
+# Compiled patterns
+USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<spec>\S+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
+PINNED_SPEC = re.compile(r"^(?P<repo>[\w.-]+/[\w.-]+)(?P<subpath>(?:/[\w.-]+)*)@(?P<sha>[0-9a-f]{40})$")
+VERSION_COMMENT = re.compile(r"^v\d+\.\d+\.\d+$")
+PYTHON_VERSION_LITERAL = re.compile(r"(?<![\w.])3\.\d{1,2}(?!\d)")
+SEMVER = re.compile(r"\d+\.\d+\.\d+")
+PYTHON_CLASSIFIER = re.compile(r"^Programming Language :: Python :: 3\.(?P<minor>\d+)$")
+UV_INSTALL_ELSEWHERE = re.compile(
+    r"pip3?\s+install[^\n]*\buv\b|pipx\s+install[^\n]*\buv\b|astral\.sh/uv|brew\s+install\s+uv|cargo\s+install[^\n]*\buv\b",
+    re.IGNORECASE,
+)
+MAKE_TARGET_INVOCATION = re.compile(r"\bmake\s+(?:-\S+\s+)*(?P<target>[A-Za-z0-9_.-]+)")
+CODE_FENCE = re.compile(r"^(?P<fence>`{3,}|~{3,}).*?^(?P=fence)", re.MULTILINE | re.DOTALL)
+CODE_SPAN = re.compile(r"`[^`\n]*`")
+INLINE_LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*<?(?P<target>[^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+REFERENCE_DEFINITION = re.compile(r"^ {0,3}\[[^\]\n]+\]:\s*<?(?P<target>\S+?)>?(?:\s+\S.*)?$", re.MULTILINE)
+
+# ---------------------------------------------------------------------------
+# File access and parsing helpers
+# ---------------------------------------------------------------------------
+
+
+def _read_text(rel: str) -> str:
+    path = REPO_ROOT / rel
+    assert path.is_file(), f"{rel} is missing"
+    return path.read_text(encoding="utf-8")
+
+
+@functools.cache
+def _load_yaml(rel: str) -> Any:
+    return yaml.safe_load(_read_text(rel))
+
+
+@functools.cache
+def _pyproject() -> dict[str, Any]:
+    return tomllib.loads(_read_text("pyproject.toml"))
+
+
+def _workflow_names() -> list[str]:
+    discovered = {path.name for pattern in ("*.yml", "*.yaml") for path in WORKFLOWS_DIR.glob(pattern)}
+    return sorted(discovered | set(PR_A_WORKFLOWS))
+
+
+WORKFLOW_NAMES = _workflow_names()
+
+
+def _workflow(name: str) -> dict[Any, Any]:
+    doc = _load_yaml(f".github/workflows/{name}")
+    assert isinstance(doc, dict), f".github/workflows/{name} is not a YAML mapping"
+    return doc
+
+
+def _triggers(doc: dict[Any, Any]) -> dict[str, Any]:
+    triggers = doc.get("on", doc.get(True))
+    assert isinstance(triggers, dict), "the workflow has no `on` mapping"
+    return triggers
+
+
+def _normalized_trigger(config: Any) -> dict[str, Any]:
+    """An event's settings with a bare event as ``{}`` and each ``types`` list sorted."""
+    settings = config or {}
+    assert isinstance(settings, dict), f"an event must be bare or a mapping, got {config!r}"
+    return {key: sorted(value) if key == "types" else value for key, value in settings.items()}
+
+
+def _jobs(doc: dict[Any, Any]) -> dict[str, dict[str, Any]]:
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict) and jobs, "the workflow has no jobs"
+    return jobs
+
+
+def _steps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(job.get("steps") or [])
+
+
+def _ci_job(job_id: str) -> dict[str, Any]:
+    jobs = _jobs(_workflow("ci.yml"))
+    assert job_id in jobs, f"ci.yml has no job `{job_id}`"
+    return jobs[job_id]
+
+
+def _runs(job: dict[str, Any]) -> list[str]:
+    return [str(step["run"]) for step in _steps(job) if "run" in step]
+
+
+def _all_runs(doc: dict[Any, Any]) -> list[str]:
+    return [run for job in _jobs(doc).values() for run in _runs(job)]
+
+
+def _steps_using(job: dict[str, Any], action: str) -> list[dict[str, Any]]:
+    return [step for step in _steps(job) if str(step.get("uses", "")).startswith(f"{action}@")]
+
+
+def _squash(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _condition(text: Any) -> str:
+    """Normalise an ``if:`` value, dropping an optional ``${{ }}`` wrapper and extra spaces."""
+    return _squash(re.sub(r"^\s*\$\{\{\s*(.*?)\s*\}\}\s*$", r"\1", str(text)))
+
+
+def _needs(job: dict[str, Any]) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def _shell_segments(run: str) -> list[str]:
+    """Split a ``run:`` script into command segments at newlines and shell separators."""
+    return [segment.strip() for segment in re.split(r"\n|&&|\|\||;|\|", run) if segment.strip()]
+
+
+def _commands(run_scripts: list[str], pattern: str) -> list[str]:
+    compiled = re.compile(pattern)
+    return [seg for run in run_scripts for seg in _shell_segments(run) if compiled.search(seg)]
+
+
+def _github_glob_matches(pattern: str, ref: str) -> bool:
+    """Evaluate a GitHub Actions branch filter pattern (``*`` stops at ``/``, ``**`` does not)."""
+    regex = ""
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**", index):
+            regex += ".*"
+            index += 2
+            continue
+        char = pattern[index]
+        if char == "*":
+            regex += "[^/]*"
+        elif char == "?":
+            regex += "[^/]"
+        else:
+            regex += re.escape(char)
+        index += 1
+    return re.fullmatch(regex, ref) is not None
+
+
+@dataclass(frozen=True)
+class UsesLine:
+    """One ``uses:`` line of a workflow with its trailing ``# <comment>``."""
+
+    workflow: str
+    number: int
+    spec: str
+    comment: str | None
+
+
+def _uses_lines(workflow: str) -> list[UsesLine]:
+    lines = _read_text(f".github/workflows/{workflow}").splitlines()
+    found = []
+    for number, line in enumerate(lines, start=1):
+        match = USES_LINE.match(line)
+        if match:
+            found.append(UsesLine(workflow, number, match["spec"], match["comment"]))
+    return found
+
+
+def _parsed_uses(workflow: str) -> list[str]:
+    refs: list[str] = []
+    for job in _jobs(_workflow(workflow)).values():
+        if "uses" in job:
+            refs.append(str(job["uses"]))
+        refs.extend(str(step["uses"]) for step in _steps(job) if "uses" in step)
+    return refs
+
+
+# Makefile helpers
+
+
+def _makefile_text() -> str:
+    return _read_text("Makefile")
+
+
+def _make_variables(text: str) -> dict[str, str]:
+    pattern = re.compile(r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[:?+]?=\s*(?P<value>.*?)\s*$", re.MULTILINE)
+    return {match["name"]: match["value"] for match in pattern.finditer(text)}
+
+
+def _expand(value: str, variables: dict[str, str]) -> str:
+    for _ in range(10):
+        expanded = re.sub(r"\$\((?P<name>[A-Za-z_][A-Za-z0-9_]*)\)", lambda m: variables.get(m["name"], m[0]), value)
+        if expanded == value:
+            return expanded
+        value = expanded
+    return value
+
+
+def _recipe(text: str, target: str) -> list[str]:
+    """Return the logical recipe lines of a target (backslash continuations joined).
+
+    A target-specific assignment such as ``check-title: export NAME := value`` is not the rule.
+    """
+    lines = text.splitlines()
+    assignment = r"\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:?+!]?="
+    rule = re.compile(rf"{re.escape(target)}:(?!=)(?!{assignment})")
+    start = next((index for index, line in enumerate(lines) if rule.match(line)), None)
+    assert start is not None, f"the Makefile has no `{target}:` rule"
+    logical: list[str] = []
+    pending = ""
+    for line in lines[start + 1 :]:
+        if not line.startswith("\t"):
+            break
+        piece = (f"{pending} {line.strip()}" if pending else line.strip()).strip()
+        if piece.endswith("\\"):
+            pending = piece[:-1].rstrip()
+            continue
+        pending = ""
+        logical.append(piece)
+    if pending:
+        logical.append(pending)
+    return logical
+
+
+def _strip_recipe_prefix(line: str) -> str:
+    return line.lstrip("@-+ ")
+
+
+def _prerequisites(text: str, target: str) -> list[str]:
+    match = re.search(rf"^{re.escape(target)}:(?!=)[ \t]*(?P<deps>[^#\n]*)$", text, re.MULTILINE)
+    assert match, f"the Makefile has no `{target}:` line"
+    return match["deps"].split()
+
+
+def _phony_targets(text: str) -> set[str]:
+    return {name for line in re.findall(r"^\.PHONY:(.*)$", text, re.MULTILINE) for name in line.split()}
+
+
+def _help_lines(text: str) -> dict[str, str]:
+    pattern = re.compile(r"^## (?P<target>[A-Za-z0-9_.-]+): (?P<description>.+)$", re.MULTILINE)
+    return {match["target"]: match["description"] for match in pattern.finditer(text)}
+
+
+def _run_command(
+    argv: list[str], *, cwd: Path = REPO_ROOT, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT_SECONDS
+    )
+
+
+def _clean_env() -> dict[str, str]:
+    """A copy of the environment without runner-owned, stub, pre-commit and title variables.
+
+    Dropping the ``GITHUB_*`` variables keeps a test run on a CI runner from appending to the
+    real job summary or environment files, dropping the ``PRE_COMMIT*`` variables keeps the range
+    of a running pre-push hook out of the probe repositories, and dropping ``TITLE`` makes the
+    unset case real.
+    """
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GITHUB_", "STUB_", "PRE_COMMIT")) and key != "TITLE"
+    }
+
+
+# The variables GNU make reads from its environment or sets for the recipes it runs, from the GNU
+# make manual (https://www.gnu.org/software/make/manual/make.html): section 5.7.3 "Communicating
+# Options to a Sub-make" (MAKEFLAGS, GNUMAKEFLAGS, MFLAGS, MAKEOVERRIDES), section 5.7.2
+# "Communicating Variables to a Sub-make" (MAKELEVEL, MAKEFILES), section 3.4 "The Variable
+# MAKEFILES", section 6.14 "Other Special Variables" (MAKE_TERMOUT, MAKE_TERMERR, MAKE_RESTARTS)
+# and section 13.2 "Synchronized Terminal Output" (MAKE_TERMOUT, MAKE_TERMERR). Of these the
+# `man make` of GNU Make 3.81 (macOS) names only MAKEFLAGS; the rest come from the manual of 4.x.
+MAKE_OWNED_VARIABLES = (
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+    "MAKEOVERRIDES",
+    "MAKELEVEL",
+    "MAKEFILES",
+    "MAKE_TERMOUT",
+    "MAKE_TERMERR",
+    "MAKE_RESTARTS",
+)
+
+
+def _make_env() -> dict[str, str]:
+    """``_clean_env()`` without ``MAKE_OWNED_VARIABLES``, so a make answers the same inside a recipe.
+
+    Run by a recipe (``make test-unit`` runs pytest), this process inherits ``MAKELEVEL`` and
+    ``MAKEFLAGS``, which turn a make started from here into a sub-make that prints directory lines.
+    """
+    return {key: value for key, value in _clean_env().items() if key not in MAKE_OWNED_VARIABLES}
+
+
+def _make(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``make --no-print-directory <args>`` from the repository root; the one way these tests start make.
+
+    The environment is ``_make_env()`` plus ``extra_env``. ``--no-print-directory`` keeps the
+    ``Entering directory`` and ``Leaving directory`` lines out of stdout on any make version.
+    """
+    return _run_command(["make", "--no-print-directory", *args], env={**_make_env(), **(extra_env or {})})
+
+
+# constants.py, pyproject and pre-commit helpers
+
+
+def _string_constant(rel: str, name: str) -> str:
+    """Read a top-level annotated ``NAME: str = "..."`` constant with ``ast`` (never imported)."""
+    tree = ast.parse(_read_text(rel))
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            assert isinstance(node.annotation, ast.Name) and node.annotation.id == "str", f"{name} is not `: str`"
+            assert isinstance(node.value, ast.Constant) and isinstance(node.value.value, str), (
+                f"{name} is not a literal"
+            )
+            return node.value.value
+    raise AssertionError(f"{name} is not defined in {rel}")
+
+
+def _minors_from_pyproject(pyproject: dict[str, Any]) -> list[int]:
+    """The sorted ``3.N`` minors declared by the classifiers of a parsed ``pyproject.toml``."""
+    classifiers = pyproject["project"]["classifiers"]
+    minors = sorted(int(match["minor"]) for text in classifiers if (match := PYTHON_CLASSIFIER.match(text)))
+    assert minors, "pyproject.toml declares no `Programming Language :: Python :: 3.N` classifiers (AC-71)"
+    return minors
+
+
+def _declared_minors() -> list[int]:
+    return _minors_from_pyproject(_pyproject())
+
+
+def _versions_from_pyproject(pyproject: dict[str, Any]) -> list[str]:
+    return [f"3.{minor}" for minor in _minors_from_pyproject(pyproject)]
+
+
+def _declared_versions() -> list[str]:
+    return _versions_from_pyproject(_pyproject())
+
+
+def _required_contexts(versions: list[str]) -> list[str]:
+    """Section 5.4: the static contexts plus one ``Tests (Python X.Y)`` per declared version."""
+    return [*STATIC_REQUIRED_CONTEXTS, *(f"Tests (Python {version})" for version in versions)]
+
+
+def _gitleaks_repo() -> dict[str, Any]:
+    config = _load_yaml(".pre-commit-config.yaml")
+    repos = [repo for repo in config["repos"] if repo.get("repo") == GITLEAKS_REPO_URL]
+    assert len(repos) == 1, f".pre-commit-config.yaml must hold exactly one {GITLEAKS_REPO_URL} repo block"
+    return repos[0]
+
+
+def _gitleaks_push_hook() -> dict[str, Any]:
+    hooks = [hook for hook in _gitleaks_repo()["hooks"] if hook.get("alias") == "gitleaks-push"]
+    assert len(hooks) == 1, "the gitleaks repo block must hold exactly one hook with alias gitleaks-push"
+    return hooks[0]
+
+
+# Markdown helpers
+
+
+def _markdown_files() -> list[Path]:
+    result = _run_command(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"])
+    assert result.returncode == 0, result.stderr
+    paths = [REPO_ROOT / name for name in result.stdout.split("\0") if name]
+    return sorted(path for path in paths if path.is_file())
+
+
+def _local_link_targets(markdown: Path) -> list[str]:
+    """Repo-relative targets of every local Markdown link (inline and reference style)."""
+    text = CODE_SPAN.sub("", CODE_FENCE.sub("", markdown.read_text(encoding="utf-8")))
+    raw_targets = [m["target"] for m in INLINE_LINK.finditer(text)]
+    raw_targets += [m["target"] for m in REFERENCE_DEFINITION.finditer(text)]
+    resolved: list[str] = []
+    for raw in raw_targets:
+        parts = urlsplit(raw)
+        if parts.scheme or parts.netloc or not parts.path:
+            continue
+        target = (markdown.parent / unquote(parts.path)).resolve()
+        if target.is_relative_to(REPO_ROOT):
+            resolved.append(target.relative_to(REPO_ROOT).as_posix())
+    return resolved
+
+
+def _heading_section(text: str, title: str) -> str:
+    """Return the body of the Markdown section titled ``title`` (any heading level, fences skipped)."""
+    lines = text.splitlines()
+    level = 0
+    body: list[str] = []
+    in_fence = False
+    for line in lines:
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+        heading = None if in_fence else re.match(r"^(?P<hashes>#{1,6})\s+(?P<title>.*?)\s*$", line)
+        if heading and level and len(heading["hashes"]) <= level:
+            return "\n".join(body)
+        if heading and not level and heading["title"] == title:
+            level = len(heading["hashes"])
+            continue
+        if level:
+            body.append(line)
+    assert level, f"no `{title}` heading"
+    return "\n".join(body)
+
+
+def _slug(title: str) -> str:
+    """GitHub's anchor for a heading title: lowercase, punctuation dropped, spaces to hyphens."""
+    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+
+
+def _heading_anchors(text: str) -> set[str]:
+    """The anchor of every Markdown heading in ``text`` (fences skipped; no duplicate-title suffixes)."""
+    anchors: set[str] = set()
+    in_fence = False
+    for line in text.splitlines():
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+        heading = None if in_fence else re.match(r"^#{1,6}\s+(?P<title>.*?)\s*$", line)
+        if heading:
+            anchors.add(_slug(heading["title"]))
+    return anchors
+
+
+def _local_links(doc: str, text: str) -> list[tuple[str, str]]:
+    """``(repo-relative path, anchor)`` of every local inline link in ``text``, a part of the file ``doc``.
+
+    A link with no path (``#anchor``) points into ``doc`` itself. External links are skipped.
+    """
+    stripped = CODE_SPAN.sub("", CODE_FENCE.sub("", text))
+    links: list[tuple[str, str]] = []
+    for match in INLINE_LINK.finditer(stripped):
+        parts = urlsplit(match["target"])
+        if parts.scheme or parts.netloc:
+            continue
+        target = (REPO_ROOT / doc).parent / unquote(parts.path) if parts.path else REPO_ROOT / doc
+        links.append((target.resolve().relative_to(REPO_ROOT).as_posix(), unquote(parts.fragment)))
+    return links
+
+
+def _pinned_uv_version() -> str:
+    """The ``X.Y.Z`` of ``[tool.uv] required-version = "==X.Y.Z"``, the one place the uv pin lives (AC-60, D54)."""
+    required = _pyproject().get("tool", {}).get("uv", {}).get("required-version")
+    assert required, "pyproject.toml has no [tool.uv] required-version (AC-60, D54)"
+    match = re.fullmatch(r"==(?P<version>\d+\.\d+\.\d+)", required)
+    assert match, f"[tool.uv] required-version must be ==X.Y.Z, got {required!r}"
+    return match["version"]
+
+
+def _doc_section(doc: str, *headings: str) -> str:
+    """The body of the section reached by following ``headings`` (outermost first) in the Markdown file ``doc``."""
+    body = _read_text(doc)
+    for heading in headings:
+        body = _heading_section(body, heading)
+    return body
+
+
+def _uv_pin_comment() -> str:
+    """The comment lines directly above ``required-version`` in ``pyproject.toml``, joined on single spaces."""
+    lines = _read_text("pyproject.toml").splitlines()
+    pin_lines = [index for index, line in enumerate(lines) if line.startswith("required-version")]
+    assert len(pin_lines) == 1, f"pyproject.toml needs exactly one `required-version` line, found {len(pin_lines)}"
+    comment: list[str] = []
+    for line in reversed(lines[: pin_lines[0]]):
+        if not line.startswith("#"):
+            break
+        comment.insert(0, line.removeprefix("#").strip())
+    assert comment, "pyproject.toml has no comment directly above `required-version`"
+    return " ".join(comment)
+
+
+def _uv_bump_paragraph() -> str:
+    """The one paragraph of ``docs/releasing.md`` (`Toolchain pins`, `uv`) that describes a uv bump."""
+    section = _doc_section(TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING, "uv")
+    paragraphs = [paragraph for paragraph in section.split("\n\n") if UV_BUMP_TITLE in paragraph]
+    assert len(paragraphs) == 1, (
+        f"{TOOLCHAIN_PINS_DOC} `uv` needs one paragraph that describes `{UV_BUMP_TITLE}`, found {len(paragraphs)}"
+    )
+    return paragraphs[0]
+
+
+# Where the docs and the pin's own comment say what the uv pin does, each read as the text that holds the statement.
+UV_PIN_STATEMENTS: dict[str, Callable[[], str]] = {
+    "README.md": functools.partial(_doc_section, "README.md", "Try it now"),
+    TOOLCHAIN_PINS_DOC: functools.partial(_doc_section, TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING, "uv"),
+    "pyproject.toml": _uv_pin_comment,
+}
+# The whole text of each place, because an overstatement can sit anywhere in a doc, not only beside the pin.
+UV_PIN_WHOLE_TEXTS: dict[str, Callable[[], str]] = {
+    "README.md": functools.partial(_read_text, "README.md"),
+    TOOLCHAIN_PINS_DOC: functools.partial(_read_text, TOOLCHAIN_PINS_DOC),
+    "pyproject.toml": _uv_pin_comment,
+}
+
+
+def _assert_links_to_heading(doc: str, text: str, target: str, heading: str) -> None:
+    """``text`` (a part of ``doc``) links ``target`` at the anchor of ``heading``, and ``target`` has that heading."""
+    anchor = _slug(heading)
+    assert (target, anchor) in _local_links(doc, text), f"{doc} must link {target}#{anchor} (the `{heading}` heading)"
+    assert anchor in _heading_anchors(_read_text(target)), f"{target} has no `{heading}` heading to link (#{anchor})"
+
+
+# ===========================================================================
+# AC-9, AC-11: .github/workflows/pr-title.yml (Section 4.2)
+# ===========================================================================
+
+
+def test_pr_title_workflow_exists() -> None:
+    assert (WORKFLOWS_DIR / "pr-title.yml").is_file(), ".github/workflows/pr-title.yml is missing (AC-9, spec 4.2)"
+
+
+def test_pr_title_triggers_only_on_pull_request_to_main_with_four_types() -> None:
+    triggers = _triggers(_workflow("pr-title.yml"))
+    assert set(triggers) == {"pull_request"}, f"pr-title.yml triggers must be only pull_request, got {set(triggers)}"
+    pull_request = triggers["pull_request"] or {}
+    assert set(pull_request) == {"branches", "types"}, f"unexpected pull_request keys {set(pull_request)}"
+    assert pull_request["branches"] == ["main"]
+    assert sorted(pull_request["types"]) == ["edited", "opened", "reopened", "synchronize"]
+    assert len(pull_request["types"]) == 4
+
+
+@pytest.mark.parametrize(
+    ("base", "expected"),
+    [
+        ("main", True),
+        ("epic/0-ci-smoke", False),
+        ("epic/E2-release/nested", False),
+        ("release/1.0", False),
+        ("mainline", False),
+        ("feature/main", False),
+    ],
+)
+def test_pr_title_workflow_runs_for_base_main_only(base: str, expected: bool) -> None:
+    # AC-11 (static half): the branches filter excludes epic/* and every other base.
+    patterns = _triggers(_workflow("pr-title.yml"))["pull_request"]["branches"]
+    assert any(_github_glob_matches(pattern, base) for pattern in patterns) is expected
+
+
+def test_pr_title_workflow_and_job_are_named_pr_title_with_read_only_permissions() -> None:
+    doc = _workflow("pr-title.yml")
+    assert doc["name"] == "PR title"
+    jobs = _jobs(doc)
+    assert [job.get("name") for job in jobs.values()] == ["PR title"], "exactly one job, named `PR title` (AC-9)"
+    assert doc["permissions"] == {"contents": "read"}
+    for job_id, job in jobs.items():
+        assert "write" not in (job.get("permissions") or {}).values(), f"job {job_id} widens permissions"
+
+
+def test_pr_title_reaches_the_script_only_through_env() -> None:
+    # AC-9 and D41: the title is passed as env PR_TITLE and read with --title-env.
+    doc = _workflow("pr-title.yml")
+    validators = [
+        step
+        for job in _jobs(doc).values()
+        for step in _steps(job)
+        if "conventional_title.py" in str(step.get("run", ""))
+    ]
+    assert len(validators) == 1, "exactly one step runs tools/conventional_title.py"
+    step = validators[0]
+    assert {key: _squash(value) for key, value in step["env"].items()} == {
+        "PR_TITLE": "${{ github.event.pull_request.title }}"
+    }
+    assert _squash(step["run"]) == "python3 tools/conventional_title.py --title-env PR_TITLE"
+    assert not re.search(r"--title(?!-env)", step["run"]), "the title must not be passed with --title"
+    code_lines = [
+        line for line in _read_text(".github/workflows/pr-title.yml").splitlines() if not line.lstrip().startswith("#")
+    ]
+    assert sum(line.count("github.event.pull_request.title") for line in code_lines) == 1
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_no_run_script_interpolates_the_pull_request_title(workflow: str) -> None:
+    offenders = [run for run in _all_runs(_workflow(workflow)) if "github.event.pull_request.title" in run]
+    assert not offenders, f"{workflow}: run scripts interpolate the PR title (AC-9, D41): {offenders}"
+
+
+def test_pr_title_workflow_matches_the_normative_content_of_section_4_2() -> None:
+    doc = _workflow("pr-title.yml")
+    assert doc["concurrency"] == {
+        "group": "pr-title-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": True,
+    }
+    job = next(iter(_jobs(doc).values()))
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["timeout-minutes"] == 5
+    steps = _steps(job)
+    assert len(steps) == 2
+    assert str(steps[0].get("uses", "")).startswith("actions/checkout@")
+    assert steps[1].get("name") == "Validate the PR title"
+    assert steps[1].get("shell") == "bash"
+
+
+# ===========================================================================
+# AC-39, AC-72: .github/workflows/ci.yml jobs, triggers and concurrency (Section 4.5)
+# ===========================================================================
+
+
+def test_ci_pull_request_trigger_has_no_branch_filter_and_keeps_its_types() -> None:
+    pull_request = _triggers(_workflow("ci.yml")).get("pull_request") or {}
+    assert set(pull_request) == {"types"}, f"pull_request must carry only `types`, got {set(pull_request)}"
+    assert sorted(pull_request["types"]) == ["opened", "reopened", "synchronize"]
+
+
+def test_ci_push_trigger_is_main_only() -> None:
+    assert _triggers(_workflow("ci.yml")).get("push") == {"branches": ["main"]}
+
+
+@pytest.mark.parametrize("workflow", list(EXPECTED_TRIGGERS))
+def test_workflow_triggers_are_exactly_the_ones_the_spec_states(workflow: str) -> None:
+    # Dropping an event (for example the manual dispatch), adding one, or filtering a branch or an
+    # event type changes which pull requests and pushes run these workflows, so the whole mapping is
+    # pinned.
+    triggers = _triggers(_workflow(workflow))
+    expected = EXPECTED_TRIGGERS[workflow]
+    missing = sorted(set(expected) - set(triggers))
+    unexpected = sorted(set(triggers) - set(expected))
+    assert not missing and not unexpected, f"{workflow}: `on:` lacks {missing} and has unexpected {unexpected}"
+    for event, settings in expected.items():
+        actual = _normalized_trigger(triggers[event])
+        assert actual == settings, f"{workflow}: `{event}` settings are {actual}, the spec states {settings}"
+
+
+def test_ci_cancel_in_progress_is_true_only_for_pull_requests() -> None:
+    concurrency = _workflow("ci.yml")["concurrency"]
+    assert _condition(concurrency["cancel-in-progress"]) == "github.event_name == 'pull_request'"
+
+
+def test_ci_workflow_permissions_stay_read_only() -> None:
+    assert _workflow("ci.yml")["permissions"] == {"contents": "read"}
+
+
+@pytest.mark.parametrize(("job_id", "name"), list(CI_JOB_NAMES.items()))
+def test_ci_declares_job_with_its_check_name(job_id: str, name: str) -> None:
+    assert _ci_job(job_id).get("name") == name
+
+
+def test_ci_declares_exactly_the_spec_jobs() -> None:
+    assert set(_jobs(_workflow("ci.yml"))) == set(CI_JOB_NAMES)
+
+
+def test_ci_has_no_test_coverage_job() -> None:
+    jobs = _jobs(_workflow("ci.yml"))
+    assert "test-coverage" not in jobs, "job `test-coverage` must be replaced by python-versions and tests (AC-72)"
+    assert "Tests + coverage (>=98%)" not in [job.get("name") for job in jobs.values()]
+
+
+@pytest.mark.parametrize(("job_id", "targets"), list(CI_JOB_MAKE_TARGETS.items()))
+def test_ci_job_runs_its_make_targets(job_id: str, targets: tuple[str, ...]) -> None:
+    invoked = {m["target"] for run in _runs(_ci_job(job_id)) for m in MAKE_TARGET_INVOCATION.finditer(run)}
+    assert invoked == set(targets), f"ci.yml job {job_id} runs make targets {invoked}, expected {set(targets)}"
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_no_job_or_step_condition_mentions_draft(workflow: str) -> None:
+    # AC-39, AC-51 and Section 3.2: a draft guard would report nothing on a draft PR.
+    doc = _workflow(workflow)
+    conditions = []
+    for job_id, job in _jobs(doc).items():
+        conditions.append((job_id, job.get("if")))
+        conditions.extend((f"{job_id}/{step.get('name', step.get('id', '?'))}", step.get("if")) for step in _steps(job))
+    offenders = [
+        where for where, condition in conditions if condition is not None and "draft" in str(condition).lower()
+    ]
+    assert not offenders, f"{workflow}: draft guards at {offenders}"
+
+
+def test_every_validate_prerequisite_is_run_by_some_ci_job() -> None:
+    # AC-42: `make validate` stays identical to CI.
+    ci_targets = {m["target"] for run in _all_runs(_workflow("ci.yml")) for m in MAKE_TARGET_INVOCATION.finditer(run)}
+    prerequisites = _prerequisites(_makefile_text(), "validate")
+    missing = [target for target in prerequisites if target not in ci_targets]
+    assert not missing, f"validate prerequisites not run by any ci.yml job: {missing}"
+
+
+# AC-72: the python-versions and tests jobs
+
+
+def test_python_versions_job_publishes_the_declared_versions() -> None:
+    job = _ci_job("python-versions")
+    assert job.get("outputs") == {"all": "${{ steps.v.outputs.all }}", "lowest": "${{ steps.v.outputs.lowest }}"}
+    assert [step.get("id") for step in _steps(job) if "id" in step] == ["v"]
+    script = "\n".join(_runs(job))
+    assert "make -s print-python-versions" in script
+    assert "make -s print-lowest-python" in script
+    assert "$GITHUB_OUTPUT" in script
+
+
+def test_tests_job_matrix_comes_from_the_python_versions_output() -> None:
+    job = _ci_job("tests")
+    assert _needs(job) == ["python-versions"]
+    assert _squash(job["strategy"]["matrix"]["python"]) == "${{ fromJSON(needs.python-versions.outputs.all) }}"
+    assert set(job["strategy"]["matrix"]) == {"python"}
+
+
+def test_tests_job_does_not_fail_fast() -> None:
+    assert _ci_job("tests")["strategy"]["fail-fast"] is False
+
+
+def test_tests_job_passes_the_matrix_python_to_setup_uv() -> None:
+    steps = _steps_using(_ci_job("tests"), "astral-sh/setup-uv")
+    assert len(steps) == 1
+    assert _squash((steps[0].get("with") or {}).get("python-version", "")) == "${{ matrix.python }}"
+
+
+def test_tests_job_installs_with_a_locked_sync_for_the_matrix_python() -> None:
+    syncs = _commands(_runs(_ci_job("tests")), r"\buv\s+sync\b")
+    assert len(syncs) == 1
+    assert syncs[0].startswith("uv sync --locked --all-extras --python")
+    assert "matrix.python" in syncs[0]
+
+
+def test_tests_job_runs_coverage_only_on_the_lowest_version_and_plain_tests_elsewhere() -> None:
+    steps = _steps(_ci_job("tests"))
+    coverage = [step for step in steps if "make test-coverage" in str(step.get("run", ""))]
+    plain = [step for step in steps if "make test-unit" in str(step.get("run", ""))]
+    assert len(coverage) == 1
+    assert len(plain) == 1
+    assert _condition(coverage[0].get("if", "")) == "matrix.python == needs.python-versions.outputs.lowest"
+    assert _condition(plain[0].get("if", "")) == "matrix.python != needs.python-versions.outputs.lowest"
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_no_workflow_contains_a_python_version_literal(workflow: str) -> None:
+    text = _read_text(f".github/workflows/{workflow}")
+    offenders = [
+        f"line {number}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), start=1)
+        if PYTHON_VERSION_LITERAL.search(line)
+    ]
+    assert not offenders, f"{workflow} holds a Python version literal (AC-72, D61): {offenders}"
+
+
+# ===========================================================================
+# AC-51: the Secret scan (gitleaks) job
+# ===========================================================================
+
+
+def test_secret_scan_checks_out_full_history() -> None:
+    checkouts = _steps_using(_ci_job("secret-scan"), "actions/checkout")
+    assert len(checkouts) == 1
+    assert (checkouts[0].get("with") or {}).get("fetch-depth") == 0
+
+
+def test_secret_scan_reads_the_gitleaks_version_from_make() -> None:
+    script = "\n".join(_runs(_ci_job("secret-scan")))
+    assert "make -s print-gitleaks-version" in script
+    assert "GITLEAKS_VERSION=" in script
+    assert "$GITHUB_ENV" in script
+
+
+def test_secret_scan_uses_the_gitleaks_action_pinned_by_sha_without_comments_or_artifacts() -> None:
+    steps = _steps_using(_ci_job("secret-scan"), "gitleaks/gitleaks-action")
+    assert len(steps) == 1
+    assert PINNED_SPEC.match(steps[0]["uses"]), f"gitleaks-action is not pinned by a 40-hex SHA: {steps[0]['uses']}"
+    env = steps[0].get("env") or {}
+    assert env.get("GITLEAKS_ENABLE_COMMENTS") == "false"
+    assert env.get("GITLEAKS_ENABLE_UPLOAD_ARTIFACT") == "false"
+    assert env.get("GITLEAKS_ENABLE_SUMMARY") == "true"
+
+
+def test_secret_scan_job_has_no_guard_and_never_writes() -> None:
+    job = _ci_job("secret-scan")
+    assert "if" not in job, "the secret scan must run for every PR, drafts included (AC-51)"
+    permissions = job.get("permissions") or {}
+    assert permissions.get("contents") == "read"
+    assert "write" not in permissions.values()
+
+
+# ===========================================================================
+# Fail-closed step scripts: python-versions step `v` and the secret-scan GITLEAKS_VERSION step
+# ===========================================================================
+
+# What `shell: bash` runs: `bash --noprofile --norc -eo pipefail {0}` (GitHub Actions documentation).
+BASH_STEP_COMMAND = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+
+# A stand-in for make. STUB_EXIT_<TARGET> and STUB_OUT_<TARGET> (target upper-cased, dashes as
+# underscores) set the exit status and stdout of the one `make [-flags] <target>` call.
+STUB_MAKE = """\
+#!/usr/bin/env bash
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *) target="$arg"; break ;;
+  esac
+done
+key=$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
+exit_var="STUB_EXIT_${key}"
+out_var="STUB_OUT_${key}"
+if [ -z "${!out_var+x}" ] && [ -z "${!exit_var+x}" ]; then
+  echo "stub make: unexpected target '$target'" >&2
+  exit 99
+fi
+code="${!exit_var:-0}"
+if [ "$code" != "0" ]; then
+  echo "stub make: $target failed" >&2
+  exit "$code"
+fi
+printf '%s\\n' "${!out_var-}"
+"""
+
+# Stub inputs (what a healthy make would print), not facts about this repository.
+STUB_ALL_VERSIONS = '["3.12","3.13","3.14"]'
+STUB_LOWEST_VERSION = "3.12"
+STUB_GITLEAKS_VERSION = "8.30.1"
+PYTHON_VERSIONS_STUB_ENV = {
+    "STUB_OUT_PRINT_PYTHON_VERSIONS": STUB_ALL_VERSIONS,
+    "STUB_OUT_PRINT_LOWEST_PYTHON": STUB_LOWEST_VERSION,
+}
+
+
+def _step_script(job: dict[str, Any], description: str, matches: Callable[[dict[str, Any]], bool]) -> str:
+    steps = [step for step in _steps(job) if matches(step)]
+    assert len(steps) == 1, f"expected exactly one step {description}, found {len(steps)}"
+    assert steps[0].get("shell") == "bash", f"the step {description} must set `shell: bash`"
+    return str(steps[0]["run"])
+
+
+def _python_versions_script() -> str:
+    return _step_script(_ci_job("python-versions"), "with id `v`", lambda step: step.get("id") == "v")
+
+
+def _gitleaks_env_script() -> str:
+    return _step_script(
+        _ci_job("secret-scan"),
+        "that writes GITLEAKS_VERSION to $GITHUB_ENV",
+        lambda step: "GITHUB_ENV" in str(step.get("run", "")),
+    )
+
+
+def _run_step_script(
+    tmp_path: Path, script: str, *, output_variable: str, stub_env: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run a step script with bash -eo pipefail, a stub make first on PATH and an empty output file."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "make"
+    stub.write_text(STUB_MAKE, encoding="utf-8")
+    stub.chmod(0o755)
+    script_path = tmp_path / "step.sh"
+    script_path.write_text(script + "\n", encoding="utf-8")
+    output = tmp_path / "output.txt"
+    output.write_text("", encoding="utf-8")
+    env = {
+        **_clean_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        output_variable: str(output),
+        **stub_env,
+    }
+    result = _run_command([*BASH_STEP_COMMAND, str(script_path)], cwd=tmp_path, env=env)
+    return result, output.read_text(encoding="utf-8")
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    ("all_versions", "lowest"),
+    [(STUB_ALL_VERSIONS, STUB_LOWEST_VERSION), ('["3.12"]', "3.12"), ('["3.9","3.10","3.11","3.15"]', "3.9")],
+    ids=["three-versions", "one-version", "single-and-double-digit-minors"],
+)
+def test_python_versions_step_writes_both_outputs_when_make_succeeds(
+    tmp_path: Path, all_versions: str, lowest: str
+) -> None:
+    stub_env = {"STUB_OUT_PRINT_PYTHON_VERSIONS": all_versions, "STUB_OUT_PRINT_LOWEST_PYTHON": lowest}
+    result, written = _run_step_script(
+        tmp_path, _python_versions_script(), output_variable="GITHUB_OUTPUT", stub_env=stub_env
+    )
+    assert result.returncode == 0, result.stderr
+    assert sorted(written.splitlines()) == sorted([f"all={all_versions}", f"lowest={lowest}"])
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": "garbage"},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.12"]\nlowest=evil\nfoo=bar'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": r'["3.12\"; id; echo \""]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.12", "3.13"]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": '["3.x"]'},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": "[]"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.12 "},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.x"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "v3.12"},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": "3.12\n3.13"},
+    ],
+    ids=[
+        "all-garbage",
+        "all-multi-line-with-injected-output",
+        "all-quote-breakout",
+        "all-spaces",
+        "all-non-numeric-minor",
+        "all-empty-list",
+        "lowest-trailing-space",
+        "lowest-non-numeric",
+        "lowest-v-prefix",
+        "lowest-two-lines",
+    ],
+)
+def test_python_versions_step_rejects_malformed_values_and_writes_nothing(
+    tmp_path: Path, broken: dict[str, str]
+) -> None:
+    # The values go into $GITHUB_OUTPUT and then into a matrix and a `uv sync --python` command, so
+    # `all` must be a JSON list of "3.N" strings and `lowest` a bare 3.N, with nothing else on a line.
+    result, written = _run_step_script(
+        tmp_path,
+        _python_versions_script(),
+        output_variable="GITHUB_OUTPUT",
+        stub_env={**PYTHON_VERSIONS_STUB_ENV, **broken},
+    )
+    assert result.returncode != 0, f"the step must reject {broken}; wrote {written!r}"
+    assert written == "", f"nothing may be written to $GITHUB_OUTPUT for {broken}, got {written!r}"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"STUB_EXIT_PRINT_PYTHON_VERSIONS": "1"},
+        {"STUB_EXIT_PRINT_LOWEST_PYTHON": "1"},
+        {"STUB_OUT_PRINT_PYTHON_VERSIONS": ""},
+        {"STUB_OUT_PRINT_LOWEST_PYTHON": ""},
+    ],
+    ids=["all-fails", "lowest-fails", "all-empty", "lowest-empty"],
+)
+def test_python_versions_step_fails_closed_and_never_writes_an_empty_output(
+    tmp_path: Path, broken: dict[str, str]
+) -> None:
+    # `echo "k=$(make ...)"` discards a failing make and publishes `k=`, which makes the
+    # `tests` matrix expand over nothing and every Tests (Python X.Y) context go missing.
+    result, written = _run_step_script(
+        tmp_path,
+        _python_versions_script(),
+        output_variable="GITHUB_OUTPUT",
+        stub_env={**PYTHON_VERSIONS_STUB_ENV, **broken},
+    )
+    assert result.returncode != 0, f"the step must fail when make fails or prints nothing; wrote {written!r}"
+    lines = written.splitlines()
+    assert not [line for line in lines if line.endswith("=")], f"empty value written: {lines}"
+    assert all(re.fullmatch(r"(all|lowest)=\S.*", line) for line in lines), f"malformed output: {lines}"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("version", [STUB_GITLEAKS_VERSION, "10.2.13"])
+def test_gitleaks_version_step_exports_a_valid_version(tmp_path: Path, version: str) -> None:
+    result, written = _run_step_script(
+        tmp_path,
+        _gitleaks_env_script(),
+        output_variable="GITHUB_ENV",
+        stub_env={"STUB_OUT_PRINT_GITLEAKS_VERSION": version},
+    )
+    assert result.returncode == 0, result.stderr
+    assert written == f"GITLEAKS_VERSION={version}\n"
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    "stub_env",
+    [
+        {"STUB_EXIT_PRINT_GITLEAKS_VERSION": "1"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": ""},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "latest"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30.1\nBASE_REF=HEAD"},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "8.30.1 "},
+        {"STUB_OUT_PRINT_GITLEAKS_VERSION": "v8.30.1"},
+    ],
+    ids=["make-fails", "empty", "latest", "two-part", "multi-line", "trailing-space", "v-prefix"],
+)
+def test_gitleaks_version_step_rejects_anything_but_major_minor_patch(tmp_path: Path, stub_env: dict[str, str]) -> None:
+    # The value goes into $GITHUB_ENV, so a wrong or multi-line value would change later steps.
+    result, written = _run_step_script(
+        tmp_path, _gitleaks_env_script(), output_variable="GITHUB_ENV", stub_env=stub_env
+    )
+    assert result.returncode != 0, f"the step must fail on {stub_env}; wrote {written!r}"
+    assert written == "", f"nothing may be exported to $GITHUB_ENV, got {written!r}"
+
+
+# ===========================================================================
+# AC-56, AC-57, AC-64: locked installs and the lockfile check
+# ===========================================================================
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_every_uv_sync_in_a_workflow_is_locked_and_keeps_all_extras(workflow: str) -> None:
+    syncs = _commands(_all_runs(_workflow(workflow)), r"(?<![\w-])uv\s+sync\b")
+    offenders = [cmd for cmd in syncs if "--locked" not in cmd.split() or "--all-extras" not in cmd.split()]
+    assert not offenders, f"{workflow}: uv sync must carry --locked and --all-extras (AC-56, D52): {offenders}"
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_every_uv_run_in_a_workflow_is_locked(workflow: str) -> None:
+    runs = _commands(_all_runs(_workflow(workflow)), r"(?<![\w-])uv\s+run\b")
+    offenders = [cmd for cmd in runs if "--locked" not in cmd.split()]
+    assert not offenders, f"{workflow}: uv run must carry --locked (AC-64, D58): {offenders}"
+
+
+@pytest.mark.parametrize("job_id", SYNC_JOBS)
+def test_ci_job_installs_the_project_with_a_locked_sync(job_id: str) -> None:
+    syncs = _commands(_runs(_ci_job(job_id)), r"(?<![\w-])uv\s+sync\b")
+    assert syncs, f"ci.yml job {job_id} installs nothing with uv sync"
+    assert all(cmd.startswith("uv sync --locked --all-extras") for cmd in syncs), syncs
+
+
+def test_lockfile_check_job_runs_make_lock_check_without_a_guard() -> None:
+    job = _ci_job("lockfile-check")
+    assert [_squash(run) for run in _runs(job)] == ["make lock-check"]
+    assert "if" not in job
+
+
+# ===========================================================================
+# AC-43, AC-60, AC-61, AC-62: pins, uv installation and credentials in every workflow
+# ===========================================================================
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_every_uses_is_a_40_hex_sha_followed_by_a_semver_comment(workflow: str) -> None:
+    lines = _uses_lines(workflow)
+    assert sorted(line.spec for line in lines) == sorted(_parsed_uses(workflow)), "every uses: is on its own line"
+    offenders = [
+        f"line {line.number}: {line.spec} # {line.comment}"
+        for line in lines
+        if not PINNED_SPEC.match(line.spec) or not VERSION_COMMENT.match(line.comment or "")
+    ]
+    assert not offenders, f"{workflow}: uses must be <owner>/<repo>@<40-hex> # vX.Y.Z (AC-43, AC-61): {offenders}"
+
+
+@pytest.mark.parametrize("action", SINGLE_PIN_ACTIONS)
+def test_shared_actions_use_one_sha_across_all_workflows(action: str) -> None:
+    shas = {
+        match["sha"]
+        for name in WORKFLOW_NAMES
+        for line in _uses_lines(name)
+        if (match := PINNED_SPEC.match(line.spec)) and match["repo"] == action and not match["subpath"]
+    }
+    assert len(shas) == 1, f"{action} must have exactly one distinct SHA across all workflows, got {sorted(shas)}"
+
+
+def test_codeql_action_steps_share_one_sha() -> None:
+    shas = {
+        match["sha"]
+        for line in _uses_lines("codeql-analysis.yml")
+        if (match := PINNED_SPEC.match(line.spec)) and match["repo"] == "github/codeql-action"
+    }
+    assert len(shas) == 1, f"github/codeql-action init and analyze must share one SHA, got {sorted(shas)}"
+
+
+# AC-62 exempts the planned release.yml, which will keep the App token because it will push.
+CHECKOUT_WORKFLOWS = [name for name in WORKFLOW_NAMES if name != "release.yml"]
+
+
+@pytest.mark.parametrize("workflow", CHECKOUT_WORKFLOWS)
+def test_every_checkout_disables_credential_persistence(workflow: str) -> None:
+    offenders = [
+        f"{job_id}: {step.get('uses')}"
+        for job_id, job in _jobs(_workflow(workflow)).items()
+        for step in _steps_using(job, "actions/checkout")
+        if (step.get("with") or {}).get("persist-credentials") not in (False, "false")
+    ]
+    assert not offenders, f"{workflow}: checkout must set persist-credentials: false (AC-62): {offenders}"
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_every_setup_uv_step_reads_the_pinned_version_and_requires_checksums(workflow: str) -> None:
+    offenders = []
+    for job_id, job in _jobs(_workflow(workflow)).items():
+        for step in _steps_using(job, "astral-sh/setup-uv"):
+            inputs = step.get("with") or {}
+            if inputs.get("version-file") != "pyproject.toml" or inputs.get("require-checksums") != "true":
+                offenders.append(f"{job_id}: with={inputs}")
+            if "version" in inputs:
+                offenders.append(f"{job_id}: sets the version input")
+    assert not offenders, f"{workflow}: setup-uv must use version-file and require-checksums (AC-60, D54): {offenders}"
+
+
+@pytest.mark.parametrize("job_id", SETUP_UV_JOBS)
+def test_ci_job_installs_uv_with_setup_uv(job_id: str) -> None:
+    assert len(_steps_using(_ci_job(job_id), "astral-sh/setup-uv")) == 1
+
+
+@pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
+def test_no_workflow_installs_uv_another_way(workflow: str) -> None:
+    match = UV_INSTALL_ELSEWHERE.search(_read_text(f".github/workflows/{workflow}"))
+    assert match is None, f"{workflow} installs uv outside setup-uv (AC-60): {match and match.group(0)}"
+
+
+def test_uv_required_version_is_an_exact_pin() -> None:
+    # AC-60, D54. The helper fails with the AC-60 message when the pin is missing or is not ==X.Y.Z. The value itself
+    # is not asserted here: pyproject.toml is its one source and the D17 docs tests derive it from there.
+    assert _pinned_uv_version()
+
+
+def test_codeql_job_name_and_inputs_are_unchanged() -> None:
+    jobs = _jobs(_workflow("codeql-analysis.yml"))
+    assert [job.get("name") for job in jobs.values()] == ["Analyze (python)"]
+    job = next(iter(jobs.values()))
+    assert job["permissions"] == {"security-events": "write", "actions": "read", "contents": "read"}
+    init = _steps_using(job, "github/codeql-action/init")
+    analyze = _steps_using(job, "github/codeql-action/analyze")
+    assert [step["with"] for step in init] == [{"languages": "python"}]
+    assert [step["with"] for step in analyze] == [{"category": "/language:python"}]
+
+
+# ===========================================================================
+# AC-59, AC-50: the gitleaks pin
+# ===========================================================================
+
+
+def test_constants_define_the_gitleaks_version_and_commit() -> None:
+    version = _string_constant(CONSTANTS_REL, "GITLEAKS_VERSION")
+    commit = _string_constant(CONSTANTS_REL, "GITLEAKS_COMMIT")
+    assert SEMVER.fullmatch(version), f"GITLEAKS_VERSION is not X.Y.Z: {version!r}"
+    assert re.fullmatch(r"[0-9a-f]{40}", commit), f"GITLEAKS_COMMIT is not a 40-hex commit: {commit!r}"
+
+
+def test_makefile_holds_no_gitleaks_version_literal() -> None:
+    version = _string_constant(CONSTANTS_REL, "GITLEAKS_VERSION")
+    text = _makefile_text()
+    assert version not in text, "the Makefile must not copy GITLEAKS_VERSION (AC-59)"
+    offenders = [line for line in text.splitlines() if "gitleaks" in line.lower() and SEMVER.search(line)]
+    assert not offenders, f"the Makefile holds a gitleaks version literal: {offenders}"
+
+
+@pytest.mark.functional
+def test_make_print_gitleaks_version_prints_the_constant() -> None:
+    result = _make("-s", "print-gitleaks-version")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _string_constant(CONSTANTS_REL, "GITLEAKS_VERSION") + "\n"
+
+
+def test_gitleaks_hook_rev_and_frozen_comment_equal_the_constants() -> None:
+    text = _read_text(".pre-commit-config.yaml")
+    match = re.search(
+        r"repo:\s*"
+        + re.escape(GITLEAKS_REPO_URL)
+        + r"\s*\n\s*rev:\s*(?P<rev>\S+)[ \t]+#[ \t]*frozen:[ \t]*(?P<tag>\S+)[ \t]*$",
+        text,
+        re.MULTILINE,
+    )
+    assert match, "the gitleaks repo block needs `rev: <40-hex>  # frozen: v<version>` (AC-49, AC-50)"
+    assert match["rev"] == _string_constant(CONSTANTS_REL, "GITLEAKS_COMMIT")
+    assert match["tag"] == "v" + _string_constant(CONSTANTS_REL, "GITLEAKS_VERSION")
+    assert _gitleaks_repo()["rev"] == match["rev"]
+
+
+def test_dot_github_holds_no_gitleaks_binary_version_literal() -> None:
+    # AC-50: the action's own `# vX.Y.Z` comment is the action version, not the binary version.
+    version = _string_constant(CONSTANTS_REL, "GITLEAKS_VERSION")
+    offenders = []
+    for path in sorted(p for p in (REPO_ROOT / ".github").rglob("*") if p.is_file()):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            uses = USES_LINE.match(line)
+            is_action_line = bool(uses and uses["spec"].startswith("gitleaks/gitleaks-action@"))
+            if version in line or ("gitleaks" in line.lower() and SEMVER.search(line) and not is_action_line):
+                offenders.append(f"{path.relative_to(REPO_ROOT)}:{number}")
+    assert not offenders, f"gitleaks binary version literal under .github/: {offenders}"
+
+
+# ===========================================================================
+# AC-49: .pre-commit-config.yaml
+# ===========================================================================
+
+
+def test_pre_commit_keeps_the_existing_local_hooks() -> None:
+    repos = _load_yaml(".pre-commit-config.yaml")["repos"]
+    local_hooks = {hook["id"]: hook for repo in repos if repo["repo"] == "local" for hook in repo["hooks"]}
+    for hook_id, entry in EXISTING_LOCAL_HOOKS.items():
+        assert hook_id in local_hooks, f"existing hook {hook_id} was removed (AC-49)"
+        assert local_hooks[hook_id]["entry"] == entry
+    assert local_hooks["pre-push-validate"]["stages"] == ["pre-push"]
+
+
+def test_pre_commit_gitleaks_repo_follows_the_two_local_repos() -> None:
+    repos = _load_yaml(".pre-commit-config.yaml")["repos"]
+    names = [repo["repo"] for repo in repos]
+    assert names == ["local", "local", GITLEAKS_REPO_URL]
+
+
+def test_pre_commit_gitleaks_rev_is_a_40_hex_commit() -> None:
+    assert re.fullmatch(r"[0-9a-f]{40}", str(_gitleaks_repo()["rev"]))
+
+
+def test_pre_commit_gitleaks_hooks_run_at_pre_commit_and_pre_push() -> None:
+    hooks = _gitleaks_repo()["hooks"]
+    assert [(hook["id"], hook.get("alias"), hook["stages"]) for hook in hooks] == [
+        ("gitleaks", None, ["pre-commit"]),
+        ("gitleaks", "gitleaks-push", ["pre-push"]),
+    ]
+    assert "entry" not in hooks[0], "the pre-commit hook uses the upstream entry unchanged (Section 4.8)"
+    # A secret added and removed inside one push leaves an empty net diff, and pre-commit skips a
+    # hook that has no files to check; the pre-push gitleaks hook reads commits, not files, so it
+    # always runs.
+    assert hooks[1].get("always_run") is True, "gitleaks-push must set always_run: true"
+    assert hooks[1].get("pass_filenames") is False, "gitleaks-push must set pass_filenames: false"
+
+
+def test_pre_commit_gitleaks_push_entry_passes_redact_and_builds_log_opts_from_the_refs() -> None:
+    entry = _squash(_gitleaks_push_hook()["entry"])
+    assert "--redact" in entry
+    assert "--log-opts" in entry
+    assert "PRE_COMMIT_FROM_REF" in entry
+    assert "PRE_COMMIT_TO_REF" in entry
+    assert "origin/main" in entry
+
+
+GIT_PROBE_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Probe Author",
+    "GIT_AUTHOR_EMAIL": "probe@example.invalid",
+    "GIT_COMMITTER_NAME": "Probe Committer",
+    "GIT_COMMITTER_EMAIL": "probe@example.invalid",
+}
+ZERO_SHA = "0" * 40
+
+
+def _probe_git(repo: Path, *args: str) -> str:
+    """Run plain git in a throwaway repository; the identity comes from the subprocess env only."""
+    result = _run_command(["git", *args], cwd=repo, env={**_clean_env(), **GIT_PROBE_IDENTITY})
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
+def _init_probe_repo(repo: Path) -> tuple[str, str]:
+    """Create a repository with two commits, built with plumbing so no hook runs; return (base, head)."""
+    repo.mkdir()
+    _probe_git(repo, "init", "-q")
+    tree = _probe_git(repo, "write-tree")
+    base = _probe_git(repo, "commit-tree", tree, "-m", "base")
+    head = _probe_git(repo, "commit-tree", tree, "-p", base, "-m", "head")
+    _probe_git(repo, "update-ref", "HEAD", head)
+    return base, head
+
+
+def _run_push_entry(
+    tmp_path: Path, repo: Path, from_ref: str, to_ref: str | None
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the gitleaks-push hook entry inside ``repo`` against a stub gitleaks that records its arguments.
+
+    ``to_ref`` ``None`` leaves ``PRE_COMMIT_TO_REF`` unset.
+    """
+    args_file = tmp_path / "gitleaks-args.txt"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "gitleaks"
+    stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$GITLEAKS_ARGS_FILE"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env = {
+        **_clean_env(),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GITLEAKS_ARGS_FILE": str(args_file),
+        "PRE_COMMIT_FROM_REF": from_ref,
+        **({} if to_ref is None else {"PRE_COMMIT_TO_REF": to_ref}),
+    }
+    return _run_command(shlex.split(_gitleaks_push_hook()["entry"]), cwd=repo, env=env), args_file
+
+
+def _scanned_range(args_file: Path) -> str:
+    args = args_file.read_text(encoding="utf-8").splitlines()
+    assert args[0] == "git"
+    assert "--redact" in args
+    option = next(index for index, arg in enumerate(args) if arg.startswith("--log-opts"))
+    return args[option].partition("=")[2] if "=" in args[option] else args[option + 1]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("case", ["remote-base", "no-base", "zero-base", "named-base"])
+def test_pre_commit_gitleaks_push_entry_scans_exactly_the_pushed_range(tmp_path: Path, case: str) -> None:
+    # Section 4.8 semantics 2: scan the commits being pushed, or origin/main when there is no base.
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    if case != "remote-base":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/main", base)
+    if case == "named-base":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/release", base)
+    from_ref, expected = {
+        "remote-base": (base, f"{base}..{head}"),
+        "no-base": ("", f"origin/main..{head}"),
+        "zero-base": (ZERO_SHA, f"origin/main..{head}"),
+        "named-base": ("origin/release", f"origin/release..{head}"),
+    }[case]
+    result, args_file = _run_push_entry(tmp_path, repo, from_ref, head)
+    assert result.returncode == 0, result.stderr
+    assert _scanned_range(args_file) == expected
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    ("from_ref", "unresolved"),
+    [
+        ("", "origin/main"),
+        (ZERO_SHA, "origin/main"),
+        ("does-not-exist-ref", "does-not-exist-ref"),
+    ],
+    ids=["no-base-no-origin-main", "zero-base-no-origin-main", "unknown-explicit-base"],
+)
+def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_base_cannot_be_resolved(
+    tmp_path: Path, from_ref: str, unresolved: str
+) -> None:
+    # `gitleaks git --log-opts="<unknown>..HEAD"` logs `unknown revision`, scans nothing and exits 0:
+    # the entry must refuse to scan instead of reporting a clean push.
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    if unresolved != "origin/main":
+        _probe_git(repo, "update-ref", "refs/remotes/origin/main", base)  # present, so no silent fallback
+    result, args_file = _run_push_entry(tmp_path, repo, from_ref, head)
+    assert result.returncode != 0, "the entry must fail when the scan base cannot be resolved"
+    assert f"gitleaks-push: cannot resolve {unresolved}" in result.stderr
+    assert not args_file.exists(), "gitleaks must not run when the base cannot be resolved"
+
+
+@pytest.mark.functional
+def test_pre_commit_gitleaks_push_entry_fails_closed_when_the_to_ref_cannot_be_resolved(tmp_path: Path) -> None:
+    # The same silent clean scan happens for `<base>..<unknown>`, so the pushed tip must resolve too.
+    repo = tmp_path / "repo"
+    base, _ = _init_probe_repo(repo)
+    result, args_file = _run_push_entry(tmp_path, repo, base, "does-not-exist-to")
+    assert result.returncode != 0, "the entry must fail when the pushed tip cannot be resolved"
+    assert "gitleaks-push: cannot resolve does-not-exist-to" in result.stderr
+    assert not args_file.exists(), "gitleaks must not run when the pushed tip cannot be resolved"
+
+
+def _pre_commit_exported_variables() -> list[str]:
+    """Every ``PRE_COMMIT*`` variable that ``pre-commit run`` exports to its hooks.
+
+    pre-commit assigns them as ``environ["NAME"] = ...`` in ``pre_commit.commands.run``, so the
+    installed module is parsed with ``ast`` (never imported) and the names are read, not remembered.
+    A pre-push hook gets the ones for the pushed range and remote, and the ``PRE_COMMIT`` flag.
+    """
+    spec = importlib.util.find_spec("pre_commit.commands.run")
+    assert spec is not None
+    assert spec.origin is not None, "pre_commit.commands.run has no source file"
+    tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
+    names = {
+        target.slice.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Subscript)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "environ"
+        and isinstance(target.slice, ast.Constant)
+        and isinstance(target.slice.value, str)
+        and target.slice.value.startswith("PRE_COMMIT")
+    }
+    assert names, "no PRE_COMMIT variable assignment was found in pre_commit.commands.run"
+    read_by_entry = set(re.findall(r"PRE_COMMIT_[A-Z_]+", _gitleaks_push_hook()["entry"]))
+    assert read_by_entry <= names, (
+        f"the gitleaks-push entry reads {read_by_entry - names}, which pre-commit does not export"
+    )
+    return sorted(names)
+
+
+@pytest.mark.parametrize("name", _pre_commit_exported_variables())
+def test_clean_env_drops_every_variable_pre_commit_exports_to_a_hook(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Inside `git push` the pre-push hook runs `make validate` with these set, so a test that built
+    # its subprocess environment from os.environ would answer differently there than outside a hook.
+    monkeypatch.setenv(name, "leaked-from-the-running-hook")
+    leaked = sorted(key for key in _clean_env() if key.startswith("PRE_COMMIT"))
+    assert leaked == [], f"_clean_env() kept {leaked} while {name} was set"
+
+
+def _assert_scans_up_to_head(tmp_path: Path, to_ref: str | None) -> None:
+    repo = tmp_path / "repo"
+    base, head = _init_probe_repo(repo)
+    result, args_file = _run_push_entry(tmp_path, repo, base, to_ref)
+    assert result.returncode == 0, result.stderr
+    assert _scanned_range(args_file) in {f"{base}..HEAD", f"{base}..{head}"}
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("to_ref", [None, ""], ids=["unset-to-ref", "empty-to-ref"])
+def test_pre_commit_gitleaks_push_entry_scans_up_to_head_when_there_is_no_to_ref(
+    tmp_path: Path, to_ref: str | None
+) -> None:
+    _assert_scans_up_to_head(tmp_path, to_ref)
+
+
+HOOK_LEAKED_SHA = "1" * 40  # the shape of the pushed sha a real hook exports, absent from every probe repository
+
+
+@pytest.mark.functional
+def test_pre_commit_gitleaks_push_entry_ignores_the_range_of_a_hook_that_is_running_the_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The pre-push hook of this repository runs `make validate`, so the process running this test
+    # carries the pushed range of the real push; an unset to-ref must still mean HEAD of the probe.
+    monkeypatch.setenv("PRE_COMMIT_FROM_REF", HOOK_LEAKED_SHA)
+    monkeypatch.setenv("PRE_COMMIT_TO_REF", HOOK_LEAKED_SHA)
+    _assert_scans_up_to_head(tmp_path, None)
+
+
+@pytest.mark.functional
+def test_pre_commit_config_validates() -> None:
+    result = _run_command([sys.executable, "-m", "pre_commit", "validate-config", ".pre-commit-config.yaml"])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ===========================================================================
+# AC-42, AC-64, AC-71 and Section 14.3: the Makefile
+# ===========================================================================
+
+
+@pytest.mark.parametrize("target", NEW_MAKE_TARGETS)
+def test_makefile_declares_each_new_target_in_phony(target: str) -> None:
+    assert target in _phony_targets(_makefile_text()), f".PHONY must list {target}"
+
+
+@pytest.mark.parametrize(("target", "description"), list(HELP_DESCRIPTIONS.items()))
+def test_makefile_help_line_matches_section_14_3(target: str, description: str) -> None:
+    help_line = _help_lines(_makefile_text()).get(target)
+    assert help_line == description, (
+        f"`## {target}:` help line is {help_line!r}, expected {description!r} (Section 14.3)"
+    )
+
+
+def test_test_release_tools_help_line_names_the_release_tool_modules() -> None:
+    description = _help_lines(_makefile_text()).get("test-release-tools", "")
+    assert description.startswith("Release tooling tests with 100% line and branch coverage of "), (
+        f"no `## test-release-tools:` help line in the Section 14.3 form, got {description!r}"
+    )
+    for module in ("tools/conventional_title.py", "tools/read_constant.py", "tools/python_versions.py"):
+        assert module in description, f"the test-release-tools help line does not name {module}"
+
+
+@pytest.mark.functional
+def test_make_help_lists_every_new_target() -> None:
+    result = _make("-s", "help")
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    for target, description in HELP_DESCRIPTIONS.items():
+        assert f"  {target}: {description}" in lines
+    assert any(line.startswith("  test-release-tools: ") for line in lines)
+
+
+@pytest.mark.parametrize(("target", "expected"), list(MAKE_RECIPES.items()))
+def test_makefile_recipe_matches_section_4_5(target: str, expected: tuple[str, ...]) -> None:
+    recipe = [_strip_recipe_prefix(line) for line in _recipe(_makefile_text(), target)]
+    assert tuple(_squash(line) for line in recipe) == expected
+
+
+def test_check_title_recipe_never_expands_the_title_inside_the_shell_string() -> None:
+    recipe = " ".join(_recipe(_makefile_text(), "check-title"))
+    assert not re.search(r"\$[({]TITLE[)}]", recipe), f"the recipe interpolates the title into the shell: {recipe}"
+    assert "--title-env CHECK_TITLE" in recipe
+
+
+def test_check_title_exports_the_raw_text_of_the_title_for_its_target() -> None:
+    # `$(value TITLE)` is the text as typed. make expands command-line variables when it exports
+    # them, so TITLE itself must not reach the recipe environment: a `$(shell ...)` in a title
+    # would run during that export even though the recipe never mentions it.
+    lines = [_squash(line) for line in _makefile_text().splitlines()]
+    assert "check-title: export CHECK_TITLE := $(value TITLE)" in lines
+
+
+# A title is data. The markers are created by `touch` only if a shell or make parsed the title,
+# and every title below is valid, so the validator must print it back unchanged.
+DATA_TITLES = {
+    "backtick": "feat: use `touch {marker}` here",
+    "double-quote": 'feat: x" ; touch {marker} ; echo "',
+    "make-shell": "feat: $(shell touch {marker})",
+    "dollars": "feat: costs $HOME and $5 and $$ in $(HOME)",
+}
+
+
+def _check_title(title: str | None, *, via: str = "command-line") -> subprocess.CompletedProcess[str]:
+    """Run `make check-title` through ``_make`` with a clean environment.
+
+    ``via`` chooses how the title is given: as ``TITLE=<title>`` on the make command line or as
+    the ``TITLE`` environment variable. ``None`` leaves it unset.
+    """
+    args = ["check-title"]
+    extra_env: dict[str, str] = {}
+    if title is not None and via == "environment":
+        extra_env["TITLE"] = title
+    elif title is not None:
+        args.append(f"TITLE={title}")
+    return _make(*args, extra_env=extra_env)
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("via", ["command-line", "environment"])
+@pytest.mark.parametrize("kind", list(DATA_TITLES))
+def test_make_check_title_treats_the_title_as_data_and_never_runs_it(kind: str, via: str) -> None:
+    marker = REPO_ROOT / f".check-title-probe-{kind}"
+    title = DATA_TITLES[kind].format(marker=marker.name)
+    marker.unlink(missing_ok=True)
+    try:
+        result = _check_title(title, via=via)
+        created = marker.exists()
+    finally:
+        marker.unlink(missing_ok=True)
+    assert not created, f"make check-title ran part of the title as a command ({marker.name} was created)"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines().count(f"valid: {title}") == 1, result.stdout
+    assert "bump: minor" in result.stdout.splitlines()
+
+
+@pytest.mark.functional
+def test_make_check_title_reads_a_title_given_in_the_environment() -> None:
+    result = _check_title("feat: x", via="environment")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-2:] == ["valid: feat: x", "bump: minor"]
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("title", [None, ""], ids=["unset", "empty"])
+def test_make_check_title_without_a_title_is_the_empty_title_error(title: str | None) -> None:
+    # Section 4.1 E-TITLE-01: the validator exits 1, and make reports `Error 1` and exits 2.
+    result = _check_title(title)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "invalid PR title: empty title" in result.stderr
+    assert "Error 1" in result.stderr
+
+
+def test_makefile_validate_includes_the_workflow_lint_and_release_tool_tests() -> None:
+    # AC-42, D35
+    assert tuple(_prerequisites(_makefile_text(), "validate")) == VALIDATE_PREREQUISITES
+
+
+def test_makefile_release_tooling_pins_are_exact_and_documented() -> None:
+    text = _makefile_text()
+    variables = _make_variables(text)
+    exclude_newer = variables.get("UVX_EXCLUDE_NEWER", "")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", exclude_newer), (
+        f"UVX_EXCLUDE_NEWER is {exclude_newer!r}"
+    )
+    for name in ("ACTIONLINT_PY_VERSION", "YAMLLINT_VERSION"):
+        value = variables.get(name, "")
+        assert re.fullmatch(r"\d+(\.\d+)+", value), f"{name} must be an exact version, got {value!r} (AC-64)"
+    comment = "# Release tooling pins: the single source of truth. Workflows call these targets."
+    assert comment in text.splitlines(), "the pins block lacks its Section 4.5 comment"
+
+
+@pytest.mark.parametrize("target", [name for name in NEW_MAKE_TARGETS if name != "lint-workflows"])
+def test_makefile_uv_run_lines_added_by_pr_a_are_locked(target: str) -> None:
+    runs = _commands(_recipe(_makefile_text(), target), r"(?<![\w-])uv\s+run\b")
+    offenders = [cmd for cmd in runs if "--locked" not in cmd.split()]
+    assert not offenders, f"make {target}: uv run must carry --locked (AC-64, D58): {offenders}"
+
+
+def test_makefile_every_uvx_call_pins_an_exact_version_and_exclude_newer() -> None:
+    text = _makefile_text()
+    variables = _make_variables(text)
+    calls = [line for line in text.splitlines() if re.search(r"(?<![\w-])uvx\s", line) and not line.startswith("#")]
+    assert calls, "the Makefile runs no uvx tool"
+    for call in calls:
+        expanded = _expand(call, variables)
+        assert "--exclude-newer $(UVX_EXCLUDE_NEWER)" in call, f"uvx call without --exclude-newer: {call}"
+        assert re.search(r"[A-Za-z0-9_.-]+==\d+(\.\d+)+(?:\s|$)", expanded), (
+            f"uvx call without an exact version: {call}"
+        )
+        assert "$(" not in expanded, f"unresolved Makefile variable in: {call}"
+
+
+def test_make_test_release_tools_enforces_full_line_and_branch_coverage() -> None:
+    # AC-41 (static half): the CI-enforced half is the coverage report of the real run.
+    command = " ".join(_recipe(_makefile_text(), "test-release-tools"))
+    tokens = command.split()
+    assert command.startswith("uv run --locked pytest")
+    assert {"--cov-branch", "--cov-fail-under=100", "--cov-precision=2"} <= set(tokens)
+    covered = {token.removeprefix("--cov=") for token in tokens if token.startswith("--cov=")}
+    test_files = {token for token in tokens if token.startswith("tests/unit/test_")}
+    expected_modules = {Path(name).stem.removeprefix("test_") for name in test_files} - {"release_workflows"}
+    assert covered == expected_modules, "--cov modules must match the release tool test files"
+    assert {"conventional_title", "read_constant", "python_versions"} <= covered
+    assert "tests/unit/test_release_workflows.py" in test_files
+    for module in covered:
+        assert (REPO_ROOT / "tools" / f"{module}.py").is_file(), f"tools/{module}.py is missing"
+
+
+# ===========================================================================
+# AC-71: the supported Python versions are declared once, in pyproject.toml
+# ===========================================================================
+
+
+def test_python_classifiers_are_contiguous_and_cover_3_12_to_3_14() -> None:
+    minors = _declared_minors()
+    assert minors == list(range(minors[0], minors[-1] + 1)), f"3.N classifiers are not contiguous: {minors}"
+    assert {12, 13, 14} <= set(minors)
+
+
+def test_pyproject_keeps_the_license_and_python_3_only_classifiers() -> None:
+    classifiers = _pyproject()["project"]["classifiers"]
+    for expected in (
+        "License :: OSI Approved :: Apache Software License",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+    ):
+        assert expected in classifiers
+
+
+def test_lowest_python_classifier_equals_the_requires_python_floor() -> None:
+    requires = _pyproject()["project"]["requires-python"]
+    floor = re.fullmatch(r">=3\.(?P<minor>\d+)", requires)
+    assert floor, f"requires-python must be of the form >=3.N, got {requires!r}"
+    assert int(floor["minor"]) == min(_declared_minors()) == 12
+
+
+@pytest.mark.functional
+def test_make_print_python_versions_prints_the_sorted_classifier_list_as_json() -> None:
+    result = _make("-s", "print-python-versions")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == json.dumps(_declared_versions(), separators=(",", ":")) + "\n"
+
+
+@pytest.mark.functional
+def test_make_print_lowest_python_prints_the_first_declared_version() -> None:
+    result = _make("-s", "print-lowest-python")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _declared_versions()[0] + "\n"
+
+
+# ===========================================================================
+# Section 5.1 (PR A part), Section 5.7: pyproject parser options and yamllint config
+# ===========================================================================
+
+
+def test_commit_parser_options_match_section_5_1() -> None:
+    options = _pyproject().get("tool", {}).get("semantic_release", {}).get("commit_parser_options")
+    assert options == COMMIT_PARSER_OPTIONS, (
+        f"[tool.semantic_release.commit_parser_options] is {options!r} (Section 5.1)"
+    )
+
+
+def test_yamllint_config_matches_section_5_7() -> None:
+    assert _load_yaml(".github/yamllint.yml") == YAMLLINT_CONFIG
+
+
+# ===========================================================================
+# AC-40: make lint-workflows (actionlint and yamllint, pinned, run through uvx)
+# ===========================================================================
+
+
+def _actionlint_command() -> list[str]:
+    text = _makefile_text()
+    lines = [_strip_recipe_prefix(line) for line in _recipe(text, "lint-workflows") if "actionlint" in line]
+    assert len(lines) == 1, "the lint-workflows recipe must hold exactly one actionlint command"
+    expanded = _expand(lines[0], _make_variables(text))
+    assert "$(" not in expanded, f"unresolved Makefile variable in: {expanded}"
+    return shlex.split(expanded)
+
+
+FIXTURE_HEADER = ["name: fixture", "on: push", "jobs:", "  probe:", "    runs-on: ubuntu-24.04", "    steps:"]
+USE_OUTPUT = '      - run: echo "${{ steps.x.outputs.y }}"'
+ACTIONLINT_FIXTURES = {
+    "defined-step-output": (
+        [*FIXTURE_HEADER, "      - id: x", '        run: echo "y=1" >> "$GITHUB_OUTPUT"', USE_OUTPUT],
+        0,
+    ),
+    "undefined-step-output": ([*FIXTURE_HEADER, USE_OUTPUT], 1),
+}
+
+
+@pytest.mark.functional
+@pytest.mark.parametrize("fixture", list(ACTIONLINT_FIXTURES))
+def test_pinned_actionlint_rejects_an_undefined_step_output_and_accepts_a_defined_one(
+    tmp_path: Path, fixture: str
+) -> None:
+    lines, expected_exit = ACTIONLINT_FIXTURES[fixture]
+    workflow = tmp_path / ".github" / "workflows" / "fixture.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = _run_command([*_actionlint_command(), str(workflow)], cwd=tmp_path)
+    output = result.stdout + result.stderr
+    assert result.returncode == expected_exit, output
+    if expected_exit:
+        assert 'property "x" is not defined' in output, output
+
+
+@pytest.mark.functional
+def test_make_lint_workflows_passes_on_the_repository_workflows() -> None:
+    result = _make("lint-workflows")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ===========================================================================
+# AC-45, AC-55: README rows, docs content, links and U+2014
+# ===========================================================================
+
+
+def test_readme_where_to_go_next_has_the_two_role_rows() -> None:
+    section = _heading_section(_read_text("README.md"), "Where to go next")
+    rows = [line for line in section.splitlines() if line.startswith("|")]
+    releasing = [row for row in rows if README_RELEASING_ROW in row]
+    secrets = [row for row in rows if README_SECRETS_ROW in row]
+    assert len(releasing) == 1, f"README.md needs exactly one `{README_RELEASING_ROW}` row in Where to go next"
+    assert len(secrets) == 1, f"README.md needs exactly one `{README_SECRETS_ROW}` row in Where to go next"
+    assert releasing[0].rstrip().endswith("[docs/releasing.md](docs/releasing.md) |")
+    assert secrets[0].rstrip().endswith("[docs/secret-scanning.md](docs/secret-scanning.md) |")
+
+
+@pytest.mark.parametrize("target", ["check-title", "lint-workflows"])
+def test_readme_make_targets_block_lists_the_new_targets(target: str) -> None:
+    section = _heading_section(_read_text("README.md"), "Make targets")
+    assert re.search(rf"^make {re.escape(target)}\s+# \S", section, re.MULTILINE), f"no `make {target}` line"
+
+
+def test_readme_links_the_release_and_secret_scanning_docs() -> None:
+    targets = _local_link_targets(REPO_ROOT / "README.md")
+    assert "docs/releasing.md" in targets, "README.md does not link docs/releasing.md (AC-45)"
+    assert "docs/secret-scanning.md" in targets, "README.md does not link docs/secret-scanning.md (AC-55)"
+
+
+def test_releasing_doc_states_the_title_rule_once_with_the_type_to_bump_table() -> None:
+    text = _read_text("docs/releasing.md")
+    for commit_type in _pyproject()["tool"]["semantic_release"]["commit_parser_options"]["allowed_tags"]:
+        assert f"`{commit_type}`" in text, f"docs/releasing.md does not show the type `{commit_type}`"
+    assert "1.0.0" in text
+    assert re.search(r"\bMAJOR\b", text), "the `!` warning must name the MAJOR version bump"
+    assert re.search(r"pyproject\.toml[^\n]*authoritative|authoritative[^\n]*pyproject\.toml", text, re.IGNORECASE)
+
+
+def test_releasing_doc_lists_every_required_check_and_the_operator_steps() -> None:
+    """The Required checks section names one `Tests (Python X.Y)` row per declared version.
+
+    This guard keeps the docs in step with the classifiers: adding a ``3.N`` classifier to
+    ``pyproject.toml`` makes this test fail until ``docs/releasing.md`` also lists the new
+    ``Tests (Python 3.N)`` context, so a version change must update the docs in the same PR
+    (Section 8, Section 5.4).
+    """
+    text = _read_text("docs/releasing.md")
+    section = _heading_section(text, "Required checks")
+    contexts = _required_contexts(_declared_versions())
+    missing = [context for context in contexts if context not in section]
+    assert not missing, f"the Required checks section does not list the contexts {missing}"
+    assert "--locked" in section, "Required checks must say why every CI install is --locked"
+    for step in ("G-1", "G-2", "G-3", "G-20"):
+        assert re.search(rf"\b{step}\b", text), f"docs/releasing.md lacks operator step {step}"
+
+
+def test_releasing_doc_has_the_toolchain_pins_section() -> None:
+    section = _heading_section(_read_text("docs/releasing.md"), "Toolchain pins")
+    assert "build: bump uv to" in section
+    assert "uv self update" in section
+    assert "docs/secret-scanning.md" in _local_link_targets(REPO_ROOT / "docs" / "releasing.md")
+
+
+@pytest.mark.parametrize(("doc", "heading"), UV_PREREQUISITE_PLACES, ids=[doc for doc, _ in UV_PREREQUISITE_PLACES])
+def test_prerequisites_say_uv_must_be_exactly_the_pinned_version_and_link_the_toolchain_pins(
+    doc: str, heading: str
+) -> None:
+    # D17: the version comes from pyproject.toml; the docs state it once and link the install instructions.
+    version = _pinned_uv_version()
+    text = _read_text(doc)
+    section = _heading_section(text, heading)
+    assert f"exactly `{version}`" in section, (
+        f"{doc} `{heading}` must say that uv is exactly `{version}` (pyproject.toml [tool.uv] required-version)"
+    )
+    stated = re.findall(rf"(?<![\d.]){re.escape(version)}(?!\.?\d)", text)
+    assert len(stated) == 1, f"{doc} states the pinned version {len(stated)} times; state it once and link it (DRY)"
+    _assert_links_to_heading(doc, section, TOOLCHAIN_PINS_DOC, TOOLCHAIN_PINS_HEADING)
+
+
+def test_readme_try_it_now_tells_devcontainer_users_to_pin_uv_the_same_way() -> None:
+    section = _heading_section(_read_text("README.md"), "Try it now")
+    assert "devcontainer" in section, "README.md `Try it now` must tell devcontainer users to pin uv the same way (D17)"
+
+
+@pytest.mark.parametrize("heading", README_SECTIONS_THAT_RUN_UV)
+def test_readme_sections_that_run_uv_point_back_to_the_exact_uv_prerequisite(heading: str) -> None:
+    section = _heading_section(_read_text("README.md"), heading)
+    _assert_links_to_heading("README.md", section, "README.md", "Try it now")
+
+
+def test_zero_to_ready_uv_row_is_exactly_the_pinned_version_not_a_minimum() -> None:
+    version = _pinned_uv_version()
+    section = _heading_section(_read_text("docs/zero-to-ready.md"), "Prerequisites")
+    rows = [line for line in section.splitlines() if re.match(r"^\|\s*uv\s*\|", line)]
+    assert len(rows) == 1, f"docs/zero-to-ready.md needs one uv row in the Prerequisites table, found {len(rows)}"
+    cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
+    assert cells[1] == f"exactly `{version}`", f"the uv version cell must be exactly `{version}`, got {cells[1]!r}"
+
+
+def test_zero_to_ready_no_longer_tells_readers_to_install_the_latest_uv() -> None:
+    section = _heading_section(_read_text("docs/zero-to-ready.md"), "Prerequisites")
+    assert "astral.sh/uv/install.sh" not in section, (
+        "docs/zero-to-ready.md Prerequisites still gives the unversioned installer, which installs the latest uv (D17)"
+    )
+
+
+@pytest.mark.parametrize("snippet", list(DEVCONTAINER_RECIPES.values()), ids=list(DEVCONTAINER_RECIPES))
+def test_releasing_doc_toolchain_pins_documents_pinning_uv_in_a_devcontainer(snippet: str) -> None:
+    pins = _heading_section(_read_text(TOOLCHAIN_PINS_DOC), TOOLCHAIN_PINS_HEADING)
+    section = _heading_section(pins, DEVCONTAINER_HEADING)
+    assert snippet in section, f"{TOOLCHAIN_PINS_DOC} `{DEVCONTAINER_HEADING}` lacks the recipe text `{snippet}`"
+    assert _pinned_uv_version() not in section, "the devcontainer recipe names the version as <X.Y.Z>, never the number"
+
+
+@pytest.mark.parametrize(("doc", "heading"), UV_PREREQUISITE_PLACES, ids=[doc for doc, _ in UV_PREREQUISITE_PLACES])
+def test_releasing_doc_uv_bump_paragraph_names_every_file_that_states_the_version(doc: str, heading: str) -> None:
+    # D17 (amended): a uv bump edits the pin and the version each prerequisite place states, so the paragraph says so.
+    assert doc in _uv_bump_paragraph(), (
+        f"{TOOLCHAIN_PINS_DOC} must say that a uv bump also edits the version that `{doc}` ({heading}) states (D17)"
+    )
+
+
+def test_releasing_doc_uv_bump_paragraph_does_not_say_a_bump_changes_only_the_pin_line() -> None:
+    assert UV_BUMP_CLAIMED_ONE_LINE not in _uv_bump_paragraph(), (
+        f"{TOOLCHAIN_PINS_DOC} says a uv bump `{UV_BUMP_CLAIMED_ONE_LINE}`, "
+        "but it also edits the docs that name the version"
+    )
+
+
+@pytest.mark.parametrize(("doc", "statement"), UV_PIN_STATEMENTS.items(), ids=list(UV_PIN_STATEMENTS))
+def test_uv_pin_statements_name_the_commands_the_pin_stops(doc: str, statement: Callable[[], str]) -> None:
+    # D17 (amended): uv enforces required-version for `uv run`, `uv sync` and `uv lock`, not for `uvx` or `uv self`.
+    assert UV_PIN_REFUSAL in statement(), f"{doc} must say that {UV_PIN_REFUSAL} under any other uv version"
+
+
+@pytest.mark.parametrize(("doc", "whole_text"), UV_PIN_WHOLE_TEXTS.items(), ids=list(UV_PIN_WHOLE_TEXTS))
+@pytest.mark.parametrize("overstatement", UV_PIN_OVERSTATEMENTS.values(), ids=list(UV_PIN_OVERSTATEMENTS))
+def test_uv_pin_is_never_said_to_stop_every_make_target(
+    doc: str, whole_text: Callable[[], str], overstatement: re.Pattern[str]
+) -> None:
+    # `make lint-workflows` runs only `uvx`, which ignores the pin, so it is not stopped by a wrong uv version.
+    found = overstatement.search(whole_text())
+    assert found is None, f"{doc} overstates what the uv pin stops: `{found and found.group(0)}`"
+
+
+def test_every_required_context_is_produced_by_a_workflow_job() -> None:
+    produced: set[str] = set()
+    for name in PR_A_WORKFLOWS:
+        for job in _jobs(_workflow(name)).values():
+            title = str(job["name"])
+            if "${{ matrix.python }}" in title:
+                produced.update(title.replace("${{ matrix.python }}", version) for version in _declared_versions())
+            else:
+                produced.add(title)
+    contexts = set(_required_contexts(_declared_versions()))
+    assert len(contexts) == len(STATIC_REQUIRED_CONTEXTS) + len(_declared_versions()), "contexts must be distinct"
+    assert contexts <= produced, f"required contexts no job produces: {sorted(contexts - produced)}"
+
+
+def test_required_contexts_follow_the_declared_versions_without_other_literals(tmp_path: Path) -> None:
+    # Supporting Python 3.15 means adding one classifier: the derived contexts must follow it.
+    probe = tmp_path / "pyproject.toml"
+    newest = f"Programming Language :: Python :: 3.{_declared_minors()[-1]}"
+    added = f"Programming Language :: Python :: 3.{_declared_minors()[-1] + 1}"
+    text = _read_text("pyproject.toml")
+    assert text.count(f'"{newest}",') == 1, "the newest 3.N classifier is on its own line"
+    probe.write_text(text.replace(f'"{newest}",', f'"{newest}",\n    "{added}",'), encoding="utf-8")
+    versions = _versions_from_pyproject(tomllib.loads(probe.read_text(encoding="utf-8")))
+    contexts = _required_contexts(versions)
+    assert versions == [*_declared_versions(), added.rsplit(" ", 1)[1]]
+    assert len(contexts) == len(STATIC_REQUIRED_CONTEXTS) + len(_declared_versions()) + 1
+    assert contexts[-1] == f"Tests (Python {versions[-1]})"
+    assert contexts[: len(STATIC_REQUIRED_CONTEXTS)] == list(STATIC_REQUIRED_CONTEXTS)
+
+
+def test_secret_scanning_doc_names_the_four_layers_and_the_hook_caveat() -> None:
+    text = _read_text("docs/secret-scanning.md")
+    lowered = text.lower()
+    for layer in ("in-process", "Secret scan (gitleaks)", "push protection", "pre-commit", "pre-push"):
+        assert layer.lower() in lowered, f"docs/secret-scanning.md does not name the layer `{layer}`"
+    assert "contributor convenience" in lowered
+    assert "not the guarantee" in lowered
+
+
+def test_secret_scanning_doc_gives_the_pin_rule_bump_procedure_and_finding_handling() -> None:
+    text = _read_text("docs/secret-scanning.md")
+    for expected in (
+        "make install-hooks",
+        ".gitleaksignore",
+        "GITLEAKS_VERSION",
+        "GITLEAKS_COMMIT",
+        "build: bump gitleaks to",
+        "G-18",
+        "G-19",
+        "rotate",
+    ):
+        assert expected in text, f"docs/secret-scanning.md lacks `{expected}`"
+
+
+@pytest.mark.parametrize("doc", ["docs/releasing.md", "docs/secret-scanning.md"])
+def test_new_docs_have_no_broken_local_links_and_hold_no_makefile_pin_values(doc: str) -> None:
+    text = _read_text(doc)
+    broken = [target for target in _local_link_targets(REPO_ROOT / doc) if not (REPO_ROOT / target).exists()]
+    assert not broken, f"{doc} links to files that do not exist: {broken}"
+    variables = _make_variables(_makefile_text())
+    for name in ("ACTIONLINT_PY_VERSION", "YAMLLINT_VERSION"):
+        assert variables[name] not in text, f"{doc} copies {name}; docs name the variable, not the number (Section 8)"
+
+
+@pytest.mark.parametrize("rel", PR_A_ADDED_FILES)
+def test_files_added_by_pr_a_exist_and_contain_no_em_dash(rel: str) -> None:
+    assert EM_DASH not in _read_text(rel), f"{rel} contains U+2014 (AC-45)"
+
+
+@pytest.mark.parametrize("rel", PR_A_MODIFIED_FILES)
+def test_modified_files_gain_no_em_dash_lines(rel: str) -> None:
+    # AC-45: the pre-existing U+2014 lines (pyproject.toml has 15) stay, and none is added.
+    lines = [line for line in _read_text(rel).splitlines() if EM_DASH in line]
+    allowed = PRE_EXISTING_EM_DASH_LINES.get(rel, 0)
+    assert len(lines) <= allowed, f"{rel} has {len(lines)} lines with U+2014, at most {allowed} pre-exist (AC-45)"
+
+
+# ===========================================================================
+# AC-75, AC-76, AC-77: the EC2 removal (PR R) stays removed
+# ===========================================================================
+
+
+def test_the_forty_deleted_paths_stay_absent() -> None:
+    assert len(DELETED_PATHS) == len(set(DELETED_PATHS)) == 40
+    present = [rel for rel in DELETED_PATHS if (REPO_ROOT / rel).exists()]
+    assert not present, f"paths deleted by PR R reappeared (AC-75): {present}"
+
+
+@pytest.mark.parametrize("token", ["ec2-", "INFRA_DIR", "EC2_", "_require_owner", "_require_leaf"])
+def test_makefile_holds_no_ec2_remnant(token: str) -> None:
+    offenders = [line for line in _makefile_text().splitlines() if token in line]
+    assert not offenders, f"the Makefile mentions {token} (AC-76): {offenders}"
+
+
+@pytest.mark.functional
+def test_make_help_lists_no_ec2_target() -> None:
+    result = _make("-s", "help")
+    assert result.returncode == 0, result.stderr
+    assert not [line for line in result.stdout.splitlines() if "ec2" in line.lower()]
+
+
+def test_readme_has_no_remote_ec2_entry_or_section() -> None:
+    text = _read_text("README.md")
+    assert "remote ec2 dev environments" not in text.lower()
+    assert "#remote-ec2-dev-environments" not in text
+
+
+def test_no_markdown_file_links_to_the_deleted_ec2_docs_or_infra() -> None:
+    offenders = []
+    for markdown in _markdown_files():
+        for target in _local_link_targets(markdown):
+            if target in DELETED_DOCS or target == "infra" or target.startswith("infra/"):
+                offenders.append(f"{markdown.relative_to(REPO_ROOT)} -> {target}")
+    assert not offenders, f"links to removed EC2 files (AC-77): {offenders}"
+
+
+def test_gitignore_has_none_of_the_removed_ec2_lines() -> None:
+    lines = [line.strip() for line in _read_text(".gitignore").splitlines()]
+    assert [line for line in REMOVED_GITIGNORE_LINES if line in lines] == []
+    assert not [line for line in lines if re.search(r"ec2|terraform|terragrunt|infra/", line, re.IGNORECASE)]
+
+
+# ===========================================================================
+# make started by these tests, inside and outside a make recipe
+# ===========================================================================
+
+# `make test-unit`, `make test-coverage` and `make test-release-tools` run pytest inside a recipe,
+# so each make these tests start is a sub-make of the one running them unless the variables a
+# parent make hands down are dropped: a sub-make prints `make[1]: Entering directory` and
+# `Leaving directory` lines around the recipe output, and an exact comparison of stdout reads them.
+MAKE_RECIPE_FLAGS = {"short-flag": "w", "long-flag": "--print-directory"}
+MAKE_DIRECTORY_MESSAGE = re.compile(r"^make(?:\[\d+\])?: (?:Entering|Leaving) directory ")
+
+
+@pytest.fixture(params=list(MAKE_RECIPE_FLAGS.values()), ids=list(MAKE_RECIPE_FLAGS))
+def inside_a_make_recipe(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Give this process the make state a recipe passes to its children.
+
+    ``MAKELEVEL`` says one make is already running and ``MAKEFLAGS`` carries the directory flag,
+    so a make started from here would print the directory lines if it inherited them.
+    """
+    monkeypatch.setenv("MAKELEVEL", "1")
+    monkeypatch.setenv("MAKEFLAGS", request.param)
+
+
+@pytest.mark.parametrize("name", MAKE_OWNED_VARIABLES)
+def test_make_env_drops_every_variable_make_owns(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setenv(name, "leaked-from-the-running-make")
+    leaked = sorted(key for key in _make_env() if key in MAKE_OWNED_VARIABLES)
+    assert leaked == [], f"_make_env() kept {leaked} while {name} was set"
+
+
+def test_make_helper_starts_make_without_directory_messages_from_the_scrubbed_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def record(
+        argv: list[str], *, cwd: Path = REPO_ROOT, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        started.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_command", record)
+    monkeypatch.setenv("MAKEFLAGS", "w")
+    _make("lint-workflows")
+    assert [argv for argv, _ in started] == [["make", "--no-print-directory", "lint-workflows"]]
+    # The environment holds the operator's secrets, so a failure must not print it.
+    scrubbed = [env == _make_env() for _, env in started]
+    assert scrubbed == [True], "make was not started with the environment _make_env() builds"
+
+
+@pytest.mark.functional
+@pytest.mark.usefixtures("inside_a_make_recipe")
+def test_make_help_output_holds_no_directory_message_inside_a_make_recipe() -> None:
+    # The no-ec2 help check reads every help line, so it would depend on the checkout path
+    # if a directory line were among them; no line may be one.
+    result = _make("-s", "help")
+    assert result.returncode == 0, result.stderr
+    assert [line for line in result.stdout.splitlines() if MAKE_DIRECTORY_MESSAGE.match(line)] == []
+
+
+# The existing tests that compare what make prints; each must answer the same inside a recipe.
+MAKE_STDOUT_TESTS = [
+    test_make_print_gitleaks_version_prints_the_constant,
+    test_make_check_title_reads_a_title_given_in_the_environment,
+    test_make_print_python_versions_prints_the_sorted_classifier_list_as_json,
+    test_make_print_lowest_python_prints_the_first_declared_version,
+    test_make_help_lists_every_new_target,
+    test_make_help_lists_no_ec2_target,
+]
+
+
+@pytest.mark.functional
+@pytest.mark.usefixtures("inside_a_make_recipe")
+@pytest.mark.parametrize("scenario", MAKE_STDOUT_TESTS, ids=lambda scenario: scenario.__name__)
+def test_make_scenarios_answer_the_same_inside_a_make_recipe(scenario: Callable[[], None]) -> None:
+    scenario()

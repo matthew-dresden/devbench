@@ -9,6 +9,11 @@ description = "Autonomous SDLC orchestration system"
 license = { file = "LICENSE" }
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -49,6 +54,11 @@ dev = [
     # parity contract without operators paying the install cost.
     "pyarrow>=15.0.0",
 ]
+
+[tool.uv]
+# The single uv pin. CI's astral-sh/setup-uv reads it (version-file), and `uv run`, `uv sync` and `uv lock` refuse
+# to run in this repository with any other version.
+required-version = "==0.13.12"
 
 [tool.ruff]
 line-length = 120
@@ -140,3 +150,10 @@ markers = [
     "functional: functional/integration tests (run with pytest -m functional)",
     "integration: integration tests (run with pytest -m integration)",
 ]
+
+[tool.semantic_release.commit_parser_options]
+allowed_tags = ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]
+minor_tags = ["feat"]
+patch_tags = ["fix", "perf", "revert"]
+parse_squash_commits = false
+ignore_merge_commits = true

@@ -1,0 +1,108 @@
+# Secrets and secret scanning
+
+Four layers are designed to keep secrets out of this repository and out of what devbench pushes. This page names the layers and what each guarantees, shows you how to install the hooks, tells you what to do when a scan reports a finding, and states the rule that pins gitleaks.
+
+## The four layers
+
+| Layer | Scope | What it guarantees |
+|---|---|---|
+| devbench in-process scan of every push (pinned gitleaks) | everything devbench pushes, including checkpoint refs that never pass through hooks | **The guarantee** for devbench's own pushes once the scan exists ([status](#status-of-the-first-layer)). The scan is meant to block the work unit on a finding and route it to an automated fix. |
+| `Secret scan (gitleaks)` CI job | every pull request to every base, and every push to `main` | A backstop. The `Secret scan (gitleaks)` check becomes required for `main` once the ruleset change G-2 ([releasing.md](releasing.md#operator-steps)) is applied. A red job also stops devbench from merging a task pull request into an epic branch. |
+| GitHub push protection and secret scanning | every push to GitHub, provider patterns | A backstop that does not depend on this repository's code. |
+| gitleaks `pre-commit` and `pre-push` hooks | contributors who ran `make install-hooks` | Early warning on the contributor's machine, not the guarantee ([why](#install-the-hooks)). |
+
+### Status of the first layer
+
+The first layer does not exist yet. Spec 2, the planned devbench push scan, adds it and adds its procedures to this page. Until it lands, devbench does not scan its own pushes, and only the three repository layers are in force. The rest of this page covers those three.
+
+## Install the hooks
+
+```bash
+make install-hooks
+```
+
+The hooks are a contributor convenience, not the guarantee. They vary by machine and a contributor can skip them, so the CI job and GitHub push protection stay in force whether or not you install them.
+
+The target registers a pre-commit hook and a pre-push hook with `pre-commit`. On first use, pre-commit builds the pinned gitleaks from the frozen commit named in `.pre-commit-config.yaml`, which needs network access.
+
+- The pre-commit hook scans the staged changes and blocks the commit on a finding.
+- The pre-push hook scans exactly the commits you push. For a branch with no remote ancestor, it scans from `origin/main`. If it cannot resolve either end of the range, it prints `gitleaks-push: cannot resolve <ref>` and exits 1 instead of reporting a clean push.
+- Both hooks print redacted findings. The existing `pre-push-validate` hook still runs.
+
+If pre-commit cannot build the hook (no network, a Go bootstrap failure), fix your environment. CI is unaffected.
+
+## The CI job
+
+`Secret scan (gitleaks)` runs on every pull request whatever its base branch, and on every push to `main`. It checks out the full history, but for a pull request the pinned gitleaks action does not scan all of it. The action lists the pull request's commits through the pull request commits API without pagination, which returns at most 30, and it scans them with first-parent, no-merge log options. The job therefore scans at most the first 30 commits of a pull request, and it skips commits that reach the branch only through the second parent of a merge. A force-push changes what the next run scans, because the action lists the commits the pull request holds at that moment. The other layers cover the gap, and scanning the whole range directly is a later improvement. Within the commits it does scan, the job reads each commit rather than the final tree, so a secret that a pull request adds and later removes is still a finding. A fork pull request runs the job with the read-only token and needs no secret.
+
+The job reads the gitleaks version from `make -s print-gitleaks-version`, so the workflow holds no version literal of its own. Pull request comments and artifact uploads are off, so a finding never reaches a comment or a downloadable artifact on this public repository. The action runs gitleaks with `--redact` and `--exit-code=2` (gitleaks exits 1 on a finding by default), so gitleaks exits 2 on a finding, and the action then fails the step. The redacted finding is in the job log. The job summary lists each finding's rule, a commit link, a "View Secret" link, the line, the author, the email, the date and the file. It shows no snippet.
+
+## When a scan reports a finding
+
+A hook that finds a secret refuses the commit or the push and prints the redacted finding. The CI job fails: its log holds the redacted finding, and its summary names the rule, the commit and the file. In both cases:
+
+1. Remove the secret from the commits. For a hook finding, amend or rewrite the unpushed commits. For a CI finding, rewrite the branch history with a rebase and push again. A new commit that deletes the secret does not clear a CI finding, because the job reads each commit it scans, not the final tree.
+2. If the secret is real, rotate it: revoke it at its issuer and issue a new one.
+3. Keep unredacted gitleaks output out of issues, pull requests and chat.
+
+A secret that reached the repository before the CI job existed sits in no pull request's range. The baseline scan under [Baseline scan (G-19)](#baseline-scan-g-19) finds it.
+
+## False positives
+
+When a finding is a false positive, add its fingerprint to `.gitleaksignore` at the repository root, in a pull request that a reviewer approves. gitleaks prints a `Fingerprint:` line with each finding. The file does not exist yet: the first false positive creates it. It holds one fingerprint per line, and lines that start with `#` are comments, so state in a comment why each entry is a false positive. A pull request that only edits `.gitleaksignore` takes the type `chore:`.
+
+Never disable the CI job or make it optional. The repository has no gitleaks configuration file, so the built-in rules apply.
+
+## Pin rule and bump procedure
+
+`GITLEAKS_VERSION` and `GITLEAKS_COMMIT` in `src/devbench/constants.py` are the single source of the gitleaks pin.
+
+- The `Makefile` reads `GITLEAKS_VERSION` through `tools/read_constant.py` (`make print-gitleaks-version`), and the CI job reads it through `make`.
+- The hook `rev` in `.pre-commit-config.yaml` and its `# frozen: v<version>` comment must equal the two constants, because pre-commit cannot read variables. A contract test fails the pull request when they drift.
+
+A bump is one pull request, typed `build: bump gitleaks to <v>`, that changes these together:
+
+- `GITLEAKS_VERSION` and `GITLEAKS_COMMIT` in `src/devbench/constants.py`.
+- The hook `rev` line and its `# frozen: v<version>` comment in `.pre-commit-config.yaml`.
+- The two pins in `tests/unit/test_read_constant.py`, `GITLEAKS_VERSION_PIN` and `GITLEAKS_COMMIT_PIN`. That test reads the real constants file and fails until they match.
+
+`grep -rn '<old version>' tests/` lists every place a test holds the old version. The version literals in `tests/unit/test_release_workflows.py` are stub inputs for the CI step scripts and need no change.
+
+Resolve the new release tag to its commit with this command, and use the `^{}` line when both lines print:
+
+```bash
+git ls-remote https://github.com/gitleaks/gitleaks 'refs/tags/v<v>' 'refs/tags/v<v>^{}'
+```
+
+Then run `make validate`. It fails while any of these values disagree.
+
+## Generic pattern scanning (G-18)
+
+GitHub documents scanning for generic (non-provider) patterns only for organization-owned repositories with GitHub Secret Protection. A user-owned repository such as this one can expect a refusal or an unchanged `disabled` status. The operator asks once through the API, after the pull request that adds the `Secret scan (gitleaks)` job merges, together with the steps G-1 to G-3 in [releasing.md](releasing.md#operator-steps):
+
+```bash
+gh api -X PATCH repos/matthew-dresden/devbench -f 'security_and_analysis[secret_scanning_non_provider_patterns][status]=enabled'
+gh api repos/matthew-dresden/devbench --jq .security_and_analysis.secret_scanning_non_provider_patterns.status
+```
+
+The second command prints `enabled` when GitHub accepts the request. If the first command returns an error, or the status stays `disabled`, record the response under [Recorded outcomes](#recorded-outcomes-g-18-and-g-19) in a `docs:` pull request and stop. Nothing else follows: the built-in gitleaks rules (private keys, generic API keys and similar) cover the same class of secret in the CI job.
+
+## Baseline scan (G-19)
+
+The operator runs this one-time scan after the pull request that adds the `Secret scan (gitleaks)` job merges.
+
+1. Run `gitleaks version`. It prints the pinned version (the value `make -s print-gitleaks-version` prints). If it prints another version, install the pinned release.
+2. In a clean clone of `main`, run:
+
+   ```bash
+   gitleaks git --redact --verbose .
+   ```
+
+Exit code 0 means the history holds no finding. Otherwise gitleaks prints a redacted list for the operator to triage: rotate every real secret, and add each confirmed false positive to `.gitleaksignore` in a `chore:` pull request. Never paste unredacted output anywhere.
+
+## Recorded outcomes (G-18 and G-19)
+
+This section holds the live results of the two steps above. It stays a placeholder until the operator runs them.
+
+- G-18, the API response and the resulting status: to be recorded after go-live.
+- G-19, the baseline result (the exit code and the number of triaged findings, never the findings): to be recorded after go-live.

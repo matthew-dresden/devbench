@@ -42,15 +42,15 @@ You have two ways to reach a running DevBench orchestrator:
 
 Verify each tool is present before cloning.
 
-| Tool | Minimum version | Verify |
+| Tool | Version | Verify |
 |------|----------------|--------|
 | git | 2.30+ | `git --version` |
-| uv | 0.5+ | `uv --version` |
+| uv | exactly `0.13.12` | `uv --version` |
 | Claude Code CLI | any | `claude --version` |
 | jq | 1.6+ | `jq --version` |
 | python3 (system) with PyYAML | 3.9+ | `python3 -c 'import yaml'` |
 
-Install missing tools using your OS package manager for git and jq, `curl -LsSf https://astral.sh/uv/install.sh | sh` for uv, and `npm install -g @anthropic-ai/claude-code` for Claude Code.
+Install missing tools using your OS package manager for git and jq, and `npm install -g @anthropic-ai/claude-code` for Claude Code. uv is the one tool whose version is not a minimum: install exactly the version in the table, never the latest. [Toolchain pins](releasing.md#toolchain-pins) says how to install that version, how to stop Homebrew moving it, and how to pin it in a VS Code devcontainer.
 
 `jq` and a system `python3` that can `import yaml` are runtime dependencies of the
 plugin's PreToolUse guard hooks, which run inside your Claude Code session, outside

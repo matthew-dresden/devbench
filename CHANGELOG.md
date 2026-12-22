@@ -9,6 +9,21 @@ as they are.
 
 <!-- version list -->
 
+## v0.6.3 (2026-12-22)
+
+### Bug Fixes
+
+- Remove all references to the former owner
+  ([#26](https://github.com/matthew-dresden/devbench/pull/26),
+  [`a459229`](https://github.com/matthew-dresden/devbench/commit/a4592294885abf1bab5d01f4bce86dfda011af31))
+
+### Documentation
+
+- Describe the merge gate as it exists in the python versions helper
+  ([#25](https://github.com/matthew-dresden/devbench/pull/25),
+  [`a47d51d`](https://github.com/matthew-dresden/devbench/commit/a47d51d57f7f4b6b8c126a9f026a593bf501ca35))
+
+
 ## v0.6.2 (2026-12-22)
 
 ### Bug Fixes

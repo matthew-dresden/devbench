@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 unexport VIRTUAL_ENV
 
-.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools
+.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
 
 ## help: Show available targets
 help:
@@ -160,9 +160,19 @@ watch-live:
 	uv run python -m devbench.cli watch --watch $${INTERVAL:-5}
 
 # Release tooling pins: the single source of truth. Workflows call these targets.
+PSR_VERSION := 10.7.0
 UVX_EXCLUDE_NEWER := 2026-12-18T00:00:00Z
 ACTIONLINT_PY_VERSION := 1.7.12.25
 YAMLLINT_VERSION := 1.38.0
+PSR := uvx --exclude-newer $(UVX_EXCLUDE_NEWER) --from python-semantic-release==$(PSR_VERSION) semantic-release
+
+## release-dry-run: Show the release python-semantic-release would make next; changes nothing
+release-dry-run:
+	$(PSR) -v --noop version --no-push --no-vcs-release
+
+## release-version: CI only. Bump version files, write the changelog, commit and tag locally (the release workflow pushes)
+release-version:
+	$(PSR) -v version --no-push --no-vcs-release
 
 ## print-gitleaks-version: Print the pinned gitleaks version (read by the CI secret-scan job)
 print-gitleaks-version:

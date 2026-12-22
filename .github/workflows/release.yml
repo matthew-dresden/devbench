@@ -1,0 +1,84 @@
+---
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the planned release and change nothing
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-writer
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+    steps:
+      - name: Mint the release App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Check out the tip of main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - name: Use the App's bot identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          if [[ ! "$APP_SLUG" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            echo "::error::the release App slug is not a GitHub login; refusing to use it as the commit author"
+            exit 1
+          fi
+          bot="${APP_SLUG}[bot]"
+          bot_id="$(gh api "users/${bot}" --jq .id)"
+          if [[ ! "$bot_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::GitHub did not return a numeric id for the release App bot user; refusing to use it as the commit author"
+            exit 1
+          fi
+          email="${bot_id}+${bot}@users.noreply.github.com"
+          git config user.name "$bot"
+          git config user.email "$email"
+          echo "GIT_COMMIT_AUTHOR=${bot} <${email}>" >> "$GITHUB_ENV"
+      - name: Record the starting commit
+        id: start
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Compute the version, update files, commit and tag locally
+        shell: bash
+        run: |
+          if [ -n "$DRY_RUN" ]; then make release-dry-run; else make release-version; fi
+      - name: Push atomically and ensure the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BEFORE: ${{ steps.start.outputs.sha }}
+        run: |
+          args=(publish --repo "$GITHUB_REPOSITORY" --before "$BEFORE")
+          if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
+          python3 tools/release_ops.py "${args[@]}"

@@ -190,6 +190,7 @@ make typecheck            # mypy type checking
 make test                 # All tests (unit + functional)
 make check-title          # Validate a PR title (TITLE="feat: subject")
 make lint-workflows       # actionlint (.github/workflows) + yamllint (.github), pinned
+make release-dry-run      # Show the release python-semantic-release would make next; changes nothing
 make report               # Show backlog progress report
 make report-session       # Show progress since a timestamp (SINCE=<iso-ts>)
 make clean                # Remove caches

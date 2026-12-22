@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""release_ops: the merge gate that squash-merges one pull request into main (spec 1 section 4.3).
+"""release_ops: the merge gate (``merge``, spec 1 section 4.3) and the release publisher (``publish``, section 4.4).
 
-The merge-to-main workflow runs this tool with a short-lived GitHub App token. It refuses unless
+``merge``: the merge-to-main workflow runs it with a short-lived GitHub App token. It refuses unless
 the pull request is open, not a draft, based on main, titled as a conventional commit, green on
 every check the main ruleset requires plus one ``Tests (Python X.Y)`` per version its head
 declares, and mergeable. It then squash-merges with the head commit pinned, sets the squash
@@ -10,17 +10,25 @@ subject. The ``main-merge-gate`` ruleset that leaves the release App as the only
 update main is applied by the operator after the workflow merges; docs/releasing.md describes
 it. Until then a person can still merge by hand.
 
+``publish``: the release workflow runs it after python-semantic-release (PSR) has committed
+``chore(release): X.Y.Z`` and tagged ``X.Y.Z`` locally. It guards that commit, pushes the branch and
+the tag in one ``git push --atomic`` and makes sure the GitHub release exists. Run in a git
+checkout; it runs git and nothing else.
+
 Usage:
     python3 tools/release_ops.py merge --repo OWNER/NAME --pr N [--base BRANCH] [--run-url URL]
                                        [--dry-run] [--pyproject PATH]
+    python3 tools/release_ops.py publish --repo OWNER/NAME --before SHA [--branch BRANCH]
+                                         [--remote NAME] [--dry-run] [--pyproject PATH]
 
 Environment:
     GH_TOKEN             required; the token every request carries
     GITHUB_API_URL       optional; an https URL, default https://api.github.com
+    GITHUB_SERVER_URL    optional (publish); the release link in the summary, default https://github.com
     GITHUB_ACTIONS       optional; ``true`` turns messages into workflow annotations
     GITHUB_STEP_SUMMARY  optional; a file the job summary is appended to
 
-The steps, in order (each passed check prints ``ok <check>``):
+``merge`` runs these steps in order (each passed check prints ``ok <check>``):
 
  1. read the pull request (404: E-GATE-01)
  2. open and not merged (E-GATE-02), not a draft (E-GATE-03), based on --base (E-GATE-04)
@@ -36,35 +44,63 @@ The steps, in order (each passed check prints ``ok <check>``):
  9. the merged commit's subject equals the planned one (E-GATE-12)
 10. print the result
 
+``publish`` runs these steps in order:
+
+ 1. --before is HEAD or an ancestor of it (E-PUB-10)
+ 2. W-PUB-01 for every commit after the newest version tag reachable from --before whose subject is
+    not a conventional commit; the exit code is unaffected
+ 3. HEAD is --before: nothing was created (I-PUB-02); go to step 6
+ 4. guard the release commit: exactly one commit on top of --before (E-PUB-01), its subject is
+    ``chore(release): X.Y.Z`` (E-PUB-02), tag X.Y.Z points at it (E-PUB-03), it touches only the
+    tracked files (E-PUB-04), and uv.lock, if changed, differs only by the project's version line
+    (E-PUB-05)
+ 5. ``git push --atomic <remote> HEAD:refs/heads/<branch> refs/tags/X.Y.Z`` (E-PUB-06); skipped by
+    --dry-run
+ 6. ensure the GitHub release of the newest version tag merged into HEAD: nothing to do when its
+    commit is not a release commit (I-PUB-05) or the release exists (I-PUB-04), else create it with
+    generated notes (I-PUB-03; E-PUB-07 for any other answer); --dry-run only says it would
+ 7. append the summary
+
+The tracked files are the ``version_toml`` and ``version_variables`` files, the changelog file,
+all read from ``[tool.semantic_release]`` in --pyproject, and uv.lock (E-PUB-09 when a key is
+missing or malformed).
+
 Exit codes:
-    0  merged, or a dry run that would merge
+    0  merged, a dry run that would merge, or published (including nothing to do)
     1  refused before any write
     2  usage error (argparse)
-    3  configuration or environment error: no GH_TOKEN, a bad GITHUB_API_URL, a rules failure, or a
-       job summary that cannot be written after a run that would otherwise exit 0
-    4  GitHub rejected the merge or a call failed
-    5  merged, but the commit subject differs: an alarm, the commit is already on main
+    3  configuration or environment error: no GH_TOKEN, a bad GITHUB_API_URL, a rules failure, a
+       missing tracked-file key, git that cannot run, or a job summary that cannot be written
+       after a run that would otherwise exit 0
+    4  GitHub rejected the merge or a call failed; for ``publish`` also a failed push
+    5  ``merge`` only: merged, but the commit subject differs: an alarm, the commit is already on main
 
 Every E- message goes to stderr, and under GitHub Actions also to stdout as ``::error::<id>
-<message>``; ``%``, CR and LF are escaped as GitHub requires. The token is never printed: the
-client replaces it with ``***`` in every error text.
+<message>``; ``%``, CR and LF are escaped as GitHub requires. W- messages are annotated as
+``::warning::``, and I- messages go to stdout. The token is never printed: every line the tool
+writes has it replaced with ``***``.
 
 Importable API: ``main``, ``GitHubClient`` and the ``Transport`` it sends through. A test passes a
-fake transport and a recording ``sleep`` to ``main``, so the gate runs with no network and no waiting.
-The only wait in this module is the bounded mergeability poll.
+fake transport and a recording ``sleep`` to ``main``, so the tool runs with no network and no waiting;
+``publish`` runs real git in the current directory. The only wait in this module is the bounded
+mergeability poll.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import functools
 import http.client
 import json
 import os
+import posixpath
 import re
+import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,12 +108,14 @@ from typing import Any, NamedTuple, Protocol
 from urllib.parse import quote, urlencode, urlsplit
 
 from conventional_title import INVALID_PREFIX as TITLE_REASON_PREFIX
-from conventional_title import ConfigError, escape_annotation, load_rules, validate
+from conventional_title import ConfigError, TitleRules, escape_annotation, load_rules, validate
 from python_versions import PythonVersionsError, parse_python_versions
 
 PROG = "release_ops.py"
 DEFAULT_API_URL = "https://api.github.com"
+DEFAULT_SERVER_URL = "https://github.com"
 DEFAULT_BASE = "main"
+DEFAULT_REMOTE = "origin"
 DEFAULT_PYPROJECT = Path("pyproject.toml")
 HEAD_PYPROJECT = "pyproject.toml"
 MERGE_METHOD = "squash"
@@ -100,15 +138,18 @@ STATUS_COMPLETED = "completed"
 
 PAGE_SIZE = 100
 REQUEST_TIMEOUT_SECONDS = 30
+GIT_TIMEOUT_SECONDS = 300
 API_VERSION = "2022-11-28"
 SHA_DISPLAY_LENGTH = 7
 MASK = "***"
 NO_MESSAGE = "no message in the response"
 
 HTTP_OK = 200
+HTTP_CREATED = 201
 HTTP_NOT_FOUND = 404
 HTTP_CONFLICT = 409
-HTTP_REJECTED = frozenset({405, 422})
+HTTP_UNPROCESSABLE = 422
+HTTP_REJECTED = frozenset({405, HTTP_UNPROCESSABLE})
 HTTP_NO_STATUS = 0
 
 EXIT_OK = 0
@@ -119,6 +160,7 @@ EXIT_POST_MERGE = 5
 
 TOKEN_VARIABLE = "GH_TOKEN"
 API_URL_VARIABLE = "GITHUB_API_URL"
+SERVER_URL_VARIABLE = "GITHUB_SERVER_URL"
 ACTIONS_VARIABLE = "GITHUB_ACTIONS"
 SUMMARY_VARIABLE = "GITHUB_STEP_SUMMARY"
 
@@ -127,6 +169,8 @@ SUMMARY_VARIABLE = "GITHUB_STEP_SUMMARY"
 PYTHON_VERSIONS_ERROR_PREFIX = "error: "
 
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+COMMIT_ID_PREFIX = re.compile(r"[0-9a-f]{7,40}")
+REMOTE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
 PULL_NUMBER = re.compile(r"[1-9][0-9]*")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+")
 NO_WHITESPACE_OR_CONTROL = r"[^\s\x00-\x1f\x7f-\x9f]+"
@@ -134,6 +178,21 @@ BRANCH = re.compile(NO_WHITESPACE_OR_CONTROL)
 RUN_URL = re.compile(f"https://{NO_WHITESPACE_OR_CONTROL}")
 # Characters that Markdown or a table would read as markup in a summary cell.
 MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>|~])")
+LINE_BREAKS = re.compile(r"\s*[\r\n]+\s*")
+
+# publish (spec 1 section 4.4). The release commit PSR makes, the tags it reads, and the files it may touch.
+# ASCII digits only: ``\d`` would also match the digits of other scripts.
+VERSION_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+RELEASE_SUBJECT = "chore(release): {version}"
+RELEASE_SUBJECT_PATTERN = re.compile(r"chore\(release\): ([0-9]+\.[0-9]+\.[0-9]+)")
+LOCK_FILE = "uv.lock"
+RELEASE_TABLE = "[tool.semantic_release]"
+PROJECT_TABLE = "[project]"
+CHANGELOG_KEY = "changelog.default_templates.changelog_file"
+NUMSTAT_ONE_LINE = ["1", "1"]
+ALREADY_EXISTS = "already_exists"
+NO_TAG_TEXT = "the start of the history"
+NONE_TEXT = "none"
 
 # ---------------------------------------------------------------------------
 # The message catalog (spec 1 section 7.2)
@@ -174,10 +233,41 @@ DECLARED_NOT_REQUIRED = Entry(
     'required check "{context}" is declared in pyproject.toml but missing from the {base} ruleset; '
     "the gate requires it anyway; add it (docs/releasing.md)",
 )
-# Messages the catalog does not number: an E-TITLE-2x config error is printed as it is, and a bad
-# GITHUB_API_URL is a configuration error of this tool.
+# The ``publish`` messages (spec 1 section 7.2). I- messages go to stdout, W- messages are warnings.
+NOT_ONE_COMMIT = Entry("E-PUB-01", "expected exactly one release commit on top of {before7}, found {count}")
+BAD_RELEASE_SUBJECT = Entry("E-PUB-02", 'release commit subject "{subject}" is not "chore(release): <X.Y.Z>"')
+TAG_NOT_ON_HEAD = Entry("E-PUB-03", "tag {tag} does not point at the release commit {head7}")
+UNTRACKED_FILES = Entry("E-PUB-04", "release commit touches files outside the tracked set: {files}")
+LOCK_CHANGED = Entry(
+    "E-PUB-05",
+    "uv.lock changes more than the {package} version line; refresh uv.lock on main through a PR first",
+)
+PUSH_FAILED = Entry("E-PUB-06", "atomic push of {branch} and tag {tag} failed; neither ref changed: {stderr}")
+PUBLISH_API_ERROR = Entry("E-PUB-07", "GitHub API error (HTTP {status}) on {method} {path}: {message}")
+PUBLISH_NO_TOKEN = Entry("E-PUB-08", "GH_TOKEN is not set")
+CONFIG_KEY_MISSING = Entry("E-PUB-09", "config error: {table} is missing {key}")
+CONFIG_KEY_INVALID = Entry("E-PUB-09", "config error: {table} {key} must be {expected}")
+PUBLISH_RULES_ERROR = Entry("E-PUB-09", "{message}")
+NOT_ANCESTOR = Entry("E-PUB-10", "--before {before} is not HEAD or an ancestor of HEAD")
+NOT_CONVENTIONAL = Entry(
+    "W-PUB-01",
+    'commit {sha7} on {branch} since {tag} is not a conventional commit: "{subject}"; '
+    "it does not count toward any release",
+)
+RELEASED = Entry("I-PUB-01", "released {tag}: pushed {branch} and tag {tag} atomically")
+NO_RELEASE = Entry("I-PUB-02", "No release: no releasable commits since {tag}")
+RELEASE_CREATED = Entry("I-PUB-03", "created GitHub release {tag}")
+RELEASE_EXISTS = Entry("I-PUB-04", "GitHub release {tag} exists")
+PRE_PIPELINE = Entry("I-PUB-05", "newest tag {tag} predates the release pipeline; nothing to reconcile")
+# Lines the catalog gives no id: what a dry run says in place of a write.
+DRY_RUN_NOTHING_TO_PUSH = "dry run: nothing to push; the planned version is in the PSR step log"
+DRY_RUN_WOULD_PUSH = "dry run: would push {branch} and tag {tag} atomically"
+DRY_RUN_WOULD_CREATE = "dry run: would create GitHub release {tag}"
+# Messages the catalog does not number: an E-TITLE-2x config error is printed as it is, a bad
+# GITHUB_API_URL is a configuration error of this tool, and so is git that cannot run.
 CONFIG_ERROR = Entry(None, "{message}")
 BAD_API_URL = Entry(None, "config error: GITHUB_API_URL must be an https URL with a host, got {url}")
+GIT_FAILED = Entry(None, "git {command} failed: {reason}")
 
 # The `ok <check>` lines (spec 1 section 7.3), in the order the gate passes them.
 CHECK_EXISTS = "pull request exists"
@@ -195,12 +285,22 @@ RESULT_DRY_RUN = "dry run: would merge"
 RESULT_MERGED = "merged as {sha7}"
 RESULT_REFUSED = "refused: {text}"
 
-SUMMARY_HEADING = "### Merge to main"
+# The job summaries (spec 1 section 5.6) and the results of a publish run.
+MERGE_HEADING = "### Merge to main"
+RELEASE_HEADING = "### Release"
 SUMMARY_ERROR = "error: cannot write {variable} {path}: {reason}"
+RESULT_FIELD = "Result"
+RESULT_RELEASED = "Released {tag}"
+RESULT_CREATED = "Created missing GitHub release {tag}"
+RESULT_PUBLISH_DRY_RUN = "dry run: nothing pushed; the planned version is in the PSR step log"
+RECONCILE_ROW = "Newest tag {tag} predates the release pipeline; nothing to reconcile"
+WOULD_CREATE_ROW = "would create {url}"
+RELEASE_URL = "{server}/{repo}/releases/tag/{tag}"
+WARNINGS_ROW = "{count} (W-PUB-01)"
 
 
 class GateError(Exception):
-    """A refusal or failure of the gate; ``str(error)`` is its message and ``exit_code`` the code to exit with."""
+    """A refusal or failure of ``merge`` or ``publish``; ``str(error)`` is its message, ``exit_code`` its exit code."""
 
     exit_code: int
 
@@ -215,7 +315,7 @@ class GateError(Exception):
 
 
 class RefusalError(GateError):
-    """The gate refused before any write (exit 1)."""
+    """The tool refused before any write (exit 1)."""
 
     exit_code = EXIT_REFUSED
 
@@ -227,7 +327,7 @@ class GateConfigError(GateError):
 
 
 class GitHubError(GateError):
-    """GitHub rejected the merge, or a call failed or answered in an unexpected shape (exit 4)."""
+    """GitHub rejected the merge, a call failed or answered in an unexpected shape, or the push failed (exit 4)."""
 
     exit_code = EXIT_GITHUB
 
@@ -331,17 +431,17 @@ class ApiResponse:
         return self._client.mask(text) if isinstance(text, str) else NO_MESSAGE
 
     def fail(self, message: str) -> GitHubError:
-        """The E-GATE-14 error for this response, with ``message``."""
+        """The API error for this response (E-GATE-14 or E-PUB-07), with ``message``."""
         return self._client.failure(self.status, self.method, self.path, message)
 
     def ensure_ok(self) -> ApiResponse:
-        """This response when its status is 200, else raise E-GATE-14 with GitHub's message."""
+        """This response when its status is 200, else raise the API error with GitHub's message."""
         if self.status != HTTP_OK:
             raise self.fail(self.message)
         return self
 
     def pick(self, node: object, *keys: str, kind: type | tuple[type, ...]) -> Any:
-        """Follow ``keys`` into ``node`` and return the value if it is a ``kind``, else raise E-GATE-14.
+        """Follow ``keys`` into ``node`` and return the value if it is a ``kind``, else raise the API error.
 
         A missing key reads as None, so ``kind`` containing ``type(None)`` accepts an absent field.
         """
@@ -356,7 +456,7 @@ class ApiResponse:
         return self.pick(self.payload, *keys, kind=kind)
 
     def commit_id(self, *keys: str) -> str:
-        """The 40-hex commit id at ``keys`` of the body, else raise E-GATE-14: it goes into request paths."""
+        """The 40-hex commit id at ``keys`` of the body, else raise the API error: it goes into request paths."""
         sha: str = self.value(*keys, kind=str)
         if COMMIT_ID.fullmatch(sha) is None:
             raise self.fail(f'unexpected response: "{".".join(keys)}" is not a commit id')
@@ -364,17 +464,23 @@ class ApiResponse:
 
 
 class GitHubClient:
-    """Sends requests through a transport with the token, and masks the token in every error text it builds."""
+    """Sends requests through a transport with the token, and masks the token in every error text it builds.
 
-    def __init__(self, transport: Transport, token: str) -> None:
+    ``api_error`` is the catalog entry of the errors it builds: E-GATE-14 for ``merge``, E-PUB-07 for ``publish``.
+    """
+
+    def __init__(self, transport: Transport, token: str, api_error: Entry = API_ERROR) -> None:
         self._transport = transport
         self._token = token
+        self._api_error = api_error
 
     def mask(self, text: str) -> str:
         return mask_value(text, self._token)
 
     def failure(self, status: int, method: str, path: str, message: str) -> GitHubError:
-        return GitHubError(API_ERROR, status=status, method=method, path=self.mask(path), message=self.mask(message))
+        return GitHubError(
+            self._api_error, status=status, method=method, path=self.mask(path), message=self.mask(message)
+        )
 
     def request(self, method: str, path: str, body: bytes | None = None) -> ApiResponse:
         headers = {
@@ -395,7 +501,13 @@ class GitHubClient:
         return self.request("GET", path)
 
     def put(self, path: str, payload: Mapping[str, object]) -> ApiResponse:
-        return self.request("PUT", path, json.dumps(payload, separators=(",", ":")).encode("ascii"))
+        return self._send_json("PUT", path, payload)
+
+    def post(self, path: str, payload: Mapping[str, object]) -> ApiResponse:
+        return self._send_json("POST", path, payload)
+
+    def _send_json(self, method: str, path: str, payload: Mapping[str, object]) -> ApiResponse:
+        return self.request(method, path, json.dumps(payload, separators=(",", ":")).encode("ascii"))
 
     def paginate(self, path: str, params: Mapping[str, str | int], *keys: str) -> Iterator[tuple[ApiResponse, object]]:
         """Every item of a paginated list, with the page response it came from.
@@ -422,19 +534,26 @@ class Reporter:
     """Prints the checklist, the messages, the annotations and the summary; every line has the token masked.
 
     It reads ``GITHUB_ACTIONS``, the summary file's path and the token from the environment it is given.
+    ``heading`` is the first line of the summary it writes.
     """
 
-    def __init__(self, environ: Mapping[str, str]) -> None:
+    def __init__(self, environ: Mapping[str, str], heading: str) -> None:
         self._annotate = environ.get(ACTIONS_VARIABLE) == "true"
         self._summary_path = environ.get(SUMMARY_VARIABLE) or None
         self._token = environ.get(TOKEN_VARIABLE)
+        self._heading = heading
         self._rows: list[tuple[str, str]] = []
+        self._result_at: int | None = None
 
     def say(self, line: str) -> None:
         print(mask_value(line, self._token))
 
     def passed(self, check: str) -> None:
         self.say(f"ok {check}")
+
+    def info(self, entry: Entry, **fields: object) -> None:
+        """Print an I- message of the catalog on stdout."""
+        self.say(entry.template.format(**fields))
 
     def warn(self, entry: Entry, **fields: object) -> None:
         message = entry.template.format(**fields)
@@ -448,8 +567,12 @@ class Reporter:
             self.say(f"::error::{escape_annotation(error.annotation_text)}")
 
     def row(self, field: str, value: str) -> None:
-        """Record a summary row; the rows appear in the order they are recorded, before the result."""
+        """Record a summary row; the rows appear in the order they are recorded."""
         self._rows.append((field, value))
+
+    def mark_result(self) -> None:
+        """Put the ``Result`` row of the summary at this point of the rows; without a mark it comes last."""
+        self._result_at = len(self._rows)
 
     def write_summary(self, result: str) -> bool:
         """Append the summary table to ``GITHUB_STEP_SUMMARY`` when it is set; False when that fails.
@@ -458,11 +581,12 @@ class Reporter:
         """
         if self._summary_path is None:
             return True
-        rows = [*self._rows, ("Result", result)]
+        rows = list(self._rows)
+        rows.insert(len(rows) if self._result_at is None else self._result_at, (RESULT_FIELD, result))
         table = "".join(f"| {field} | {_cell(mask_value(value, self._token))} |\n" for field, value in rows)
         try:
             with Path(self._summary_path).open("a", encoding="utf-8") as summary:
-                summary.write(f"{SUMMARY_HEADING}\n| Field | Value |\n|---|---|\n{table}\n")
+                summary.write(f"{self._heading}\n| Field | Value |\n|---|---|\n{table}\n")
         except OSError as exc:
             self._complain(
                 SUMMARY_ERROR.format(variable=SUMMARY_VARIABLE, path=self._summary_path, reason=exc.strerror)
@@ -475,8 +599,11 @@ class Reporter:
 
 
 def _cell(text: str) -> str:
-    """``text`` with every character Markdown would read as markup escaped, so it stays inside its table cell."""
-    return MARKDOWN_SPECIAL.sub(r"\\\1", text)
+    """``text`` with line breaks made spaces and every character Markdown would read as markup escaped.
+
+    It stays inside its table cell: a row is one line, and git's own text (a refused push) spans several.
+    """
+    return MARKDOWN_SPECIAL.sub(r"\\\1", LINE_BREAKS.sub(" ", text))
 
 
 # ---------------------------------------------------------------------------
@@ -745,18 +872,388 @@ def _unreadable(reason: str) -> PythonVersionsError:
 
 
 # ---------------------------------------------------------------------------
+# publish: git, the release configuration and the release commit guard (spec 1 section 4.4)
+# ---------------------------------------------------------------------------
+
+
+def _text(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+class GitResult(NamedTuple):
+    """What a git command printed and the code it exited with."""
+
+    code: int
+    out: str
+    err: str
+
+
+class Git:
+    """Runs git in the current directory. A git that cannot run is a configuration error (exit 3).
+
+    ``run`` returns a failing command's result for the caller to judge. ``output`` is for a command that must
+    succeed: a failure raises with git's own text, so no step goes on with an answer git did not give.
+    """
+
+    def run(self, *args: str) -> GitResult:
+        try:
+            # Bytes, decoded here: text mode would turn a carriage return in a commit message into a line end.
+            done = subprocess.run(["git", *args], capture_output=True, timeout=GIT_TIMEOUT_SECONDS, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise GateConfigError(GIT_FAILED, command=args[0], reason=str(exc)) from exc
+        return GitResult(done.returncode, _text(done.stdout), _text(done.stderr))
+
+    def output(self, *args: str) -> str:
+        result = self.run(*args)
+        if result.code != 0:
+            raise GateConfigError(GIT_FAILED, command=args[0], reason=f"exit {result.code}: {result.err.strip()}")
+        return result.out
+
+
+def _printable(text: str) -> str:
+    """``text`` with every character that is not printable written as its escape, so it stays on one line.
+
+    A commit subject or a file name comes from the repository; one that held a line break could otherwise start
+    a workflow command in the log.
+    """
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
+
+
+def _first_line(message: str) -> str:
+    # Not splitlines(): a subject may hold U+2028, which is text, not a line end.
+    return message.split("\n", 1)[0]
+
+
+class ReleaseConfig(NamedTuple):
+    """What ``publish`` reads from pyproject.toml besides the title rules."""
+
+    tracked: frozenset[str]
+    package: str
+
+
+def _node(data: Mapping[str, Any], *path: str) -> Any:
+    """The value at ``path`` of nested tables, or None when a table on the way is missing or not a table."""
+    node: Any = data
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node
+
+
+def _entry_file(entry: object) -> str | None:
+    """The file of a ``path:rest`` entry, normalised, or None when the entry is not of that shape."""
+    if not isinstance(entry, str):
+        return None
+    path, colon, _ = entry.partition(":")
+    return posixpath.normpath(path) if colon and path else None
+
+
+def _entry_files(release: Mapping[str, Any], key: str, *, minimum: int, expected: str) -> list[str]:
+    """The files of the ``path:rest`` entries of ``release[key]``.
+
+    ``version_toml`` entries are ``path:key`` and ``version_variables`` entries ``path:name[:format]``, so the file is
+    what precedes the first colon. A missing key is an error only when ``minimum`` is above 0.
+    """
+    if key not in release:
+        if minimum:
+            raise GateConfigError(CONFIG_KEY_MISSING, table=RELEASE_TABLE, key=key)
+        return []
+    entries = release[key]
+    # A value that is not a list counts as one invalid entry.
+    files = [_entry_file(entry) for entry in entries] if isinstance(entries, list) else [None]
+    valid = [name for name in files if name is not None]
+    if len(valid) != len(files) or len(valid) < minimum:
+        raise GateConfigError(CONFIG_KEY_INVALID, table=RELEASE_TABLE, key=key, expected=expected)
+    return valid
+
+
+def load_release_config(pyproject: Path) -> ReleaseConfig:
+    """The files a release commit may touch, and the name of the package whose version uv.lock records.
+
+    The tracked files are the ``version_toml`` files, the ``version_variables`` files (when present), the changelog
+    file of ``[tool.semantic_release.changelog.default_templates]`` and ``uv.lock``. A missing or malformed key
+    raises E-PUB-09. The caller has read the file with ``load_rules`` already, so it exists and is valid TOML.
+    """
+    with pyproject.open("rb") as handle:
+        data = tomllib.load(handle)
+    release = _node(data, "tool", "semantic_release")
+    release = release if isinstance(release, dict) else {}
+    toml_files = _entry_files(release, "version_toml", minimum=1, expected='a list of "path:key" strings')
+    variable_files = _entry_files(release, "version_variables", minimum=0, expected='a list of "path:name" strings')
+    templates = _node(release, "changelog", "default_templates")
+    if not isinstance(templates, dict) or "changelog_file" not in templates:
+        raise GateConfigError(CONFIG_KEY_MISSING, table=RELEASE_TABLE, key=CHANGELOG_KEY)
+    changelog = templates["changelog_file"]
+    if not isinstance(changelog, str) or not changelog:
+        raise GateConfigError(CONFIG_KEY_INVALID, table=RELEASE_TABLE, key=CHANGELOG_KEY, expected="a file path string")
+    package = _node(data, "project", "name")
+    if not isinstance(package, str) or not package:
+        raise GateConfigError(CONFIG_KEY_MISSING, table=PROJECT_TABLE, key="name")
+    tracked = {*toml_files, *variable_files, posixpath.normpath(changelog), LOCK_FILE}
+    return ReleaseConfig(frozenset(tracked), package)
+
+
+def _package_entries(lock: Mapping[str, Any], package: str) -> list[dict[str, Any]]:
+    """The ``[[package]]`` tables of a parsed uv.lock named ``package``; the dicts are the lock's own."""
+    packages = lock.get("package")
+    entries = packages if isinstance(packages, list) else []
+    return [entry for entry in entries if isinstance(entry, dict) and entry.get("name") == package]
+
+
+def _version_key(tag: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in tag.split("."))
+
+
+def _already_exists(payload: object) -> bool:
+    """Whether a 422 body carries the ``already_exists`` error code of a repeated release creation."""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    return isinstance(errors, list) and any(
+        isinstance(error, dict) and error.get("code") == ALREADY_EXISTS for error in errors
+    )
+
+
+class Ensured(NamedTuple):
+    """The outcome of step 6: the tag looked at (None without version tags) and what became of its release."""
+
+    tag: str | None
+    state: str
+
+
+STATE_NO_TAGS = "no version tags"
+STATE_PRE_PIPELINE = "predates the pipeline"
+STATE_EXISTS = "exists"
+STATE_CREATED = "created"
+STATE_WOULD_CREATE = "would create"
+
+
+class Publisher:
+    """Steps 1 to 7 of ``publish``: read the state, guard the release commit, push once, ensure the release."""
+
+    def __init__(
+        self,
+        client: GitHubClient,
+        reporter: Reporter,
+        git: Git,
+        args: argparse.Namespace,
+        environ: Mapping[str, str],
+    ) -> None:
+        self._client = client
+        self._reporter = reporter
+        self._git = git
+        self._repo: str = args.repo
+        self._before: str = args.before
+        self._branch: str = args.branch
+        self._remote: str = args.remote
+        self._dry_run: bool = args.dry_run
+        self._pyproject: Path = args.pyproject
+        self._server = environ.get(SERVER_URL_VARIABLE, DEFAULT_SERVER_URL)
+
+    def run(self) -> str:
+        """Run every step, raising GateError on the first failure; return the summary's result text."""
+        try:
+            rules = load_rules(self._pyproject)
+        except ConfigError as exc:
+            raise GateConfigError(PUBLISH_RULES_ERROR, message=str(exc)) from exc
+        config = load_release_config(self._pyproject)
+        head = self._git.output("rev-parse", "--verify", "HEAD^{commit}").strip()
+        before = self._resolve_before(head)
+        self._reporter.row("Starting commit", before[:SHA_DISPLAY_LENGTH])
+        self._reporter.mark_result()
+        warnings = self._warn_about_subjects(rules, before, head)
+        tags = self._version_tags(head)
+        pushed: str | None = None
+        if head == before:
+            self._say_nothing_to_push(tags)
+        else:
+            pushed = self._guard_release_commit(config, before, head)
+            self._push(pushed)
+        ensured = self._ensure_release(tags)
+        return self._finish(pushed, ensured, warnings)
+
+    def _resolve_before(self, head: str) -> str:
+        """Step 1: ``--before`` as a full commit id, which must be HEAD or an ancestor of it (E-PUB-10)."""
+        resolved = self._git.run("rev-parse", "--verify", "--quiet", f"{self._before}^{{commit}}")
+        if resolved.code == 0:
+            before = resolved.out.strip()
+            if self._git.run("merge-base", "--is-ancestor", before, head).code == 0:
+                return before
+        raise RefusalError(NOT_ANCESTOR, before=self._before)
+
+    def _version_tags(self, rev: str) -> list[str]:
+        """The ``X.Y.Z`` tags merged into ``rev``, newest version first. Annotated and lightweight tags both count."""
+        listed = self._git.output("tag", "--list", "--merged", rev).splitlines()
+        return sorted((tag for tag in listed if VERSION_TAG.fullmatch(tag)), key=_version_key, reverse=True)
+
+    def _warn_about_subjects(self, rules: TitleRules, before: str, head: str) -> int:
+        """Step 2: W-PUB-01 for each commit after the newest version tag reachable from ``before``, oldest first.
+
+        Returns how many it warned about. Without a version tag there is no starting point and nothing is checked.
+        """
+        tags = self._version_tags(before)
+        if not tags:
+            return 0
+        listing = self._git.output("log", "--reverse", "-z", "--format=%H%n%B", f"refs/tags/{tags[0]}..{head}")
+        warned = 0
+        for record in filter(None, listing.split("\0")):
+            sha, _, message = record.partition("\n")
+            subject = _first_line(message)
+            if validate(subject, rules, enforce_length=False).reason is not None:
+                self._reporter.warn(
+                    NOT_CONVENTIONAL,
+                    sha7=sha[:SHA_DISPLAY_LENGTH],
+                    branch=self._branch,
+                    tag=tags[0],
+                    subject=_printable(subject),
+                )
+                warned += 1
+        return warned
+
+    def _say_nothing_to_push(self, tags: Sequence[str]) -> None:
+        """Step 3: HEAD is where it was before PSR ran, so PSR created nothing."""
+        if self._dry_run:
+            self._reporter.say(DRY_RUN_NOTHING_TO_PUSH)
+        else:
+            self._reporter.info(NO_RELEASE, tag=tags[0] if tags else NO_TAG_TEXT)
+
+    def _guard_release_commit(self, config: ReleaseConfig, before: str, head: str) -> str:
+        """Step 4: the one commit on top of ``before`` is a release commit with its tag. Returns the tag."""
+        count = int(self._git.output("rev-list", "--count", f"{before}..{head}").strip())
+        if count != 1:
+            raise RefusalError(NOT_ONE_COMMIT, before7=before[:SHA_DISPLAY_LENGTH], count=count)
+        subject = _first_line(self._git.output("log", "-1", "--format=%B", head))
+        match = RELEASE_SUBJECT_PATTERN.fullmatch(subject)
+        if match is None:
+            raise RefusalError(BAD_RELEASE_SUBJECT, subject=_printable(subject))
+        tag = match[1]
+        # ^{commit}: an annotated tag names a tag object, so the commit it points at is what is compared.
+        peeled = self._git.run("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+        if peeled.out.strip() != head:
+            raise RefusalError(TAG_NOT_ON_HEAD, tag=tag, head7=head[:SHA_DISPLAY_LENGTH])
+        changed = self._git.output("diff", "--name-only", "-z", "--no-renames", before, head).split("\0")
+        outside = sorted(name for name in changed if name and name not in config.tracked)
+        if outside:
+            raise RefusalError(UNTRACKED_FILES, files=", ".join(_printable(name) for name in outside))
+        if LOCK_FILE in changed:
+            self._guard_lock(config.package, before, head, tag)
+        return tag
+
+    def _guard_lock(self, package: str, before: str, head: str, tag: str) -> None:
+        """Step 4.5: uv.lock changed by one added and one deleted line, and only the package's version differs."""
+        numstat = self._git.output("diff", "--numstat", "--no-renames", before, head, "--", LOCK_FILE)
+        if numstat.split("\t")[:2] != NUMSTAT_ONE_LINE or not self._lock_differs_only_in_version(
+            package, before, head, tag
+        ):
+            raise RefusalError(LOCK_CHANGED, package=package)
+
+    def _lock_differs_only_in_version(self, package: str, before: str, head: str, tag: str) -> bool:
+        try:
+            old = tomllib.loads(self._git.output("show", f"{before}:{LOCK_FILE}"))
+            new = tomllib.loads(self._git.output("show", f"{head}:{LOCK_FILE}"))
+        except tomllib.TOMLDecodeError:
+            return False
+        old_entries, new_entries = _package_entries(old, package), _package_entries(new, package)
+        if len(old_entries) != 1 or len(new_entries) != 1 or new_entries[0].get("version") != tag:
+            return False
+        restored = copy.deepcopy(new)
+        _package_entries(restored, package)[0]["version"] = old_entries[0].get("version")
+        return restored == old
+
+    def _push(self, tag: str) -> None:
+        """Step 5: one atomic push of the branch and the tag, so a refusal of either leaves both as they were."""
+        if self._dry_run:
+            self._reporter.say(DRY_RUN_WOULD_PUSH.format(branch=self._branch, tag=tag))
+            return
+        pushed = self._git.run("push", "--atomic", self._remote, f"HEAD:refs/heads/{self._branch}", f"refs/tags/{tag}")
+        if pushed.code != 0:
+            raise GitHubError(PUSH_FAILED, branch=self._branch, tag=tag, stderr=pushed.err.strip())
+        self._reporter.info(RELEASED, tag=tag, branch=self._branch)
+
+    def _ensure_release(self, tags: Sequence[str]) -> Ensured:
+        """Step 6: the newest version tag has a GitHub release, unless it predates the pipeline."""
+        if not tags:
+            return Ensured(None, STATE_NO_TAGS)
+        newest = tags[0]
+        # ^{commit}: the commit an annotated or a lightweight tag points at.
+        subject = _first_line(self._git.output("log", "-1", "--format=%B", f"refs/tags/{newest}^{{commit}}"))
+        if subject != RELEASE_SUBJECT.format(version=newest):
+            self._reporter.info(PRE_PIPELINE, tag=newest)
+            return Ensured(newest, STATE_PRE_PIPELINE)
+        lookup = self._client.get(f"/repos/{self._repo}/releases/tags/{newest}")
+        if lookup.status == HTTP_OK:
+            self._reporter.info(RELEASE_EXISTS, tag=newest)
+            return Ensured(newest, STATE_EXISTS)
+        if lookup.status != HTTP_NOT_FOUND:
+            raise lookup.fail(lookup.message)
+        if self._dry_run:
+            self._reporter.say(DRY_RUN_WOULD_CREATE.format(tag=newest))
+            return Ensured(newest, STATE_WOULD_CREATE)
+        return Ensured(newest, self._create_release(newest, tags[1] if len(tags) > 1 else None))
+
+    def _create_release(self, tag: str, previous: str | None) -> str:
+        """Generate the notes against the next older version tag and create the release. Returns the state."""
+        notes_request: dict[str, object] = {"tag_name": tag}
+        if previous is not None:
+            notes_request["previous_tag_name"] = previous
+        notes = self._client.post(f"/repos/{self._repo}/releases/generate-notes", notes_request).ensure_ok()
+        created = self._client.post(
+            f"/repos/{self._repo}/releases",
+            {
+                "tag_name": tag,
+                "name": tag,
+                "body": notes.value("body", kind=str),
+                "draft": False,
+                "prerelease": False,
+                "make_latest": "true",
+            },
+        )
+        if created.status == HTTP_CREATED:
+            self._reporter.info(RELEASE_CREATED, tag=tag)
+            return STATE_CREATED
+        if created.status == HTTP_UNPROCESSABLE and _already_exists(created.payload):
+            self._reporter.info(RELEASE_EXISTS, tag=tag)
+            return STATE_EXISTS
+        raise created.fail(created.message)
+
+    def _finish(self, pushed: str | None, ensured: Ensured, warnings: int) -> str:
+        """Step 7: record the rest of the summary rows and return the result text."""
+        url = RELEASE_URL.format(server=self._server, repo=self._repo, tag=ensured.tag)
+        self._reporter.row("Tag", NONE_TEXT if ensured.tag is None else ensured.tag)
+        release_cell = {
+            STATE_EXISTS: url,
+            STATE_CREATED: url,
+            STATE_WOULD_CREATE: WOULD_CREATE_ROW.format(url=url),
+        }.get(ensured.state, NONE_TEXT)
+        self._reporter.row("GitHub release", release_cell)
+        if ensured.tag is not None and ensured.state == STATE_PRE_PIPELINE:
+            self._reporter.row("Reconcile", RECONCILE_ROW.format(tag=ensured.tag))
+        self._reporter.row("Warnings", WARNINGS_ROW.format(count=warnings) if warnings else NONE_TEXT)
+        if self._dry_run:
+            return RESULT_PUBLISH_DRY_RUN
+        if pushed is not None:
+            return RESULT_RELEASED.format(tag=pushed)
+        if ensured.state == STATE_CREATED:
+            return RESULT_CREATED.format(tag=ensured.tag)
+        return NO_RELEASE.template.format(tag=NO_TAG_TEXT if ensured.tag is None else ensured.tag)
+
+
+# ---------------------------------------------------------------------------
 # The command line
 # ---------------------------------------------------------------------------
 
 # --help is the Section 14.2 text at any terminal width: argparse would otherwise wrap the usage line and
-# the option help to the terminal, so both are fixed here.
+# the option help to the terminal, so both are fixed here (the usage lines are given, and RawTextHelpFormatter
+# does not wrap the help texts).
 _MERGE_USAGE = (
     f"{PROG} merge [-h] --repo OWNER/NAME --pr N [--base BRANCH] [--run-url URL] [--dry-run] [--pyproject PATH]"
 )
+_PUBLISH_USAGE = (
+    f"{PROG} publish [-h] --repo OWNER/NAME --before SHA [--branch BRANCH] [--remote NAME] [--dry-run] "
+    "[--pyproject PATH]"
+)
 _HELP_WIDTH = 80
-_EXIT_CODES = (
+_MERGE_EXIT_CODES = (
     "exit codes: 0 merged or would merge, 1 refused, 2 usage, 3 config, 4 GitHub error, 5 post-merge check failed"
 )
+_PUBLISH_EXIT_CODES = "exit codes: 0 done, 1 guard failed, 2 usage, 3 config, 4 push or GitHub error"
 
 
 def _checked(pattern: re.Pattern[str], expected: str) -> Callable[[str], str]:
@@ -777,26 +1274,45 @@ def _pull_number(text: str) -> int:
     return int(_pull_number_text(text))
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    formatter = functools.partial(argparse.RawDescriptionHelpFormatter, width=_HELP_WIDTH)
-    parser = argparse.ArgumentParser(
-        prog=PROG, description="Merge gate for main. Needs GH_TOKEN.", formatter_class=formatter
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-    merge = commands.add_parser(
-        "merge",
-        usage=_MERGE_USAGE,
-        help="validate a PR and squash-merge it into main",
-        epilog=_EXIT_CODES,
-        formatter_class=formatter,
-    )
-    merge.add_argument(
+_remote_name = _checked(REMOTE_NAME, 'a remote name (letters, digits and "_", "." "/" "-" after the first character)')
+
+
+def _add_repo(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
         "--repo",
         required=True,
         type=_checked(REPOSITORY, "OWNER/NAME"),
         metavar="OWNER/NAME",
         help="repository, for example matthew-dresden/devbench",
     )
+
+
+def _add_pyproject(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--pyproject",
+        type=Path,
+        default=DEFAULT_PYPROJECT,
+        metavar="PATH",
+        help=f"path to pyproject.toml (default: {DEFAULT_PYPROJECT})",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    formatter = functools.partial(argparse.RawTextHelpFormatter, width=_HELP_WIDTH)
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Merge gate and release publisher for main. Needs GH_TOKEN.",
+        formatter_class=formatter,
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    merge = commands.add_parser(
+        "merge",
+        usage=_MERGE_USAGE,
+        help="validate a PR and squash-merge it into main",
+        epilog=_MERGE_EXIT_CODES,
+        formatter_class=formatter,
+    )
+    _add_repo(merge)
     merge.add_argument("--pr", required=True, type=_pull_number, metavar="N", help="pull request number")
     merge.add_argument(
         "--base",
@@ -816,14 +1332,71 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run every check and print the planned commit; do not merge",
     )
-    merge.add_argument(
-        "--pyproject",
-        type=Path,
-        default=DEFAULT_PYPROJECT,
-        metavar="PATH",
-        help=f"path to pyproject.toml (default: {DEFAULT_PYPROJECT})",
+    _add_pyproject(merge)
+    publish = commands.add_parser(
+        "publish",
+        usage=_PUBLISH_USAGE,
+        help="push the release commit and tag atomically and ensure the GitHub release",
+        epilog=_PUBLISH_EXIT_CODES,
+        formatter_class=formatter,
     )
+    _add_repo(publish)
+    publish.add_argument(
+        "--before",
+        required=True,
+        type=_checked(COMMIT_ID_PREFIX, "a commit id of 7 to 40 lowercase hex digits"),
+        metavar="SHA",
+        help="commit HEAD pointed at before python-semantic-release ran",
+    )
+    publish.add_argument(
+        "--branch",
+        default=DEFAULT_BASE,
+        type=_checked(BRANCH, "a branch name without whitespace or control characters"),
+        metavar="BRANCH",
+        help=f"branch to push (default: {DEFAULT_BASE})",
+    )
+    publish.add_argument(
+        "--remote",
+        default=DEFAULT_REMOTE,
+        type=_remote_name,
+        metavar="NAME",
+        help=f"git remote (default: {DEFAULT_REMOTE})",
+    )
+    publish.add_argument("--dry-run", action="store_true", help="check and print; push nothing and create nothing")
+    _add_pyproject(publish)
     return parser
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """What a command needs besides its client and reporter: the parsed arguments, the environment and the sleep."""
+
+    args: argparse.Namespace
+    environ: Mapping[str, str]
+    sleep: Callable[[float], None]
+
+
+def _run_merge(client: GitHubClient, reporter: Reporter, context: RunContext) -> str:
+    return MergeGate(client, reporter, context.sleep, context.args).run()
+
+
+def _run_publish(client: GitHubClient, reporter: Reporter, context: RunContext) -> str:
+    return Publisher(client, reporter, Git(), context.args, context.environ).run()
+
+
+class Command(NamedTuple):
+    """What differs between the subcommands: the summary heading, the two catalog entries and the run."""
+
+    heading: str
+    no_token: Entry
+    api_error: Entry
+    run: Callable[[GitHubClient, Reporter, RunContext], str]
+
+
+COMMANDS = {
+    "merge": Command(MERGE_HEADING, NO_TOKEN, API_ERROR, _run_merge),
+    "publish": Command(RELEASE_HEADING, PUBLISH_NO_TOKEN, PUBLISH_API_ERROR, _run_publish),
+}
 
 
 def main(
@@ -836,19 +1409,21 @@ def main(
     """Run the command line and return its exit code; a usage error exits through argparse.
 
     ``environ``, ``transport`` and ``sleep`` default to the process environment, HTTPS to ``GITHUB_API_URL`` and
-    ``time.sleep``; a test passes its own.
+    ``time.sleep``; a test passes its own. ``publish`` runs git in the current directory.
     """
     env = os.environ if environ is None else environ
     args = _build_parser().parse_args(argv)
-    reporter = Reporter(env)
-    reporter.row("PR", f"#{args.pr}")
+    command = COMMANDS[args.command]
+    reporter = Reporter(env, command.heading)
+    if args.command == "merge":
+        reporter.row("PR", f"#{args.pr}")
     try:
         token = env.get(TOKEN_VARIABLE)
         if not token:
-            raise GateConfigError(NO_TOKEN)
+            raise GateConfigError(command.no_token)
         endpoint = parse_api_url(env.get(API_URL_VARIABLE, DEFAULT_API_URL))
-        client = GitHubClient(HttpsTransport(endpoint) if transport is None else transport, token)
-        result = MergeGate(client, reporter, sleep, args).run()
+        client = GitHubClient(HttpsTransport(endpoint) if transport is None else transport, token, command.api_error)
+        result = command.run(client, reporter, RunContext(args, env, sleep))
     except GateError as error:
         reporter.refuse(error)
         reporter.write_summary(RESULT_REFUSED.format(text=error.annotation_text))

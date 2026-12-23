@@ -54,7 +54,9 @@ plugin/devbench-orchestrate/
     │                              marker `devbench claim` writes (issue #336); enforcement only while the resolved unit
     │                              is `## Status: in-progress`
     ├── guard-work-unit-write.sh ← blocks Write/Edit to work unit .md files
-    ├── guard-destructive-git.sh ← blocks direct destructive git operations from non-git-ops agents
+    ├── guard-destructive-git.sh ← blocks direct destructive git operations from non-git-ops agents, and refuses
+    │                              every agent `git push` (no override, not even DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1);
+    │                              pushes belong to `devbench git-ops`, which scans them for secrets first
     ├── guard-review-supervisor-scope.sh
     │                            ← enforces read-only, non-spawning scope on the review-supervisor agent.
     │                              Blocks Bash mutations (git commit/push, rm, sed -i, > redirection, etc.)

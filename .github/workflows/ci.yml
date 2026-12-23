@@ -140,6 +140,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked --all-extras --python "${{ matrix.python }}"
         shell: bash
+      - name: Install the pinned gitleaks
+        shell: bash
+        run: |
+          make install-gitleaks GITLEAKS_DEST="$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Tests with the 98% coverage gate (lowest supported version)
         if: matrix.python == needs.python-versions.outputs.lowest
         run: make test-coverage

@@ -1,0 +1,5 @@
+# devbench's packaged gitleaks rules: the pinned version's built-in rules and nothing else.
+title = "devbench"
+
+[extend]
+useDefault = true

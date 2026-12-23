@@ -110,6 +110,7 @@ def _pre_parse_config(argv: list[str]) -> None:
 
 _pre_parse_config(sys.argv)
 
+from devbench import secret_scan
 from devbench.backlog.amendment import (
     REVIEW_FAILURES_DIR_NAME,
     AmendmentError,
@@ -231,6 +232,7 @@ from devbench.constants import (
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
     COMMENTS_SECTION_HEADER,
+    DEFAULT_GH_API_TIMEOUT,
     DEFAULT_LOG_FILENAME,
     DEFAULT_LOG_SUBDIR,
     DEFAULT_MAX_PREMATURE_TURN_END_RESTARTS,
@@ -3499,26 +3501,37 @@ def _check_repo_origin(repo_name: str, target: Path, timeout: int, local_only: b
     return True, None
 
 
-def _check_repo_default_branch(repo_name: str, configured_default: str | None, timeout: int) -> str | None:
-    """Return an error string when the remote default_branch disagrees with config, else None."""
-    if not configured_default:
-        return None
+def _gh_api_repo_value(repo_name: str, jq_filter: str, timeout: int) -> tuple[str, str | None]:
+    """Return ``(value, error)`` for ``gh api repos/<repo> --jq <jq_filter>``.
+
+    On success *error* is ``None`` and *value* is the stripped output; on any failure *value* is
+    empty and *error* is the actionable message.
+    """
     try:
         api_result = subprocess.run(
-            ["gh", "api", f"repos/{repo_name}", "--jq", ".default_branch"],
+            ["gh", "api", f"repos/{repo_name}", "--jq", jq_filter],
             capture_output=True,
             text=True,
             check=False,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return f"{repo_name}: 'gh api repos/{repo_name}' timed out after {timeout}s"
+        return "", f"{repo_name}: 'gh api repos/{repo_name}' timed out after {timeout}s"
     if api_result.returncode != 0:
-        return (
+        return "", (
             f"{repo_name}: 'gh api repos/{repo_name}' failed -- check gh auth status "
             f"(stderr: {api_result.stderr.strip()})"
         )
-    remote_default = api_result.stdout.strip()
+    return api_result.stdout.strip(), None
+
+
+def _check_repo_default_branch(repo_name: str, configured_default: str | None, timeout: int) -> str | None:
+    """Return an error string when the remote default_branch disagrees with config, else None."""
+    if not configured_default:
+        return None
+    remote_default, error = _gh_api_repo_value(repo_name, ".default_branch", timeout)
+    if error is not None:
+        return error
     if remote_default == configured_default:
         return None
     return (
@@ -3527,6 +3540,16 @@ def _check_repo_default_branch(repo_name: str, configured_default: str | None, t
         f"Run 'gh repo edit {repo_name} --default-branch {configured_default}' "
         "or update devbench.yaml to match the remote."
     )
+
+
+def _check_repo_push_permission(repo_name: str, timeout: int) -> str | None:
+    """Return an error string unless the GitHub token may push to *repo_name* (``permissions.push``)."""
+    value, error = _gh_api_repo_value(repo_name, ".permissions.push", timeout)
+    if error is not None:
+        return error
+    if value == "true":
+        return None
+    return f"{repo_name}: the GitHub token cannot push (permissions.push is {value or 'missing'})"
 
 
 def _check_repo_open_prs(repo_name: str, single_branch: str, timeout: int) -> str | None:
@@ -3577,8 +3600,9 @@ def _check_repo_preflight(
     aggregation here is a flat list-extend.
 
     When ``local_only`` is true, the origin check is inverted (a present
-    remote is the error) and the GitHub-API default-branch + open-PR
-    checks are skipped because no remote exists to talk to GitHub through.
+    remote is the error) and the GitHub-API default-branch, push-permission
+    and open-PR checks are skipped because no remote exists to talk to GitHub
+    through.
     """
     checkout_subdir = repo_cfg.checkout_directory or repo_name.split("/", 1)[-1]
     symlink_path = WORKSPACE_ROOT / checkout_subdir
@@ -3595,10 +3619,71 @@ def _check_repo_preflight(
     branch_err = _check_repo_default_branch(repo_name, repo_cfg.default_branch, timeout)
     if branch_err:
         errors.append(branch_err)
+    push_err = _check_repo_push_permission(repo_name, timeout)
+    if push_err:
+        errors.append(push_err)
     if single_branch:
         pr_err = _check_repo_open_prs(repo_name, single_branch, timeout)
         if pr_err:
             errors.append(pr_err)
+    return errors
+
+
+def _check_gh_api_timeout() -> int:
+    """Return the per-call deadline in seconds for the preflight ``gh api`` calls.
+
+    Read from ``DEVBENCH_CHECK_GH_API_TIMEOUT``; the shared ``gh`` API timeout applies when it is
+    unset. Shared by ``devbench check`` and ``devbench start`` so both bound each call identically.
+
+    Raises:
+        ValueError: The variable is set to something that is not an integer.
+    """
+    variable = "DEVBENCH_CHECK_GH_API_TIMEOUT"
+    raw = os.environ.get(variable, str(DEFAULT_GH_API_TIMEOUT))
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be an integer number of seconds, got {raw!r}") from None
+
+
+def _secret_scan_preflight_errors(*, local_only: bool) -> list[str]:
+    """Return the scanner and git preflight messages, or nothing under ``git_ops.local_only``.
+
+    A local-only run has no ``origin`` and so pushes nothing: there is nothing to scan and the
+    scanner is not required. Shared by ``devbench check`` and ``devbench start`` so both print the
+    same messages.
+    """
+    if local_only:
+        return []
+    return secret_scan.preflight_errors()
+
+
+def _token_push_errors(repo_names: Iterable[str]) -> list[str]:
+    """Return one message per repo in *repo_names* whose GitHub token cannot push (P-56).
+
+    Each repo is asked through :func:`_check_repo_push_permission`, bounded by
+    :func:`_check_gh_api_timeout`. ``devbench start`` calls this, so a token that cannot push
+    fails at start and not at the first unit.
+    """
+    timeout = _check_gh_api_timeout()
+    errors: list[str] = []
+    for repo_name in repo_names:
+        push_error = _check_repo_push_permission(repo_name, timeout)
+        if push_error:
+            errors.append(push_error)
+    return errors
+
+
+def _start_preflight_errors(*, local_only: bool) -> list[str]:
+    """Return every reason ``devbench start`` must not launch: the scanner, git and the token.
+
+    The scanner and git messages come from :func:`_secret_scan_preflight_errors`; the token
+    messages from :func:`_token_push_errors`. Under ``git_ops.local_only`` nothing is pushed and
+    there is no remote to ask, so the list is empty.
+    """
+    errors = list(_secret_scan_preflight_errors(local_only=local_only))
+    if not local_only:
+        errors.extend(_token_push_errors(RUNTIME_CONFIG.repos))
     return errors
 
 
@@ -3667,9 +3752,14 @@ def cmd_check() -> int:
     3. The remote's ``default_branch`` matches ``devbench.yaml``'s
        ``default_branch`` (or both fall back to ``origin/HEAD``).
        Skipped under ``git_ops.local_only: true`` (no remote to query).
-    4. No open PR already targets the configured ``single_branch``
+    4. The GitHub token may push to each repo (``permissions.push`` from
+       ``gh api repos/<repo>``). Skipped under ``git_ops.local_only: true``.
+    5. No open PR already targets the configured ``single_branch``
        (when ``git_ops.single_branch`` is set). Skipped under
        ``git_ops.local_only: true``.
+    6. The secret scanner and git preflight (:func:`secret_scan.preflight_errors`):
+       gitleaks at the pinned version on ``PATH`` and git 2.44 or later.
+       Skipped under ``git_ops.local_only: true``.
 
     Exits 0 if every check passes; 1 with actionable per-repo error messages
     otherwise. ``DEVBENCH_CHECK_GH_API_TIMEOUT`` (seconds, default 30) bounds
@@ -3679,7 +3769,7 @@ def cmd_check() -> int:
 
     from devbench.config_loader import load_runtime_config, resolve_config_path
 
-    timeout = int(os.environ.get("DEVBENCH_CHECK_GH_API_TIMEOUT", "30"))
+    timeout = _check_gh_api_timeout()
     cfg_path = resolve_config_path(None, os.environ, WORKSPACE_ROOT)
     if cfg_path is None or not cfg_path.exists():
         print(
@@ -3694,6 +3784,7 @@ def cmd_check() -> int:
     errors: list[str] = []
     for repo_name, repo_cfg in cfg.repos.items():
         errors.extend(_check_repo_preflight(repo_name, repo_cfg, single_branch, timeout, local_only=local_only))
+    errors.extend(_secret_scan_preflight_errors(local_only=local_only))
 
     if not errors:
         print(f"Pre-flight check passed for {len(cfg.repos)} target repo(s).")
@@ -6607,13 +6698,46 @@ def cmd_git_ops(unit_id: str) -> int:
     6. Merge the pull request.
     7. Update the parent submodule reference (only when ``UPDATE_SUBMODULE`` is ``True``).
 
+    Every push is scanned for secrets first (spec 2 FR-9). A finding exits 1 with a redacted
+    ``[SECRET_SCAN_BLOCKED]`` audit comment; a scanner that is missing or cannot be trusted exits 1
+    with ``[SECRET_SCAN_ERROR]``. Nothing is pushed in either case.
+
     Used by the orchestrate skill after all review judges have passed.
     """
-    from devbench.github.git_ops import GitOpsService
-
     unit, canonical_repo, repo_path = _resolve_git_ops_context(unit_id)
+    try:
+        return _run_git_ops(unit_id, unit, canonical_repo, repo_path)
+    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+        return _report_secret_scan_outcome(exc, _resolve_unit_file(unit))
 
+
+def _report_secret_scan_outcome(
+    exc: secret_scan.SecretFindings | secret_scan.SecretScanProblem, wu_file: Path | None
+) -> int:
+    """Record a secret-scan outcome of a git-ops run and return exit code 1.
+
+    A finding becomes ``[SECRET_SCAN_BLOCKED] source=<s>: <rule> <file>:<line>[ @<commit7>] ...`` (at
+    most ``SECRET_FINDINGS_DISPLAY_LIMIT`` entries) and a scanner problem becomes
+    ``[SECRET_SCAN_ERROR] <reason>``. The message holds rule, file, line and commit only, never a
+    secret value. It is logged, printed to stderr and appended to *wu_file* as an audit comment when
+    there is a unit to attach it to.
+    """
+    if isinstance(exc, secret_scan.SecretFindings):
+        message = f"[SECRET_SCAN_BLOCKED] source={exc.source}: {secret_scan.format_findings(exc.findings)}"
+        logger.warning("%s", message)
+    else:
+        message = f"[SECRET_SCAN_ERROR] {exc}"
+        logger.error("%s", message)
+    if wu_file is not None:
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    print(message, file=sys.stderr)
+    return 1
+
+
+def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path) -> int:
+    """Body of :func:`cmd_git_ops`; secret-scan outcomes raised here are mapped to an exit code there."""
     from devbench.config import DEFER_PR, SINGLE_BRANCH
+    from devbench.github.git_ops import GitOpsService
 
     branch_prefix = get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG)
     branch = (
@@ -7220,9 +7344,28 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     - FAILED_UNKNOWN: blocks the most-recent in-review / done task, returns 2.
     - TIMEOUT: logs ``[CI_WATCH_TIMEOUT]`` and returns 2 without status changes.
 
+    Every push is scanned for secrets first (spec 2 FR-9). A finding or an untrustworthy scan
+    exits 1 with ``[SECRET_SCAN_BLOCKED]`` or ``[SECRET_SCAN_ERROR]``: finalize has no unit to send
+    a finding back to, so a human acts on it. The audit comment goes on the most recent active unit.
+
     Arguments:
         repo_name: Repository name (short or fully-qualified).
     """
+    try:
+        return _run_git_ops_finalize(repo_name)
+    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+        return _report_secret_scan_outcome(exc, _most_recent_active_unit_file())
+
+
+def _most_recent_active_unit_file() -> Path | None:
+    """Return the work-unit file of the most recent in-review or done unit, or ``None`` when there is none."""
+    parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
+    unit = _find_most_recent_active_task(parser.parse_index())
+    return _resolve_unit_file(unit) if unit is not None else None
+
+
+def _run_git_ops_finalize(repo_name: str) -> int:
+    """Body of :func:`cmd_git_ops_finalize`; secret-scan outcomes raised here are mapped to an exit code there."""
     from devbench.config import DEFER_PR, SINGLE_BRANCH
 
     if not SINGLE_BRANCH:
@@ -9233,6 +9376,27 @@ def _daemonize_to_background(workspace_root: Path) -> None:
     _drop_console_log_handlers_after_redirect()
 
 
+def _parse_and_preflight_start(argv: tuple[str, ...]) -> _CmdStartArgs | int:
+    """Parse ``cmd_start`` flags, then refuse to launch when the push preflight fails.
+
+    Spec 2 FR-8: nothing devbench pushes may leave unscanned, so ``start`` needs the pinned scanner,
+    a new enough git and a GitHub token that can push to every configured repo (all skipped under
+    ``git_ops.local_only``). This runs before daemonising, writing any state or reaching the SDK, so
+    the operator sees each message on the terminal and nothing is left behind.
+
+    Returns:
+        The parsed arguments, or exit code ``1`` after printing the argument error or each
+        preflight message to stderr.
+    """
+    parsed = _parse_start_args(argv)
+    if isinstance(parsed, int):
+        return parsed
+    preflight_errors = _start_preflight_errors(local_only=RUNTIME_CONFIG.git_ops.local_only)
+    for preflight_error in preflight_errors:
+        print(f"ERROR: {preflight_error}", file=sys.stderr)
+    return 1 if preflight_errors else parsed
+
+
 def _parse_start_args(argv: tuple[str, ...]) -> _CmdStartArgs | int:
     """Parse ``cmd_start`` flags from ``argv``.
 
@@ -9876,7 +10040,7 @@ def cmd_start(*argv: str) -> int:
 
     from devbench.instances import remove_pid_file
 
-    parsed = _parse_start_args(argv)
+    parsed = _parse_and_preflight_start(argv)
     if isinstance(parsed, int):
         return parsed
 

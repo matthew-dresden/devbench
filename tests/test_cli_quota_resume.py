@@ -26,7 +26,7 @@ import pytest
 from devbench import cli
 from devbench.backlog.manager import BacklogManager
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
-from devbench.config_loader import QuotaHandlingConfig
+from devbench.config_loader import GitOpsConfig, QuotaHandlingConfig
 from devbench.constants import SESSION_DEFAULT_NAME, SESSION_SESSIONS_BASE_DIR
 from devbench.drain import read_drain_state
 from devbench.quota import (
@@ -286,6 +286,7 @@ class TestRunCallsCheckQuotaAndDrainPerMessage:
         rate_limit_message = _make_rate_limit_message()
         fail_cfg = SimpleNamespace(
             quota_handling=QuotaHandlingConfig(enabled=True, on_exhaustion="fail"),
+            git_ops=GitOpsConfig(local_only=True),
             repos={},
         )
         with patch("devbench.cli.RUNTIME_CONFIG", fail_cfg):

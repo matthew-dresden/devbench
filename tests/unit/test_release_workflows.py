@@ -154,7 +154,7 @@ CI_JOB_MAKE_TARGETS = {
     "workflow-lint": ("lint-workflows",),
     "release-tools-tests": ("test-release-tools",),
     "lockfile-check": ("lock-check",),
-    "tests": ("test-coverage", "test-unit"),
+    "tests": ("install-gitleaks", "test-coverage", "test-unit"),
 }
 
 # Section 4.5 item 4 and the new jobs: the jobs that install the project with uv sync.

@@ -21,6 +21,7 @@ def run_command(
     cwd: Path | None = None,
     timeout: int | None = None,
     env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> tuple[int, str, str]:
     """Run *cmd* as a subprocess and return ``(returncode, stdout, stderr)``.
 
@@ -38,6 +39,9 @@ def run_command(
             When provided, it *replaces* the parent environment for the
             child process rather than merging with it, per
             ``subprocess.run``'s own semantics.
+        input_text: Optional text written to the child's standard input.
+            ``None`` (the default) leaves standard input inherited, matching
+            every existing call site.
 
     Returns:
         A three-tuple ``(returncode, stdout, stderr)``.  On ``FileNotFoundError``
@@ -53,6 +57,7 @@ def run_command(
             text=True,
             timeout=effective_timeout,
             env=env,
+            input=input_text,
         )
     except FileNotFoundError:
         return SUBPROCESS_ERROR_EXIT_CODE, "", f"{cmd[0]}: command not found"

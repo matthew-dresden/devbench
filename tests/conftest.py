@@ -90,6 +90,33 @@ def _neutralise_transport_restart_backoff(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr("devbench.cli._sleep_between_transport_restarts", lambda seconds: None)
 
 
+@pytest.fixture(autouse=True)
+def _neutralise_start_token_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let ``devbench start`` ask GitHub whether the token can push during a unit test.
+
+    ``cli._start_preflight_errors`` reads ``permissions.push`` for every repo in
+    ``RUNTIME_CONFIG.repos`` through ``gh api`` (P-56). The in-process ``cmd_start`` tests run against
+    the suite's real configured repos, so without this seam each of them would make a live GitHub call
+    and fail on whatever credentials the host happens to hold. Nothing in those tests is about the
+    token; the tests that are (``TestCmdStartPushPermissionPreflight``) override this fixture by name
+    and patch the ``gh`` boundary themselves, and the subprocess tests run against a fake ``gh``.
+
+    Neutralised suite-wide for the same reason as the backoff above: an opt-out list is one a future
+    ``cmd_start`` test can silently fail to join, and the failure is a flaky network call, not a red test.
+
+    Targeted by dotted path so importing ``devbench.cli`` stays lazy.
+
+    ``raising=False`` is deliberate and narrow. ``_token_push_errors`` is introduced by the same change
+    as this fixture, and the TDD RED gate re-runs a named test with that change's production source
+    stashed back to its pre-change form. A strict ``setattr`` would fail this autouse fixture during
+    setup for every test in the file, so the named test would report ERROR instead of the assertion
+    FAILED the gate requires. Missing-seam protection is not given up: ``TestStartTokenPreflightNeutraliser``
+    in ``tests/test_cli.py`` fails if ``_start_preflight_errors`` ever stops going through the patched
+    name, which a rename of the seam would cause.
+    """
+    monkeypatch.setattr("devbench.cli._token_push_errors", lambda repo_names: [], raising=False)
+
+
 @pytest.fixture
 def tmp_work_unit_file(tmp_path: Path) -> Path:
     """Create a temporary .md file with valid work-unit format."""

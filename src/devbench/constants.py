@@ -1330,9 +1330,37 @@ SKILL_AUDIT_QUALITY_THRESHOLD_REACHED: str = "[SKILL_QUALITY_THRESHOLD_REACHED]"
 
 # ---------------------------------------------------------------------------
 # Secret scanning: the single gitleaks pin (docs/secret-scanning.md)
-# Read by the Makefile (print-gitleaks-version, which the CI secret-scan job runs) and
-# the pre-commit rev contract test. devbench's planned push scan (spec 2) is meant to
-# read the same GITLEAKS_VERSION.
+# Read by the Makefile (print-gitleaks-version, which the CI secret-scan job runs), the
+# pre-commit rev contract test, devbench's own push scan (secret_scan.py) and the installer
+# (scripts/install-gitleaks.sh, through tools/read_constant.py).
 # ---------------------------------------------------------------------------
 GITLEAKS_VERSION: str = "8.30.1"
 GITLEAKS_COMMIT: str = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"
+
+# SHA-256 of each release tarball for GITLEAKS_VERSION, copied from that release's
+# gitleaks_<version>_checksums.txt. scripts/install-gitleaks.sh refuses to install a tarball whose
+# digest differs. A version bump changes these four together with the pin (docs/secret-scanning.md).
+GITLEAKS_SHA256_LINUX_X64: str = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+GITLEAKS_SHA256_LINUX_ARM64: str = "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+GITLEAKS_SHA256_DARWIN_X64: str = "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709"
+GITLEAKS_SHA256_DARWIN_ARM64: str = "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5"
+
+# Seconds a gitleaks scan may run (the --timeout flag and the subprocess deadline), except inside a
+# checkpoint deadline.
+SECRET_SCAN_TIMEOUT_SECONDS: int = 120
+
+# Seconds `gitleaks version` may run before the scanner counts as unavailable.
+GITLEAKS_VERSION_TIMEOUT_SECONDS: int = 10
+
+# Exit code gitleaks returns on a finding (the --exit-code flag). Any other non-zero code is a scanner failure.
+GITLEAKS_FINDINGS_EXIT_CODE: int = 3
+
+# Workspace-relative path of the operator-owned gitleaks rules. When the file exists it replaces the packaged
+# rules, and devbench refuses it unless it extends the pinned version's built-in rules.
+OPERATOR_GITLEAKS_RULES_SUBPATH: str = "backlog/config/gitleaks.toml"
+
+# Oldest git devbench's push-safety features support. `devbench check` and `devbench start` refuse an older one.
+MIN_GIT_VERSION: tuple[int, int] = (2, 44)
+
+# Most findings a [SECRET_SCAN_BLOCKED] audit comment or stderr line lists; the rest are counted.
+SECRET_FINDINGS_DISPLAY_LIMIT: int = 20

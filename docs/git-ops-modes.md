@@ -271,13 +271,17 @@ What changes vs. single-branch + defer-PR mode:
   (`refs/heads/<default_branch>`).
 - `git-ops` commits locally only -- no push, no PR, no CI wait, no
   `git-ops-finalize` step.
-- `commit_and_push`, `create_tag`, `checkout_default_branch`, and
-  `rebase_and_force_push` are guarded -- calling any of them under
+- `commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`,
+  and `rebase_and_force_push` are guarded -- calling any of them under
   `local_only: true` raises a clear `RuntimeError`. Defense-in-depth
   against future refactors.
+- No push exists, so there is no secret scan: `git-ops` commits with no staged scan,
+  and gitleaks does not need to be installed. See
+  [Secret scan before every push](#secret-scan-before-every-push).
 - The pre-flight `devbench check` inverts its origin assertion: it
   REQUIRES the absence of an `origin` remote and flags any target repo
-  that has one as misconfigured.
+  that has one as misconfigured. Neither `devbench check` nor `devbench start`
+  looks for gitleaks, git 2.44 or the token's push permission (`permissions.push`).
 
 When to choose this mode:
 
@@ -299,6 +303,116 @@ There is no environment-variable override for `local_only`; the flag
 declares an intent about the workspace's target repo, not a per-run
 behavior.
 
+## Secret scan before every push
+
+Nothing devbench pushes leaves the machine without a local scan of exactly the content it would upload.
+The scan runs the pinned `gitleaks` and fails closed: any doubt stops the push. It applies in every mode
+except `git_ops.local_only: true`, which pushes nothing and so needs neither the scan nor the scanner.
+
+### What is scanned
+
+| Operation | What is scanned before anything is uploaded |
+|---|---|
+| The commit in `git-ops` and `git-ops-finalize` | The **staged** changes, after staging and before `git commit`. A secret stays out of local history in the common case; the range scan below is the guarantee. Not run under `git_ops.local_only: true`, which pushes nothing. |
+| Every branch push (`git-ops`, `git-ops-finalize`) | The commits the server lacks, plus every one of their commit messages. |
+| An annotated tag | The tag message, then the commits the tag would upload. |
+| The rebase and lease push after a merge conflict | The rebased branch, after the rebase and before the push. |
+| A pull request | The title and body: the only free text devbench sends to the GitHub API. Reusing an open pull request sends no text and needs no scan. |
+
+### How the range is computed
+
+1. `git ls-remote origin` lists every object the server advertises. Local remote-tracking refs are never
+   trusted, because they go stale after a remote deletion. Advertised ids the clone does not hold are
+   dropped, since they cannot be negotiated.
+2. The new commits are those reachable from the pushed ref and from none of the advertised ids. A merge
+   commit in that range is refused: gitleaks scans patches, and a merge's conflict resolution has none.
+3. gitleaks scans the range, and devbench requires the number of commits it reports to equal the number of
+   new commits. gitleaks exits 0 with `0 commits scanned` when a revision does not resolve, so a clean exit
+   alone proves nothing.
+4. Every commit message in the range is scanned in one `gitleaks stdin` run.
+5. Right before the push, each pushed ref is resolved again and must still name the object that was
+   scanned, so nothing changes between the check and the push.
+
+`GitOpsService._push` is the only method that uploads objects. `GitOpsService._git` refuses every `push`
+argument list except the delete of a checkpoint ref (`origin --delete` of `refs/devbench/checkpoint/<id>`),
+which uploads nothing. A branch already up to date on the server has nothing new to scan: the gate still
+verifies the scanner, then skips the scan and returns a receipt for zero commits.
+
+### What a repository cannot change
+
+devbench runs gitleaks with its own rules and a fixed set of flags. The target repository's
+`.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow` comments have no effect on the scan: devbench
+passes its own rules file, scans a view of the repository that holds only its git history (gitleaks reads
+an ignore file from the scanned directory whatever its flags say), turns the `gitleaks:allow` comment off,
+and drops every `GITLEAKS_*` environment variable before the scanner starts.
+
+The packaged rules are the pinned version's built-in rules and nothing else. To add rules or allowlists,
+create the operator-owned file `<workspace>/backlog/config/gitleaks.toml`. It replaces the packaged rules,
+and devbench refuses it (`SecretScanUnavailable`) unless it sets `useDefault = true` under an `[extend]` table,
+so the built-in rules stay in force. A top-level `useDefault = true` is refused. Start the file with:
+
+```toml
+[extend]
+useDefault = true
+```
+
+and add your own `[[rules]]` or allowlists after it.
+devbench does not prevent an agent from editing this file: the work-unit write guard
+allows writes under `backlog/config/`. Review a change to it as you would a change to any security policy.
+
+### When the scan stops a push
+
+| Outcome | Exit | Audit comment |
+|---|---|---|
+| A finding in staged changes, unpushed commits, a commit message, a tag message or pull request text | 1 | `[SECRET_SCAN_BLOCKED] source=<staged, push-range, commit-message or pr-text>: <entries>`, at most 20 entries |
+| gitleaks is absent, another version, or the operator rules are unusable | 1 | `[SECRET_SCAN_ERROR] ...`, naming the pinned version and `docs/zero-to-ready.md` |
+| An unexpected exit code, an unreadable report, a commit-count mismatch, a merge commit in the range, a timeout | 1 | `[SECRET_SCAN_ERROR] ...`, with no scanner output |
+
+Each entry is `<rule> <file>:<line>`, or `<rule> line <n>` for a commit message or pull request text, which
+have no file. A finding in a commit adds `@<commit>`, the first seven characters of its id. Entries are
+separated by `;`, and after 20 the comment ends with `and <n> more`.
+
+Nothing is pushed in any of these cases. A finding blocks the work unit until a human removes the secret.
+`git-ops-finalize` has no unit to send a finding back to, so it records the comment on
+the most recent in-review or done unit and exits 1.
+
+### Redaction
+
+A finding carries rule, file, line and commit only. gitleaks runs with `--redact`, and devbench discards its
+output after reading the commit count, so the secret value, the match, the commit message, the author and
+the email never reach a log, an audit comment, stdout, stderr or a file.
+
+### Requirements and preflight
+
+`devbench check` and `devbench start` verify, before anything runs, that gitleaks at the pinned version is
+on `PATH`, that git is 2.44 or later, and that the GitHub token can push (`permissions.push`). Each failure
+exits 1 with the fix; `start` exits before it launches the SDK. The token is checked with one `gh api` call
+per configured repo, each bounded by `DEVBENCH_CHECK_GH_API_TIMEOUT` (seconds). When the operator rules file
+`backlog/config/gitleaks.toml` exists, both commands also refuse it unless it has the form described in
+[What a repository cannot change](#what-a-repository-cannot-change).
+Install the scanner with `make install-gitleaks` in the devbench checkout
+([install gitleaks](zero-to-ready.md#install-gitleaks)).
+Under `git_ops.local_only: true` none of this is checked.
+
+### Why repository hooks are not the guarantee
+
+Repository hooks do not run everywhere: an operator's global `core.hooksPath` means a repository's own hooks
+never run on that machine, checkpoint snapshots are written without `git commit` and so bypass every hook,
+and a contributor can skip a hook. They remain early warning ([secret-scanning.md](secret-scanning.md)),
+not the guarantee.
+
+### GitHub push protection is a backstop
+
+GitHub push protection covers only a subset of provider patterns and skips very large pushes. It stays on
+as a backstop for what the local scan cannot see; the local scan is the guarantee.
+
+### Agents never push
+
+The `guard-destructive-git.sh` hook refuses every agent `git push`, also with
+`DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1`. Pushes belong to `uv run --locked devbench git-ops <id>`, which scans
+every push for secrets. A pattern guard cannot see a push hidden inside a script, so this is a first line
+of defence, not a sandbox.
+
 ## See also
 
 - [ADR-13](adr/13-pause-before-merge.md) -- pause-before-merge design
@@ -310,3 +424,5 @@ behavior.
   loop and step 8 mode dispatch.
 - [`docs/cli-reference.md`](cli-reference.md) -- the `git-ops` and
   `check-merge` command references.
+- [`secret-scanning.md`](secret-scanning.md) -- the four secret-scanning layers and the gitleaks
+  pin and bump procedure.

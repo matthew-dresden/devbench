@@ -497,4 +497,4 @@ The `Makefile` is the single source for the actionlint pin (`ACTIONLINT_PY_VERSI
 
 ### gitleaks
 
-`GITLEAKS_VERSION` and `GITLEAKS_COMMIT` in `src/devbench/constants.py` hold the gitleaks pin. [secret-scanning.md](secret-scanning.md#pin-rule-and-bump-procedure) gives the pin rule and the bump procedure.
+`GITLEAKS_VERSION`, `GITLEAKS_COMMIT` and the four release checksums `GITLEAKS_SHA256_*` in `src/devbench/constants.py` hold the gitleaks pin: six constants, bumped together. [secret-scanning.md](secret-scanning.md#pin-rule-and-bump-procedure) gives the pin rule and the bump procedure.

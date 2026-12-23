@@ -170,7 +170,25 @@ After all steps complete for this repo, report a concise summary:
 
 ---
 
-## Step 3 -- Final summary
+## Step 3 -- Verify the secret scanner
+
+devbench scans everything it pushes with a pinned gitleaks and refuses to push without it, so confirm the scanner once, after every repo is bootstrapped. Run the pre-flight check from the devbench checkout:
+
+```bash
+uv run --locked devbench check
+```
+
+Read the output for the secret scanner line (`secret scanner: gitleaks ... is required before devbench can push`) and the git line (`git 2.44 or later is required`). Neither appears when the scanner is installed at the pinned version and git is new enough. Under `git_ops.local_only: true` the check does not look for the scanner, because nothing is pushed.
+
+On a scanner line, report:
+
+> "[SCANNER_MISSING] The secret scanner is not installed at the pinned version. Diagnostic: the check printed the line above. Suggested fix: run `make install-gitleaks` in the devbench checkout, put the directory it names on PATH, then re-run `uv run --locked devbench check`. Do not write a gitleaks version into any file; `make print-gitleaks-version` prints it."
+
+**Self-verify after the scanner check**: re-run `uv run --locked devbench check` once after the operator reports the install. On a second failure, escalate with the same diagnostic and continue to the summary.
+
+---
+
+## Step 4 -- Final summary
 
 After processing all repos, print a summary table:
 

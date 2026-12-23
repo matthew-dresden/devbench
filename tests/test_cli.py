@@ -14156,6 +14156,17 @@ class TestCmdPromoteProposalTestValidatesSource:
 class TestCmdCheck:
     """devbench check: pre-flight readiness check across all repos in devbench.yaml."""
 
+    @pytest.fixture(autouse=True)
+    def _scanner_preflight_passes(self) -> Iterator[MagicMock]:
+        """These tests cover the repo checks; the scanner preflight has its own tests below."""
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight:
+            yield preflight
+
+    @staticmethod
+    def _gh_api_stdout(args: list[str], default_branch: str = "main", push: str = "true") -> str:
+        """The ``gh api repos/<repo> --jq <expr>`` answer for the expression the check asked for."""
+        return f"{push}\n" if ".permissions.push" in args else f"{default_branch}\n"
+
     @staticmethod
     def _write_min_yaml(tmp_path: Path, repos_block: str, single_branch: str = "") -> Path:
         # Schema-conformant minimal config (matches tests/fixtures/test_devbench.yaml).
@@ -14226,7 +14237,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             elif args[:3] == ["gh", "pr", "list"]:
                 mock.returncode = 0
                 mock.stdout = "[]"
@@ -14267,7 +14278,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             else:
                 mock.returncode = 0
                 mock.stdout = ""
@@ -14307,7 +14318,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             elif args[:3] == ["gh", "pr", "list"]:
                 mock.returncode = 0
                 mock.stdout = '[{"number":42,"title":"existing"}]'
@@ -26685,3 +26696,952 @@ class TestCmdGitOpsNoOutputUnit:
 
         assert rc == 0
         assert "dirty" in wu.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-8: the scanner and token preflight in `check` and `start`
+# ---------------------------------------------------------------------------
+
+SCANNER_MESSAGE = "secret scanner: gitleaks X is required before devbench can push; not found on PATH. Install it"
+GIT_MESSAGE = "git 2.44 or later is required (found 2.43.0); upgrade git"
+
+
+class TestCmdCheckSecretScanPreflight:
+    """AC-32 and AC-57 in process: the scanner, git and token checks join the pre-flight error list."""
+
+    @pytest.fixture(autouse=True)
+    def _scanner_preflight_passes(self) -> Iterator[MagicMock]:
+        """The scanner has its own tests; a test that needs other messages patches the call itself."""
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight:
+            yield preflight
+
+    @staticmethod
+    def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, local_only: bool = False) -> Path:
+        clone = tmp_path / "clone-a"
+        clone.mkdir()
+        (tmp_path / "repo-a").symlink_to(clone)
+        if local_only:
+            cfg = TestCmdCheck._write_local_only_yaml(tmp_path)
+        else:
+            cfg = TestCmdCheck._write_min_yaml(
+                tmp_path, "  org/repo-a:\n    checkout_directory: repo-a\n    default_branch: main\n"
+            )
+        monkeypatch.setenv("DEVBENCH_CONFIG_PATH", str(cfg))
+        return clone
+
+    @staticmethod
+    def _fake_run(clone: Path, *, push: str = "true", seen: list[list[str]] | None = None) -> Callable[..., Any]:
+        def fake_run(args: list[str], **_: Any) -> Any:
+            if seen is not None:
+                seen.append(args)
+            mock = MagicMock()
+            mock.stderr = ""
+            mock.returncode = 0
+            if args[:3] == ["git", "-C", str(clone)]:
+                mock.stdout = "git@github.com:org/repo-a.git\n"
+            elif args[:2] == ["gh", "api"]:
+                mock.stdout = TestCmdCheck._gh_api_stdout(args, push=push)
+            else:
+                mock.stdout = "[]"
+            return mock
+
+        return fake_run
+
+    def test_scanner_and_git_messages_are_added_to_the_error_list(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone)),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE, GIT_MESSAGE]),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        out = capsys.readouterr().out
+        assert "Pre-flight check FAILED (2 error(s))" in out
+        assert f"  ERROR: {SCANNER_MESSAGE}" in out
+        assert f"  ERROR: {GIT_MESSAGE}" in out
+
+    def test_scanner_is_not_checked_under_local_only(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch, local_only=True)
+
+        def fake_run(args: list[str], **_: Any) -> Any:
+            mock = MagicMock()
+            mock.stderr = "error: No such remote 'origin'"
+            mock.stdout = ""
+            mock.returncode = 2 if args[:3] == ["git", "-C", str(clone)] else 0
+            return mock
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=fake_run),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight,
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        preflight.assert_not_called()
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_a_token_that_cannot_push_is_reported_with_the_exact_message(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="false")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in capsys.readouterr().out
+
+    def test_a_token_that_can_push_passes(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="true")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_the_push_permission_is_not_read_under_local_only(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch, local_only=True)
+        seen: list[list[str]] = []
+
+        def fake_run(args: list[str], **kwargs: Any) -> Any:
+            seen.append(args)
+            mock = MagicMock()
+            mock.stderr = "error: No such remote 'origin'"
+            mock.stdout = "false\n"
+            mock.returncode = 2 if args[:3] == ["git", "-C", str(clone)] else 0
+            return mock
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path), patch("devbench.cli.subprocess.run", side_effect=fake_run):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert not any(".permissions.push" in args for args in seen)
+
+    def test_the_push_permission_is_read_even_when_no_default_branch_is_configured(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = tmp_path / "clone-a"
+        clone.mkdir()
+        (tmp_path / "repo-a").symlink_to(clone)
+        cfg = TestCmdCheck._write_min_yaml(tmp_path, "  org/repo-a:\n    checkout_directory: repo-a\n")
+        monkeypatch.setenv("DEVBENCH_CONFIG_PATH", str(cfg))
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="false")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        assert "the GitHub token cannot push (permissions.push is false)" in capsys.readouterr().out
+
+
+class TestCheckRepoPushPermission:
+    """``_check_repo_push_permission`` reads ``.permissions.push`` from ``gh api repos/<repo>``."""
+
+    @staticmethod
+    def _completed(stdout: str, returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_true_passes(self) -> None:
+        with patch("devbench.cli.subprocess.run", return_value=self._completed("true\n")) as run:
+            assert cli._check_repo_push_permission("acme/x", timeout=5) is None
+
+        assert run.call_args.args[0] == ["gh", "api", "repos/acme/x", "--jq", ".permissions.push"]
+
+    @pytest.mark.parametrize("value", ["false", "null", "", "maybe"])
+    def test_anything_but_true_is_reported_with_the_value_read(self, value: str) -> None:
+        with patch("devbench.cli.subprocess.run", return_value=self._completed(f"{value}\n")):
+            error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        shown = value or "missing"
+        assert error == f"acme/x: the GitHub token cannot push (permissions.push is {shown})"
+
+    def test_a_timeout_is_reported(self) -> None:
+        with patch("devbench.cli.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="gh", timeout=5)):
+            error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert "timed out after 5s" in error
+
+    def test_a_gh_failure_is_reported(self) -> None:
+        with patch("devbench.cli.subprocess.run", return_value=self._completed("", returncode=1, stderr="no auth")):
+            error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert "'gh api repos/acme/x' failed" in error
+        assert "no auth" in error
+
+
+class TestScannerPreflightErrorsHelper:
+    def test_returns_the_scanner_messages_when_pushes_exist(self) -> None:
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]):
+            assert cli._secret_scan_preflight_errors(local_only=False) == [SCANNER_MESSAGE]
+
+    def test_returns_nothing_and_checks_nothing_under_local_only(self) -> None:
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight:
+            assert cli._secret_scan_preflight_errors(local_only=True) == []
+
+        preflight.assert_not_called()
+
+
+class TestCmdStartScannerPreflight:
+    """AC-32: ``devbench start`` refuses to launch without the scanner, before any SDK call."""
+
+    @staticmethod
+    def _sdk() -> tuple[Any, MagicMock, MagicMock]:
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        options = MagicMock()
+        query = MagicMock(side_effect=AssertionError("the SDK was reached although the preflight failed"))
+        mock_sdk.ClaudeAgentOptions = options
+        mock_sdk.query = query
+        return mock_sdk, options, query
+
+    def test_exits_1_with_the_messages_before_touching_the_sdk_or_any_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = self._sdk()
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE, GIT_MESSAGE]),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert f"ERROR: {SCANNER_MESSAGE}" in err
+        assert f"ERROR: {GIT_MESSAGE}" in err
+        options.assert_not_called()
+        query.assert_not_called()
+        assert not (tmp_path / ".devbench").exists()
+
+    def test_skips_the_scanner_under_local_only(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+
+        async def query(**kwargs: object) -> object:
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        preflight.assert_not_called()
+
+    def test_a_passing_preflight_reaches_the_sdk(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+        reached: list[bool] = []
+
+        async def query(**kwargs: object) -> object:
+            reached.append(True)
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        preflight.assert_called_once_with()
+        assert reached == [True]
+
+
+class TestCheckGhApiTimeout:
+    """``DEVBENCH_CHECK_GH_API_TIMEOUT`` bounds every preflight ``gh api`` call in ``check`` and ``start``."""
+
+    def test_defaults_to_the_shared_gh_api_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench.constants import DEFAULT_GH_API_TIMEOUT
+
+        monkeypatch.delenv("DEVBENCH_CHECK_GH_API_TIMEOUT", raising=False)
+
+        assert cli._check_gh_api_timeout() == DEFAULT_GH_API_TIMEOUT
+
+    def test_the_environment_overrides_the_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", "7")
+
+        assert cli._check_gh_api_timeout() == 7
+
+    @pytest.mark.parametrize("raw", ["abc", "", "1.5"])
+    def test_a_value_that_is_not_an_integer_names_the_variable(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", raw)
+
+        with pytest.raises(ValueError, match="DEVBENCH_CHECK_GH_API_TIMEOUT must be an integer number of seconds"):
+            cli._check_gh_api_timeout()
+
+
+class TestCmdStartPushPermissionPreflight:
+    """P-56: ``devbench start`` refuses to launch when the GitHub token cannot push, before any SDK call."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_start_token_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests drive the real token preflight, patching ``gh`` itself."""
+
+    @staticmethod
+    def _repos(*names: str) -> dict[str, Any]:
+        from devbench.config_loader import RepoConfig
+
+        return {name: RepoConfig() for name in names}
+
+    def test_exits_1_naming_each_repo_that_cannot_push_before_the_sdk_or_any_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = TestCmdStartScannerPreflight._sdk()
+        permissions = {"acme/a": "false", "acme/b": "true", "acme/c": ""}
+
+        def gh_value(repo_name: str, jq_filter: str, timeout: int) -> tuple[str, str | None]:
+            return permissions[repo_name], None
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a", "acme/b", "acme/c")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", side_effect=gh_value),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "ERROR: acme/a: the GitHub token cannot push (permissions.push is false)" in err
+        assert "ERROR: acme/c: the GitHub token cannot push (permissions.push is missing)" in err
+        assert "acme/b" not in err
+        options.assert_not_called()
+        query.assert_not_called()
+        assert not (tmp_path / ".devbench").exists()
+
+    def test_a_failed_gh_call_stops_the_start_with_its_message(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = TestCmdStartScannerPreflight._sdk()
+        failure = "acme/a: 'gh api repos/acme/a' failed -- check gh auth status (stderr: no auth)"
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("", failure)),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        assert f"ERROR: {failure}" in capsys.readouterr().err
+        options.assert_not_called()
+        query.assert_not_called()
+
+    def test_scanner_and_token_messages_are_all_printed_in_one_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, _, _ = TestCmdStartScannerPreflight._sdk()
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("false", None)),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert f"ERROR: {SCANNER_MESSAGE}" in err
+        assert "ERROR: acme/a: the GitHub token cannot push (permissions.push is false)" in err
+
+    def test_the_check_timeout_bounds_each_call(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+
+        mock_sdk, _, _ = TestCmdStartScannerPreflight._sdk()
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", "7")
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a", "acme/b")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("false", None)) as gh_value,
+        ):
+            assert cli.cmd_start() == 1
+
+        assert [call.args for call in gh_value.call_args_list] == [
+            ("acme/a", ".permissions.push", 7),
+            ("acme/b", ".permissions.push", 7),
+        ]
+
+    def test_a_token_that_can_push_reaches_the_sdk(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+        reached: list[bool] = []
+
+        async def query(**kwargs: object) -> object:
+            reached.append(True)
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("true", None)) as gh_value,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        gh_value.assert_called_once()
+        assert reached == [True]
+
+    def test_the_push_permission_is_not_read_under_local_only(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+
+        async def query(**kwargs: object) -> object:
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli._gh_api_repo_value", side_effect=AssertionError("gh api read under local_only")),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+
+
+class TestStartTokenPreflightNeutraliser:
+    """Pin the suite-wide ``_neutralise_start_token_preflight`` fixture in ``tests/conftest.py``.
+
+    That fixture patches ``devbench.cli._token_push_errors`` with ``raising=False`` so the TDD RED gate
+    can run a test against the pre-change source, where the seam does not exist yet. A tolerant patch
+    on a renamed or removed seam would silently stop neutralising it, and every in-process ``cmd_start``
+    test would then make a live ``gh api`` call. This test fails in that case, so the tolerance costs
+    no protection. It runs under the fixture (no override by name), unlike the class above.
+    """
+
+    def test_the_start_preflight_makes_no_token_check_under_the_suite_wide_fixture(self) -> None:
+        from devbench.config_loader import RepoConfig
+
+        with (
+            patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig(), "acme/b": RepoConfig()}),
+            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", side_effect=AssertionError("gh api read by the start preflight")),
+        ):
+            errors = cli._start_preflight_errors(local_only=False)
+
+        assert errors == []
+
+
+def _secret_scan_unit(unit_id: str = "E0-F1-S1-T1") -> WorkUnit:
+    return WorkUnit(
+        id=unit_id,
+        title="Test Task",
+        status=WorkUnitStatus.IN_PROGRESS,
+        unit_type=WorkUnitType.TASK,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo="example-org/git-repo",
+        dependencies=[],
+    )
+
+
+class TestGitOpsSecretScanOutcomes:
+    """AC-35, AC-36, AC-58 callers: ``git-ops`` maps scan outcomes to exit 1 and a redacted audit comment."""
+
+    FINDING = ("github-pat", "src/a.py", 3, "1234567" + "8" * 33)
+
+    @staticmethod
+    def _findings(source: str, count: int = 1) -> Any:
+        from devbench.secret_scan import Finding, SecretFindings
+
+        findings = [
+            Finding(f"rule-{i}" if count > 1 else "github-pat", "src/a.py", i + 2, "1234567" + "8" * 33, source)
+            for i in range(count)
+        ]
+        return SecretFindings(findings, source)
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock, *, defer: bool = False) -> tuple[int, Path]:
+        wu = _seed_wu_file(tmp_path)
+        mock_parser = MagicMock()
+        mock_parser.parse_index.return_value = [_secret_scan_unit()]
+        with (
+            patch("devbench.cli.BacklogParser", return_value=mock_parser),
+            patch("devbench.cli._resolve_unit_file", return_value=wu),
+            patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
+            patch("devbench.config.DEFER_PR", defer),
+            patch("devbench.config.SINGLE_BRANCH", "feature/combined" if defer else None),
+            patch("devbench.cli.UPDATE_SUBMODULE", False),
+            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+        ):
+            return cli.cmd_git_ops("E0-F1-S1-T1"), wu
+
+    @pytest.mark.parametrize(
+        ("raising", "source"),
+        [
+            pytest.param("commit_and_push", "staged", id="staged"),
+            pytest.param("commit_and_push", "push-range", id="push-range"),
+            pytest.param("commit_and_push", "commit-message", id="commit-message"),
+            pytest.param("create_pr", "pr-text", id="pr-text"),
+        ],
+    )
+    def test_findings_exit_1_with_a_redacted_blocked_comment(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        raising: str,
+        source: str,
+    ) -> None:
+        mock_ops = MagicMock()
+        getattr(mock_ops, raising).side_effect = self._findings(source)
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        expected = f"[SECRET_SCAN_BLOCKED] source={source}: github-pat src/a.py:2 @1234567"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        assert expected in caplog.text
+        mock_ops.merge_pr.assert_not_called()
+
+    def test_at_most_twenty_findings_are_listed(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = self._findings("push-range", count=25)
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        comment = next(line for line in wu.read_text(encoding="utf-8").splitlines() if "[SECRET_SCAN_BLOCKED]" in line)
+        assert "rule-19 " in comment
+        assert "rule-20 " not in comment
+        assert comment.endswith("and 5 more")
+        printed = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[SECRET_SCAN_BLOCKED]")]
+        assert len(printed) == 1
+        assert printed[0].count("rule-") == 20
+        assert printed[0].endswith("and 5 more")
+
+    @pytest.mark.parametrize("kind", ["SecretScanUnavailable", "SecretScanError"])
+    def test_scanner_problems_exit_1_with_an_error_comment(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        kind: str,
+    ) -> None:
+        from devbench import secret_scan
+
+        exc = getattr(secret_scan, kind)("scanner trouble: no output is attached")
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = exc
+        caplog.set_level(logging.ERROR, logger="devbench.cli")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        expected = f"[SECRET_SCAN_ERROR] {exc}"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        assert expected in caplog.text
+        mock_ops.create_pr.assert_not_called()
+
+    def test_a_deferred_commit_with_a_staged_finding_exits_1(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_local.side_effect = self._findings("staged")
+
+        rc, wu = self._run(tmp_path, mock_ops, defer=True)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2" in wu.read_text(encoding="utf-8")
+        assert "COMMIT_DEFERRED" not in wu.read_text(encoding="utf-8")
+        assert capsys.readouterr().out == ""
+
+    def test_a_finding_during_the_conflict_rebase_exits_1(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.github.git_ops import CIResult, ConflictingPRError
+
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+        mock_ops.merge_pr.side_effect = ConflictingPRError("conflict")
+        mock_ops.rebase_and_force_push.side_effect = self._findings("push-range")
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=push-range" in wu.read_text(encoding="utf-8")
+        assert "[PR_MERGED]" not in wu.read_text(encoding="utf-8")
+
+
+class TestReportSecretScanOutcome:
+    """``_report_secret_scan_outcome`` always reaches stderr and the log, with or without a unit file."""
+
+    def test_without_a_unit_file_the_message_is_printed_and_logged_only(
+        self, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc = cli._report_secret_scan_outcome(TestGitOpsSecretScanOutcomes._findings("staged"), None)
+
+        assert rc == 1
+        message = "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2 @1234567"
+        assert message in capsys.readouterr().err
+        assert message in caplog.text
+
+    def test_a_finding_without_a_file_or_commit_lists_only_the_rule_and_line(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import Finding, SecretFindings
+
+        exc = SecretFindings([Finding("github-pat", None, 7, None, "pr-text")], "pr-text")
+
+        cli._report_secret_scan_outcome(exc, None)
+
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat line 7" in capsys.readouterr().err
+
+
+class TestGitOpsFinalizeSecretScanOutcomes:
+    """``git-ops-finalize`` has no unit to send a finding back to: it exits 1 for a human."""
+
+    @staticmethod
+    def _unit(unit_id: str, status: WorkUnitStatus) -> WorkUnit:
+        return WorkUnit(
+            id=unit_id,
+            title=f"Stub {unit_id}",
+            status=status,
+            unit_type=WorkUnitType.TASK,
+            file_path=Path(f"backlog/{unit_id}.md"),
+            repo="example-org/git-repo",
+            dependencies=[],
+        )
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock, units: list[WorkUnit], wu: Path | None) -> int:
+        mock_parser = MagicMock()
+        mock_parser.parse_index.return_value = units
+        with (
+            patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
+            patch("devbench.config.DEFER_PR", True),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
+            patch("devbench.cli.BacklogParser", return_value=mock_parser),
+            patch("devbench.cli._resolve_unit_file", return_value=wu),
+            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+        ):
+            return cli.cmd_git_ops_finalize("example-org/git-repo")
+
+    def test_a_finding_exits_1_and_is_recorded_on_the_most_recent_active_unit(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = TestGitOpsSecretScanOutcomes._findings("push-range")
+        wu = _seed_wu_file(tmp_path)
+        units = [self._unit("E0-F1-S1-T1", WorkUnitStatus.DONE), self._unit("E0-F1-S1-T2", WorkUnitStatus.IN_REVIEW)]
+
+        rc = self._run(tmp_path, mock_ops, units, wu)
+
+        assert rc == 1
+        expected = "[SECRET_SCAN_BLOCKED] source=push-range: github-pat src/a.py:2 @1234567"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        mock_ops.create_pr.assert_not_called()
+
+    def test_a_pull_request_text_finding_exits_1(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = TestGitOpsSecretScanOutcomes._findings("pr-text")
+        mock_ops.find_open_pr.return_value = None
+
+        rc = self._run(tmp_path, mock_ops, [], None)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2" in capsys.readouterr().err
+
+    def test_a_scanner_problem_exits_1_with_an_error_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+        wu = _seed_wu_file(tmp_path)
+
+        rc = self._run(tmp_path, mock_ops, [self._unit("E0-F1-S1-T1", WorkUnitStatus.DONE)], wu)
+
+        assert rc == 1
+        expected = "[SECRET_SCAN_ERROR] secret scan failed: gitleaks scanned 0 commit(s) but 2 were expected"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        mock_ops.create_pr.assert_not_called()
+
+    def test_with_no_active_unit_the_message_still_reaches_stderr(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = TestGitOpsSecretScanOutcomes._findings("staged")
+
+        rc = self._run(tmp_path, mock_ops, [], None)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=staged" in capsys.readouterr().err
+
+
+class _CliSandbox:
+    """A seeded workspace, a target clone and a ``PATH`` of fake tools for subprocess runs of ``devbench``.
+
+    The only directory on ``PATH`` holds a ``git`` wrapper (optionally reporting an older version),
+    a fake ``gh`` that answers the two ``gh api`` queries and ``pr list``, and optionally a fake
+    ``gitleaks`` that prints a chosen version. Nothing touches the network and no real token is read.
+    """
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        gitleaks_prints: str | None,
+        git_reports: str | None = None,
+        local_only: bool = False,
+        push: str = "true",
+    ) -> None:
+        import shutil
+
+        real_git = shutil.which("git")
+        assert real_git is not None
+        self.workspace = tmp_path / "ws"
+        (self.workspace / "backlog" / "config").mkdir(parents=True)
+        clone = tmp_path / "clone-a"
+        subprocess.run([real_git, "init", "-q", str(clone)], check=True)
+        if not local_only:
+            subprocess.run(
+                [real_git, "-C", str(clone), "remote", "add", "origin", "https://example.invalid/org/repo-a.git"],
+                check=True,
+            )
+        (self.workspace / "repo-a").symlink_to(clone)
+        config = self.workspace / "backlog" / "config" / "devbench.yaml"
+        config.write_text(
+            "repos:\n  org/repo-a:\n    checkout_directory: repo-a\n    default_branch: main\n"
+            + (
+                "git_ops:\n  single_branch: feat/x\n  defer_pr: true\n  local_only: true\n"
+                if local_only
+                else "git_ops:\n  defer_pr: false\n"
+            ),
+            encoding="utf-8",
+        )
+        self.bin_dir = tmp_path / "bin"
+        self.bin_dir.mkdir()
+        version_branch = (
+            f'if [ "$1" = "--version" ]; then echo "git version {git_reports}"; exit 0; fi\n' if git_reports else ""
+        )
+        self._tool("git", f'{version_branch}exec "{real_git}" "$@"\n')
+        self._tool(
+            "gh",
+            'case "$1 $2" in\n'
+            '  "api repos/org/repo-a") case "$*" in *permissions.push*) echo "' + push + '";; *) echo "main";; esac;;\n'
+            '  "pr list") echo "[]";;\n'
+            '  *) echo "unexpected gh $*" >&2; exit 9;;\n'
+            "esac\n",
+        )
+        if gitleaks_prints is not None:
+            self._tool("gitleaks", f'echo "{gitleaks_prints}"\n')
+        self.env = {
+            "PATH": str(self.bin_dir),
+            "HOME": str(tmp_path / "home"),
+            "DEVBENCH_CONFIG_PATH": str(config),
+            "DEVBENCH_WORKSPACE_ROOT": str(self.workspace),
+            "DEVBENCH_CLAUDE_MODEL": "test-model",
+            "GH_TOKEN": "dummy-token",
+            "DEVBENCH_GH_TOKEN_FILE": str(tmp_path / "absent-token-file"),
+        }
+
+    def _tool(self, name: str, body: str) -> None:
+        import stat
+
+        path = self.bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def run_check(self) -> subprocess.CompletedProcess[str]:
+        import sys
+
+        return subprocess.run(
+            [sys.executable, "-m", "devbench", "check"], capture_output=True, text=True, env=self.env, check=False
+        )
+
+    def run_start(self, marker: Path) -> subprocess.CompletedProcess[str]:
+        """Run ``devbench start`` with the SDK entry point replaced by one that records it was reached."""
+        import sys
+
+        driver = (
+            "import sys\n"
+            "import claude_agent_sdk\n"
+            "def reached(*args, **kwargs):\n"
+            f"    open({str(marker)!r}, 'w').write('reached')\n"
+            "    raise SystemExit(97)\n"
+            "claude_agent_sdk.query = reached\n"
+            "from devbench.cli import main\n"
+            "sys.argv = ['devbench', 'start']\n"
+            "raise SystemExit(main())\n"
+        )
+        return subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, env=self.env, check=False)
+
+
+def _pin() -> str:
+    from devbench.constants import GITLEAKS_VERSION
+
+    return GITLEAKS_VERSION
+
+
+class TestScannerPreflightSubprocess:
+    """AC-32 and AC-57, run as subprocesses against a seeded workspace and fake tools."""
+
+    SCENARIOS: ClassVar[list[Any]] = [
+        pytest.param(
+            {"gitleaks_prints": None},
+            "secret scanner: gitleaks {pin} is required before devbench can push; not found on PATH",
+            id="no-gitleaks",
+        ),
+        pytest.param({"gitleaks_prints": "0.0.1"}, "found 0.0.1", id="another-gitleaks-version"),
+        pytest.param(
+            {"gitleaks_prints": "{pin}", "git_reports": "2.43.0"},
+            "git 2.44 or later is required (found 2.43.0)",
+            id="old-git",
+        ),
+    ]
+
+    @staticmethod
+    def _sandbox(tmp_path: Path, settings: dict[str, Any], **extra: Any) -> _CliSandbox:
+        resolved: dict[str, Any] = {
+            key: value.format(pin=_pin()) if isinstance(value, str) else value for key, value in settings.items()
+        }
+        return _CliSandbox(tmp_path, **resolved, **extra)
+
+    @pytest.mark.parametrize(("settings", "message"), SCENARIOS)
+    def test_check_exits_1_and_prints_the_message(self, tmp_path: Path, settings: dict[str, Any], message: str) -> None:
+        result = self._sandbox(tmp_path, settings).run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: " in result.stdout
+        assert message.format(pin=_pin()) in result.stdout
+
+    @pytest.mark.parametrize(("settings", "message"), SCENARIOS)
+    def test_start_exits_1_with_the_same_message_before_the_sdk(
+        self, tmp_path: Path, settings: dict[str, Any], message: str
+    ) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = self._sandbox(tmp_path, settings).run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert message.format(pin=_pin()) in result.stderr
+        assert not marker.exists()
+
+    def test_check_passes_with_the_pinned_scanner_and_a_new_enough_git(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_start_passes_the_preflight_and_reaches_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_start(marker)
+
+        assert marker.exists(), result.stdout + result.stderr
+        assert "secret scanner" not in result.stderr
+
+    def test_check_skips_the_scanner_and_git_checks_under_local_only(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, git_reports="2.30.0", local_only=True).run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_check_reports_a_token_that_cannot_push(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), push="false").run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in result.stdout
+
+    def test_check_skips_the_push_permission_under_local_only(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, push="false").run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_start_exits_1_for_a_token_that_cannot_push_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), push="false").run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in result.stderr
+        assert not marker.exists()
+
+    def test_start_skips_the_push_permission_under_local_only(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, push="false").run_start(marker)
+
+        assert marker.exists(), result.stdout + result.stderr
+        assert "cannot push" not in result.stderr

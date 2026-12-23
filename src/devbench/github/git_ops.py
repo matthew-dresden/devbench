@@ -2,6 +2,10 @@
 
 All methods validate the target repository against the allow-list before
 performing any operation.
+
+Nothing leaves the machine unscanned (spec 2 FR-9). :meth:`GitOpsService.scan_before_push`
+scans exactly what a push would upload, :meth:`GitOpsService._push` is the only method that runs
+an object-uploading ``git push``, and :meth:`GitOpsService._git` refuses every other push form.
 """
 
 import json
@@ -10,10 +14,13 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from devbench import secret_scan
 from devbench.config import (
     CHECK_QUORUM_POLL_INTERVAL_SECONDS,
     CHECK_QUORUM_STABLE_POLLS,
@@ -65,6 +72,23 @@ _GIT_CREDENTIAL_HELPER = '!f() { test "$1" = get && printf "username=x-access-to
 #: calling :func:`get_gh_token`, so purely local git operations succeed
 #: even when no token is configured.
 _REMOTE_GIT_SUBCOMMANDS: frozenset[str] = frozenset({"push", "fetch", "pull", "ls-remote", "clone"})
+
+#: The only ref :meth:`GitOpsService._git` may delete on the remote: a checkpoint ref. A delete
+#: uploads no objects, so it needs no scan.
+_CHECKPOINT_REF_RE = re.compile(r"^refs/devbench/checkpoint/[A-Za-z0-9][A-Za-z0-9-]*$")
+
+#: The only push option :meth:`GitOpsService._push` accepts besides a remote and refspecs. A lease
+#: changes whether the remote accepts the push, never what is uploaded.
+_PUSH_LEASE_OPTION = "--force-with-lease"
+
+#: Object types a remote ref may point at that ``git rev-list --not`` can exclude.
+_EXCLUDABLE_OBJECT_TYPES: frozenset[str] = frozenset({"commit", "tag"})
+
+#: Field and record separators for ``git log`` output; neither occurs in an ordinary commit message.
+_LOG_FIELD_SEPARATOR = "\x1f"
+_LOG_RECORD_SEPARATOR = "\x1e"
+
+_gate_logger = logging.getLogger(__name__)
 
 
 def _first_failing_job_link(checks: object, failing_states: AbstractSet[str]) -> str:
@@ -223,6 +247,35 @@ class ReviewResolution:
 _BRANCH_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9_]|[.\-/][a-zA-Z0-9_])*$")
 
 
+def _require_valid_branch_name(branch: str) -> None:
+    """Raise ``ValueError`` unless *branch* matches :data:`_BRANCH_RE`."""
+    if not _BRANCH_RE.match(branch):
+        raise ValueError(
+            f"Invalid branch name '{branch}'. "
+            "Branch names must start with an alphanumeric character and contain only "
+            "alphanumerics, dots, hyphens, underscores, and forward slashes "
+            "(no consecutive special characters)."
+        )
+
+
+@dataclass(frozen=True)
+class ScanReceipt:
+    """Proof that a push source passed the secret scan.
+
+    Attributes:
+        repo_path: The repository that was scanned.
+        src_sha: The object the push source named when it was scanned: the commit for a branch, the
+            tag object for an annotated tag. :meth:`GitOpsService._push` re-resolves each refspec
+            source and requires it to equal this value, so nothing changes between check and push.
+        commits: How many unpushed commits the scan covered; ``0`` when the remote already has
+            everything the push would send.
+    """
+
+    repo_path: Path
+    src_sha: str
+    commits: int
+
+
 class GitOpsService:
     """Handles git commit, push, PR creation, merging, tagging, and CI checks."""
 
@@ -303,13 +356,7 @@ class GitOpsService:
                 git command fails.
         """
         validate_repo(repo)
-        if not _BRANCH_RE.match(branch):
-            raise ValueError(
-                f"Invalid branch name '{branch}'. "
-                "Branch names must start with an alphanumeric character and contain only "
-                "alphanumerics, dots, hyphens, underscores, and forward slashes "
-                "(no consecutive special characters)."
-            )
+        _require_valid_branch_name(branch)
 
         _, current_branch, _ = self._git(["rev-parse", "--abbrev-ref", "HEAD"], repo_path)
         if current_branch.strip() == branch:
@@ -464,12 +511,14 @@ class GitOpsService:
              - Remote branch present and local HEAD matches remote HEAD: skip push
                and return.  The desired state is fully achieved.
 
-        5. ``git commit -m <message>`` -- commit staged changes (skipped when clean).
-        6. ``git push origin <branch>`` -- push to the remote (skipped when remote
-           is already up to date).
+        5. Scan the staged changes for secrets (:meth:`_refuse_staged_secrets`),
+           then ``git commit -m <message>`` -- commit staged changes (skipped when clean).
+        6. :meth:`push_branch` -- scan what the push would upload, then push to the
+           remote (skipped when remote is already up to date).
 
         All git commands are executed via :meth:`_git`, which invokes subprocess
         with a list argument (never ``shell=True``), eliminating shell injection risk.
+        No push runs except through :meth:`push_branch`.
 
         Args:
             repo: GitHub repository in ``owner/name`` format.
@@ -487,16 +536,12 @@ class GitOpsService:
                 does not match the allowed format.
             RuntimeError: If any git command fails, or if ``git_ops.local_only``
                 is true (use :meth:`commit_local` for local-only repos).
+            SecretFindings: If the staged changes or the commits to push hold a secret.
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
         """
         self._refuse_if_local_only("commit_and_push")
         validate_repo(repo)
-        if not _BRANCH_RE.match(branch):
-            raise ValueError(
-                f"Invalid branch name '{branch}'. "
-                "Branch names must start with an alphanumeric character and contain only "
-                "alphanumerics, dots, hyphens, underscores, and forward slashes "
-                "(no consecutive special characters)."
-            )
+        _require_valid_branch_name(branch)
 
         # Refuse to commit if HEAD has drifted off the expected branch (e.g.
         # leftover detached-HEAD state from a previous task). Prevents the
@@ -511,20 +556,41 @@ class GitOpsService:
             rc, _, _ = run_command(["git", "rev-parse", "--verify", f"origin/{branch}"], cwd=repo_path)
             if rc != 0:
                 self.logger.info("Remote branch origin/%s does not exist -- pushing", branch)
-                self._git(["push", "origin", branch], repo_path)
+                self.push_branch(repo, repo_path, branch)
             else:
                 _, local_sha, _ = self._git(["rev-parse", "HEAD"], repo_path)
                 _, remote_sha, _ = self._git(["rev-parse", f"origin/{branch}"], repo_path)
                 if local_sha.strip() != remote_sha.strip():
                     self.logger.info("Local branch %s is ahead of origin -- pushing", branch)
-                    self._git(["push", "origin", branch], repo_path)
+                    self.push_branch(repo, repo_path, branch)
                 else:
                     self.logger.info("Branch %s already up to date with origin -- skipping push", branch)
             return
 
+        self._refuse_staged_secrets(repo_path)
         self._git(["commit", "-m", message], repo_path)
-        self._git(["push", "origin", branch], repo_path)
+        self.push_branch(repo, repo_path, branch)
         self.logger.info("Committed and pushed to %s on %s", branch, repo)
+
+    def push_branch(self, repo: str, repo_path: Path, branch: str) -> None:
+        """Scan *branch* for secrets, then push it to ``origin``.
+
+        The one place a branch is pushed (FR-1 steps 1 to 3): refuse under ``git_ops.local_only``,
+        validate the repo and the branch name, :meth:`scan_before_push`, then :meth:`_push` with the
+        receipt. Never adds a force flag, a lease, a ``+`` refspec, ``--mirror``, ``--all`` or
+        ``--tags``.
+
+        Raises:
+            ValueError: If the repo is not in the allow-list or the branch name is invalid.
+            RuntimeError: If ``git_ops.local_only`` is true, or a git command fails.
+            SecretFindings: If the commits to push hold a secret.
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
+        """
+        self._refuse_if_local_only("push_branch")
+        validate_repo(repo)
+        _require_valid_branch_name(branch)
+        receipt = self.scan_before_push(repo_path, branch)
+        self._push(["origin", branch], repo_path, [receipt])
 
     def commit_local(
         self,
@@ -550,15 +616,11 @@ class GitOpsService:
         Raises:
             ValueError: If the repo is not in the allow-list or branch is invalid.
             RuntimeError: If any git command fails.
+            SecretFindings: If the staged changes hold a secret (nothing is committed).
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
         """
         validate_repo(repo)
-        if not _BRANCH_RE.match(branch):
-            raise ValueError(
-                f"Invalid branch name '{branch}'. "
-                "Branch names must start with an alphanumeric character and contain only "
-                "alphanumerics, dots, hyphens, underscores, and forward slashes "
-                "(no consecutive special characters)."
-            )
+        _require_valid_branch_name(branch)
 
         # Same orphan-branch protection as commit_and_push -- refuse to
         # commit when HEAD has drifted off the expected branch.
@@ -570,6 +632,7 @@ class GitOpsService:
             self.logger.info("Nothing to commit on branch %s -- skipping", branch)
             return
 
+        self._refuse_staged_secrets(repo_path)
         self._git(["commit", "-m", message], repo_path)
         self.logger.info("Committed locally to %s on %s (push deferred)", branch, repo)
 
@@ -618,10 +681,16 @@ class GitOpsService:
         Returns:
             The URL of the (newly-created or pre-existing) pull request.
 
+        The title and body are the only free text devbench sends to the GitHub API, so they are
+        scanned for secrets before ``gh pr create`` runs. Reusing an open PR sends no text and
+        needs no scan.
+
         Raises:
             ValueError: If the repo is not in the allow-list.
             RuntimeError: If the ``gh`` command fails AND no pre-existing PR
                           covers the failure case.
+            SecretFindings: If the title or body holds a secret (``source="pr-text"``).
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
         """
         validate_repo(repo)
 
@@ -634,6 +703,10 @@ class GitOpsService:
                 existing_url,
             )
             return existing_url
+
+        findings = secret_scan.scan_text(f"{title}\n\n{body}", source=secret_scan.SOURCE_PR_TEXT)
+        if findings:
+            raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_PR_TEXT)
 
         base_branch = get_configured_default_branch(repo, RUNTIME_CONFIG)
         cmd: list[str] = [
@@ -691,6 +764,9 @@ class GitOpsService:
     def create_tag(self, repo: str, repo_path: Path, tag: str, message: str) -> None:
         """Create an annotated git tag and push it to the remote.
 
+        The annotation message is scanned before the tag exists, and the tag (with the commits it
+        would upload) is scanned before it is pushed.
+
         Args:
             repo: GitHub repository in ``owner/name`` format.
             repo_path: Local filesystem path to the repository.
@@ -701,12 +777,18 @@ class GitOpsService:
             ValueError: If the repo is not in the allow-list.
             RuntimeError: If any git command fails, or if ``git_ops.local_only``
                 is true (tags require an origin remote to push to).
+            SecretFindings: If the message or the commits the tag uploads hold a secret.
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
         """
         self._refuse_if_local_only("create_tag")
         validate_repo(repo)
 
+        findings = secret_scan.scan_text(message, source=secret_scan.SOURCE_COMMIT_MESSAGE)
+        if findings:
+            raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_COMMIT_MESSAGE)
         self._git(["tag", "-a", tag, "-m", message], repo_path)
-        self._git(["push", "origin", tag], repo_path)
+        receipt = self.scan_before_push(repo_path, tag)
+        self._push(["origin", tag], repo_path, [receipt])
         self.logger.info("Created and pushed tag %s on %s", tag, repo)
 
     def wait_for_checks(
@@ -1390,7 +1472,8 @@ class GitOpsService:
 
         1. ``git fetch origin``
         2. ``git rebase origin/<default_branch>``
-        3. ``git push --force-with-lease origin <branch>``
+        3. :meth:`scan_before_push` on the rebased branch, then the lease push
+           (``--force-with-lease``) through :meth:`_push`
 
         Args:
             repo: GitHub repository in ``owner/name`` format.
@@ -1400,12 +1483,15 @@ class GitOpsService:
         Raises:
             RuntimeError: If any git command fails, or if ``git_ops.local_only``
                 is true (no origin to fetch/push).
+            SecretFindings: If the rebased commits hold a secret (nothing is pushed).
+            SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
         """
         self._refuse_if_local_only("rebase_and_force_push")
         default_branch = self._get_default_branch(repo_path, repo=repo)
         self._git(["fetch", "origin"], repo_path)
         self._git(["rebase", f"origin/{default_branch}"], repo_path)
-        self._git(["push", "--force-with-lease", "origin", branch], repo_path)
+        receipt = self.scan_before_push(repo_path, branch)
+        self._push(["--force-with-lease", "origin", branch], repo_path, [receipt])
         self.logger.info("Rebased %s onto origin/%s and force-pushed", branch, default_branch)
 
     def update_parent_submodule_ref(self, repo: str, repo_path: Path, message: str) -> None:
@@ -1440,6 +1526,234 @@ class GitOpsService:
             submodule_name,
             parent_path,
         )
+
+    # ------------------------------------------------------------------
+    # Secret-scan push gate (spec 2 FR-9)
+    # ------------------------------------------------------------------
+
+    def scan_before_push(self, repo_path: Path, src: str, *, timeout: int | None = None) -> ScanReceipt:
+        """Scan exactly what a push of *src* (a branch, tag or commit id) would upload.
+
+        1. Verify the scanner (:func:`secret_scan.verify_scanner`).
+        2. List every object id the server advertises with ``git ls-remote origin``. Push
+           negotiation uploads only objects those refs do not reach, so this is the exact exclusion
+           set. Local remote-tracking refs are never trusted: they go stale after a remote deletion.
+        3. Keep the advertised ids that exist locally; the rest cannot be negotiated and are dropped.
+        4. Walk ``<src> --not <kept ids>`` to find the new commits and the boundary below them.
+        5. No new commit means nothing is uploaded: return a zero-commit receipt without scanning.
+           A merge commit in the range is refused, because gitleaks scans patches and a merge's
+           resolution has none.
+        6. Scan the range with gitleaks and require its commit count to equal the number of new
+           commits (gitleaks exits 0 on a revision it cannot resolve), then scan every commit
+           message.
+
+        Args:
+            repo_path: The repository to scan.
+            src: The branch, tag or commit id about to be pushed.
+            timeout: Overrides the default scan and git timeouts (a checkpoint deadline).
+
+        Returns:
+            A :class:`ScanReceipt` that :meth:`_push` checks before it uploads anything.
+
+        Raises:
+            SecretFindings: A secret is in the content or a message of an unpushed commit.
+            SecretScanUnavailable: The scanner or its rules cannot be used.
+            SecretScanError: *src* does not resolve, the range holds a merge commit, or the scan
+                result cannot be trusted.
+            RuntimeError: ``git ls-remote`` or another git command fails (an unreachable remote).
+        """
+        secret_scan.verify_scanner()
+        src_sha = self._resolve_object(repo_path, src, timeout=timeout)
+        src_commit = self._resolve_object(repo_path, src, peel_to_commit=True, timeout=timeout)
+        excluded = self._advertised_objects_known_locally(repo_path, timeout=timeout)
+        new_commits, boundary = self._unpushed_commits(repo_path, src_commit, excluded, timeout=timeout)
+        if not new_commits:
+            return self._passed(repo_path, src_sha, 0)
+
+        findings = list(
+            secret_scan.scan_range(repo_path, src_commit, boundary, expected_commits=len(new_commits), timeout=timeout)
+        )
+        messages = self._commit_messages(repo_path, src_commit, boundary, new_commits, timeout=timeout)
+        findings.extend(secret_scan.scan_commit_messages(messages, timeout=timeout))
+        if findings:
+            sources = {finding.source for finding in findings}
+            source = sources.pop() if len(sources) == 1 else secret_scan.SOURCE_PUSH_RANGE
+            raise secret_scan.SecretFindings(findings, source)
+        return self._passed(repo_path, src_sha, len(new_commits))
+
+    @staticmethod
+    def _passed(repo_path: Path, src_sha: str, commits: int) -> ScanReceipt:
+        """Log a passing scan and return its receipt."""
+        _gate_logger.info("[SECRET_SCAN_PASSED] %s commits=%d", src_sha[:7], commits)
+        return ScanReceipt(repo_path=repo_path, src_sha=src_sha, commits=commits)
+
+    def _resolve_object(
+        self, repo_path: Path, name: str, *, peel_to_commit: bool = False, timeout: int | None = None
+    ) -> str:
+        """Return the object id *name* names, or the commit it peels to when *peel_to_commit*.
+
+        Raises:
+            SecretScanError: *name* is not a revision name or does not resolve.
+        """
+        if not name or name.startswith("-"):
+            raise secret_scan.SecretScanError("the push source is not a revision name")
+        revision = f"{name}^{{commit}}" if peel_to_commit else name
+        try:
+            _, resolved, _ = self._git(["rev-parse", "--verify", revision], repo_path, timeout=timeout)
+        except RuntimeError as exc:
+            raise secret_scan.SecretScanError("the push source cannot be resolved") from exc
+        object_id = resolved.strip()
+        if not secret_scan.OBJECT_ID_RE.match(object_id):
+            raise secret_scan.SecretScanError("the push source did not resolve to an object id")
+        return object_id
+
+    def _advertised_objects_known_locally(self, repo_path: Path, *, timeout: int | None) -> list[str]:
+        """Return the commit and tag ids the server advertises that also exist in this repository."""
+        _, listing, _ = self._git(["ls-remote", "origin"], repo_path, timeout=timeout)
+        advertised: list[str] = []
+        for line in listing.splitlines():
+            object_id = line.split("\t", 1)[0].strip()
+            if not secret_scan.OBJECT_ID_RE.match(object_id):
+                raise secret_scan.SecretScanError("git ls-remote printed an unexpected line")
+            advertised.append(object_id)
+        unique = list(dict.fromkeys(advertised))
+        if not unique:
+            return []
+        _, checked, _ = self._git(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            repo_path,
+            timeout=timeout,
+            input_text="\n".join(unique) + "\n",
+        )
+        known: list[str] = []
+        for line in checked.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[1] in _EXCLUDABLE_OBJECT_TYPES:
+                known.append(fields[0])
+        return known
+
+    def _unpushed_commits(
+        self, repo_path: Path, src_commit: str, excluded: Sequence[str], *, timeout: int | None
+    ) -> tuple[list[str], list[str]]:
+        """Return ``(new commits, boundary commits)`` of *src_commit* above the *excluded* ids.
+
+        Raises:
+            SecretScanError: A new commit is a merge, or git printed an unexpected line.
+        """
+        _, listing, _ = self._git(
+            ["rev-list", "--boundary", "--parents", src_commit, "--stdin"],
+            repo_path,
+            timeout=timeout,
+            input_text="".join(f"^{object_id}\n" for object_id in excluded),
+        )
+        new_commits: list[str] = []
+        boundary: list[str] = []
+        for line in listing.splitlines():
+            fields = line.split()
+            commit = fields[0].removeprefix("-") if fields else ""
+            if not secret_scan.OBJECT_ID_RE.match(commit):
+                raise secret_scan.SecretScanError("git rev-list printed an unexpected line")
+            if fields[0].startswith("-"):
+                boundary.append(commit)
+                continue
+            if len(fields) > 2:
+                raise secret_scan.SecretScanError("merge commit in push range")
+            new_commits.append(commit)
+        return new_commits, boundary
+
+    def _commit_messages(
+        self,
+        repo_path: Path,
+        src_commit: str,
+        boundary: Sequence[str],
+        new_commits: Sequence[str],
+        *,
+        timeout: int | None,
+    ) -> list[tuple[str, str]]:
+        """Return ``(commit id, message)`` for exactly the *new_commits* of the range.
+
+        Raises:
+            SecretScanError: ``git log`` does not list the same commits ``git rev-list`` found.
+        """
+        _, log, _ = self._git(
+            ["log", f"--format=%H{_LOG_FIELD_SEPARATOR}%B{_LOG_RECORD_SEPARATOR}", "--stdin"],
+            repo_path,
+            timeout=timeout,
+            input_text=f"{src_commit}\n" + "".join(f"^{object_id}\n" for object_id in boundary),
+        )
+        messages: list[tuple[str, str]] = []
+        for record in log.split(_LOG_RECORD_SEPARATOR):
+            entry = record.lstrip("\n")
+            if not entry:
+                continue
+            commit, separator, message = entry.partition(_LOG_FIELD_SEPARATOR)
+            if not separator or not secret_scan.OBJECT_ID_RE.match(commit):
+                raise secret_scan.SecretScanError("git log printed an unexpected line")
+            messages.append((commit, message))
+        if sorted(commit for commit, _ in messages) != sorted(new_commits):
+            raise secret_scan.SecretScanError("git log and git rev-list disagree about the commits in the push range")
+        return messages
+
+    def _refuse_staged_secrets(self, repo_path: Path) -> None:
+        """Raise :class:`SecretFindings` when the staged changes hold a secret; run before ``git commit``.
+
+        Under ``git_ops.local_only`` nothing is ever pushed, so there is nothing to scan and the
+        scanner is not required (spec 4.8): the method returns without running it.
+        """
+        if RUNTIME_CONFIG.git_ops.local_only:
+            self.logger.info("Staged secret scan skipped in %s: git_ops.local_only pushes nothing", repo_path)
+            return
+        findings = secret_scan.scan_staged(repo_path)
+        if findings:
+            raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_STAGED)
+
+    def _push(self, args: list[str], cwd: Path, receipts: Sequence[ScanReceipt], *, timeout: int | None = None) -> None:
+        """Run an object-uploading ``git push``: the only method that does.
+
+        Right before pushing, every refspec source is resolved again and must equal the object a
+        receipt scanned, so nothing changes between the scan and the push. Options and refspec
+        shapes the receipts cannot cover (``--all``, ``--mirror``, ``--tags``, a delete, a ``+``
+        refspec, an unknown option) are refused.
+
+        Args:
+            args: The arguments after ``git push``: an optional ``--force-with-lease``, the remote,
+                then one or more refspecs.
+            cwd: The repository.
+            receipts: Receipts from :meth:`scan_before_push`; one must match each refspec source.
+            timeout: Overrides the default command timeout.
+
+        Raises:
+            RuntimeError: *args* has a shape the gate refuses, or git fails.
+            SecretScanError: A refspec source does not resolve or moved after the scan.
+        """
+        for source in self._push_sources(args):
+            resolved = self._resolve_object(cwd, source, timeout=timeout)
+            if not any(receipt.repo_path == cwd and receipt.src_sha == resolved for receipt in receipts):
+                raise secret_scan.SecretScanError("push source changed after scan")
+        self._run_git(["push", *args], cwd, timeout=timeout)
+
+    @staticmethod
+    def _push_sources(args: Sequence[str]) -> list[str]:
+        """Return the source side of each refspec in *args*, or raise ``RuntimeError`` for a refused shape."""
+        positionals: list[str] = []
+        for arg in args:
+            if not arg.startswith("-"):
+                positionals.append(arg)
+            elif arg != _PUSH_LEASE_OPTION and not arg.startswith(f"{_PUSH_LEASE_OPTION}="):
+                raise RuntimeError(f"_push refuses option '{arg}': it can upload objects no scan receipt covers")
+        if not positionals:
+            raise RuntimeError("_push refuses a push with no remote")
+        if len(positionals) == 1:
+            raise RuntimeError("_push refuses a push with no explicit refspec: it would send unscanned refs")
+        sources: list[str] = []
+        for refspec in positionals[1:]:
+            if refspec.startswith("+"):
+                raise RuntimeError(f"_push refuses forced refspec '{refspec}'")
+            source = refspec.partition(":")[0]
+            if not source:
+                raise RuntimeError(f"_push refuses refspec '{refspec}': it has no source (a delete)")
+            sources.append(source)
+        return sources
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1497,8 +1811,23 @@ class GitOpsService:
         """
         return {**os.environ, "GH_TOKEN": get_gh_token()}
 
-    def _git(self, args: list[str], cwd: Path) -> tuple[int, str, str]:
+    def _git(
+        self,
+        args: list[str],
+        cwd: Path,
+        *,
+        timeout: int | None = None,
+        input_text: str | None = None,
+    ) -> tuple[int, str, str]:
         """Run a ``git`` command, raising ``RuntimeError`` on failure.
+
+        Every ``push`` argv is refused except the exact checkpoint-ref delete form
+        ``["push", "origin", "--delete", "refs/devbench/checkpoint/<id>"]``, which uploads no
+        objects. An upload goes through :meth:`_push`, which requires a secret-scan receipt, so a
+        caller that reaches for ``_git`` cannot push unscanned content (spec 2 FR-9).
+
+        *timeout* overrides the default command timeout and *input_text* is written to the child's
+        standard input; both are forwarded to :func:`run_command` only when given.
 
         Token resolution and the inline credential helper are scoped to
         remote-touching subcommands only -- those listed in
@@ -1526,6 +1855,30 @@ class GitOpsService:
         environment unchanged) and never calls :func:`get_gh_token`. This
         keeps local-only git operations working even when no token is
         configured, e.g. a CI unit-test job that exports no ``GH_TOKEN``.
+
+        Raises:
+            RuntimeError: For a refused push argv, a missing token on a remote subcommand, or a
+                non-zero git exit.
+        """
+        is_checkpoint_delete = (
+            len(args) == 4 and args[1:3] == ["origin", "--delete"] and _CHECKPOINT_REF_RE.fullmatch(args[3]) is not None
+        )
+        if args and args[0] == "push" and not is_checkpoint_delete:
+            raise RuntimeError("push must go through GitOpsService._push")
+        return self._run_git(args, cwd, timeout=timeout, input_text=input_text)
+
+    def _run_git(
+        self,
+        args: list[str],
+        cwd: Path,
+        *,
+        timeout: int | None = None,
+        input_text: str | None = None,
+    ) -> tuple[int, str, str]:
+        """Run ``git`` with *args* and raise ``RuntimeError`` on a non-zero exit.
+
+        The shared runner behind :meth:`_git` and :meth:`_push`. It applies no push policy: callers
+        own that. Token handling is described on :meth:`_git`.
         """
         subcommand = args[0] if args else ""
         if subcommand in _REMOTE_GIT_SUBCOMMANDS:
@@ -1535,7 +1888,12 @@ class GitOpsService:
             env = None
             cmd = ["git"] + args
         self.logger.debug("git cmd=%r cwd=%s", cmd, cwd)
-        rc, stdout, stderr = run_command(cmd, cwd=cwd, env=env)
+        extra: dict[str, Any] = {}
+        if timeout is not None:
+            extra["timeout"] = timeout
+        if input_text is not None:
+            extra["input_text"] = input_text
+        rc, stdout, stderr = run_command(cmd, cwd=cwd, env=env, **extra)
         self.logger.debug(
             "git exit=%d stdout=%r stderr=%r",
             rc,

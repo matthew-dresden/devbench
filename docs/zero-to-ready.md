@@ -44,13 +44,16 @@ Verify each tool is present before cloning.
 
 | Tool | Version | Verify |
 |------|----------------|--------|
-| git | 2.30+ | `git --version` |
+| git | 2.44+ | `git --version` |
+| gitleaks | the version pinned in the devbench checkout; installed in [Step 2](#install-gitleaks) | `gitleaks version` after Step 2 |
 | uv | exactly `0.13.12` | `uv --version` |
 | Claude Code CLI | any | `claude --version` |
 | jq | 1.6+ | `jq --version` |
 | python3 (system) with PyYAML | 3.9+ | `python3 -c 'import yaml'` |
 
-Install missing tools using your OS package manager for git and jq, and `npm install -g @anthropic-ai/claude-code` for Claude Code. uv is the one tool whose version is not a minimum: install exactly the version in the table, never the latest. [Toolchain pins](releasing.md#toolchain-pins) says how to install that version, how to stop Homebrew moving it, and how to pin it in a VS Code devcontainer.
+gitleaks is pinned to one exact version, like uv, and devbench scans every push with it ([Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push)). The pin and the installer live in the devbench checkout, so install it in [Step 2](#install-gitleaks), after cloning, not now. A workspace with `git_ops.local_only: true` pushes nothing and needs neither gitleaks nor git 2.44.
+
+Install the other missing tools using your OS package manager for git and jq, and `npm install -g @anthropic-ai/claude-code` for Claude Code. uv is the one tool whose version is not a minimum: install exactly the version in the table, never the latest. [Toolchain pins](releasing.md#toolchain-pins) says how to install that version, how to stop Homebrew moving it, and how to pin it in a VS Code devcontainer.
 
 `jq` and a system `python3` that can `import yaml` are runtime dependencies of the
 plugin's PreToolUse guard hooks, which run inside your Claude Code session, outside
@@ -104,6 +107,27 @@ from inside `$DEVBENCH_DIR`.
 
 Expected exit code: 0. You will see uv resolving and installing packages; the final line
 will be something like `Installed N packages`.
+
+### Install gitleaks
+
+devbench scans every push with gitleaks and refuses to push when the binary is missing or is any other version than the pin. Install it now that the checkout exists:
+
+```bash
+cd $DEVBENCH_DIR
+make print-gitleaks-version   # prints the pinned version
+make install-gitleaks         # installs exactly that version
+gitleaks version              # confirm it matches; needs the install directory on PATH
+```
+
+`make install-gitleaks` downloads the release tarball for your platform, verifies its SHA-256 against the checksums recorded in the devbench checkout, and installs it to `~/.local/bin` (override the directory with `GITLEAKS_DEST=<dir>`). Put that directory on your `PATH` before running `gitleaks version`. No version is written in this guide, so a bump changes one place.
+
+The installer (`scripts/install-gitleaks.sh`) needs `uv`, `curl`, `tar`, and either `sha256sum` or `shasum` on `PATH`, and refuses to install on a platform other than Linux or macOS on x86_64 and arm64. It reads these variables:
+
+| Variable | Purpose | Format | Required |
+|----------|---------|--------|----------|
+| `GITLEAKS_DEST` | Directory the `gitleaks` binary is installed into | directory path | `make install-gitleaks` defaults it to `~/.local/bin`; required when you run the script directly |
+| `GITLEAKS_DOWNLOAD_BASE` | Where the release tarball is downloaded from | URL, or a `file://` directory | No; defaults to the gitleaks GitHub releases |
+| `GITLEAKS_CONSTANTS_FILE` | The constants module the version and checksums are read from | file path | No; defaults to `src/devbench/constants.py` in the checkout |
 
 ---
 

@@ -200,10 +200,16 @@ claude run devbench:bootstrap-environment
 3. Each step (clone, asdf install, make validate) self-verifies immediately after the
    operation. On first failure the skill logs `[RETRY_*]` and retries once. On a second
    failure it escalates with a clear diagnostic and asks whether to skip this repo.
-4. Prints a final summary table showing clone, toolchain, and validate status per repo.
+4. Verifies the secret scanner once every repo is processed, by running
+   `uv run --locked devbench check` and reading its scanner and git lines. When gitleaks at
+   the pinned version is missing or git is older than 2.44, the skill reports `[SCANNER_MISSING]`
+   with the fix, `make install-gitleaks` in the devbench checkout, and re-runs the check once after
+   you install. Under `git_ops.local_only: true` the check skips the scanner.
+5. Prints a final summary table showing clone, toolchain, and validate status per repo.
 
 **Output:** each `checkout_directory` has a valid `.git`, the toolchain is installed,
-and `make validate` exits 0 for every non-escalated repo.
+`make validate` exits 0 for every non-escalated repo, and `devbench check` reports no scanner
+problem.
 
 **Reference:** [`docs/skills/bootstrap-environment.md`](skills/bootstrap-environment.md)
 

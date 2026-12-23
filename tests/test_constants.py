@@ -1013,3 +1013,86 @@ class TestOrchestrateInheritUserSettingsConstant:
         from devbench.constants import DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS
 
         assert DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS is False
+
+
+class TestSecretScanConstants:
+    """Spec 2 FR-8: the scan timeout, the release checksums beside spec 1's pin, and the display limits."""
+
+    CHECKSUM_NAMES = (
+        "GITLEAKS_SHA256_LINUX_X64",
+        "GITLEAKS_SHA256_LINUX_ARM64",
+        "GITLEAKS_SHA256_DARWIN_X64",
+        "GITLEAKS_SHA256_DARWIN_ARM64",
+    )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", CHECKSUM_NAMES)
+    def test_release_checksum_is_a_64_hex_string(self, name: str) -> None:
+        import re
+
+        import devbench.constants as constants_module
+
+        value = getattr(constants_module, name)
+        assert isinstance(value, str)
+        assert re.fullmatch(r"[0-9a-f]{64}", value), f"{name} must be a lowercase 64-hex SHA-256, got {value!r}"
+
+    @pytest.mark.unit
+    def test_release_checksums_are_distinct_per_asset(self) -> None:
+        import devbench.constants as constants_module
+
+        values = [getattr(constants_module, name) for name in self.CHECKSUM_NAMES]
+        assert len(set(values)) == len(values)
+
+    @pytest.mark.unit
+    def test_secret_scan_timeout_is_120_seconds(self) -> None:
+        from devbench.constants import SECRET_SCAN_TIMEOUT_SECONDS
+
+        assert isinstance(SECRET_SCAN_TIMEOUT_SECONDS, int)
+        assert SECRET_SCAN_TIMEOUT_SECONDS == 120
+
+    @pytest.mark.unit
+    def test_scanner_version_probe_timeout_is_ten_seconds(self) -> None:
+        from devbench.constants import GITLEAKS_VERSION_TIMEOUT_SECONDS
+
+        assert GITLEAKS_VERSION_TIMEOUT_SECONDS == 10
+
+    @pytest.mark.unit
+    def test_gitleaks_findings_exit_code_is_3(self) -> None:
+        from devbench.constants import GITLEAKS_FINDINGS_EXIT_CODE
+
+        assert GITLEAKS_FINDINGS_EXIT_CODE == 3
+
+    @pytest.mark.unit
+    def test_operator_rules_live_under_backlog_config(self) -> None:
+        from devbench.constants import OPERATOR_GITLEAKS_RULES_SUBPATH
+
+        assert OPERATOR_GITLEAKS_RULES_SUBPATH == "backlog/config/gitleaks.toml"
+
+    @pytest.mark.unit
+    def test_minimum_git_version_is_2_44(self) -> None:
+        from devbench.constants import MIN_GIT_VERSION
+
+        assert MIN_GIT_VERSION == (2, 44)
+
+    @pytest.mark.unit
+    def test_findings_display_limit_is_twenty_entries(self) -> None:
+        from devbench.constants import SECRET_FINDINGS_DISPLAY_LIMIT
+
+        assert SECRET_FINDINGS_DISPLAY_LIMIT == 20
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", ["GITLEAKS_VERSION", "GITLEAKS_COMMIT"])
+    def test_spec_one_pin_is_still_defined_exactly_once(self, name: str) -> None:
+        """Spec 2 reads spec 1's pin and never redefines it (R-25)."""
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1

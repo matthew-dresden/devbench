@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 unexport VIRTUAL_ENV
 
-.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
+.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version install-gitleaks print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
 
 ## help: Show available targets
 help:
@@ -177,6 +177,12 @@ release-version:
 ## print-gitleaks-version: Print the pinned gitleaks version (read by the CI secret-scan job)
 print-gitleaks-version:
 	@uv run --locked --quiet python tools/read_constant.py GITLEAKS_VERSION
+
+GITLEAKS_DEST ?= $(HOME)/.local/bin
+
+## install-gitleaks: Install the pinned gitleaks release into GITLEAKS_DEST (default ~/.local/bin) after verifying its SHA-256
+install-gitleaks:
+	GITLEAKS_DEST="$(GITLEAKS_DEST)" ./scripts/install-gitleaks.sh
 
 ## print-python-versions: Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)
 print-python-versions:

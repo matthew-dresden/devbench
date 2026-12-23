@@ -2,15 +2,41 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from typing import Any, ClassVar
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from git_identity import ensure_identity
+from test_integration.conftest import commit_file, empty_origin_clone, git, make_bare_origin
 
-from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService
+from devbench import secret_scan
+from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
+from devbench.secret_scan import Finding, SecretFindings, SecretScanError
+
+
+@pytest.fixture(autouse=True)
+def scanner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Replace every secret_scan entry point with a recording stub that reports a clean scan.
+
+    The tests in this module exercise git_ops' own logic. The scanner wrapper has its own tests
+    (tests/test_secret_scan.py) and the integration tests run the real binary. A test sets
+    ``scanner.<name>.return_value`` or ``.side_effect`` to simulate findings or a scanner problem.
+    """
+    stubs = SimpleNamespace(
+        verify_scanner=MagicMock(return_value=Path("/fake/gitleaks")),
+        scan_staged=MagicMock(return_value=()),
+        scan_text=MagicMock(return_value=()),
+        scan_range=MagicMock(return_value=()),
+        scan_commit_messages=MagicMock(return_value=()),
+    )
+    for name, stub in vars(stubs).items():
+        monkeypatch.setattr(secret_scan, name, stub)
+    return stubs
 
 
 class TestGitOpsInit:
@@ -57,12 +83,12 @@ class TestCommitAndPush:
                 return (0, "feature/x", "")
             return (0, "", "")
 
-        with patch.object(judge, "_git", side_effect=stub):
+        with patch.object(judge, "_git", side_effect=stub), patch.object(judge, "push_branch") as mock_push:
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "commit msg", stage_all=True)
 
         assert ["add", "-A"] in git_calls
         assert ["commit", "-m", "commit msg"] in git_calls
-        assert ["push", "origin", "feature/x"] in git_calls
+        mock_push.assert_called_once_with("example-org/git-repo", tmp_path, "feature/x")
 
     # ------------------------------------------------------------------
     # Restart scenarios: nothing to commit
@@ -89,11 +115,12 @@ class TestCommitAndPush:
         with (
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")),
+            patch.object(judge, "push_branch") as mock_push,
         ):
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
-        assert ["push", "origin", "feature/x"] not in git_calls
+        mock_push.assert_not_called()
 
     def test_nothing_to_commit_pushes_when_remote_branch_absent(self, tmp_path: Path) -> None:
         """When working tree is clean and the remote branch does not exist, push runs."""
@@ -114,11 +141,12 @@ class TestCommitAndPush:
         with (
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
+            patch.object(judge, "push_branch") as mock_push,
         ):
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
-        assert ["push", "origin", "feature/x"] in git_calls
+        mock_push.assert_called_once_with("example-org/git-repo", tmp_path, "feature/x")
 
     def test_nothing_to_commit_pushes_when_local_ahead_of_remote(self, tmp_path: Path) -> None:
         """When working tree is clean but local SHA differs from remote SHA, push runs."""
@@ -141,11 +169,12 @@ class TestCommitAndPush:
         with (
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")),
+            patch.object(judge, "push_branch") as mock_push,
         ):
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert ["commit", "-m", "msg"] not in git_calls
-        assert ["push", "origin", "feature/x"] in git_calls
+        mock_push.assert_called_once_with("example-org/git-repo", tmp_path, "feature/x")
 
     # ------------------------------------------------------------------
     # AC-2: commit_and_push must not call git checkout
@@ -164,7 +193,7 @@ class TestCommitAndPush:
                 return (0, "feature/x", "")
             return (0, "", "")
 
-        with patch.object(judge, "_git", side_effect=stub):
+        with patch.object(judge, "_git", side_effect=stub), patch.object(judge, "push_branch"):
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         checkout_calls = [c for c in git_calls if c[0] == "checkout"]
@@ -681,15 +710,23 @@ class TestCreateTag:
         with pytest.raises(ValueError, match="not allowed"):
             judge.create_tag("evil/repo", tmp_path, "v1.0", "Release")
 
-    def test_creates_and_pushes_tag(self, tmp_path: Path) -> None:
+    def test_creates_scans_and_pushes_tag_in_that_order(self, tmp_path: Path) -> None:
         judge = GitOpsService()
-        with patch.object(judge, "_git") as mock_git:
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha="a" * 40, commits=1)
+        order = MagicMock()
+        order.scan.return_value = receipt
+        with (
+            patch.object(judge, "_git", order.git),
+            patch.object(judge, "scan_before_push", order.scan),
+            patch.object(judge, "_push", order.push),
+        ):
             judge.create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release 1.0")
 
-        assert mock_git.call_count == 2
-        calls = [c.args[0] for c in mock_git.call_args_list]
-        assert calls[0] == ["tag", "-a", "v1.0.0", "-m", "Release 1.0"]
-        assert calls[1] == ["push", "origin", "v1.0.0"]
+        assert order.mock_calls == [
+            call.git(["tag", "-a", "v1.0.0", "-m", "Release 1.0"], tmp_path),
+            call.scan(tmp_path, "v1.0.0"),
+            call.push(["origin", "v1.0.0"], tmp_path, [receipt]),
+        ]
 
 
 class TestWaitForChecks:
@@ -1154,7 +1191,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.get_gh_token", return_value="tok-abc-123"),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
         ):
-            judge._git(["push", "origin", "feature/x"], tmp_path)
+            judge._git(["ls-remote", "origin"], tmp_path)
 
         call_kwargs = mock_run.call_args.kwargs
         assert call_kwargs["env"]["GH_TOKEN"] == "tok-abc-123"
@@ -1167,7 +1204,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.get_gh_token", return_value=token),
             patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
         ):
-            judge._git(["push", "origin", "feature/x"], tmp_path)
+            judge._git(["ls-remote", "origin"], tmp_path)
 
         cmd = mock_run.call_args.args[0]
         assert all(token not in part for part in cmd), f"token leaked into argv: {cmd}"
@@ -1182,7 +1219,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.get_gh_token", return_value=token),
             patch("devbench.github.git_ops.run_command", return_value=(0, "ok stdout", "")),
         ):
-            judge._git(["push", "origin", "feature/x"], tmp_path)
+            judge._git(["ls-remote", "origin"], tmp_path)
 
         assert token not in caplog.text
 
@@ -1195,7 +1232,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.run_command", return_value=(1, "", stderr)),
         ):
             with pytest.raises(RuntimeError, match="Authentication failed"):
-                judge._git(["push", "origin", "feature/x"], tmp_path)
+                judge._git(["ls-remote", "origin"], tmp_path)
 
     def test_git_raises_when_token_unavailable(self, tmp_path: Path) -> None:
         """A missing token fails fast at get_gh_token() before any subprocess runs, for a remote op."""
@@ -1208,7 +1245,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.run_command") as mock_run,
         ):
             with pytest.raises(RuntimeError, match="GitHub token not found"):
-                judge._git(["push", "origin", "feature/x"], tmp_path)
+                judge._git(["ls-remote", "origin"], tmp_path)
         mock_run.assert_not_called()
 
     def test_git_credential_helper_resolves_token_from_env_via_real_git(self, tmp_path: Path) -> None:
@@ -1238,7 +1275,7 @@ class TestGitHelper:
             patch("devbench.github.git_ops.get_gh_token", return_value=token),
             patch("devbench.github.git_ops.run_command", side_effect=_capture_run_command),
         ):
-            judge._git(["push", "origin", "feature/x"], tmp_path)
+            judge._git(["ls-remote", "origin"], tmp_path)
 
         # The first five elements are git plus two -c flags: an empty-valued
         # credential.helper reset (so an ambient system/global helper cannot
@@ -1521,26 +1558,25 @@ class TestRebaseAndForcePush:
         Then: fetch origin, rebase origin/main, push --force-with-lease origin feature/x (AC-8)
         """
         judge = GitOpsService()
-        git_calls: list[list[str]] = []
-
-        def capture_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
-            git_calls.append(args)
-            return (0, "", "")
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha="b" * 40, commits=3)
+        order = MagicMock()
+        order.scan.return_value = receipt
+        order.git.return_value = (0, "", "")
 
         with (
-            patch.object(judge, "_git", side_effect=capture_git),
+            patch.object(judge, "_git", order.git),
             patch.object(judge, "_get_default_branch", return_value="main"),
+            patch.object(judge, "scan_before_push", order.scan),
+            patch.object(judge, "_push", order.push),
         ):
             judge.rebase_and_force_push("example-org/git-repo", tmp_path, "feature/x")
 
-        assert ["fetch", "origin"] in git_calls
-        assert ["rebase", "origin/main"] in git_calls
-        assert ["push", "--force-with-lease", "origin", "feature/x"] in git_calls
-        # Verify order
-        fetch_idx = git_calls.index(["fetch", "origin"])
-        rebase_idx = git_calls.index(["rebase", "origin/main"])
-        push_idx = git_calls.index(["push", "--force-with-lease", "origin", "feature/x"])
-        assert fetch_idx < rebase_idx < push_idx
+        assert order.mock_calls == [
+            call.git(["fetch", "origin"], tmp_path),
+            call.git(["rebase", "origin/main"], tmp_path),
+            call.scan(tmp_path, "feature/x"),
+            call.push(["--force-with-lease", "origin", "feature/x"], tmp_path, [receipt]),
+        ]
 
 
 def _real_repo(tmp_path: Path) -> Path:
@@ -1780,6 +1816,7 @@ class TestStagedDeletionPathspecExclusion:
         with (
             patch.object(judge, "_git", side_effect=stub),
             patch("devbench.github.git_ops.Path.exists", return_value=False),
+            patch.object(judge, "push_branch") as mock_push,
         ):
             judge.commit_and_push(
                 "example-org/git-repo",
@@ -1792,7 +1829,7 @@ class TestStagedDeletionPathspecExclusion:
         add_calls = [c for c in git_calls if c[0] == "add"]
         assert add_calls == [["add", "--", "mine.py"]], f"expected only mine.py in the add pathspec, got {add_calls}"
         assert ["commit", "-m", "msg"] in git_calls
-        assert ["push", "origin", "feature/x"] in git_calls
+        mock_push.assert_called_once_with("example-org/git-repo", tmp_path, "feature/x")
 
 
 class TestCommitLocal:
@@ -2572,3 +2609,929 @@ class TestWaitForChecksAndClassify:
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
         assert result.task_id == "E4-F2-S1-T3"
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-9: the push gate. Every object-uploading push is scanned first.
+# ---------------------------------------------------------------------------
+
+SHA_1 = "1" * 40
+SHA_2 = "2" * 40
+CHECKPOINT_DELETE = ["push", "origin", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1"]
+
+
+def _push_literal_contexts(source: str) -> set[str]:
+    """Names of the functions or module-level assignments whose body holds the string constant "push"."""
+    contexts: set[str] = set()
+
+    def visit(node: ast.AST, enclosing: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            name = enclosing
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                name = child.name
+            elif enclosing is None and isinstance(child, ast.Assign | ast.AnnAssign):
+                target = child.targets[0] if isinstance(child, ast.Assign) else child.target
+                name = target.id if isinstance(target, ast.Name) else "<module>"
+            if isinstance(child, ast.Constant) and child.value == "push":
+                contexts.add(enclosing or "<module>")
+            visit(child, name)
+
+    visit(ast.parse(source), None)
+    return contexts
+
+
+@pytest.mark.unit
+class TestPushLiteralStructure:
+    """AC-34: the string "push" appears only where an upload is gated or a push is refused."""
+
+    SOURCE_PATH: ClassVar[Path] = Path(__file__).resolve().parents[2] / "src" / "devbench" / "github" / "git_ops.py"
+    ALLOWED: ClassVar[set[str]] = {"_push", "_REMOTE_GIT_SUBCOMMANDS", "_git", "delete_remote_checkpoint"}
+
+    def test_the_push_literal_is_confined_to_the_gate(self) -> None:
+        contexts = _push_literal_contexts(self.SOURCE_PATH.read_text(encoding="utf-8"))
+
+        assert contexts <= self.ALLOWED, (
+            f"the string 'push' appears outside the gate: {sorted(contexts - self.ALLOWED)}"
+        )
+        assert {"_push", "_git", "_REMOTE_GIT_SUBCOMMANDS"} <= contexts
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param('def commit_and_push():\n    run(["push", "origin"])\n', {"commit_and_push"}, id="call-site"),
+            pytest.param('X = frozenset({"push", "fetch"})\n', {"X"}, id="module-assignment"),
+            pytest.param('Y: int = "push"\n', {"Y"}, id="annotated-assignment"),
+            pytest.param(
+                'def f():\n    """Runs git push."""\n    return "git push"\n',
+                set(),
+                id="substrings-are-not-the-literal",
+            ),
+            pytest.param('class C:\n    def m(self):\n        return "push"\n', {"m"}, id="method"),
+            pytest.param('"push"\n', {"<module>"}, id="bare-module-constant"),
+        ],
+    )
+    def test_the_checker_finds_exactly_the_push_literals(self, source: str, expected: set[str]) -> None:
+        assert _push_literal_contexts(source) == expected
+
+
+@pytest.fixture
+def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A local bare ``origin`` and a clone with a pushed baseline; credentials are a dummy."""
+    monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
+    origin = make_bare_origin(tmp_path)
+    return SimpleNamespace(tmp_path=tmp_path, bare=origin.bare, clone=origin.clone, base=origin.base)
+
+
+@pytest.mark.unit
+class TestScanBeforePush:
+    """AC-33: the scanned range is computed from the server's live advertisement."""
+
+    def test_scans_exactly_the_commits_the_remote_lacks(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        first = commit_file(remote.clone, "one.txt", "content\n", "first unpushed")
+        tip = commit_file(remote.clone, "two.txt", "content\n", "second unpushed")
+
+        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert receipt == ScanReceipt(repo_path=remote.clone, src_sha=tip, commits=2)
+        scanner.verify_scanner.assert_called_once_with()
+        scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=2, timeout=None)
+        ((messages,), _) = scanner.scan_commit_messages.call_args
+        assert dict(messages) == {tip: "second unpushed\n", first: "first unpushed\n"}
+
+    def test_a_stale_remote_tracking_ref_does_not_shrink_the_range(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        commit_file(remote.clone, "one.txt", "content\n", "first")
+        tip = commit_file(remote.clone, "two.txt", "content\n", "second")
+        git(remote.clone, "push", "-q", "origin", "feature/x")
+        subprocess.run(["git", "-C", str(remote.bare), "update-ref", "-d", "refs/heads/feature/x"], check=True)
+        assert git(remote.clone, "rev-parse", "refs/remotes/origin/feature/x") == tip
+
+        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert receipt.commits == 2
+        scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=2, timeout=None)
+
+    def test_an_up_to_date_branch_returns_a_zero_commit_receipt_without_scanning(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        receipt = GitOpsService().scan_before_push(remote.clone, "main")
+
+        assert receipt == ScanReceipt(repo_path=remote.clone, src_sha=remote.base, commits=0)
+        scanner.verify_scanner.assert_called_once_with()
+        scanner.scan_range.assert_not_called()
+        scanner.scan_commit_messages.assert_not_called()
+
+    def test_advertised_commits_missing_locally_are_dropped_from_the_exclusion_set(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        other = make_bare_origin(remote.tmp_path, origin_name="unused.git", clone_name="other").clone
+        git(other, "remote", "set-url", "origin", str(remote.bare))
+        git(other, "fetch", "-q", "origin")
+        git(other, "reset", "-q", "--hard", "origin/main")
+        commit_file(other, "elsewhere.txt", "content\n", "pushed from another clone")
+        git(other, "push", "-q", "origin", "main")
+        git(remote.clone, "push", "-q", "origin", "main:refs/heads/keep")
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+
+        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert receipt.commits == 1
+        scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=1, timeout=None)
+
+    def test_a_first_push_to_an_empty_remote_scans_the_whole_history(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scanner: SimpleNamespace
+    ) -> None:
+        monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
+        _, clone = empty_origin_clone(tmp_path)
+        commit_file(clone, "a.txt", "content\n", "one")
+        tip = commit_file(clone, "b.txt", "content\n", "two")
+
+        receipt = GitOpsService().scan_before_push(clone, "main")
+
+        assert receipt.commits == 2
+        scanner.scan_range.assert_called_once_with(clone, tip, [], expected_commits=2, timeout=None)
+
+    def test_a_merge_commit_in_the_range_is_refused(self, remote: SimpleNamespace, scanner: SimpleNamespace) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "side")
+        commit_file(remote.clone, "side.txt", "content\n", "side work")
+        git(remote.clone, "checkout", "-q", "-b", "feature/x", "main")
+        commit_file(remote.clone, "main.txt", "content\n", "main work")
+        git(remote.clone, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+
+        with pytest.raises(SecretScanError, match="merge commit in push range"):
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        scanner.scan_range.assert_not_called()
+
+    def test_an_unresolvable_source_is_a_scan_error(self, remote: SimpleNamespace) -> None:
+        with pytest.raises(SecretScanError, match="cannot be resolved"):
+            GitOpsService().scan_before_push(remote.clone, "no-such-branch")
+
+    @pytest.mark.parametrize("source", ["-x", "--all", ""])
+    def test_a_source_that_is_not_a_revision_name_is_refused(self, remote: SimpleNamespace, source: str) -> None:
+        with pytest.raises(SecretScanError, match="not a revision name"):
+            GitOpsService().scan_before_push(remote.clone, source)
+
+    def test_an_annotated_tag_is_resolved_to_the_tag_object_and_scanned_as_its_commit(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        tip = commit_file(remote.clone, "one.txt", "content\n", "tagged work")
+        git(remote.clone, "tag", "-a", "v1", "-m", "release")
+        tag_object = git(remote.clone, "rev-parse", "v1")
+        assert tag_object != tip
+
+        receipt = GitOpsService().scan_before_push(remote.clone, "v1")
+
+        assert receipt.src_sha == tag_object
+        assert receipt.commits == 1
+        scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=1, timeout=None)
+
+    def test_an_explicit_timeout_reaches_every_scan(self, remote: SimpleNamespace, scanner: SimpleNamespace) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+
+        GitOpsService().scan_before_push(remote.clone, "feature/x", timeout=20)
+
+        scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=1, timeout=20)
+        assert scanner.scan_commit_messages.call_args.kwargs == {"timeout": 20}
+
+    def test_a_pass_is_logged_with_the_short_source_and_commit_count(
+        self, remote: SimpleNamespace, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        caplog.set_level(logging.INFO, logger="devbench.github.git_ops")
+
+        GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert f"[SECRET_SCAN_PASSED] {tip[:7]} commits=1" in caplog.text
+
+    def test_content_findings_raise_with_the_push_range_source(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        finding = Finding("github-pat", "one.txt", 1, tip, "push-range")
+        scanner.scan_range.return_value = (finding,)
+
+        with pytest.raises(SecretFindings) as raised:
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "push-range"
+
+    def test_message_only_findings_raise_with_the_commit_message_source(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        finding = Finding("github-pat", None, 1, tip, "commit-message")
+        scanner.scan_commit_messages.return_value = (finding,)
+
+        with pytest.raises(SecretFindings) as raised:
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "commit-message"
+
+    def test_mixed_findings_are_reported_together_under_the_push_range_source(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        in_content = Finding("aws-access-token", "one.txt", 1, tip, "push-range")
+        in_message = Finding("github-pat", None, 1, tip, "commit-message")
+        scanner.scan_range.return_value = (in_content,)
+        scanner.scan_commit_messages.return_value = (in_message,)
+
+        with pytest.raises(SecretFindings) as raised:
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        assert raised.value.findings == (in_content, in_message)
+        assert raised.value.source == "push-range"
+
+    def test_a_scan_error_propagates_and_no_receipt_is_returned(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        commit_file(remote.clone, "one.txt", "content\n", "mine")
+        scanner.scan_range.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 1 were expected")
+
+        with pytest.raises(SecretScanError, match="scanned 0 commit"):
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+    def test_a_missing_scanner_stops_the_gate_before_any_git_work(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace
+    ) -> None:
+        scanner.verify_scanner.side_effect = secret_scan.SecretScanUnavailable("gitleaks is required")
+
+        with pytest.raises(secret_scan.SecretScanUnavailable):
+            GitOpsService().scan_before_push(remote.clone, "main")
+
+        scanner.scan_range.assert_not_called()
+
+    def test_an_unreachable_remote_is_a_git_failure_not_a_scan_outcome(self, remote: SimpleNamespace) -> None:
+        git(remote.clone, "remote", "set-url", "origin", str(remote.tmp_path / "does-not-exist.git"))
+
+        with pytest.raises(RuntimeError, match="ls-remote"):
+            GitOpsService().scan_before_push(remote.clone, "main")
+
+
+@pytest.mark.unit
+class TestScanBeforePushFailsClosedOnUnexpectedGitOutput:
+    """AC-36: git output the gate cannot parse is a scan error. Nothing is scanned and no receipt is returned."""
+
+    ADVERTISED = "a" * 40
+    FIELD = "\x1f"
+    RECORD = "\x1e"
+
+    @staticmethod
+    def _git_prints(monkeypatch: pytest.MonkeyPatch, subcommand: str, stdout: str) -> None:
+        """Make ``GitOpsService._git`` answer *subcommand* with *stdout*; every other command runs for real."""
+        real = GitOpsService._git
+
+        def answer(self: GitOpsService, args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
+            if args[0] == subcommand:
+                return 0, stdout, ""
+            return real(self, args, cwd, **kwargs)
+
+        monkeypatch.setattr(GitOpsService, "_git", answer)
+
+    @pytest.mark.parametrize(
+        ("subcommand", "stdout", "reason"),
+        [
+            pytest.param(
+                "rev-parse", "not-an-object-id\n", "did not resolve to an object id", id="rev-parse-not-an-id"
+            ),
+            pytest.param(
+                "ls-remote",
+                "garbage\trefs/heads/main\n",
+                "git ls-remote printed an unexpected line",
+                id="ls-remote-garbage",
+            ),
+            pytest.param(
+                "ls-remote",
+                f"{ADVERTISED}\trefs/heads/main\n\n",
+                "git ls-remote printed an unexpected line",
+                id="ls-remote-blank-line",
+            ),
+            pytest.param("rev-list", "garbage\n", "git rev-list printed an unexpected line", id="rev-list-garbage"),
+            pytest.param("rev-list", "\n", "git rev-list printed an unexpected line", id="rev-list-blank-line"),
+            pytest.param("log", "no separators at all", "git log printed an unexpected line", id="log-no-separator"),
+            pytest.param(
+                "log",
+                f"not-a-commit{FIELD}message{RECORD}",
+                "git log printed an unexpected line",
+                id="log-bad-commit-id",
+            ),
+            pytest.param(
+                "log",
+                f"{ADVERTISED}{FIELD}someone else's commit{RECORD}",
+                "disagree about the commits",
+                id="log-lists-another-commit",
+            ),
+            pytest.param("log", "", "disagree about the commits", id="log-lists-no-commit"),
+        ],
+    )
+    def test_unparseable_git_output_is_a_scan_error(
+        self,
+        remote: SimpleNamespace,
+        scanner: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        subcommand: str,
+        stdout: str,
+        reason: str,
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        commit_file(remote.clone, "one.txt", "content\n", "mine")
+        self._git_prints(monkeypatch, subcommand, stdout)
+
+        with pytest.raises(SecretScanError, match=reason):
+            GitOpsService().scan_before_push(remote.clone, "feature/x")
+
+        scanner.scan_commit_messages.assert_not_called()
+
+
+@pytest.mark.unit
+class TestGitPushGuard:
+    """AC-34: ``_git`` refuses every push argv except the exact checkpoint delete form."""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["push"],
+            ["push", "origin"],
+            ["push", "origin", "main"],
+            ["push", "--force", "origin", "main"],
+            ["push", "--force-with-lease", "origin", "feature/x"],
+            ["push", "--tags"],
+            ["push", "--mirror", "origin"],
+            ["push", "origin", "--delete", "refs/heads/main"],
+            ["push", "--delete", "origin", "refs/devbench/checkpoint/E1-F1-S1-T1"],
+            ["push", "origin", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1", "refs/heads/main"],
+            ["push", "origin", "--delete", "refs/devbench/checkpoint/"],
+            ["push", "origin", "--delete", "refs/devbench/checkpoint/-bad"],
+            ["push", "origin", "--delete", "refs/devbench/checkpoint/a/b"],
+            ["push", "origin", "--delete", "refs/devbench/other/E1"],
+            ["push", "upstream", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1"],
+            ["push", "origin", "refs/devbench/checkpoint/E1-F1-S1-T1"],
+        ],
+    )
+    def test_refuses_every_other_push_form(self, tmp_path: Path, args: list[str]) -> None:
+        with patch("devbench.github.git_ops.run_command") as mock_run:
+            with pytest.raises(RuntimeError, match=r"push must go through GitOpsService\._push"):
+                GitOpsService()._git(args, tmp_path)
+
+        mock_run.assert_not_called()
+
+    def test_allows_the_exact_checkpoint_delete_form(self, tmp_path: Path) -> None:
+        with (
+            patch("devbench.github.git_ops.get_gh_token", return_value="dummy-token"),
+            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
+        ):
+            GitOpsService()._git(CHECKPOINT_DELETE, tmp_path)
+
+        cmd = mock_run.call_args.args[0]
+        assert cmd[-4:] == CHECKPOINT_DELETE
+        assert mock_run.call_args.kwargs["env"]["GH_TOKEN"] == "dummy-token"
+
+    @pytest.mark.parametrize("args", [["stash", "push", "--message", "m"], ["log", "--grep", "push"], ["status"]])
+    def test_other_subcommands_are_not_affected(self, tmp_path: Path, args: list[str]) -> None:
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run:
+            GitOpsService()._git(args, tmp_path)
+
+        assert mock_run.call_args.args[0] == ["git", *args]
+
+    def test_timeout_and_input_are_forwarded_to_the_runner(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run:
+            GitOpsService()._git(["cat-file", "--batch-check"], tmp_path, timeout=20, input_text="abc\n")
+
+        assert mock_run.call_args.kwargs["timeout"] == 20
+        assert mock_run.call_args.kwargs["input_text"] == "abc\n"
+
+    def test_timeout_and_input_are_omitted_when_not_given(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run:
+            GitOpsService()._git(["status"], tmp_path)
+
+        assert "timeout" not in mock_run.call_args.kwargs
+        assert "input_text" not in mock_run.call_args.kwargs
+
+
+@pytest.fixture
+def pushes(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Intercept the one network call (the push itself) and record its argv; every other git call runs for real."""
+    from devbench.github import git_ops
+
+    real = git_ops.run_command
+    recorded: list[list[str]] = []
+
+    def intercept(cmd: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
+        if "push" in cmd:
+            recorded.append(cmd)
+            return (0, "", "")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_command", intercept)
+    return recorded
+
+
+@pytest.mark.unit
+class TestPush:
+    """AC-34: ``_push`` is the only upload path and re-checks every source against a receipt."""
+
+    def _scanned(self, remote: SimpleNamespace, branch: str = "feature/x") -> ScanReceipt:
+        git(remote.clone, "checkout", "-q", "-b", branch)
+        commit_file(remote.clone, "one.txt", "content\n", "mine")
+        return GitOpsService().scan_before_push(remote.clone, branch)
+
+    def test_pushes_when_every_source_matches_a_receipt(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+        receipt = self._scanned(remote)
+
+        GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+
+        assert [cmd[-3:] for cmd in pushes] == [["push", "origin", "feature/x"]]
+        assert pushes[0][0] == "git"
+
+    def test_a_real_push_lands_on_the_bare_origin(self, remote: SimpleNamespace) -> None:
+        receipt = self._scanned(remote)
+
+        GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+
+        advertised = subprocess.run(["git", "ls-remote", str(remote.bare)], capture_output=True, text=True, check=True)
+        assert f"{receipt.src_sha}\trefs/heads/feature/x" in advertised.stdout
+
+    def test_forwards_the_timeout(self, remote: SimpleNamespace) -> None:
+        receipt = self._scanned(remote)
+        judge = GitOpsService()
+        real = judge._run_git
+        seen: list[int | None] = []
+
+        def spy(args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
+            if args[0] == "push":
+                seen.append(kwargs.get("timeout"))
+                return (0, "", "")
+            return real(args, cwd, **kwargs)
+
+        with patch.object(judge, "_run_git", side_effect=spy):
+            judge._push(["origin", "feature/x"], remote.clone, [receipt], timeout=20)
+
+        assert seen == [20]
+
+    def test_refuses_when_the_source_moved_after_the_scan(
+        self, remote: SimpleNamespace, pushes: list[list[str]]
+    ) -> None:
+        receipt = self._scanned(remote)
+        commit_file(remote.clone, "late.txt", "content\n", "added after the scan")
+
+        with pytest.raises(SecretScanError, match="push source changed after scan"):
+            GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+
+        assert pushes == []
+
+    def test_refuses_a_source_that_has_no_receipt(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+        receipt = self._scanned(remote)
+        git(remote.clone, "checkout", "-q", "-b", "other", "main")
+        commit_file(remote.clone, "unscanned.txt", "content\n", "never scanned")
+
+        with pytest.raises(SecretScanError, match="push source changed after scan"):
+            GitOpsService()._push(["origin", "other"], remote.clone, [receipt])
+
+        assert pushes == []
+
+    def test_a_second_name_for_a_scanned_commit_needs_no_new_scan(
+        self, remote: SimpleNamespace, pushes: list[list[str]]
+    ) -> None:
+        receipt = self._scanned(remote)
+        git(remote.clone, "branch", "alias")
+
+        GitOpsService()._push(["origin", "alias"], remote.clone, [receipt])
+
+        assert [cmd[-3:] for cmd in pushes] == [["push", "origin", "alias"]]
+
+    def test_refuses_a_receipt_for_another_repository(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+        receipt = self._scanned(remote)
+        foreign = ScanReceipt(repo_path=remote.tmp_path / "elsewhere", src_sha=receipt.src_sha, commits=1)
+
+        with pytest.raises(SecretScanError, match="push source changed after scan"):
+            GitOpsService()._push(["origin", "feature/x"], remote.clone, [foreign])
+
+        assert pushes == []
+
+    def test_refuses_a_source_that_no_longer_resolves(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+        receipt = self._scanned(remote)
+        git(remote.clone, "checkout", "-q", "main")
+        git(remote.clone, "branch", "-q", "-D", "feature/x")
+
+        with pytest.raises(SecretScanError, match="cannot be resolved"):
+            GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+
+        assert pushes == []
+
+    def test_allows_force_with_lease_for_a_scanned_source(
+        self, remote: SimpleNamespace, pushes: list[list[str]]
+    ) -> None:
+        receipt = self._scanned(remote)
+
+        GitOpsService()._push(["--force-with-lease", "origin", "feature/x"], remote.clone, [receipt])
+
+        assert [cmd[-4:] for cmd in pushes] == [["push", "--force-with-lease", "origin", "feature/x"]]
+
+    def test_allows_a_lease_with_an_expected_value(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+        receipt = self._scanned(remote)
+
+        GitOpsService()._push(["--force-with-lease=feature/x:abc", "origin", "feature/x"], remote.clone, [receipt])
+
+        assert pushes[0][-4:] == ["push", "--force-with-lease=feature/x:abc", "origin", "feature/x"]
+
+    def test_validates_the_source_side_of_a_src_dst_refspec(
+        self, remote: SimpleNamespace, pushes: list[list[str]]
+    ) -> None:
+        receipt = self._scanned(remote)
+
+        GitOpsService()._push(["origin", "feature/x:refs/heads/renamed"], remote.clone, [receipt])
+
+        assert pushes[0][-3:] == ["push", "origin", "feature/x:refs/heads/renamed"]
+
+    @pytest.mark.parametrize(
+        ("args", "reason"),
+        [
+            pytest.param([], "no remote", id="empty"),
+            pytest.param(["origin"], "explicit refspec", id="no-refspec"),
+            pytest.param(["--all", "origin"], "option '--all'", id="all"),
+            pytest.param(["--mirror", "origin"], "option '--mirror'", id="mirror"),
+            pytest.param(["--tags", "origin"], "option '--tags'", id="tags"),
+            pytest.param(["--follow-tags", "origin", "feature/x"], "option '--follow-tags'", id="follow-tags"),
+            pytest.param(["--delete", "origin", "feature/x"], "option '--delete'", id="delete"),
+            pytest.param(["--force", "origin", "feature/x"], "option '--force'", id="force"),
+            pytest.param(["-f", "origin", "feature/x"], "option '-f'", id="short-force"),
+            pytest.param(["origin", "+feature/x"], "forced refspec", id="plus-refspec"),
+            pytest.param(["origin", ":feature/x"], "no source", id="delete-refspec"),
+            pytest.param(
+                ["--receive-pack=evil", "origin", "feature/x"], "option '--receive-pack=evil'", id="receive-pack"
+            ),
+        ],
+    )
+    def test_refuses_push_shapes_the_receipts_cannot_cover(
+        self, remote: SimpleNamespace, pushes: list[list[str]], args: list[str], reason: str
+    ) -> None:
+        receipt = self._scanned(remote)
+
+        with pytest.raises(RuntimeError, match=f"_push refuses.*{reason}"):
+            GitOpsService()._push(args, remote.clone, [receipt])
+
+        assert pushes == []
+
+
+@pytest.mark.unit
+class TestPushBranch:
+    """FR-1 steps 1 to 3: ``push_branch`` scans, then pushes the branch, never forced."""
+
+    def test_scans_then_pushes_the_branch_with_the_receipt(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=2)
+        order = MagicMock()
+        order.scan.return_value = receipt
+
+        with (
+            patch.object(judge, "scan_before_push", order.scan),
+            patch.object(judge, "_push", order.push),
+        ):
+            judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
+
+        assert order.mock_calls == [
+            call.scan(tmp_path, "feature/x"),
+            call.push(["origin", "feature/x"], tmp_path, [receipt]),
+        ]
+
+    def test_never_adds_a_force_flag_or_a_broad_push_option(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=0)
+
+        with (
+            patch.object(judge, "scan_before_push", return_value=receipt),
+            patch.object(judge, "_push") as mock_push,
+        ):
+            judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
+
+        (pushed_args, _, _), _ = mock_push.call_args
+        assert pushed_args == ["origin", "feature/x"]
+        assert not any(arg.startswith(("-", "+")) for arg in pushed_args)
+
+    def test_a_finding_stops_the_push(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        finding = Finding("github-pat", "a.py", 1, SHA_1, "push-range")
+
+        with (
+            patch.object(judge, "scan_before_push", side_effect=SecretFindings((finding,), "push-range")),
+            patch.object(judge, "_push") as mock_push,
+        ):
+            with pytest.raises(SecretFindings):
+                judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
+
+        mock_push.assert_not_called()
+
+    def test_validates_the_repo(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="not allowed"):
+            GitOpsService().push_branch("evil/repo", tmp_path, "feature/x")
+
+    def test_validates_the_branch_name(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="Invalid branch name"):
+            GitOpsService().push_branch("example-org/git-repo", tmp_path, "bad branch!")
+
+    def test_refuses_under_local_only(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
+            mock_cfg.git_ops.local_only = True
+            with pytest.raises(RuntimeError, match=r"push_branch is not available when git_ops\.local_only is true"):
+                GitOpsService().push_branch("example-org/git-repo", tmp_path, "feature/x")
+
+
+@pytest.mark.unit
+class TestCommitAndPushRoutesEveryPushThroughTheGate:
+    """AC-34: all three ``commit_and_push`` push sites scan, then push."""
+
+    @staticmethod
+    def _stub(status: str, *, remote_sha: str | None = None) -> tuple[list[list[str]], object]:
+        git_calls: list[list[str]] = []
+
+        def stub(args: list[str], _path: Path) -> tuple[int, str, str]:
+            git_calls.append(args)
+            if args == ["status", "--porcelain"]:
+                return (0, status, "")
+            if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                return (0, "feature/x", "")
+            if args == ["rev-parse", "HEAD"]:
+                return (0, "local-sha\n", "")
+            if args == ["rev-parse", "origin/feature/x"]:
+                return (0, f"{remote_sha}\n", "")
+            return (0, "", "")
+
+        return git_calls, stub
+
+    @pytest.mark.parametrize(
+        ("status", "verify_rc", "remote_sha"),
+        [
+            pytest.param("M a.py\n", 0, None, id="commit-then-push"),
+            pytest.param("", 1, None, id="clean-and-remote-branch-absent"),
+            pytest.param("", 0, "older-sha", id="clean-and-local-ahead"),
+        ],
+    )
+    def test_each_site_scans_then_pushes(
+        self, tmp_path: Path, status: str, verify_rc: int, remote_sha: str | None
+    ) -> None:
+        judge = GitOpsService()
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=1)
+        git_calls, stub = self._stub(status, remote_sha=remote_sha)
+        order = MagicMock()
+        order.scan.return_value = receipt
+
+        with (
+            patch.object(judge, "_git", side_effect=stub),
+            patch("devbench.github.git_ops.run_command", return_value=(verify_rc, "", "")),
+            patch.object(judge, "scan_before_push", order.scan),
+            patch.object(judge, "_push", order.push),
+        ):
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert order.mock_calls == [
+            call.scan(tmp_path, "feature/x"),
+            call.push(["origin", "feature/x"], tmp_path, [receipt]),
+        ]
+        assert not any(c and c[0] == "push" for c in git_calls)
+
+    def test_a_scan_refusal_leaves_the_push_uncalled(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        _, stub = self._stub("M a.py\n")
+
+        with (
+            patch.object(judge, "_git", side_effect=stub),
+            patch.object(judge, "scan_before_push", side_effect=SecretScanError("fail closed")),
+            patch.object(judge, "_push") as mock_push,
+        ):
+            with pytest.raises(SecretScanError):
+                judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        mock_push.assert_not_called()
+
+
+@pytest.mark.unit
+class TestStagedScan:
+    """FR-9 staged scan: ``commit_and_push`` and ``commit_local`` scan the index before ``git commit``."""
+
+    @staticmethod
+    def _recording_git(calls: list[str]):
+        def stub(args: list[str], _path: Path) -> tuple[int, str, str]:
+            calls.append(args[0])
+            if args == ["status", "--porcelain"]:
+                return (0, "M a.py\n", "")
+            if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                return (0, "feature/x", "")
+            return (0, "", "")
+
+        return stub
+
+    @pytest.mark.parametrize("method", ["commit_local", "commit_and_push"])
+    def test_scans_after_staging_and_before_committing(
+        self, tmp_path: Path, scanner: SimpleNamespace, method: str
+    ) -> None:
+        judge = GitOpsService()
+        calls: list[str] = []
+
+        def record_scan(*_args: object, **_kwargs: object) -> tuple[()]:
+            calls.append("scan")
+            return ()
+
+        scanner.scan_staged.side_effect = record_scan
+
+        with patch.object(judge, "_git", side_effect=self._recording_git(calls)), patch.object(judge, "push_branch"):
+            getattr(judge, method)("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert calls.index("add") < calls.index("scan") < calls.index("commit")
+        scanner.scan_staged.assert_called_once_with(tmp_path)
+
+    @pytest.mark.parametrize("method", ["commit_local", "commit_and_push"])
+    def test_a_staged_finding_refuses_the_commit_and_the_push(
+        self, tmp_path: Path, scanner: SimpleNamespace, method: str
+    ) -> None:
+        judge = GitOpsService()
+        calls: list[str] = []
+        finding = Finding("github-pat", "a.py", 3, None, "staged")
+        scanner.scan_staged.return_value = (finding,)
+
+        with (
+            patch.object(judge, "_git", side_effect=self._recording_git(calls)),
+            patch.object(judge, "push_branch") as mock_push,
+        ):
+            with pytest.raises(SecretFindings) as raised:
+                getattr(judge, method)("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "staged"
+        assert "commit" not in calls
+        mock_push.assert_not_called()
+
+    @pytest.mark.parametrize("method", ["commit_local", "commit_and_push"])
+    def test_a_scanner_problem_refuses_the_commit(self, tmp_path: Path, scanner: SimpleNamespace, method: str) -> None:
+        judge = GitOpsService()
+        calls: list[str] = []
+        scanner.scan_staged.side_effect = SecretScanError("gitleaks exited with unexpected code 1")
+
+        with patch.object(judge, "_git", side_effect=self._recording_git(calls)), patch.object(judge, "push_branch"):
+            with pytest.raises(SecretScanError):
+                getattr(judge, method)("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert "commit" not in calls
+
+    @pytest.mark.parametrize("method", ["commit_local", "commit_and_push"])
+    def test_nothing_staged_means_nothing_to_scan(self, tmp_path: Path, scanner: SimpleNamespace, method: str) -> None:
+        judge = GitOpsService()
+
+        def stub(args: list[str], _path: Path) -> tuple[int, str, str]:
+            if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                return (0, "feature/x", "")
+            return (0, "", "")
+
+        with (
+            patch.object(judge, "_git", side_effect=stub),
+            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")),
+            patch.object(judge, "push_branch"),
+        ):
+            getattr(judge, method)("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        scanner.scan_staged.assert_not_called()
+
+    def test_commit_local_under_local_only_commits_without_running_the_scanner(
+        self, tmp_path: Path, scanner: SimpleNamespace
+    ) -> None:
+        """Spec 4.8: ``local_only`` pushes nothing, so there is no scan and gitleaks is not required."""
+        judge = GitOpsService()
+        calls: list[str] = []
+        scanner.scan_staged.side_effect = secret_scan.SecretScanUnavailable("gitleaks is not installed")
+
+        with (
+            patch("devbench.github.git_ops.RUNTIME_CONFIG.git_ops.local_only", True),
+            patch.object(judge, "_git", side_effect=self._recording_git(calls)),
+        ):
+            judge.commit_local("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert "commit" in calls
+        scanner.scan_staged.assert_not_called()
+        scanner.verify_scanner.assert_not_called()
+
+
+@pytest.mark.unit
+class TestCreatePrTextScan:
+    """AC-58: a pull request title and body are scanned before ``gh pr create``."""
+
+    NO_EXISTING_PR = (0, "[]", "")
+
+    def test_scans_the_title_and_body_before_creating(self, tmp_path: Path, scanner: SimpleNamespace) -> None:
+        judge = GitOpsService()
+        order = MagicMock()
+
+        def record_scan(*args: object, **kwargs: object) -> tuple[()]:
+            order.scan(*args, **kwargs)
+            return ()
+
+        scanner.scan_text.side_effect = record_scan
+        gh_calls = [self.NO_EXISTING_PR, (0, "https://github.com/org/repo/pull/7\n", "")]
+
+        def gh(args: list[str], **kwargs: object) -> tuple[int, str, str]:
+            order.gh(args[:2])
+            return gh_calls.pop(0)
+
+        with patch.object(judge, "_gh", side_effect=gh):
+            url = judge.create_pr("example-org/git-repo", "branch", "the title", "the body", repo_path=tmp_path)
+
+        assert url == "https://github.com/org/repo/pull/7"
+        (text,), kwargs = scanner.scan_text.call_args
+        assert "the title" in text
+        assert "the body" in text
+        assert kwargs == {"source": "pr-text"}
+        assert order.mock_calls == [
+            call.gh(["pr", "list"]),
+            call.scan(text, source="pr-text"),
+            call.gh(["pr", "create"]),
+        ]
+
+    def test_a_finding_refuses_the_pull_request(self, tmp_path: Path, scanner: SimpleNamespace) -> None:
+        judge = GitOpsService()
+        finding = Finding("github-pat", None, 3, None, "pr-text")
+        scanner.scan_text.return_value = (finding,)
+
+        with patch.object(judge, "_gh", return_value=self.NO_EXISTING_PR) as mock_gh:
+            with pytest.raises(SecretFindings) as raised:
+                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "pr-text"
+        assert [c.args[0][:2] for c in mock_gh.call_args_list] == [["pr", "list"]]
+
+    def test_a_scanner_problem_refuses_the_pull_request(self, tmp_path: Path, scanner: SimpleNamespace) -> None:
+        judge = GitOpsService()
+        scanner.scan_text.side_effect = SecretScanError("gitleaks timed out or could not start")
+
+        with patch.object(judge, "_gh", return_value=self.NO_EXISTING_PR) as mock_gh:
+            with pytest.raises(SecretScanError):
+                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+
+        assert [c.args[0][:2] for c in mock_gh.call_args_list] == [["pr", "list"]]
+
+    def test_reusing_an_open_pull_request_sends_no_text_and_scans_nothing(
+        self, tmp_path: Path, scanner: SimpleNamespace
+    ) -> None:
+        judge = GitOpsService()
+        existing = (0, '[{"url": "https://github.com/org/repo/pull/9"}]', "")
+
+        with patch.object(judge, "_gh", return_value=existing):
+            url = judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+
+        assert url == "https://github.com/org/repo/pull/9"
+        scanner.scan_text.assert_not_called()
+
+
+@pytest.mark.unit
+class TestCreateTagScan:
+    """AC-38: a tag message is scanned before the tag exists, and the tag is scanned before it is pushed."""
+
+    def test_a_finding_in_the_message_refuses_before_any_tag_is_made(
+        self, tmp_path: Path, scanner: SimpleNamespace
+    ) -> None:
+        judge = GitOpsService()
+        finding = Finding("github-pat", None, 1, None, "commit-message")
+        scanner.scan_text.return_value = (finding,)
+
+        with patch.object(judge, "_git") as mock_git, patch.object(judge, "_push") as mock_push:
+            with pytest.raises(SecretFindings) as raised:
+                judge.create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release with a secret")
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "commit-message"
+        scanner.scan_text.assert_called_once_with("Release with a secret", source="commit-message")
+        mock_git.assert_not_called()
+        mock_push.assert_not_called()
+
+    def test_a_range_finding_leaves_the_push_uncalled(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        finding = Finding("github-pat", "a.py", 1, SHA_1, "push-range")
+
+        with (
+            patch.object(judge, "_git", return_value=(0, "", "")),
+            patch.object(judge, "scan_before_push", side_effect=SecretFindings((finding,), "push-range")),
+            patch.object(judge, "_push") as mock_push,
+        ):
+            with pytest.raises(SecretFindings):
+                judge.create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release")
+
+        mock_push.assert_not_called()
+
+    def test_refuses_under_local_only(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
+            mock_cfg.git_ops.local_only = True
+            with pytest.raises(RuntimeError, match="create_tag is not available"):
+                GitOpsService().create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release")

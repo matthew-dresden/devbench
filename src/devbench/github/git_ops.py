@@ -17,7 +17,7 @@ import time
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from devbench import secret_scan
@@ -35,7 +35,12 @@ from devbench.config import (
     validate_repo,
 )
 from devbench.config_loader import get_configured_default_branch
-from devbench.constants import RAW_RESPONSE_PREVIEW_CHARS
+from devbench.constants import (
+    RAW_RESPONSE_PREVIEW_CHARS,
+    SECRET_FIX_FORBIDDEN_FILE_NAMES,
+    SECRET_FIX_FORBIDDEN_PATH_PREFIX,
+    SECRET_SUPPRESSION_MARKER,
+)
 from devbench.utils.process import run_command
 
 # ---------------------------------------------------------------------------
@@ -204,6 +209,24 @@ def _list_workflow_files(repo_path: Path | None) -> list[Path]:
 
 class ConflictingPRError(RuntimeError):
     """Raised when a pull request is in CONFLICTING merge state."""
+
+
+class SecretHistoryRewriteError(Exception):
+    """The history fold refused, or could not finish, folding a secret fix into unpushed commits (FR-11).
+
+    The message is a fixed reason that names commits and paths only. It never carries git's own output: a
+    commit hook or a conflict can print source lines, and a source line may hold the secret being removed.
+    """
+
+
+def _is_secret_fix_forbidden_path(path: str) -> bool:
+    """Whether staging *path* would silence a finding instead of removing the secret.
+
+    That is a gitleaks rules or ignore file at any depth, or anything under the operator-owned config directory.
+    """
+    return PurePosixPath(path).name in SECRET_FIX_FORBIDDEN_FILE_NAMES or path.startswith(
+        SECRET_FIX_FORBIDDEN_PATH_PREFIX
+    )
 
 
 @dataclass(frozen=True)
@@ -1754,6 +1777,171 @@ class GitOpsService:
                 raise RuntimeError(f"_push refuses refspec '{refspec}': it has no source (a delete)")
             sources.append(source)
         return sources
+
+    # ------------------------------------------------------------------
+    # Secret-fix loop primitives (spec 2 FR-10, FR-11)
+    # ------------------------------------------------------------------
+
+    def unpushed_range(self, repo_path: Path, src: str, *, timeout: int | None = None) -> tuple[list[str], list[str]]:
+        """Return ``(new commits, boundary commits)`` of a push of *src*; the new commits come newest first.
+
+        The range :meth:`scan_before_push` scans, read from the server's live advertisement. The history fold
+        needs it to name the flagged commit's place in the range and the commit directly below the range.
+
+        Raises:
+            SecretScanError: *src* does not resolve, the range holds a merge commit, or git printed an
+                unexpected line.
+            RuntimeError: ``git ls-remote`` or another git command fails (an unreachable remote).
+        """
+        src_commit = self._resolve_object(repo_path, src, peel_to_commit=True, timeout=timeout)
+        excluded = self._advertised_objects_known_locally(repo_path, timeout=timeout)
+        return self._unpushed_commits(repo_path, src_commit, excluded, timeout=timeout)
+
+    def staged_secret_suppressions(self, repo_path: Path) -> list[str]:
+        """Return the staged paths that would silence a secret finding instead of removing the secret.
+
+        A path qualifies when it is a gitleaks rules or ignore file or sits under the operator-owned config
+        directory (:func:`_is_secret_fix_forbidden_path`), or when its staged diff *adds* a line holding the
+        inline allow marker. Removing the marker is the fix, so a removed or unchanged line never counts.
+        The paths are unique and sorted.
+        """
+        _, listing, _ = self._git(["diff", "--cached", "--name-only", "--no-renames", "-z"], repo_path)
+        offending = {
+            path
+            for path in listing.split("\0")
+            if path and (_is_secret_fix_forbidden_path(path) or self._staged_diff_adds_marker(repo_path, path))
+        }
+        return sorted(offending)
+
+    def _staged_diff_adds_marker(self, repo_path: Path, path: str) -> bool:
+        """Whether the staged diff of *path* adds a line containing the inline allow marker."""
+        _, diff, _ = self._git(
+            ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "-U0", "--", f":(literal){path}"],
+            repo_path,
+        )
+        in_hunk = False
+        for line in diff.splitlines():
+            if line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+") and SECRET_SUPPRESSION_MARKER in line:
+                return True
+        return False
+
+    def fold_fix_into_unpushed(self, repo_path: Path, branch: str, target_commit: str, boundary: str) -> int:
+        """Fold the staged fix into *target_commit*, an unpushed commit, and return how many commits were rewritten.
+
+        Spec 4.11 steps 1 to 4: every precondition is checked first, then ``git commit --fixup=<target>`` records
+        the staged fix as a new commit (never ``--amend``) and ``git rebase --autosquash <boundary>`` folds it into
+        the target without an editor (git 2.44 or later). Only commits that were never on the remote are rewritten,
+        so the next push is a plain fast-forward. No force option, ``reset --hard``, ``filter-branch`` or
+        ``--no-verify`` is ever used.
+
+        If the rebase does not complete (a later commit conflicts with the fix is the usual cause) the rebase is
+        aborted and the branch is moved back to its original commit with ``reset --soft``, which keeps the fix
+        staged: HEAD and the index are as they were before the attempt.
+
+        Args:
+            repo_path: The repository.
+            branch: The branch HEAD must be on.
+            target_commit: Full id of the oldest flagged commit; it must be unpushed.
+            boundary: Full id of the commit directly below the unpushed commits (the rebase base).
+
+        Returns:
+            The number of commits whose ids changed: the target and every unpushed commit above it.
+
+        Raises:
+            ValueError: *branch* is not a valid branch name.
+            SecretHistoryRewriteError: A precondition fails, git refuses the fixup commit, or the rebase does not
+                complete. HEAD is unchanged in every case.
+        """
+        _require_valid_branch_name(branch)
+        for role, value in (("target commit", target_commit), ("boundary", boundary)):
+            if not secret_scan.OBJECT_ID_RE.match(value):
+                raise SecretHistoryRewriteError(f"the {role} is not a full commit id")
+        original_head, unpushed = self._check_fold_preconditions(repo_path, branch, target_commit, boundary)
+        try:
+            self._git(["commit", f"--fixup={target_commit}"], repo_path)
+        except RuntimeError:
+            raise SecretHistoryRewriteError(
+                "git refused the fixup commit (a commit hook rejected it or the index is empty)"
+            ) from None
+        try:
+            self._git(["rebase", "--autosquash", boundary], repo_path)
+        except RuntimeError:
+            self._restore_head_after_failed_fold(repo_path, original_head)
+            raise SecretHistoryRewriteError(
+                "the autosquash rebase did not complete (a later commit conflicts with the fix); "
+                "the rebase was aborted and HEAD restored"
+            ) from None
+        return unpushed.index(target_commit) + 1
+
+    def _check_fold_preconditions(
+        self, repo_path: Path, branch: str, target_commit: str, boundary: str
+    ) -> tuple[str, list[str]]:
+        """Check every FR-11 precondition and return ``(HEAD, unpushed commits newest first)``.
+
+        Raises:
+            SecretHistoryRewriteError: HEAD is off *branch*, the range above *boundary* is empty, not based on
+                *boundary*, or holds a merge commit, *target_commit* is not in it, tracked files have unstaged
+                changes, or nothing is staged.
+        """
+        _, current, _ = self._git(["rev-parse", "--abbrev-ref", "HEAD"], repo_path)
+        if current.strip() != branch:
+            raise SecretHistoryRewriteError(f"HEAD is on '{current.strip()}', not on branch '{branch}'")
+        unpushed = self._unpushed_chain(repo_path, boundary)
+        if target_commit not in unpushed:
+            raise SecretHistoryRewriteError(
+                f"the flagged commit {target_commit[:7]} is not an unpushed commit (the remote already has it)"
+            )
+        _, unstaged, _ = self._git(["diff", "--name-only"], repo_path)
+        if unstaged.strip():
+            names = ", ".join(unstaged.split())
+            raise SecretHistoryRewriteError(f"tracked files have unstaged changes: {names}")
+        _, staged, _ = self._git(["diff", "--cached", "--name-only"], repo_path)
+        if not staged.strip():
+            raise SecretHistoryRewriteError("no fix is staged")
+        _, head, _ = self._git(["rev-parse", "HEAD"], repo_path)
+        return head.strip(), unpushed
+
+    def _unpushed_chain(self, repo_path: Path, boundary: str) -> list[str]:
+        """Return the commits in ``<boundary>..HEAD`` newest first, requiring a straight line down to *boundary*.
+
+        Raises:
+            SecretHistoryRewriteError: *boundary* cannot be listed, the range is empty or holds a merge commit,
+                or the oldest commit in it does not sit directly on *boundary*.
+        """
+        try:
+            _, listing, _ = self._git(["rev-list", "--parents", f"{boundary}..HEAD"], repo_path)
+        except RuntimeError:
+            raise SecretHistoryRewriteError("cannot list the unpushed commits above the boundary") from None
+        entries = [line.split() for line in listing.splitlines() if line.strip()]
+        if not entries:
+            raise SecretHistoryRewriteError("there are no unpushed commits above the boundary")
+        if any(len(fields) > 2 for fields in entries):
+            raise SecretHistoryRewriteError("the unpushed commits include a merge commit")
+        if entries[-1][1:] != [boundary]:
+            raise SecretHistoryRewriteError("the boundary is not the commit directly below the unpushed commits")
+        return [fields[0] for fields in entries]
+
+    def _restore_head_after_failed_fold(self, repo_path: Path, original_head: str) -> None:
+        """Abort a rebase that is in progress and move the branch back to *original_head*, keeping the fix staged.
+
+        The fixup commit is the only commit the fold added, and ``rebase --abort`` returns to it. ``reset --soft``
+        moves the branch back below it without touching the index or the working tree, so the executor's fix
+        stays staged. ``reset --hard`` would discard it and is never used.
+        """
+        if self._rebase_in_progress(repo_path):
+            self._git(["rebase", "--abort"], repo_path)
+        self._git(["reset", "--soft", original_head], repo_path)
+
+    def _rebase_in_progress(self, repo_path: Path) -> bool:
+        """Whether a rebase has started and not finished (a pre-rebase hook can stop one before it starts)."""
+        for name in ("rebase-merge", "rebase-apply"):
+            _, resolved, _ = self._git(["rev-parse", "--git-path", name], repo_path)
+            location = Path(resolved.strip())
+            if (location if location.is_absolute() else repo_path / location).exists():
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # Internal helpers

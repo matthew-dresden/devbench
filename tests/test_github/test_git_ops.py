@@ -13,8 +13,10 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from git_identity import ensure_identity
 from test_integration.conftest import commit_file, empty_origin_clone, git, make_bare_origin
+from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
 from devbench import secret_scan
+from devbench.github import git_ops as git_ops_module
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
 from devbench.secret_scan import Finding, SecretFindings, SecretScanError
 
@@ -3535,3 +3537,396 @@ class TestCreateTagScan:
             mock_cfg.git_ops.local_only = True
             with pytest.raises(RuntimeError, match="create_tag is not available"):
                 GitOpsService().create_tag("example-org/git-repo", tmp_path, "v1.0.0", "Release")
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-10, FR-11: the secret-fix loop's git primitives.
+# ---------------------------------------------------------------------------
+
+
+def _fold_branch(remote: SimpleNamespace, *, leak: str = "leaked-line\n") -> SimpleNamespace:
+    """``feature/x`` with two unpushed commits above the pushed base; the older one writes ``leak.txt``."""
+    git(remote.clone, "checkout", "-q", "-b", "feature/x")
+    flagged = commit_file(remote.clone, "leak.txt", leak, "first")
+    tip = commit_file(remote.clone, "other.txt", "other\n", "second")
+    return SimpleNamespace(flagged=flagged, tip=tip, base=remote.base, clone=remote.clone)
+
+
+def _stage_fix(clone: Path, relpath: str = "leak.txt", content: str = "clean\n") -> None:
+    (clone / relpath).write_text(content, encoding="utf-8")
+    git(clone, "add", relpath)
+
+
+def _recording(judge: GitOpsService) -> tuple[list[list[str]], Any]:
+    """Patch ``judge._git`` with a spy that records each argument list and still runs the real command."""
+    calls: list[list[str]] = []
+    real = judge._git
+
+    def spy(args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
+        calls.append(list(args))
+        return real(args, cwd, **kwargs)
+
+    return calls, patch.object(judge, "_git", side_effect=spy)
+
+
+def _write_hook(clone: Path, name: str, body: str) -> None:
+    hook = clone / ".git" / "hooks" / name
+    hook.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+@pytest.mark.unit
+class TestUnpushedRange:
+    """``unpushed_range`` exposes the commits a push would upload and the boundary below them (FR-11 input)."""
+
+    def test_returns_the_new_commits_newest_first_and_the_boundary_below_them(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+
+        commits, boundary = GitOpsService().unpushed_range(remote.clone, "feature/x")
+
+        assert commits == [branch.tip, branch.flagged]
+        assert boundary == [remote.base]
+
+    def test_a_branch_the_remote_already_has_has_no_new_commits(self, remote: SimpleNamespace) -> None:
+        assert GitOpsService().unpushed_range(remote.clone, "main") == ([], [])
+
+    def test_a_first_push_to_an_empty_remote_has_no_boundary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
+        _, clone = empty_origin_clone(tmp_path)
+        first = commit_file(clone, "a.txt", "content\n", "one")
+        second = commit_file(clone, "b.txt", "content\n", "two")
+
+        assert GitOpsService().unpushed_range(clone, "main") == ([second, first], [])
+
+    def test_a_source_that_does_not_resolve_is_refused(self, remote: SimpleNamespace) -> None:
+        with pytest.raises(SecretScanError, match="cannot be resolved"):
+            GitOpsService().unpushed_range(remote.clone, "no-such-branch")
+
+
+@pytest.mark.unit
+class TestFoldFixIntoUnpushed:
+    """AC-46: the staged fix is folded into the flagged unpushed commit with ``commit --fixup`` and a plain rebase."""
+
+    def test_the_fix_lands_in_the_flagged_commit_and_both_subjects_survive_in_order(
+        self, remote: SimpleNamespace
+    ) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+
+        rewritten = GitOpsService().fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        assert rewritten == 2
+        assert git(remote.clone, "log", "--format=%s", f"{remote.base}..HEAD").splitlines() == ["second", "first"]
+        history = git(remote.clone, "log", "-p", f"{remote.base}..HEAD")
+        assert "leaked-line" not in history
+        assert git(remote.clone, "show", "HEAD~1:leak.txt") == "clean"
+        assert git(remote.clone, "rev-parse", "HEAD") != branch.tip
+        assert git(remote.clone, "status", "--porcelain") == ""
+
+    def test_the_commands_are_commit_fixup_then_rebase_autosquash_and_nothing_destructive(
+        self, remote: SimpleNamespace
+    ) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy:
+            judge.fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        commit = ["commit", f"--fixup={branch.flagged}"]
+        rebase = ["rebase", "--autosquash", remote.base]
+        assert commit in calls
+        assert rebase in calls
+        assert calls.index(commit) < calls.index(rebase)
+        assert not FORBIDDEN_ARGUMENTS & {argument for argv in calls for argument in argv}
+        assert all(argv[0] not in {"reset", "push"} for argv in calls)
+
+    def test_only_the_flagged_commit_and_those_above_it_are_rewritten(self, remote: SimpleNamespace) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        clean = commit_file(remote.clone, "clean.txt", "clean\n", "clean first")
+        flagged = commit_file(remote.clone, "leak.txt", "leaked-line\n", "flagged")
+        commit_file(remote.clone, "later.txt", "later\n", "later")
+        _stage_fix(remote.clone)
+
+        rewritten = GitOpsService().fold_fix_into_unpushed(remote.clone, "feature/x", flagged, remote.base)
+
+        assert rewritten == 2
+        assert git(remote.clone, "rev-parse", "HEAD~2") == clean
+        assert git(remote.clone, "log", "--format=%s", f"{remote.base}..HEAD").splitlines() == [
+            "later",
+            "flagged",
+            "clean first",
+        ]
+
+    def test_a_fix_for_the_newest_commit_rewrites_one_commit(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone, "other.txt", "changed\n")
+
+        rewritten = GitOpsService().fold_fix_into_unpushed(remote.clone, "feature/x", branch.tip, remote.base)
+
+        assert rewritten == 1
+        assert git(remote.clone, "show", "HEAD:other.txt") == "changed"
+
+    @pytest.mark.parametrize(
+        ("target", "boundary", "match"),
+        [
+            pytest.param("abc123", "b" * 40, "target commit is not a full commit id", id="short-target"),
+            pytest.param("--amend", "b" * 40, "target commit is not a full commit id", id="option-as-target"),
+            pytest.param("a" * 40, "main", "boundary is not a full commit id", id="branch-name-as-boundary"),
+        ],
+    )
+    def test_a_value_that_is_not_a_full_commit_id_is_refused_before_any_command_runs(
+        self, remote: SimpleNamespace, target: str, boundary: str, match: str
+    ) -> None:
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy, pytest.raises(git_ops_module.SecretHistoryRewriteError, match=match):
+            judge.fold_fix_into_unpushed(remote.clone, "main", target, boundary)
+
+        assert calls == []
+
+    def test_a_branch_name_the_gate_would_refuse_is_rejected(self, remote: SimpleNamespace) -> None:
+        with pytest.raises(ValueError, match="Invalid branch name"):
+            GitOpsService().fold_fix_into_unpushed(remote.clone, "bad branch", "a" * 40, "b" * 40)
+
+
+@pytest.mark.unit
+class TestFoldRefusals:
+    """AC-47: every precondition that fails refuses before any rebase and leaves HEAD and the index alone."""
+
+    @staticmethod
+    def _refused(
+        remote: SimpleNamespace, target: str, boundary: str, match: str, branch: str = "feature/x"
+    ) -> list[list[str]]:
+        head = git(remote.clone, "rev-parse", "HEAD")
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy, pytest.raises(git_ops_module.SecretHistoryRewriteError, match=match):
+            judge.fold_fix_into_unpushed(remote.clone, branch, target, boundary)
+
+        assert git(remote.clone, "rev-parse", "HEAD") == head
+        assert ["commit", f"--fixup={target}"] not in calls
+        assert not any(argv[0] == "rebase" for argv in calls)
+        return calls
+
+    def test_head_off_the_branch_is_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        git(remote.clone, "checkout", "-q", "-b", "other")
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, remote.base, "HEAD is on 'other', not on branch 'feature/x'")
+
+    def test_a_flagged_commit_the_remote_already_has_is_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        git(remote.clone, "push", "-q", "origin", f"{branch.flagged}:refs/heads/feature/x")
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, branch.flagged, "not an unpushed commit")
+
+    def test_a_merge_commit_in_the_range_is_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        git(remote.clone, "checkout", "-q", "-b", "side", remote.base)
+        commit_file(remote.clone, "side.txt", "side\n", "side work")
+        git(remote.clone, "checkout", "-q", "feature/x")
+        git(remote.clone, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, remote.base, "merge commit")
+
+    def test_extra_unstaged_tracked_changes_are_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+        (remote.clone / "other.txt").write_text("edited but never staged\n", encoding="utf-8")
+
+        self._refused(remote, branch.flagged, remote.base, r"unstaged changes: other\.txt")
+
+    def test_untracked_files_do_not_block_the_fold(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+        (remote.clone / "scratch.log").write_text("untracked\n", encoding="utf-8")
+
+        rewritten = GitOpsService().fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        assert rewritten == 2
+
+    def test_nothing_staged_is_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+
+        self._refused(remote, branch.flagged, remote.base, "no fix is staged")
+
+    def test_a_boundary_that_is_not_directly_below_the_unpushed_commits_is_refused(
+        self, remote: SimpleNamespace
+    ) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, branch.tip, "no unpushed commits above the boundary")
+
+    def test_a_boundary_the_branch_is_not_built_on_is_refused(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        git(remote.clone, "checkout", "-q", "--orphan", "unrelated")
+        git(remote.clone, "rm", "-rfq", ".")
+        unrelated = commit_file(remote.clone, "u.txt", "unrelated\n", "unrelated root")
+        git(remote.clone, "checkout", "-q", "feature/x")
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, unrelated, "boundary is not the commit directly below")
+
+    def test_an_unknown_boundary_object_is_refused_without_git_stderr_in_the_reason(
+        self, remote: SimpleNamespace
+    ) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+
+        self._refused(remote, branch.flagged, "9" * 40, "cannot list the unpushed commits")
+
+
+@pytest.mark.unit
+class TestFoldRestoresTheBranchOnFailure:
+    """AC-47: a conflict or a git failure leaves HEAD where it was, the fix still staged and no rebase running."""
+
+    @staticmethod
+    def _conflicting_branch(remote: SimpleNamespace) -> SimpleNamespace:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        flagged = commit_file(remote.clone, "leak.txt", "leaked-line\n", "first")
+        commit_file(remote.clone, "leak.txt", "leaked-line edited later\n", "second edits the same line")
+        _stage_fix(remote.clone)
+        return SimpleNamespace(flagged=flagged, base=remote.base, clone=remote.clone)
+
+    def test_a_conflict_aborts_the_rebase_and_restores_head(self, remote: SimpleNamespace) -> None:
+        branch = self._conflicting_branch(remote)
+        head = git(remote.clone, "rev-parse", "HEAD")
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy, pytest.raises(git_ops_module.SecretHistoryRewriteError, match="autosquash rebase did not complete"):
+            judge.fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        assert git(remote.clone, "rev-parse", "HEAD") == head
+        assert ["rebase", "--abort"] in calls
+        assert ["reset", "--soft", head] in calls
+        assert not FORBIDDEN_ARGUMENTS & {argument for argv in calls for argument in argv}
+        assert not (remote.clone / ".git" / "rebase-merge").exists()
+        assert git(remote.clone, "diff", "--cached", "--name-only") == "leak.txt"
+        assert git(remote.clone, "status", "--porcelain") == "M  leak.txt"
+
+    def test_a_rebase_that_cannot_start_is_not_aborted_and_head_is_restored(self, remote: SimpleNamespace) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+        _write_hook(remote.clone, "pre-rebase", "exit 1")
+        head = git(remote.clone, "rev-parse", "HEAD")
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy, pytest.raises(git_ops_module.SecretHistoryRewriteError, match="autosquash rebase did not complete"):
+            judge.fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        assert git(remote.clone, "rev-parse", "HEAD") == head
+        assert ["rebase", "--abort"] not in calls
+        assert git(remote.clone, "diff", "--cached", "--name-only") == "leak.txt"
+
+    def test_a_rejected_fixup_commit_leaves_head_alone_and_never_echoes_hook_output(
+        self, remote: SimpleNamespace
+    ) -> None:
+        branch = _fold_branch(remote)
+        _stage_fix(remote.clone)
+        canary = "HOOK-OUTPUT-CANARY"
+        _write_hook(remote.clone, "pre-commit", f"echo {canary} >&2\nexit 1")
+        head = git(remote.clone, "rev-parse", "HEAD")
+        judge = GitOpsService()
+        calls, spy = _recording(judge)
+
+        with spy, pytest.raises(git_ops_module.SecretHistoryRewriteError, match="refused the fixup commit") as raised:
+            judge.fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        assert canary not in str(raised.value)
+        assert git(remote.clone, "rev-parse", "HEAD") == head
+        assert not any(argv[0] == "rebase" for argv in calls)
+        assert not any(argv[0] == "reset" for argv in calls)
+
+    def test_the_refusal_message_never_carries_git_output(self, remote: SimpleNamespace) -> None:
+        branch = self._conflicting_branch(remote)
+
+        with pytest.raises(git_ops_module.SecretHistoryRewriteError) as raised:
+            GitOpsService().fold_fix_into_unpushed(remote.clone, "feature/x", branch.flagged, remote.base)
+
+        message = str(raised.value)
+        assert "CONFLICT" not in message
+        assert "leaked-line" not in message
+
+
+@pytest.mark.unit
+class TestStagedSecretSuppressions:
+    """AC-44: what in the staged diff silences a finding instead of removing the secret."""
+
+    @staticmethod
+    def _stage(repo: Path, relpath: str, content: str) -> None:
+        path = repo / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "--", relpath], check=True)
+
+    @pytest.mark.parametrize(
+        "relpath",
+        [
+            ".gitleaks.toml",
+            ".gitleaksignore",
+            "sub/.gitleaks.toml",
+            "backlog/config/gitleaks.toml",
+            "backlog/config/devbench.yaml",
+        ],
+    )
+    def test_staging_a_gitleaks_file_or_operator_config_is_listed(self, tmp_path: Path, relpath: str) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, relpath, "anything\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == [relpath]
+
+    def test_adding_the_inline_allow_marker_is_listed_with_the_file_holding_it(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, "mine.py", 'TOKEN = "x"  # gitleaks:allow\n')
+
+        assert GitOpsService().staged_secret_suppressions(repo) == ["mine.py"]
+
+    def test_a_path_with_a_space_is_reported_exactly(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, "my dir/a file.py", "x = 1  # gitleaks:allow\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == ["my dir/a file.py"]
+
+    def test_removing_the_marker_is_the_fix_and_is_not_listed(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, "mine.py", "x = 1  # gitleaks:allow\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "marker"], check=True)
+        self._stage(repo, "mine.py", "x = 1\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == []
+
+    def test_a_marker_on_an_unchanged_context_line_is_not_listed(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, "mine.py", "x = 1  # gitleaks:allow\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "marker"], check=True)
+        self._stage(repo, "mine.py", "x = 1  # gitleaks:allow\ny = 2\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == []
+
+    def test_an_ordinary_fix_is_not_listed(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, "mine.py", "TOKEN = os.environ['TOKEN']\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == []
+
+    def test_the_paths_are_unique_and_sorted(self, tmp_path: Path) -> None:
+        repo = _real_repo(tmp_path)
+        self._stage(repo, ".gitleaks.toml", "x  # gitleaks:allow\n")
+        self._stage(repo, "a.py", "x  # gitleaks:allow\n")
+
+        assert GitOpsService().staged_secret_suppressions(repo) == [".gitleaks.toml", "a.py"]
+
+    def test_nothing_staged_lists_nothing(self, tmp_path: Path) -> None:
+        assert GitOpsService().staged_secret_suppressions(_real_repo(tmp_path)) == []

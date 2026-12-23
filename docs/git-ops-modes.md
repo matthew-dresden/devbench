@@ -364,7 +364,9 @@ allows writes under `backlog/config/`. Review a change to it as you would a chan
 
 | Outcome | Exit | Audit comment |
 |---|---|---|
-| A finding in staged changes, unpushed commits, a commit message, a tag message or pull request text | 1 | `[SECRET_SCAN_BLOCKED] source=<staged, push-range, commit-message or pr-text>: <entries>`, at most 20 entries |
+| A finding in staged changes, unpushed commits or their commit messages, with the fix budget not spent | 4 | `[SECRET_SCAN_FAIL] attempt=<n>/3 source=<staged, push-range or commit-message> findings=<path>: <entries>`, at most 20 entries; see [When a secret is found](#when-a-secret-is-found) |
+| The same finding once the fix budget is spent | 1 | `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] source=<s> findings=<path>: <entries>`, at most 20 entries |
+| A finding in pull request text, which the executor cannot fix | 1 | `[SECRET_SCAN_BLOCKED] source=pr-text: <entries>`, at most 20 entries |
 | gitleaks is absent, another version, or the operator rules are unusable | 1 | `[SECRET_SCAN_ERROR] ...`, naming the pinned version and `docs/zero-to-ready.md` |
 | An unexpected exit code, an unreadable report, a commit-count mismatch, a merge commit in the range, a timeout | 1 | `[SECRET_SCAN_ERROR] ...`, with no scanner output |
 
@@ -372,9 +374,61 @@ Each entry is `<rule> <file>:<line>`, or `<rule> line <n>` for a commit message 
 have no file. A finding in a commit adds `@<commit>`, the first seven characters of its id. Entries are
 separated by `;`, and after 20 the comment ends with `and <n> more`.
 
-Nothing is pushed in any of these cases. A finding blocks the work unit until a human removes the secret.
-`git-ops-finalize` has no unit to send a finding back to, so it records the comment on
-the most recent in-review or done unit and exits 1.
+Nothing is pushed in any of these cases. `git-ops-finalize` has no unit to send a finding back to, so it
+records a `[SECRET_SCAN_BLOCKED]` comment on the most recent in-review or done unit and exits 1 for a finding
+of any kind; it never returns 4.
+
+### When a secret is found
+
+A finding in the staged changes or in an unpushed commit goes to the executor, not to a human: `git-ops` returns
+exit `4`, the orchestrator re-invokes the executor, and `git-ops` runs again. The loop copies the CI-failure
+loop (exit `2`) with its own tag, exit code and budget.
+
+1. **Exit `4`.** `git-ops` writes the findings file, appends
+   `[SECRET_SCAN_FAIL] attempt=<n>/3 source=<s> findings=<path>: <entries>` to the unit, prints
+   `{"unit_id", "secret_scan_retry": true, "attempt", "max_attempts", "findings_path", "history_rewrite_required"}`
+   and exits `4`. Nothing is pushed. A staged finding leaves no commit, because the staged scan runs before the
+   commit; a push-range or commit-message finding concerns commits that already exist locally, including the
+   one this run just made.
+2. **The findings file** is `.devbench/secret-findings/<id>-<n>.json` under the workspace root. It holds
+   `unit_id`, `attempt`, `max_attempts`, `source`, `history_rewrite_required` and `findings`, one entry per
+   finding with `rule_id`, `file`, `line` and `commit`: rule, file, line and commit only. It never holds the
+   secret, the match, the commit message, the author or the email.
+3. **The executor removes the secret** from the working tree and stages the fix by Manifest. The four review
+   judges then re-review the change and the security reviewer runs a second security review (the one exception
+   to "once per work unit"), and `git-ops` runs again.
+4. **The budget is three attempts** (`SECRET_FIX_MAX_ATTEMPTS`, a budget of its own, not the shared
+   `MAX_RETRY_ATTEMPTS`). The fourth finding for the same unit appends `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] ...` and
+   exits `1`, and the unit is blocked for a human. `git-ops-finalize` keeps exit `1` for every finding: it has no
+   unit to send a finding back to.
+
+**False positives.** If the finding is not a secret (a test fixture, a hash, a public example) the executor
+changes nothing and appends `[SECRET_FALSE_POSITIVE_SUSPECTED] <rule_id> <file>:<line>: <reason>`. The next
+`git-ops` run blocks the unit with `[BLOCKED] [SECRET_FALSE_POSITIVE]` and exits `1`: a human decides. Add an
+allowlist for the finding to the operator rules `backlog/config/gitleaks.toml`
+([its required form](#what-a-repository-cannot-change)), then run
+`uv run --locked devbench set-status <id> in-queue`. Each suspicion blocks once. Afterwards `git-ops` scans with
+the operator's rules: a clean scan pushes, and a finding that remains is the next attempt.
+
+**Forbidden suppressions.** While the unit has an unresolved finding (a `[SECRET_SCAN_FAIL]` newer than the last
+`[BRANCH_PUSHED]`, `[PR_MERGED]` or `[COMMIT_DEFERRED]`), a fix that silences the finding instead of removing
+the secret is refused. A staged diff that adds `gitleaks:allow`, or stages `.gitleaks.toml`, `.gitleaksignore` or
+any path under `backlog/config/`, blocks the unit with `[BLOCKED] [SECRET_FIX_FORBIDDEN] <paths>`, and nothing is
+committed. Without an unresolved finding, staging `.gitleaks.toml` is an ordinary change. devbench's own scan
+ignores all of them anyway ([What a repository cannot change](#what-a-repository-cannot-change)); the refusal
+stops the executor from believing it fixed something.
+
+**History folding.** A secret in a commit that already exists (`history_rewrite_required: true`) is not removed
+by a new commit on top. When `git-ops` re-runs it folds the staged fix into the oldest flagged commit before
+the normal commit: `git commit --fixup=<commit>`, then `git rebase --autosquash <boundary>`, where the boundary is
+the commit directly below the unpushed commits (non-interactive; git 2.44 or later). It appends
+`[SECRET_HISTORY_REWRITTEN] <n> commit(s) from <boundary7>` (the first seven characters of the boundary commit),
+then rescans: a finding that remains is the next attempt, and a clean scan lets the push proceed as a
+fast-forward because those commits were never on the remote. It never uses `--amend`, `--force`, `-i`, `reset --hard` or `filter-branch`. It refuses
+before any rebase when HEAD is off the branch, a flagged commit is already on the remote, the range holds a merge
+commit, tracked files have unstaged changes, or no fix is staged. A conflict (a later commit edits the same lines)
+aborts the rebase and moves the branch back with `reset --soft`, keeping the fix staged. Each refusal appends
+`[SECRET_HISTORY_REWRITE_FAILED] <reason>` and exits `1`. The old commits stay in the local reflog only.
 
 ### Redaction
 

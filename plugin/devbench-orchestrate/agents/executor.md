@@ -396,6 +396,30 @@ Read each unresolved comment's `path` + `line` + `body`. Address the specific is
 
 When the executor commits a fix that addresses every entry in the feedback payload, end your turn. The orchestrator re-runs git-ops; the next poll cycle re-checks the PR's review state. Threads that reference unchanged lines may stay unresolved on GitHub even after a valid fix; in that case reply on the thread with a brief explanation so the next poll iteration sees them as RESOLVED.
 
+## Secret-scan feedback
+
+When the orchestrator re-invokes you after `git-ops` returned exit code `4`, `git-ops` found a secret in the staged changes or in a commit that is not pushed yet, and pushed nothing. The work-unit's most recent `[SECRET_SCAN_FAIL]` audit comment names a redacted findings file under `.devbench/secret-findings/<task-id>-<attempt>.json`, relative to the workspace root (`$DEVBENCH_WORKSPACE_ROOT`). The payload has the shape:
+
+```
+{
+  "unit_id": "...",
+  "attempt": 1,
+  "max_attempts": 3,
+  "source": "staged" | "push-range" | "commit-message",
+  "history_rewrite_required": true | false,
+  "findings": [{"rule_id": "github-pat", "file": "src/app/client.py" | null, "line": 12, "commit": "9ab03d17c2e4..." | null}]
+}
+```
+
+1. Read the findings file. Each finding holds `rule_id`, `file` (a repo-relative path, or `null`), `line` and `commit` (a full SHA, or `null` for a staged finding), never the value. `file` is `null` for a `commit-message` finding, where `line` is a position in the combined text of the scanned commit messages (one marker line precedes each message), so the `commit` field, not `line`, identifies the message. Do not try to recover the value from the diff, a log or a scanner run: the fix needs only the location.
+2. Remove the secret from the working tree (read it from the environment or the project's secret mechanism instead) and stage the change by Manifest. If the file is outside the Manifest, request a manifest amendment as for any other out-of-scope change. A `commit-message` finding has no file: the secret is in the text of an existing commit message, so there is nothing in the working tree to edit, and you never reword a commit yourself. If the flagged text is not a secret, follow step 4. Otherwise append one `uv run --locked devbench log-comment executor <task-id> "..."` naming the `rule_id` and the `commit` (never the value) and end your turn: `git-ops` has no fix to fold into that commit, refuses with `[SECRET_HISTORY_REWRITE_FAILED]` and blocks the unit, and a human rewrites the message.
+3. Never add a `gitleaks:allow` comment, edit `.gitleaks.toml` or `.gitleaksignore`, or touch `backlog/config/`. `git-ops` refuses such a fix with `[BLOCKED] [SECRET_FIX_FORBIDDEN]` and commits nothing.
+4. If the finding is not a secret (a test fixture, a hash, a public example), change nothing and append `[SECRET_FALSE_POSITIVE_SUSPECTED] <rule_id> <file>:<line>: <one-line reason>` with `uv run --locked devbench log-comment executor <task-id> "..."`. Never put the value in the reason. A human decides.
+5. When the payload says `history_rewrite_required: true`, stage the fix the same way; `git-ops` folds it into the flagged commit itself. Never run `git commit`, `git rebase` or `git reset` yourself.
+6. Check at the start of any run: if the unit has a `[SECRET_SCAN_PENDING]` comment newer than its last push, read the findings file it names first and treat it like step 1. That comment means a checkpoint mirror was refused because the working tree holds a secret, before any `git-ops` run found it.
+
+Then log a TDD entry for the fix and end your turn. The orchestrator re-runs the four review judges and the security reviewer on the fixed content and then re-runs `git-ops`. After three attempts the unit is blocked for a human.
+
 ## Review-judge rejection feedback (issue #156)
 
 When the orchestrator re-invokes you after one or more review judges returned `REVIEW_FAIL`, every failing judge has persisted a structured JSON to `<workspace>/.devbench/review-failures/<task-id>-<judge>-<attempt>.json` alongside the `[REVIEW_FAIL]` audit comment. The payload conforms to `src/devbench/backlog/review-feedback-schema.json` (schema_version 1). Shape:
@@ -451,7 +475,7 @@ You are invoked **only** in three situations:
 
 1. The orchestrator's first executor pass after claiming a task (no prior verdicts to consider).
 2. After a judge returns REVIEW_FAIL (the orchestrator passes the failing verdict's feedback to your next invocation).
-3. After git-ops returns exit code 2 (CI failure) or 3 (PR-bot review feedback) -- both of which name a structured feedback file you read directly.
+3. After git-ops returns exit code 2 (CI failure) or 3 (PR-bot review feedback) -- both of which name a structured feedback file you read directly -- or exit code 4 (a secret finding), which names a redacted findings file you read directly (see `## Secret-scan feedback`).
 
 You are **never** invoked because of the content of a passing verdict. When the orchestrator reports REVIEW_PASS from the review-team or security-reviewer, the work unit has satisfied every acceptance criterion -- there is no actionable signal in the verdict body for you to consume. Informational content in PASS verdicts (MEDIUM-severity notes, refactor suggestions, "consider also..." remarks) is for the operator's PR-description hygiene, not for additional work cycles.
 

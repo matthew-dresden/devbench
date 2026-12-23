@@ -282,7 +282,12 @@ class TestCleanContentIsPushed:
 
 @pytest.mark.integration
 class TestGitOpsCommandsRefuseSecrets:
-    """AC-35 and AC-36 through the real commands, run as subprocesses against a seeded workspace."""
+    """AC-35 and AC-36 through the real commands, run as subprocesses against a seeded workspace.
+
+    ``git-ops`` sends a staged or range finding to the executor fix loop (exit 4, ``[SECRET_SCAN_FAIL]``;
+    ``tests/test_integration/test_secret_fix_loop.py`` covers the loop). ``git-ops-finalize`` has no unit to send
+    a finding back to, so it keeps exit 1 and ``[SECRET_SCAN_BLOCKED]``.
+    """
 
     def test_git_ops_refuses_a_staged_secret_and_leaves_no_commit_or_ref(
         self,
@@ -298,10 +303,12 @@ class TestGitOpsCommandsRefuseSecrets:
 
         result = ws.run("git-ops", UNIT_ID)
 
-        assert result.returncode == 1, result.stdout + result.stderr
-        blocked = "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/app.py:1"
-        assert blocked in result.stderr
-        assert blocked in ws.comments
+        assert result.returncode == 4, result.stdout + result.stderr
+        flagged = (
+            f"[SECRET_SCAN_FAIL] attempt=1/3 source=staged findings=.devbench/secret-findings/{UNIT_ID}-1.json: "
+            "github-pat src/app.py:1"
+        )
+        assert flagged in ws.comments
         assert git(ws.clone, "rev-parse", "HEAD") == head
         assert remote_refs(ws.bare) == refs
         assert_secret_absent(token, caplog, ws.comments, result.stdout, result.stderr, ws.findings_dir)
@@ -342,10 +349,12 @@ class TestGitOpsCommandsRefuseSecrets:
 
         result = ws.run("git-ops", UNIT_ID)
 
-        assert result.returncode == 1, result.stdout + result.stderr
-        blocked = f"[SECRET_SCAN_BLOCKED] source=push-range: github-pat src/leak.py:1 @{leak[:7]}"
-        assert blocked in result.stderr
-        assert blocked in ws.comments
+        assert result.returncode == 4, result.stdout + result.stderr
+        flagged = (
+            f"[SECRET_SCAN_FAIL] attempt=1/3 source=push-range findings=.devbench/secret-findings/{UNIT_ID}-1.json: "
+            f"github-pat src/leak.py:1 @{leak[:7]}"
+        )
+        assert flagged in ws.comments
         assert remote_refs(ws.bare) == refs
         assert_secret_absent(token, caplog, ws.comments, result.stdout, result.stderr, ws.findings_dir)
 

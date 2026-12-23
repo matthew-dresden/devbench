@@ -102,6 +102,7 @@ Orchestrator (devbench:orchestrate SKILL / interactive Claude session)
   |-- Git ops: commit, push, create PR, wait for CI, merge (or pause-before-merge per #101)
   |     |-- CI failure: rc=2 -> executor retry with the failing-job log (issue #115)
   |     |-- PR-bot review feedback: rc=3 -> executor retry with structured comment payload (issue #116)
+  |     |-- Secret finding: rc=4 -> executor retry with a redacted findings file, then a second security review
   |     |-- Build/state orphan in working tree: chore commit before the task commit (inline orphan cleanup)
   |-- Update BACKLOG.md status to Done (parents auto-roll up when children complete)
   |     |-- Done-gate: mark-done verifies all 4 review judges logged REVIEW_PASS in the most recent round

@@ -1364,3 +1364,38 @@ MIN_GIT_VERSION: tuple[int, int] = (2, 44)
 
 # Most findings a [SECRET_SCAN_BLOCKED] audit comment or stderr line lists; the rest are counted.
 SECRET_FINDINGS_DISPLAY_LIMIT: int = 20
+
+# ---------------------------------------------------------------------------
+# Secret-scan fix loop (spec 2 FR-10, FR-11): a finding in `git-ops` goes to the executor, not to a human.
+# ---------------------------------------------------------------------------
+
+# Executor fix attempts the loop allows per work unit before `git-ops` blocks it. A budget of its own: a secret
+# that survives three focused fixes needs a human, and the shared MAX_RETRY_ATTEMPTS is far larger.
+SECRET_FIX_MAX_ATTEMPTS: int = 3
+
+# `git-ops` exit code that asks the orchestrator to re-invoke the executor with a `secret-scan` payload.
+SECRET_SCAN_RETRY_EXIT_CODE: int = 4
+
+# Workspace-relative directory of the redacted findings files, `<unit-id>-<attempt>.json` (spec Section 5.7).
+SECRET_FINDINGS_DIR_NAME: str = ".devbench/secret-findings"
+
+# The inline marker gitleaks reads to ignore a line. devbench scans with it switched off, so a fix that adds it
+# hides nothing from the scan and is refused as a suppression.
+SECRET_SUPPRESSION_MARKER: str = "gitleaks:allow"
+
+# A fix for a finding may not stage a gitleaks rules or ignore file (wherever it sits) or anything under the
+# operator-owned config directory: each would silence the finding instead of removing the secret.
+SECRET_FIX_FORBIDDEN_FILE_NAMES: tuple[str, ...] = (".gitleaks.toml", ".gitleaksignore")
+SECRET_FIX_FORBIDDEN_PATH_PREFIX: str = "backlog/config/"
+
+# Audit-comment tags of the fix loop. The executor writes SUSPECTED; git-ops writes the rest.
+SECRET_SCAN_FAIL_TAG: str = "[SECRET_SCAN_FAIL]"
+SECRET_SCAN_BLOCKED_TAG: str = "[SECRET_SCAN_BLOCKED]"
+SECRET_FALSE_POSITIVE_SUSPECTED_TAG: str = "[SECRET_FALSE_POSITIVE_SUSPECTED]"
+SECRET_FALSE_POSITIVE_TAG: str = "[SECRET_FALSE_POSITIVE]"
+SECRET_FIX_FORBIDDEN_TAG: str = "[SECRET_FIX_FORBIDDEN]"
+SECRET_HISTORY_REWRITTEN_TAG: str = "[SECRET_HISTORY_REWRITTEN]"
+SECRET_HISTORY_REWRITE_FAILED_TAG: str = "[SECRET_HISTORY_REWRITE_FAILED]"
+
+# A finding stays unresolved until one of these audit comments is newer than its `[SECRET_SCAN_FAIL]`.
+SECRET_FINDING_RESOLVED_BY_TAGS: tuple[str, ...] = ("[BRANCH_PUSHED]", "[PR_MERGED]", "[COMMIT_DEFERRED]")

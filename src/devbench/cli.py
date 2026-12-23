@@ -265,6 +265,17 @@ from devbench.constants import (
     RED_OBSERVED_RECORD_MISSING_FIELD_TEMPLATE,
     RED_OBSERVED_RECORD_WHITESPACE_TEST_NODE_ID_TEMPLATE,
     RED_OBSERVED_RECORD_ZERO_EXIT_CODE_MESSAGE,
+    SECRET_FALSE_POSITIVE_SUSPECTED_TAG,
+    SECRET_FALSE_POSITIVE_TAG,
+    SECRET_FINDING_RESOLVED_BY_TAGS,
+    SECRET_FINDINGS_DIR_NAME,
+    SECRET_FIX_FORBIDDEN_TAG,
+    SECRET_FIX_MAX_ATTEMPTS,
+    SECRET_HISTORY_REWRITE_FAILED_TAG,
+    SECRET_HISTORY_REWRITTEN_TAG,
+    SECRET_SCAN_BLOCKED_TAG,
+    SECRET_SCAN_FAIL_TAG,
+    SECRET_SCAN_RETRY_EXIT_CODE,
     SESSION_DEFAULT_NAME,
     SESSION_DRAIN_SIGNAL_FILENAME,
     SESSION_PID_FILENAME,
@@ -291,7 +302,7 @@ from devbench.git_quarantine import UNATTRIBUTED_OWNER, QuarantineRecord, Restor
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
-from devbench.github.git_ops import GitOpsService
+from devbench.github.git_ops import GitOpsService, SecretHistoryRewriteError
 from devbench.log_setup import setup_logging
 from devbench.plugin_shadow import (
     materialise_shadow_plugin,
@@ -5717,6 +5728,10 @@ def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_pa
 
     assert_staged_matches_manifest(repo_path, manifest_files)
 
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, wu_file, repo_path, branch)
+    if fold_rc is not None:
+        return fold_rc
+
     ops.commit_local(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed locally (deferred PR): %s on %s", unit_id, branch)
     if wu_file is not None:
@@ -6698,23 +6713,110 @@ def cmd_git_ops(unit_id: str) -> int:
     6. Merge the pull request.
     7. Update the parent submodule reference (only when ``UPDATE_SUBMODULE`` is ``True``).
 
-    Every push is scanned for secrets first (spec 2 FR-9). A finding exits 1 with a redacted
-    ``[SECRET_SCAN_BLOCKED]`` audit comment; a scanner that is missing or cannot be trusted exits 1
-    with ``[SECRET_SCAN_ERROR]``. Nothing is pushed in either case.
+    Every push is scanned for secrets first (spec 2 FR-9). A finding in the staged changes or in an unpushed
+    commit goes to the executor (FR-10): exit 4 with a redacted findings file while the fix budget lasts, exit 1
+    with ``[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]`` once it is spent. A finding in the pull
+    request text exits 1 with ``[SECRET_SCAN_BLOCKED]`` (the executor cannot fix backlog text), and a scanner that
+    is missing or cannot be trusted exits 1 with ``[SECRET_SCAN_ERROR]``. Nothing is pushed in any of these cases.
 
     Used by the orchestrate skill after all review judges have passed.
     """
     unit, canonical_repo, repo_path = _resolve_git_ops_context(unit_id)
     try:
         return _run_git_ops(unit_id, unit, canonical_repo, repo_path)
-    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+    except secret_scan.SecretFindings as exc:
+        return _route_secret_findings(unit_id, _resolve_unit_file(unit), exc)
+    except secret_scan.SecretScanProblem as exc:
         return _report_secret_scan_outcome(exc, _resolve_unit_file(unit))
+
+
+#: One audit comment: ``[<time>] [<agent or judge>/<name>] <message>``; the message is the ``message`` group.
+_AUDIT_COMMENT_RE: re.Pattern[str] = re.compile(r"^\[[^\]\n]+\] \[[^\]\n/]+/[^\]\n]+\] (?P<message>.*)$")
+
+
+def _unit_comment_messages(wu_file: Path | None) -> list[str]:
+    """Return the messages of the unit's audit comments, oldest first; ``[]`` when there is no file.
+
+    Only lines under the ``## Comments`` heading that have the audit-comment shape count, so a description that
+    quotes ``[SECRET_SCAN_FAIL]`` adds nothing to an attempt count and a comment that mentions ``## Comments`` in
+    its text cannot move the section start. Comments are appended in order, so list position is age.
+    """
+    if wu_file is None:
+        return []
+    lines = wu_file.read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line.strip() == COMMENTS_SECTION_HEADER), None)
+    if start is None:
+        return []
+    entries = (_AUDIT_COMMENT_RE.match(line) for line in lines[start + 1 :])
+    return [entry.group("message") for entry in entries if entry is not None]
+
+
+def _last_comment_index(messages: Sequence[str], tags: Sequence[str]) -> int:
+    """The position of the newest message that starts with any of *tags*, or ``-1`` when none does."""
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].startswith(tuple(tags)):
+            return index
+    return -1
+
+
+def _secret_finding_unresolved(messages: Sequence[str]) -> bool:
+    """Whether a ``[SECRET_SCAN_FAIL]`` is newer than the last push, merge or deferred commit (spec 4.10)."""
+    return _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,)) > _last_comment_index(
+        messages, SECRET_FINDING_RESOLVED_BY_TAGS
+    )
+
+
+def _false_positive_awaiting_human(messages: Sequence[str]) -> bool:
+    """Whether the executor suspected a false positive after the last finding and no human answer is recorded.
+
+    An answer is a ``[BLOCKED] [SECRET_FALSE_POSITIVE]`` comment newer than the suspicion: each suspicion is
+    blocked on once.
+    """
+    finding = _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,))
+    suspicion = _last_comment_index(messages, (SECRET_FALSE_POSITIVE_SUSPECTED_TAG,))
+    answered = _last_comment_index(messages, (f"[BLOCKED] {SECRET_FALSE_POSITIVE_TAG}",))
+    return finding >= 0 and suspicion > finding and suspicion > answered
+
+
+def _history_fold_pending(messages: Sequence[str]) -> bool:
+    """Whether the newest finding is unresolved and no ``[SECRET_HISTORY_REWRITTEN]`` has followed it."""
+    finding = _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,))
+    return _secret_finding_unresolved(messages) and finding > _last_comment_index(
+        messages, (SECRET_HISTORY_REWRITTEN_TAG,)
+    )
+
+
+def _secret_fail_attempts(messages: Sequence[str]) -> int:
+    """The number of ``[SECRET_SCAN_FAIL]`` audit comments in *messages*: the fix attempts already spent.
+
+    Counted over the unit's audit comments only. :func:`_count_ci_fail_attempts` counts a tag anywhere in the file,
+    which would also count a tag quoted in a description; this loop's tag is quoted in the docs that describe it.
+    """
+    return sum(1 for message in messages if message.startswith(SECRET_SCAN_FAIL_TAG))
+
+
+def _secret_findings_relative_path(unit_id: str, attempt: int) -> str:
+    """The workspace-relative path of the findings file for *attempt*, as ``/``-separated text."""
+    return f"{SECRET_FINDINGS_DIR_NAME}/{unit_id}-{attempt}.json"
+
+
+def _record_git_ops_refusal(wu_file: Path | None, message: str, *, level: int = logging.WARNING) -> int:
+    """Log *message*, append it to the unit's audit comments, print it to stderr and return exit code 1.
+
+    The one place a ``git-ops`` refusal is reported, so the log, the audit comment and stderr always agree.
+    *message* must hold rule, file, line and commit only, never a secret value.
+    """
+    logger.log(level, "%s", message)
+    if wu_file is not None:
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    print(message, file=sys.stderr)
+    return 1
 
 
 def _report_secret_scan_outcome(
     exc: secret_scan.SecretFindings | secret_scan.SecretScanProblem, wu_file: Path | None
 ) -> int:
-    """Record a secret-scan outcome of a git-ops run and return exit code 1.
+    """Record a secret-scan outcome of a git-ops run that a human must resolve and return exit code 1.
 
     A finding becomes ``[SECRET_SCAN_BLOCKED] source=<s>: <rule> <file>:<line>[ @<commit7>] ...`` (at
     most ``SECRET_FINDINGS_DISPLAY_LIMIT`` entries) and a scanner problem becomes
@@ -6723,15 +6825,206 @@ def _report_secret_scan_outcome(
     there is a unit to attach it to.
     """
     if isinstance(exc, secret_scan.SecretFindings):
-        message = f"[SECRET_SCAN_BLOCKED] source={exc.source}: {secret_scan.format_findings(exc.findings)}"
-        logger.warning("%s", message)
-    else:
-        message = f"[SECRET_SCAN_ERROR] {exc}"
-        logger.error("%s", message)
-    if wu_file is not None:
-        BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
-    print(message, file=sys.stderr)
-    return 1
+        message = f"{SECRET_SCAN_BLOCKED_TAG} source={exc.source}: {secret_scan.format_findings(exc.findings)}"
+        return _record_git_ops_refusal(wu_file, message)
+    return _record_git_ops_refusal(wu_file, f"[SECRET_SCAN_ERROR] {exc}", level=logging.ERROR)
+
+
+def _route_secret_findings(unit_id: str, wu_file: Path | None, exc: secret_scan.SecretFindings) -> int:
+    """Send a finding to the executor fix loop, or to a human when the executor cannot fix it.
+
+    A finding in pull request text is in backlog text the executor does not own, so it blocks for a human
+    (spec 4.9). Every other finding is in the staged changes or in an unpushed commit. It needs a history fold
+    when it names a commit, because that commit already exists and only a rewrite removes the secret from it.
+    """
+    if exc.source == secret_scan.SOURCE_PR_TEXT:
+        return _report_secret_scan_outcome(exc, wu_file)
+    history_rewrite_required = any(finding.commit is not None for finding in exc.findings)
+    return _handle_secret_findings(unit_id, wu_file, exc, history_rewrite_required=history_rewrite_required)
+
+
+def _write_secret_findings_file(
+    unit_id: str, attempt: int, exc: secret_scan.SecretFindings, *, history_rewrite_required: bool
+) -> Path:
+    """Write ``<workspace>/.devbench/secret-findings/<unit_id>-<attempt>.json`` and return its path.
+
+    The file holds exactly the spec Section 5.7 keys: per finding the rule, file, line and commit, and never the
+    secret, the match, the commit message, the author, the email, the fingerprint or the entropy.
+    """
+    document = {
+        "unit_id": unit_id,
+        "attempt": attempt,
+        "max_attempts": SECRET_FIX_MAX_ATTEMPTS,
+        "source": exc.source,
+        "history_rewrite_required": history_rewrite_required,
+        "findings": [
+            {"rule_id": finding.rule_id, "file": finding.file, "line": finding.line, "commit": finding.commit}
+            for finding in exc.findings
+        ],
+    }
+    path = WORKSPACE_ROOT / _secret_findings_relative_path(unit_id, attempt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(document, indent=2) + "\n")
+    return path
+
+
+def _handle_secret_findings(
+    unit_id: str,
+    wu_file: Path | None,
+    exc: secret_scan.SecretFindings,
+    *,
+    history_rewrite_required: bool,
+) -> int:
+    """Spec 4.10: a finding becomes exit 4 and a redacted findings file, or exit 1 once the budget is spent.
+
+    Modelled on :func:`_handle_ci_failure` with its own tag, exit code and budget. The attempt is the number of
+    ``[SECRET_SCAN_FAIL]`` audit comments plus one. The findings file is written first and a write failure
+    propagates, because exit 4 without the file the executor must read would send it away empty-handed. With
+    budget left the unit gains ``[SECRET_SCAN_FAIL] attempt=<n>/<max> source=<s> findings=<path>: <entries>``, the
+    payload goes to stdout and the result is exit 4. Past ``SECRET_FIX_MAX_ATTEMPTS`` the unit gains
+    ``[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] ...`` and the result is exit 1.
+
+    Without a unit file there is no audit trail to count attempts in, so the finding blocks like a pull request
+    text finding (exit 1) rather than looping with nothing to bound it.
+    """
+    if wu_file is None:
+        return _report_secret_scan_outcome(exc, None)
+    attempt = _secret_fail_attempts(_unit_comment_messages(wu_file)) + 1
+    findings_path = _write_secret_findings_file(
+        unit_id, attempt, exc, history_rewrite_required=history_rewrite_required
+    )
+    detail = f"source={exc.source} findings={_secret_findings_relative_path(unit_id, attempt)}"
+    entries = secret_scan.format_findings(exc.findings)
+    if attempt > SECRET_FIX_MAX_ATTEMPTS:
+        exhausted = f"[BLOCKED] {SECRET_SCAN_BLOCKED_TAG} {ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG}"
+        return _record_git_ops_refusal(wu_file, f"{exhausted} {detail}: {entries}")
+    message = f"{SECRET_SCAN_FAIL_TAG} attempt={attempt}/{SECRET_FIX_MAX_ATTEMPTS} {detail}: {entries}"
+    logger.warning("%s", message)
+    BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    print(
+        json.dumps(
+            {
+                "unit_id": unit_id,
+                "secret_scan_retry": True,
+                "attempt": attempt,
+                "max_attempts": SECRET_FIX_MAX_ATTEMPTS,
+                "findings_path": str(findings_path),
+                "history_rewrite_required": history_rewrite_required,
+            }
+        )
+    )
+    return SECRET_SCAN_RETRY_EXIT_CODE
+
+
+def _refuse_unresolved_secret_fix(
+    ops: GitOpsService, unit_id: str, wu_file: Path | None, repo_path: Path
+) -> int | None:
+    """Guards at the top of ``git-ops`` while the unit has an unresolved secret finding (spec 4.10).
+
+    A finding is unresolved from its ``[SECRET_SCAN_FAIL]`` comment until a ``[BRANCH_PUSHED]``, ``[PR_MERGED]``
+    or ``[COMMIT_DEFERRED]`` comment follows it. Returns exit code 1 when a guard refuses, else ``None``.
+
+    * The executor suspected a false positive (``[SECRET_FALSE_POSITIVE_SUSPECTED]`` newer than the finding):
+      blocks with ``[BLOCKED] [SECRET_FALSE_POSITIVE]``. A human decides: the operator adds an allowlist for the
+      finding to ``backlog/config/gitleaks.toml`` (extending the defaults), then runs
+      ``uv run --locked devbench set-status <id> in-queue``. Resolution rule: each suspicion blocks once. Once a
+      ``[BLOCKED] [SECRET_FALSE_POSITIVE]`` comment is newer than the suspicion this guard does not fire again,
+      and ``git-ops`` scans with the operator's rules: a clean scan pushes, and a finding that remains takes the
+      normal fix-loop path as the next attempt.
+    * The staged diff silences the finding instead of removing the secret (``gitleaks:allow`` added, or a
+      gitleaks rules or ignore file, or anything under ``backlog/config/`` staged): blocks with
+      ``[BLOCKED] [SECRET_FIX_FORBIDDEN] <paths>`` before anything is committed.
+
+    Without an unresolved finding neither guard runs, so staging ``.gitleaks.toml`` is an ordinary change.
+    """
+    messages = _unit_comment_messages(wu_file)
+    if not _secret_finding_unresolved(messages):
+        return None
+    if _false_positive_awaiting_human(messages):
+        findings = _secret_findings_relative_path(unit_id, _secret_fail_attempts(messages))
+        return _record_git_ops_refusal(
+            wu_file,
+            f"[BLOCKED] {SECRET_FALSE_POSITIVE_TAG} the executor suspects the findings in {findings} are false "
+            "positives; a human decides: add an allowlist for them to backlog/config/gitleaks.toml (it must keep "
+            f"[extend] useDefault = true), then run: uv run --locked devbench set-status {unit_id} in-queue",
+        )
+    forbidden = ops.staged_secret_suppressions(repo_path)
+    if forbidden:
+        return _record_git_ops_refusal(wu_file, f"[BLOCKED] {SECRET_FIX_FORBIDDEN_TAG} {', '.join(forbidden)}")
+    return None
+
+
+def _read_findings_document(unit_id: str, attempt: int) -> dict[str, Any]:
+    """Read the findings file of *attempt*; raise :class:`SecretHistoryRewriteError` when it cannot be trusted."""
+    relative = _secret_findings_relative_path(unit_id, attempt)
+    try:
+        document = json.loads((WORKSPACE_ROOT / relative).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        document = None
+    if (
+        not isinstance(document, dict)
+        or not isinstance(document.get("history_rewrite_required"), bool)
+        or not isinstance(document.get("findings"), list)
+    ):
+        raise SecretHistoryRewriteError(f"the findings file {relative} is missing or not in the expected shape")
+    return document
+
+
+def _oldest_flagged_commit(flagged: Sequence[str], unpushed_newest_first: Sequence[str]) -> str:
+    """The commit the fix must fold into: the oldest flagged one.
+
+    A flagged commit outside the unpushed range is older than every commit in it (the remote already holds it),
+    so it is returned first and the fold refuses it.
+    """
+    position = {commit: index for index, commit in enumerate(unpushed_newest_first)}
+    outside = [commit for commit in flagged if commit not in position]
+    return outside[0] if outside else max(flagged, key=position.__getitem__)
+
+
+def _fold_secret_fix_into_history(
+    ops: GitOpsService, unit_id: str, wu_file: Path, repo_path: Path, branch: str
+) -> int | None:
+    """FR-11: fold the executor's staged fix into the flagged unpushed commit before the normal commit.
+
+    Runs when the unit's newest finding is unresolved, has not been folded yet and its findings file says
+    ``history_rewrite_required``. The fold itself is :meth:`GitOpsService.fold_fix_into_unpushed`; afterwards
+    ``[SECRET_HISTORY_REWRITTEN] <n> commit(s) from <boundary7>`` is appended and the branch is scanned again. A
+    finding that remains raises ``SecretFindings`` and becomes the next attempt through the caller. Returns exit
+    code 1 with ``[SECRET_HISTORY_REWRITE_FAILED] <reason>`` when the fold refuses, else ``None``.
+    """
+    messages = _unit_comment_messages(wu_file)
+    if not _history_fold_pending(messages):
+        return None
+    attempt = _secret_fail_attempts(messages)
+    try:
+        document = _read_findings_document(unit_id, attempt)
+        if not document["history_rewrite_required"]:
+            return None
+        flagged = [
+            f["commit"] for f in document["findings"] if isinstance(f, dict) and isinstance(f.get("commit"), str)
+        ]
+        if not flagged:
+            raise SecretHistoryRewriteError(
+                f"the findings file {_secret_findings_relative_path(unit_id, attempt)} names no commit to fold into"
+            )
+        try:
+            unpushed, boundary = ops.unpushed_range(repo_path, branch)
+        except secret_scan.SecretScanError as exc:
+            raise SecretHistoryRewriteError(f"cannot read the unpushed range: {exc}") from None
+        if len(boundary) != 1:
+            raise SecretHistoryRewriteError(
+                f"expected one boundary commit below the unpushed commits, found {len(boundary)}"
+            )
+        rewritten = ops.fold_fix_into_unpushed(
+            repo_path, branch, _oldest_flagged_commit(flagged, unpushed), boundary[0]
+        )
+    except SecretHistoryRewriteError as exc:
+        return _record_git_ops_refusal(wu_file, f"{SECRET_HISTORY_REWRITE_FAILED_TAG} {exc}", level=logging.ERROR)
+    message = f"{SECRET_HISTORY_REWRITTEN_TAG} {rewritten} commit(s) from {boundary[0][:7]}"
+    logger.info("%s", message)
+    BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    ops.scan_before_push(repo_path, branch)
+    return None
 
 
 def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path) -> int:
@@ -6746,17 +7039,35 @@ def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: P
         else format_branch_name(unit_id, branch_prefix)
     )
 
+    ops = GitOpsService()
+    wu_file = _resolve_unit_file(unit)
+
+    # Secret fix loop guards (spec 4.10): while the unit has an unresolved finding, refuse a suspected false
+    # positive nobody has answered and a fix that suppresses the finding, before anything is staged or committed.
+    guard_rc = _refuse_unresolved_secret_fix(ops, unit_id, wu_file, repo_path)
+    if guard_rc is not None:
+        return guard_rc
+
     if DEFER_PR:
         return _git_ops_deferred(unit_id, unit, canonical_repo, repo_path, branch)
 
-    # Standard mode: commit, push, PR, CI, merge.
+    return _git_ops_standard(unit_id, unit, canonical_repo, repo_path, branch, ops, wu_file)
+
+
+def _git_ops_standard(
+    unit_id: str,
+    unit: WorkUnit,
+    canonical_repo: str,
+    repo_path: Path,
+    branch: str,
+    ops: GitOpsService,
+    wu_file: Path | None,
+) -> int:
+    """Standard mode of :func:`_run_git_ops`: commit, push, create the PR, wait for CI, merge."""
     commit_message = f"{unit_id}: {unit.title}"
     pr_title = f"{unit_id}: {unit.title}"
     pr_body = f"Automated PR for work unit {unit_id}.\n\n{unit.title}"
 
-    ops = GitOpsService()
-
-    wu_file = _resolve_unit_file(unit)
     mgr = BacklogManager()
 
     from devbench.backlog.manifest import assert_staged_matches_manifest, parse_manifest
@@ -6774,6 +7085,10 @@ def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: P
     assert wu_file is not None  # narrowed by _git_ops_pre_commit_outcome above
     manifest_files = [r.file for r in parse_manifest(wu_file.read_text(encoding="utf-8"))]
     assert_staged_matches_manifest(repo_path, manifest_files)
+
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, wu_file, repo_path, branch)
+    if fold_rc is not None:
+        return fold_rc
 
     ops.commit_and_push(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed and pushed %s", unit_id)

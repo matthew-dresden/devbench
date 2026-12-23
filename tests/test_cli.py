@@ -27194,22 +27194,46 @@ class TestStartTokenPreflightNeutraliser:
         assert errors == []
 
 
-def _secret_scan_unit(unit_id: str = "E0-F1-S1-T1") -> WorkUnit:
+FIX_LOOP_UNIT = "E0-F1-S1-T1"
+FIX_LOOP_REPO = "example-org/git-repo"
+FIX_LOOP_BRANCH = "feature/combined"
+
+
+def _secret_scan_unit(unit_id: str = FIX_LOOP_UNIT) -> WorkUnit:
     return WorkUnit(
         id=unit_id,
         title="Test Task",
         status=WorkUnitStatus.IN_PROGRESS,
         unit_type=WorkUnitType.TASK,
         file_path=Path(f"backlog/{unit_id}.md"),
-        repo="example-org/git-repo",
+        repo=FIX_LOOP_REPO,
         dependencies=[],
     )
 
 
-class TestGitOpsSecretScanOutcomes:
-    """AC-35, AC-36, AC-58 callers: ``git-ops`` maps scan outcomes to exit 1 and a redacted audit comment."""
+def _run_git_ops_command(tmp_path: Path, mock_ops: MagicMock, wu: Path, *, defer: bool = False) -> int:
+    """Run ``cmd_git_ops`` against ``mock_ops`` with the work-unit file and workspace rooted in ``tmp_path``."""
+    mock_parser = MagicMock()
+    mock_parser.parse_index.return_value = [_secret_scan_unit()]
+    with (
+        patch("devbench.cli.BacklogParser", return_value=mock_parser),
+        patch("devbench.cli._resolve_unit_file", return_value=wu),
+        patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
+        patch("devbench.cli.REPO_LOCAL_PATHS", {FIX_LOOP_REPO: tmp_path}),
+        patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+        patch("devbench.config.DEFER_PR", defer),
+        patch("devbench.config.SINGLE_BRANCH", FIX_LOOP_BRANCH if defer else None),
+        patch("devbench.cli.UPDATE_SUBMODULE", False),
+        patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+    ):
+        return cli.cmd_git_ops(FIX_LOOP_UNIT)
 
-    FINDING = ("github-pat", "src/a.py", 3, "1234567" + "8" * 33)
+
+class TestGitOpsSecretScanOutcomes:
+    """AC-36, AC-58 callers: what ``git-ops`` still sends to a human with exit 1 and a redacted audit comment.
+
+    A staged or range finding goes to the executor fix loop instead (see ``TestGitOpsRoutesFindingsToTheFixLoop``).
+    """
 
     @staticmethod
     def _findings(source: str, count: int = 1) -> Any:
@@ -27221,55 +27245,34 @@ class TestGitOpsSecretScanOutcomes:
         ]
         return SecretFindings(findings, source)
 
-    def _run(self, tmp_path: Path, mock_ops: MagicMock, *, defer: bool = False) -> tuple[int, Path]:
+    def _run(self, tmp_path: Path, mock_ops: MagicMock) -> tuple[int, Path]:
         wu = _seed_wu_file(tmp_path)
-        mock_parser = MagicMock()
-        mock_parser.parse_index.return_value = [_secret_scan_unit()]
-        with (
-            patch("devbench.cli.BacklogParser", return_value=mock_parser),
-            patch("devbench.cli._resolve_unit_file", return_value=wu),
-            patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
-            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
-            patch("devbench.config.DEFER_PR", defer),
-            patch("devbench.config.SINGLE_BRANCH", "feature/combined" if defer else None),
-            patch("devbench.cli.UPDATE_SUBMODULE", False),
-            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
-        ):
-            return cli.cmd_git_ops("E0-F1-S1-T1"), wu
+        return _run_git_ops_command(tmp_path, mock_ops, wu), wu
 
-    @pytest.mark.parametrize(
-        ("raising", "source"),
-        [
-            pytest.param("commit_and_push", "staged", id="staged"),
-            pytest.param("commit_and_push", "push-range", id="push-range"),
-            pytest.param("commit_and_push", "commit-message", id="commit-message"),
-            pytest.param("create_pr", "pr-text", id="pr-text"),
-        ],
-    )
-    def test_findings_exit_1_with_a_redacted_blocked_comment(
+    def test_a_pull_request_text_finding_exits_1_with_a_redacted_blocked_comment(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
         caplog: pytest.LogCaptureFixture,
-        raising: str,
-        source: str,
     ) -> None:
         mock_ops = MagicMock()
-        getattr(mock_ops, raising).side_effect = self._findings(source)
+        mock_ops.create_pr.side_effect = self._findings("pr-text")
         caplog.set_level(logging.WARNING, logger="devbench.cli")
 
         rc, wu = self._run(tmp_path, mock_ops)
 
+        captured = capsys.readouterr()
         assert rc == 1
-        expected = f"[SECRET_SCAN_BLOCKED] source={source}: github-pat src/a.py:2 @1234567"
-        assert expected in capsys.readouterr().err
+        expected = "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2 @1234567"
+        assert expected in captured.err
         assert expected in wu.read_text(encoding="utf-8")
         assert expected in caplog.text
         mock_ops.merge_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
 
     def test_at_most_twenty_findings_are_listed(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         mock_ops = MagicMock()
-        mock_ops.commit_and_push.side_effect = self._findings("push-range", count=25)
+        mock_ops.create_pr.side_effect = self._findings("pr-text", count=25)
 
         rc, wu = self._run(tmp_path, mock_ops)
 
@@ -27306,37 +27309,6 @@ class TestGitOpsSecretScanOutcomes:
         assert expected in wu.read_text(encoding="utf-8")
         assert expected in caplog.text
         mock_ops.create_pr.assert_not_called()
-
-    def test_a_deferred_commit_with_a_staged_finding_exits_1(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        mock_ops = MagicMock()
-        mock_ops.commit_local.side_effect = self._findings("staged")
-
-        rc, wu = self._run(tmp_path, mock_ops, defer=True)
-
-        assert rc == 1
-        assert "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2" in wu.read_text(encoding="utf-8")
-        assert "COMMIT_DEFERRED" not in wu.read_text(encoding="utf-8")
-        assert capsys.readouterr().out == ""
-
-    def test_a_finding_during_the_conflict_rebase_exits_1(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        from devbench.github.git_ops import CIResult, ConflictingPRError
-
-        mock_ops = MagicMock()
-        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
-        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
-        mock_ops.merge_pr.side_effect = ConflictingPRError("conflict")
-        mock_ops.rebase_and_force_push.side_effect = self._findings("push-range")
-
-        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
-            rc, wu = self._run(tmp_path, mock_ops)
-
-        assert rc == 1
-        assert "[SECRET_SCAN_BLOCKED] source=push-range" in wu.read_text(encoding="utf-8")
-        assert "[PR_MERGED]" not in wu.read_text(encoding="utf-8")
 
 
 class TestReportSecretScanOutcome:
@@ -27645,3 +27617,839 @@ class TestScannerPreflightSubprocess:
 
         assert marker.exists(), result.stdout + result.stderr
         assert "cannot push" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-10, FR-11: the executor fix loop for secret findings (E1-F0-S2-T1).
+# ---------------------------------------------------------------------------
+
+SHA_FLAGGED = "a1b2c3d" + "4" * 33
+SHA_TIP = "e5f6a7b" + "8" * 33
+SHA_BASE = "0123456" + "9" * 33
+
+
+def _fix_loop_findings(
+    source: str = "staged", *, commit: str | None = None, count: int = 1, rule: str = "github-pat"
+) -> Any:
+    """A ``SecretFindings`` carrying ``count`` findings in ``src/a.py`` (and ``commit`` when given)."""
+    from devbench.secret_scan import Finding, SecretFindings
+
+    findings = [Finding(rule if count == 1 else f"rule-{i}", "src/a.py", i + 2, commit, source) for i in range(count)]
+    return SecretFindings(findings, source)
+
+
+def _add_audit_comments(wu: Path, *messages: str, agent: str = "git_ops") -> None:
+    """Append each message to the unit's Comments section, oldest first."""
+    from devbench.backlog.manager import BacklogManager
+
+    for message in messages:
+        BacklogManager()._append_agent_comment(wu, agent, message)
+
+
+def _fail_comment(attempt: int, source: str = "staged") -> str:
+    path = f".devbench/secret-findings/{FIX_LOOP_UNIT}-{attempt}.json"
+    return f"[SECRET_SCAN_FAIL] attempt={attempt}/3 source={source} findings={path}: github-pat src/a.py:2"
+
+
+def _write_findings_file(
+    root: Path, attempt: int, *, history: bool, commits: tuple[str | None, ...] = (SHA_FLAGGED,)
+) -> Path:
+    """Write the findings file ``_handle_secret_findings`` would have written for ``attempt``."""
+    path = root / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-{attempt}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "unit_id": FIX_LOOP_UNIT,
+        "attempt": attempt,
+        "max_attempts": 3,
+        "source": "push-range" if history else "staged",
+        "history_rewrite_required": history,
+        "findings": [{"rule_id": "github-pat", "file": "src/a.py", "line": 2, "commit": c} for c in commits],
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _assert_no_secret_leak(root: Path, wu: Path, caplog: pytest.LogCaptureFixture, out: str, err: str) -> None:
+    """The shared redaction check (spec Section 10.2 rule 10, AC-41) over every channel a finding test can reach."""
+    from test_integration.conftest import assert_secret_absent, fake_token
+
+    assert_secret_absent(
+        fake_token(), caplog, wu.read_text(encoding="utf-8"), out, err, root / ".devbench" / "secret-findings"
+    )
+
+
+def _seed_open_finding(root: Path, wu: Path, *attempts: int, history: bool = False) -> None:
+    """Give the unit one ``[SECRET_SCAN_FAIL]`` comment and its findings file per attempt, as git-ops writes them."""
+    for attempt in attempts:
+        _add_audit_comments(wu, _fail_comment(attempt, "push-range" if history else "staged"))
+        _write_findings_file(root, attempt, history=history)
+
+
+def _comment_messages(wu: Path) -> list[str]:
+    """The audit comments of ``wu`` with their ``[<time>] [<agent>]`` prefix removed, oldest first."""
+    return [
+        line.split("] ", 2)[2]
+        for line in wu.read_text(encoding="utf-8").partition("## Comments")[2].splitlines()
+        if line.startswith("[")
+    ]
+
+
+@pytest.mark.unit
+class TestUnitCommentMessages:
+    """``_unit_comment_messages`` reads audit comments only: prose that quotes a tag counts for nothing."""
+
+    def test_returns_the_messages_in_file_order(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, "[PR_CREATED] https://example.test/pull/1", "[SECRET_SCAN_FAIL] attempt=1/3")
+
+        assert cli._unit_comment_messages(wu) == [
+            "[PR_CREATED] https://example.test/pull/1",
+            "[SECRET_SCAN_FAIL] attempt=1/3",
+        ]
+
+    def test_text_before_the_comments_section_is_ignored(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Description\n\n[2026-01-01 00:00 UTC] [agent/x] [SECRET_SCAN_FAIL] quoted in prose\n\n"
+            "## Comments\n\n[2026-01-02 00:00 UTC] [agent/git_ops] [PR_MERGED] u\n",
+            encoding="utf-8",
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[PR_MERGED] u"]
+
+    def test_judge_and_agent_entries_are_both_read(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Comments\n\n[2026-01-02 00:00 UTC] [judge/code_review] [REVIEW_PASS] ok\n"
+            "[2026-01-02 00:01 UTC] [agent/executor] done\n",
+            encoding="utf-8",
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[REVIEW_PASS] ok", "done"]
+
+    def test_a_heading_with_trailing_spaces_still_opens_the_comments_section(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Comments   \n\n[2026-01-02 00:00 UTC] [agent/git_ops] [PR_MERGED] u\n", encoding="utf-8"
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[PR_MERGED] u"]
+
+    @pytest.mark.parametrize("content", ["# U\n\nno comments section\n", "# U\n\n## Comments\n"])
+    def test_a_file_without_audit_comments_has_no_messages(self, tmp_path: Path, content: str) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(content, encoding="utf-8")
+
+        assert cli._unit_comment_messages(wu) == []
+
+    def test_no_unit_file_has_no_messages(self) -> None:
+        assert cli._unit_comment_messages(None) == []
+
+
+@pytest.mark.unit
+class TestSecretFindingStateFromComments:
+    """The three questions the fix loop asks of a unit's audit trail, as pure functions of its comment messages."""
+
+    FAIL = "[SECRET_SCAN_FAIL] attempt=1/3 source=staged findings=x.json: github-pat src/a.py:2"
+    SUSPECTED = "[SECRET_FALSE_POSITIVE_SUSPECTED] github-pat src/a.py:2: a documented example value"
+    BLOCKED_FP = "[BLOCKED] [SECRET_FALSE_POSITIVE] a human decides"
+    REWRITTEN = "[SECRET_HISTORY_REWRITTEN] 2 commit(s) from 0123456"
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([], False, id="no-comments"),
+            pytest.param([FAIL], True, id="a-finding"),
+            pytest.param([FAIL, "[COMMIT_DEFERRED] msg"], False, id="resolved-by-a-deferred-commit"),
+            pytest.param([FAIL, "[PR_MERGED] url"], False, id="resolved-by-a-merge"),
+            pytest.param([FAIL, "[BRANCH_PUSHED] id branch -> origin"], False, id="resolved-by-a-branch-push"),
+            pytest.param(["[BRANCH_PUSHED] x", FAIL], True, id="a-finding-after-a-push"),
+            pytest.param([FAIL, "[PR_CREATED] url"], True, id="a-pr-creation-does-not-resolve"),
+            pytest.param([FAIL, "[PR_MERGED] u", FAIL], True, id="a-new-finding-after-a-resolution"),
+            pytest.param(
+                ["[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] x"], False, id="exhaustion-is-no-fail"
+            ),
+        ],
+    )
+    def test_a_finding_is_unresolved_until_a_push_a_merge_or_a_deferred_commit(
+        self, messages: list[str], expected: bool
+    ) -> None:
+        assert cli._secret_finding_unresolved(messages) is expected
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([FAIL], False, id="no-suspicion"),
+            pytest.param([FAIL, SUSPECTED], True, id="a-fresh-suspicion"),
+            pytest.param([SUSPECTED, FAIL], False, id="a-suspicion-older-than-the-finding"),
+            pytest.param([FAIL, SUSPECTED, BLOCKED_FP], False, id="blocked-once-already"),
+            pytest.param([FAIL, SUSPECTED, BLOCKED_FP, SUSPECTED], True, id="a-second-suspicion-blocks-again"),
+            pytest.param(
+                [FAIL, SUSPECTED, "[BLOCKED] [SECRET_FIX_FORBIDDEN] a"], True, id="another-block-is-no-answer"
+            ),
+            pytest.param([SUSPECTED], False, id="a-suspicion-without-a-finding"),
+        ],
+    )
+    def test_each_suspicion_blocks_once(self, messages: list[str], expected: bool) -> None:
+        assert cli._false_positive_awaiting_human(messages) is expected
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([], False, id="no-comments"),
+            pytest.param([FAIL], True, id="a-finding"),
+            pytest.param([FAIL, REWRITTEN], False, id="already-folded"),
+            pytest.param([FAIL, REWRITTEN, FAIL], True, id="a-new-finding-after-a-fold"),
+            pytest.param([FAIL, "[PR_MERGED] u"], False, id="resolved"),
+        ],
+    )
+    def test_a_fold_is_pending_for_an_unresolved_finding_not_yet_folded(
+        self, messages: list[str], expected: bool
+    ) -> None:
+        assert cli._history_fold_pending(messages) is expected
+
+    def test_attempts_count_the_audit_comments_only(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Description\n\nThe tag [SECRET_SCAN_FAIL] is quoted here twice: [SECRET_SCAN_FAIL].\n\n"
+            "## Comments\n\n[2026-01-02 00:00 UTC] [agent/git_ops] [SECRET_SCAN_FAIL] attempt=1/3 x\n"
+            "[2026-01-02 00:01 UTC] [agent/git_ops] [BLOCKED] [SECRET_SCAN_BLOCKED] y\n",
+            encoding="utf-8",
+        )
+
+        assert cli._secret_fail_attempts(cli._unit_comment_messages(wu)) == 1
+        assert cli._secret_fail_attempts([]) == 0
+
+
+@pytest.mark.unit
+class TestHandleSecretFindings:
+    """AC-42, AC-43: a finding returns exit 4 with a redacted findings file until the budget is spent."""
+
+    @staticmethod
+    def _run(
+        tmp_path: Path,
+        wu: Path | None,
+        exc: Any,
+        *,
+        history: bool = False,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> tuple[int, str, str]:
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            rc = cli._handle_secret_findings(FIX_LOOP_UNIT, wu, exc, history_rewrite_required=history)
+        captured = capsys.readouterr()
+        if wu is not None:
+            _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        return rc, captured.out, captured.err
+
+    @pytest.mark.parametrize(
+        ("source", "commit", "history"),
+        [
+            pytest.param("staged", None, False, id="staged"),
+            pytest.param("push-range", SHA_FLAGGED, True, id="push-range"),
+            pytest.param("commit-message", SHA_FLAGGED, True, id="commit-message"),
+        ],
+    )
+    def test_the_first_finding_returns_4_with_the_comment_the_file_and_the_payload(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        source: str,
+        commit: str | None,
+        history: bool,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, out, err = self._run(
+            tmp_path, wu, _fix_loop_findings(source, commit=commit), history=history, capsys=capsys, caplog=caplog
+        )
+
+        relative = f".devbench/secret-findings/{FIX_LOOP_UNIT}-1.json"
+        findings_path = tmp_path / relative
+        assert rc == 4
+        assert json.loads(out) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "secret_scan_retry": True,
+            "attempt": 1,
+            "max_attempts": 3,
+            "findings_path": str(findings_path),
+            "history_rewrite_required": history,
+        }
+        place = f" @{commit[:7]}" if commit else ""
+        expected = f"[SECRET_SCAN_FAIL] attempt=1/3 source={source} findings={relative}: github-pat src/a.py:2{place}"
+        assert _comment_messages(wu) == [expected]
+        assert expected in caplog.text
+        assert json.loads(findings_path.read_text(encoding="utf-8")) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "attempt": 1,
+            "max_attempts": 3,
+            "source": source,
+            "history_rewrite_required": history,
+            "findings": [{"rule_id": "github-pat", "file": "src/a.py", "line": 2, "commit": commit}],
+        }
+        assert not [line for line in err.splitlines() if line.startswith("[SECRET_")]
+
+    @pytest.mark.parametrize("prior", [0, 1, 2])
+    def test_attempts_one_to_three_return_4_and_count_the_earlier_comments(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture, prior: int
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, *[_fail_comment(n + 1) for n in range(prior)])
+
+        rc, out, _ = self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert rc == 4
+        assert json.loads(out)["attempt"] == prior + 1
+        assert (tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-{prior + 1}.json").is_file()
+
+    def test_the_fourth_finding_returns_1_and_blocks_with_the_exhausted_budget_tags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, *[_fail_comment(n) for n in (1, 2, 3)])
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, out, err = self._run(
+            tmp_path, wu, _fix_loop_findings("push-range", commit=SHA_FLAGGED), capsys=capsys, caplog=caplog
+        )
+
+        assert rc == 1
+        assert out == ""
+        final = _comment_messages(wu)[-1]
+        assert final.startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+        assert "source=push-range" in final
+        assert f"github-pat src/a.py:2 @{SHA_FLAGGED[:7]}" in final
+        assert [m for m in _comment_messages(wu) if m.startswith("[SECRET_SCAN_FAIL]")] == [
+            _fail_comment(n) for n in (1, 2, 3)
+        ]
+        assert final in err
+        assert final in caplog.text
+        assert (tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-4.json").is_file()
+
+    def test_the_budget_is_the_loops_own_constant_and_not_the_shared_retry_budget(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1))
+
+        with patch("devbench.cli.SECRET_FIX_MAX_ATTEMPTS", 1):
+            rc, _, _ = self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+
+    def test_the_comment_lists_at_most_twenty_findings_and_the_file_lists_them_all(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+
+        rc, _, _ = self._run(tmp_path, wu, _fix_loop_findings("push-range", count=25), capsys=capsys, caplog=caplog)
+
+        comment = _comment_messages(wu)[-1]
+        assert rc == 4
+        assert comment.count("rule-") == 20
+        assert comment.endswith("and 5 more")
+        document = json.loads((tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-1.json").read_text())
+        assert len(document["findings"]) == 25
+
+    def test_a_findings_file_write_failure_propagates_and_nothing_is_reported(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        before = wu.read_text(encoding="utf-8")
+
+        with (
+            patch("devbench.cli.atomic_write_text", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert wu.read_text(encoding="utf-8") == before
+        assert capsys.readouterr().out == ""
+
+    def test_without_a_unit_file_there_is_no_audit_trail_to_count_and_the_finding_blocks(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rc, out, err = self._run(tmp_path, None, _fix_loop_findings("staged"), capsys=capsys, caplog=caplog)
+
+        assert rc == 1
+        assert out == ""
+        assert "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2" in err
+        assert not (tmp_path / ".devbench").exists()
+
+
+@pytest.mark.unit
+class TestGitOpsRoutesFindingsToTheFixLoop:
+    """AC-42, AC-43: ``git-ops`` sends every staged and range finding to the executor; PR text stays with a human."""
+
+    @pytest.mark.parametrize(
+        ("raising", "source", "commit", "history"),
+        [
+            pytest.param("commit_and_push", "staged", None, False, id="staged"),
+            pytest.param("commit_and_push", "push-range", SHA_FLAGGED, True, id="push-range"),
+            pytest.param("commit_and_push", "commit-message", SHA_FLAGGED, True, id="commit-message"),
+            pytest.param("rebase_and_force_push", "push-range", SHA_FLAGGED, True, id="conflict-rebase-range"),
+        ],
+    )
+    def test_a_finding_in_a_standard_run_exits_4_and_nothing_is_merged(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        raising: str,
+        source: str,
+        commit: str | None,
+        history: bool,
+    ) -> None:
+        from devbench.github.git_ops import CIResult, ConflictingPRError
+
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+        mock_ops.merge_pr.side_effect = ConflictingPRError("conflict") if raising == "rebase_and_force_push" else None
+        getattr(mock_ops, raising).side_effect = _fix_loop_findings(source, commit=commit)
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        payload = json.loads(captured.out)
+        assert payload["secret_scan_retry"] is True
+        assert payload["history_rewrite_required"] is history
+        assert _comment_messages(wu)[-1].startswith(f"[SECRET_SCAN_FAIL] attempt=1/3 source={source} findings=")
+        assert "[PR_MERGED]" not in wu.read_text(encoding="utf-8")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_staged_finding_in_a_deferred_run_exits_4_and_no_commit_is_recorded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.commit_local.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=True)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["history_rewrite_required"] is False
+        assert "COMMIT_DEFERRED" not in wu.read_text(encoding="utf-8")
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_FAIL] attempt=1/3 source=staged")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_the_fourth_finding_exits_1_and_blocks_for_a_human(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1, 2, 3)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1].startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+        mock_ops.create_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_finding_in_pull_request_text_is_for_a_human_because_the_executor_cannot_fix_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = _fix_loop_findings("pr-text")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1] == "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2"
+        assert not (tmp_path / ".devbench").exists()
+        mock_ops.merge_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_scanner_problem_still_exits_1_with_the_error_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_ERROR]")
+        assert capsys.readouterr().out == ""
+
+
+@pytest.mark.unit
+class TestSecretFixGuards:
+    """AC-44, AC-45: while a finding is unresolved, ``git-ops`` refuses suppressions and unresolved suspicions."""
+
+    SUSPECTED = "[SECRET_FALSE_POSITIVE_SUSPECTED] github-pat src/a.py:2: the value is a documented example"
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            pytest.param(["src/a.py"], id="allow-marker-in-a-source-file"),
+            pytest.param([".gitleaks.toml"], id="gitleaks-toml"),
+            pytest.param([".gitleaksignore"], id="gitleaksignore"),
+            pytest.param(["backlog/config/gitleaks.toml"], id="operator-config"),
+            pytest.param([".gitleaks.toml", "src/a.py"], id="several"),
+        ],
+    )
+    def test_a_staged_suppression_blocks_the_unit_and_commits_nothing(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        paths: list[str],
+        defer: bool,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1))
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = paths
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+        expected = f"[BLOCKED] [SECRET_FIX_FORBIDDEN] {', '.join(paths)}"
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == expected
+        assert expected in capsys.readouterr().err
+        assert expected in caplog.text
+        mock_ops.staged_secret_suppressions.assert_called_once_with(tmp_path)
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.commit_local.assert_not_called()
+
+    def test_with_no_unresolved_finding_staging_a_gitleaks_file_is_allowed(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = [".gitleaks.toml"]
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_not_called()
+        mock_ops.commit_and_push.assert_called_once()
+
+    @pytest.mark.parametrize("resolver", ["[PR_MERGED] u", "[COMMIT_DEFERRED] m", "[BRANCH_PUSHED] i b -> origin"])
+    def test_once_the_finding_is_resolved_the_guards_stop(self, tmp_path: Path, resolver: str) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1), self.SUSPECTED, resolver)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = [".gitleaks.toml"]
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_not_called()
+
+    def test_an_ordinary_fix_passes_the_guards_and_is_committed(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_called_once_with(tmp_path)
+        mock_ops.commit_and_push.assert_called_once()
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    def test_a_suspected_false_positive_blocks_for_a_human_and_pushes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], defer: bool
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1), self.SUSPECTED, agent="executor")
+        mock_ops = MagicMock()
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+        final = _comment_messages(wu)[-1]
+        assert rc == 1
+        assert final.startswith("[BLOCKED] [SECRET_FALSE_POSITIVE]")
+        assert "backlog/config/gitleaks.toml" in final
+        assert f"set-status {FIX_LOOP_UNIT} in-queue" in final
+        assert final in capsys.readouterr().err
+        assert "documented example" not in final
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.commit_local.assert_not_called()
+        mock_ops.staged_secret_suppressions.assert_not_called()
+
+    def test_after_the_operator_allowlists_the_finding_the_next_run_pushes(self, tmp_path: Path) -> None:
+        """The suspicion blocked once; the operator allowlisted it and re-queued the unit; the guard stays quiet."""
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        _add_audit_comments(wu, self.SUSPECTED, agent="executor")
+        first = MagicMock()
+        assert _run_git_ops_command(tmp_path, first, wu) == 1
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
+
+    def test_a_finding_that_survives_the_operators_rules_takes_the_normal_loop_path(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        _add_audit_comments(wu, self.SUSPECTED, agent="executor")
+        assert _run_git_ops_command(tmp_path, MagicMock(), wu) == 1
+        capsys.readouterr()
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["attempt"] == 2
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_FAIL] attempt=2/3")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_the_resolution_rule_is_recorded_in_the_guards_docstring(self) -> None:
+        doc = cli._refuse_unresolved_secret_fix.__doc__ or ""
+
+        assert "each suspicion blocks once" in doc
+        assert "[BLOCKED] [SECRET_FALSE_POSITIVE]" in doc
+        assert "operator" in doc
+
+
+def cli_ci_green() -> Any:
+    from devbench.github.git_ops import CIResult
+
+    return CIResult.GREEN
+
+
+@pytest.mark.unit
+class TestSecretHistoryFoldWiring:
+    """AC-46, AC-47 wiring: a re-run after an exit 4 that needs history rewritten folds the fix before committing."""
+
+    @staticmethod
+    def _ops(*, rewritten: int = 2) -> MagicMock:
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.unpushed_range.return_value = ([SHA_TIP, SHA_FLAGGED], [SHA_BASE])
+        mock_ops.fold_fix_into_unpushed.return_value = rewritten
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+        return mock_ops
+
+    @staticmethod
+    def _seed(tmp_path: Path, *, history: bool = True, commits: tuple[str | None, ...] = (SHA_FLAGGED,)) -> Path:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1, "push-range"))
+        _write_findings_file(tmp_path, 1, history=history, commits=commits)
+        return wu
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock, wu: Path, *, defer: bool = False) -> int:
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            return _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    def test_the_fix_is_folded_then_rescanned_before_the_normal_commit(self, tmp_path: Path, defer: bool) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        prefix = cli.get_effective_branch_prefix(FIX_LOOP_REPO, cli.RUNTIME_CONFIG)
+        branch = (
+            cli.format_single_branch_name(FIX_LOOP_BRANCH, prefix)
+            if defer
+            else cli.format_branch_name(FIX_LOOP_UNIT, prefix)
+        )
+
+        rc = self._run(tmp_path, mock_ops, wu, defer=defer)
+
+        assert rc == 0
+        mock_ops.unpushed_range.assert_called_once_with(tmp_path, branch)
+        mock_ops.fold_fix_into_unpushed.assert_called_once_with(tmp_path, branch, SHA_FLAGGED, SHA_BASE)
+        mock_ops.scan_before_push.assert_called_once_with(tmp_path, branch)
+        names = [c[0] for c in mock_ops.method_calls]
+        commit = "commit_local" if defer else "commit_and_push"
+        assert names.index("fold_fix_into_unpushed") < names.index("scan_before_push") < names.index(commit)
+        assert f"[SECRET_HISTORY_REWRITTEN] 2 commit(s) from {SHA_BASE[:7]}" in _comment_messages(wu)
+
+    def test_the_oldest_flagged_commit_is_the_fold_target(self, tmp_path: Path) -> None:
+        wu = self._seed(tmp_path, commits=(SHA_TIP, SHA_FLAGGED, SHA_TIP))
+        mock_ops = self._ops()
+
+        self._run(tmp_path, mock_ops, wu)
+
+        assert mock_ops.fold_fix_into_unpushed.call_args.args[2] == SHA_FLAGGED
+
+    def test_a_flagged_commit_outside_the_unpushed_range_is_handed_to_the_fold_to_refuse(self, tmp_path: Path) -> None:
+        on_remote = "f" * 40
+        wu = self._seed(tmp_path, commits=(SHA_TIP, on_remote))
+        mock_ops = self._ops()
+
+        self._run(tmp_path, mock_ops, wu)
+
+        assert mock_ops.fold_fix_into_unpushed.call_args.args[2] == on_remote
+
+    @pytest.mark.parametrize(
+        "case",
+        ["findings-say-no", "already-folded", "resolved"],
+    )
+    def test_no_fold_runs_when_none_is_pending(self, tmp_path: Path, case: str) -> None:
+        wu = self._seed(tmp_path, history=case != "findings-say-no")
+        if case == "already-folded":
+            _add_audit_comments(wu, "[SECRET_HISTORY_REWRITTEN] 2 commit(s) from 0123456")
+        if case == "resolved":
+            _add_audit_comments(wu, "[PR_MERGED] u")
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+        mock_ops.unpushed_range.assert_not_called()
+
+    def test_a_refused_fold_blocks_and_commits_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench.github.git_ops import SecretHistoryRewriteError
+
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.fold_fix_into_unpushed.side_effect = SecretHistoryRewriteError(
+            "the autosquash rebase did not complete"
+        )
+        caplog.set_level(logging.ERROR, logger="devbench.cli")
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        expected = "[SECRET_HISTORY_REWRITE_FAILED] the autosquash rebase did not complete"
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == expected
+        assert expected in capsys.readouterr().err
+        assert expected in caplog.text
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.scan_before_push.assert_not_called()
+
+    def test_a_range_git_cannot_read_is_refused_before_the_fold(self, tmp_path: Path) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.unpushed_range.side_effect = SecretScanError("merge commit in push range")
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == (
+            "[SECRET_HISTORY_REWRITE_FAILED] cannot read the unpushed range: "
+            "secret scan failed: merge commit in push range"
+        )
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+        mock_ops.commit_and_push.assert_not_called()
+
+    @pytest.mark.parametrize("boundary", [[], [SHA_BASE, SHA_TIP]], ids=["no-boundary", "two-boundaries"])
+    def test_a_range_without_exactly_one_boundary_is_refused_before_the_fold(
+        self, tmp_path: Path, boundary: list[str]
+    ) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.unpushed_range.return_value = ([SHA_TIP, SHA_FLAGGED], boundary)
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] expected one boundary commit")
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+
+    def test_a_findings_file_naming_no_commit_is_refused(self, tmp_path: Path) -> None:
+        wu = self._seed(tmp_path, commits=(None,))
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] the findings file")
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "content", [None, "not json", '["a list"]', '{"findings": []}'], ids=["missing", "garbage", "list", "no-flag"]
+    )
+    def test_an_unreadable_findings_file_is_refused(self, tmp_path: Path, content: str | None) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1, "push-range"))
+        if content is not None:
+            path = tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-1.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(content, encoding="utf-8")
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] the findings file")
+        mock_ops.commit_and_push.assert_not_called()
+
+    def test_a_finding_left_after_the_fold_is_the_next_attempt(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.scan_before_push.side_effect = _fix_loop_findings("push-range", commit=SHA_TIP)
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["attempt"] == 2
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        messages = _comment_messages(wu)
+        assert messages[-2].startswith("[SECRET_HISTORY_REWRITTEN]")
+        assert messages[-1].startswith("[SECRET_SCAN_FAIL] attempt=2/3 source=push-range")
+        assert cli._history_fold_pending(messages) is True
+        mock_ops.commit_and_push.assert_not_called()
+
+
+@pytest.mark.unit
+class TestFinalizeKeepsExitOne:
+    """P-42: ``git-ops-finalize`` has no unit to send a finding back to, so it never returns 4."""
+
+    def test_a_range_finding_in_finalize_exits_1_with_the_blocked_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("push-range", commit=SHA_FLAGGED)
+        wu = _seed_wu_file(tmp_path)
+        units = [TestGitOpsFinalizeSecretScanOutcomes._unit("E0-F1-S1-T1", WorkUnitStatus.DONE)]
+
+        rc = TestGitOpsFinalizeSecretScanOutcomes()._run(tmp_path, mock_ops, units, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_BLOCKED] source=push-range")
+        assert not (tmp_path / ".devbench").exists()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)

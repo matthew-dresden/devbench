@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -512,3 +513,376 @@ class TestSkills:
         assert "make print-gitleaks-version" in git_ops_step
         assert "local_only" in git_ops_step
         assert "no key" in git_ops_step
+
+
+# ---------------------------------------------------------------------------
+# AC-48: the fix loop's agent instructions and documentation (spec 2 FR-10, FR-11, Section 8).
+# ---------------------------------------------------------------------------
+
+SKILL_TEXT = _read("plugin/devbench-orchestrate/skills/orchestrate/SKILL.md")
+EXECUTOR_TEXT = _read("plugin/devbench-orchestrate/agents/executor.md")
+
+
+def _skill_exit_four_entry() -> str:
+    """The orchestrate skill's step 8 exit-code entry for ``4``."""
+    lines = [line for line in SKILL_TEXT.splitlines() if line.lstrip().startswith("- `4`")]
+    assert len(lines) == 1, "SKILL.md must have exactly one exit `4` entry"
+    return lines[0]
+
+
+def _executor_secret_section() -> str:
+    return _section(EXECUTOR_TEXT, "## Secret-scan feedback")
+
+
+def _git_ops_modes_secret_section() -> str:
+    return _section(_read("docs/git-ops-modes.md"), "### When a secret is found")
+
+
+ADDED_SECTIONS: tuple[tuple[str, Callable[[], str]], ...] = (
+    ("SKILL.md exit 4 entry", _skill_exit_four_entry),
+    ("executor Secret-scan feedback", _executor_secret_section),
+    ("git-ops-modes When a secret is found", _git_ops_modes_secret_section),
+)
+
+
+@pytest.mark.unit
+class TestOrchestrateSkillExitFour:
+    """The skill sends exit 4 to the executor, then back through every review, and ends it at the budget."""
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            "[SECRET_SCAN_FAIL]",
+            ".devbench/secret-findings/<id>-<n>.json",
+            "`secret-scan`",
+            "devbench-orchestrate:executor",
+            "return to step 5",
+            "second security review",
+            "git-ops",
+            "SECRET_FIX_MAX_ATTEMPTS",
+            "exhaust",
+        ],
+    )
+    def test_the_exit_four_entry_covers(self, needle: str) -> None:
+        assert needle in _skill_exit_four_entry()
+
+    def test_the_entry_says_exhaustion_returns_one(self) -> None:
+        entry = _skill_exit_four_entry()
+
+        assert re.search(r"exhaust\w*[^.]*`1`", entry)
+
+    def test_the_entry_names_the_own_budget_and_not_the_shared_one(self) -> None:
+        entry = _skill_exit_four_entry()
+
+        assert "own budget" in entry
+        assert "MAX_RETRY_ATTEMPTS" not in entry
+
+    def test_step_eight_lists_the_exit_codes_in_order(self) -> None:
+        codes = re.findall(r"^\s+- `(\d)`", SKILL_TEXT, flags=re.MULTILINE)
+
+        assert codes[:5] == ["0", "1", "2", "3", "4"]
+
+    def test_the_standards_section_states_the_security_review_exception(self) -> None:
+        standards = _section(SKILL_TEXT, "## Standards")
+
+        assert "Security review runs exactly once per work unit" in standards
+        assert "exception" in standards
+        assert "secret-scan" in standards
+        assert "exit `4`" in standards
+
+    def test_the_retry_loop_standard_still_never_invokes_the_security_reviewer(self) -> None:
+        assert "never security-reviewer" in _section(SKILL_TEXT, "## Standards")
+
+
+@pytest.mark.unit
+class TestExecutorSecretScanFeedback:
+    """The executor's rules for fixing a finding: what it reads, what it never does, and where doubt goes."""
+
+    HEADING = "## Secret-scan feedback"
+
+    def test_the_section_exists_once(self) -> None:
+        assert EXECUTOR_TEXT.splitlines().count(self.HEADING) == 1
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            "exit code `4`",
+            "[SECRET_SCAN_FAIL]",
+            ".devbench/secret-findings/<task-id>-<attempt>.json",
+            "`rule_id`",
+            "`file`",
+            "`line`",
+            "`commit`",
+            "never the value",
+            "`gitleaks:allow`",
+            "`.gitleaks.toml`",
+            "`.gitleaksignore`",
+            "`backlog/config/`",
+            "[SECRET_FALSE_POSITIVE_SUSPECTED] <rule_id> <file>:<line>: <one-line reason>",
+            "`history_rewrite_required: true`",
+            "Never run `git commit`, `git rebase` or `git reset`",
+            "[SECRET_SCAN_PENDING]",
+            "manifest amendment",
+            "at the start of any run",
+        ],
+    )
+    def test_the_section_covers(self, needle: str) -> None:
+        assert needle in _section(EXECUTOR_TEXT, self.HEADING)
+
+    def test_the_section_numbers_the_six_steps(self) -> None:
+        numbered = re.findall(r"^(\d)\. ", _section(EXECUTOR_TEXT, self.HEADING), flags=re.MULTILINE)
+
+        assert numbered == ["1", "2", "3", "4", "5", "6"]
+
+    def test_the_re_entry_list_includes_exit_four_and_keeps_the_pinned_wording(self) -> None:
+        section = _section(EXECUTOR_TEXT, "## REVIEW_PASS verdicts are terminal (issue #128)")
+
+        assert "exit code 4" in section
+        assert "secret" in section.lower()
+        assert "After git-ops returns exit code 2 (CI failure) or 3 (PR-bot review feedback)" in section
+        assert "only** in three situations" in section
+
+    def test_the_section_tells_the_executor_to_end_its_turn_so_git_ops_re_runs(self) -> None:
+        assert "end your turn" in _section(EXECUTOR_TEXT, self.HEADING)
+
+    def test_the_payload_shows_file_as_nullable_like_the_findings_file_writes_it(self) -> None:
+        section = _section(EXECUTOR_TEXT, self.HEADING)
+
+        assert re.search(r'"file": "[^"]+" \| null', section), "the payload shape must show file as a path or null"
+
+    def test_a_commit_message_finding_is_explained_as_having_no_file_and_no_working_tree_fix(self) -> None:
+        section = _section(EXECUTOR_TEXT, self.HEADING)
+
+        assert "`file` is `null` for a `commit-message` finding" in section
+        assert "nothing in the working tree to edit" in section
+        assert "[SECRET_HISTORY_REWRITE_FAILED]" in section
+        assert "a human rewrites the message" in section
+
+    def test_a_commit_message_findings_line_is_documented_as_a_position_in_the_combined_text(self) -> None:
+        match = re.search(r"^1\. .*?(?=^2\. )", _section(EXECUTOR_TEXT, self.HEADING), re.DOTALL | re.MULTILINE)
+        assert match is not None, "the findings file must be the numbered step 1"
+        step_one = " ".join(match.group(0).split())
+
+        assert "a position in the combined text of the scanned commit messages" in step_one
+        assert "one marker line precedes each message" in step_one
+        assert "the `commit` field, not `line`, identifies the message" in step_one
+        assert "counts lines in the commit message" not in step_one
+
+
+@pytest.mark.unit
+class TestWhenASecretIsFoundDoc:
+    """``docs/git-ops-modes.md`` documents the loop under the secret-scan section, and the old exit-1 text moved."""
+
+    TEXT = _read("docs/git-ops-modes.md")
+    HEADING = "### When a secret is found"
+
+    def test_the_heading_exists_once_inside_the_secret_scan_section(self) -> None:
+        assert self.TEXT.splitlines().count(self.HEADING) == 1
+        assert self.HEADING in _section(self.TEXT, "## Secret scan before every push").splitlines()
+        assert _github_anchor(self.HEADING) == "when-a-secret-is-found"
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            "exit `4`",
+            "[SECRET_SCAN_FAIL]",
+            ".devbench/secret-findings/<id>-<n>.json",
+            "rule, file, line and commit",
+            "three attempts",
+            "SECRET_FIX_MAX_ATTEMPTS",
+            "[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]",
+            "[SECRET_FALSE_POSITIVE_SUSPECTED]",
+            "[BLOCKED] [SECRET_FALSE_POSITIVE]",
+            "set-status <id> in-queue",
+            "backlog/config/gitleaks.toml",
+            "[BLOCKED] [SECRET_FIX_FORBIDDEN]",
+            "`gitleaks:allow`",
+            "`.gitleaks.toml`",
+            "`.gitleaksignore`",
+            "`backlog/config/`",
+            "git commit --fixup",
+            "git rebase --autosquash",
+            "[SECRET_HISTORY_REWRITTEN]",
+            "[SECRET_HISTORY_REWRITE_FAILED]",
+            "git 2.44",
+            "`git-ops-finalize`",
+            "second security review",
+        ],
+    )
+    def test_the_subsection_covers(self, needle: str) -> None:
+        assert needle in _section(self.TEXT, self.HEADING)
+
+    def test_the_subsection_says_what_the_fold_never_uses(self) -> None:
+        section = _section(self.TEXT, self.HEADING)
+
+        for needle in ("--amend", "--force", "reset --hard", "filter-branch"):
+            assert needle in section, needle
+
+    def test_the_findings_file_description_lists_every_key_written_once(self) -> None:
+        match = re.search(
+            r"^2\. \*\*The findings file\*\*.*?(?=^3\. )", _section(self.TEXT, self.HEADING), re.DOTALL | re.MULTILINE
+        )
+        assert match is not None, "the findings file must be the numbered item 2"
+        text = match.group(0)
+
+        for key in ("`unit_id`", "`attempt`", "`max_attempts`", "`source`", "`history_rewrite_required`", "`rule_id`"):
+            assert key in text, key
+        assert text.count("rule, file, line and commit") == 1
+
+    def test_the_history_fold_appends_its_comment_then_rescans(self) -> None:
+        section = _section(self.TEXT, self.HEADING)
+        paragraph = section.split("**History folding.**", 1)[1].split("\n\n", 1)[0]
+
+        assert paragraph.index("[SECRET_HISTORY_REWRITTEN]") < paragraph.index("rescans")
+
+    def test_the_history_fold_comment_is_documented_with_the_first_seven_characters_of_the_boundary(self) -> None:
+        section = _section(self.TEXT, self.HEADING)
+        paragraph = " ".join(section.split("**History folding.**", 1)[1].split("\n\n", 1)[0].split())
+
+        assert "`[SECRET_HISTORY_REWRITTEN] <n> commit(s) from <boundary7>`" in paragraph
+        assert "first seven characters of the boundary commit" in paragraph
+
+    def test_exit_four_says_nothing_is_pushed_and_does_not_claim_a_range_finding_leaves_no_commit(self) -> None:
+        match = re.search(
+            r"^1\. \*\*Exit `4`\.\*\*.*?(?=^2\. )", _section(self.TEXT, self.HEADING), re.DOTALL | re.MULTILINE
+        )
+        assert match is not None, "exit 4 must be the numbered item 1"
+        text = " ".join(match.group(0).split())
+
+        assert "Nothing is pushed." in text
+        assert "Nothing is committed or pushed" not in text
+        assert "A staged finding leaves no commit" in text
+        assert "a push-range or commit-message finding concerns commits that already exist" in text
+
+    def test_a_finding_is_no_longer_documented_as_always_exit_one(self) -> None:
+        section = _section(self.TEXT, "### When the scan stops a push")
+
+        assert "[SECRET_SCAN_FAIL]" in section
+        assert "A finding blocks the work unit until a human removes the secret" not in section
+        assert "(#when-a-secret-is-found)" in section
+
+
+@pytest.mark.unit
+class TestCliReferenceExitFour:
+    """``docs/cli-reference.md`` lists exit 4 beside exits 2 and 3 and gives it its own budget."""
+
+    TEXT = _read("docs/cli-reference.md")
+
+    def _contract(self) -> str:
+        return _section(self.TEXT, "#### Exit code contract")
+
+    def test_the_table_has_a_row_for_exit_four(self) -> None:
+        rows = [line for line in self._contract().splitlines() if line.startswith("| 4 |")]
+
+        assert len(rows) == 1
+        for needle in ("[SECRET_SCAN_FAIL]", ".devbench/secret-findings/<id>-<n>.json", "`secret-scan`", "git-ops"):
+            assert needle in rows[0], needle
+
+    def test_exit_four_has_its_own_budget_stated_next_to_the_shared_one(self) -> None:
+        contract = self._contract()
+
+        assert "SECRET_FIX_MAX_ATTEMPTS" in contract
+        assert "[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]" in contract
+
+    def test_the_secret_scan_paragraph_gives_the_pull_request_text_and_exhausted_budget_comments_separately(
+        self,
+    ) -> None:
+        section = _section(self.TEXT, "### `git-ops`")
+
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text: <entries>" in section
+        exhausted = "[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] source=<s> findings=<path>: <entries>"
+        assert exhausted in section
+        assert "[SECRET_SCAN_BLOCKED] source=<s>: <entries>" not in section
+
+    def test_the_secret_scan_paragraph_points_at_the_loop(self) -> None:
+        section = _section(self.TEXT, "### `git-ops`")
+
+        assert "git-ops-modes.md#when-a-secret-is-found" in section
+        assert "exit `4`" in section
+
+
+def _line_starting(text: str, prefix: str) -> str:
+    lines = [line for line in text.splitlines() if line.startswith(prefix)]
+    assert len(lines) == 1, f"expected exactly one line starting with {prefix!r}"
+    return lines[0]
+
+
+LOOP_LINK = "git-ops-modes.md#when-a-secret-is-found"
+
+
+@pytest.mark.unit
+class TestOverviewDocsDescribeTheFixLoop:
+    """The overview docs no longer say a finding exits 1 or blocks the unit: it goes to the executor (exit 4) first."""
+
+    def test_the_architecture_git_ops_sequence_sends_a_finding_to_the_executor(self) -> None:
+        line = _line_starting(_read("docs/architecture.md"), "For each work unit, `devbench git-ops <id>` runs")
+
+        assert "a finding or a scanner problem exits 1 and nothing is sent" not in line
+        assert "exits 4" in line
+        assert "executor" in line
+        assert LOOP_LINK in line
+        assert "git-ops-modes.md#secret-scan-before-every-push" in line
+
+    def test_the_architecture_retry_bullets_list_the_secret_scan_loop_beside_the_ci_and_pr_bot_loops(self) -> None:
+        text = _read("docs/architecture.md")
+        bullet = _line_starting(text, "- **Secret-scan executor retry**")
+
+        assert text.index("- **CI-failure executor retry**") < text.index(bullet) < text.index("### Multi-repo support")
+        for needle in (
+            "rc=4",
+            "[SECRET_SCAN_FAIL]",
+            ".devbench/secret-findings/<task-id>-<attempt>.json",
+            "`secret-scan`",
+            "SECRET_FIX_MAX_ATTEMPTS",
+            "[SECRET_SCAN_BLOCKED]",
+            "second security review",
+            LOOP_LINK,
+        ):
+            assert needle in bullet, needle
+
+    def test_the_readme_flow_tree_lists_rc_4_after_rc_3(self) -> None:
+        lines = _read("README.md").splitlines()
+        rc3 = [index for index, line in enumerate(lines) if "|-- PR-bot review feedback: rc=3" in line]
+        rc4 = [index for index, line in enumerate(lines) if "|-- Secret finding: rc=4" in line]
+
+        assert len(rc3) == 1
+        assert rc4 == [rc3[0] + 1]
+        assert "executor retry" in lines[rc4[0]]
+        assert "second security review" in lines[rc4[0]]
+
+    def test_the_runtime_layer_row_sends_a_finding_to_the_fix_loop_and_blocks_only_when_the_budget_is_spent(
+        self,
+    ) -> None:
+        row = _line_starting(_read("docs/secret-scanning.md"), "| devbench in-process scan of every push")
+
+        assert "stops the push and blocks the work unit" not in row
+        assert "executor" in row
+        assert "budget" in row
+        assert LOOP_LINK in row
+        assert "git-ops-modes.md#secret-scan-before-every-push" in row
+
+
+def _unlocked_commands(text: str) -> list[str]:
+    """Every ``uv run`` command in ``text`` that lacks ``--locked``."""
+    return [command for command in re.findall(r"uv run [^\n`]*", text) if not command.startswith("uv run --locked ")]
+
+
+@pytest.mark.unit
+class TestAddedInstructionsRunTheLockedCommand:
+    """Every ``uv run`` this Task adds to an agent instruction or a doc carries ``--locked`` (spec Section 8)."""
+
+    @pytest.mark.parametrize(("name", "read"), ADDED_SECTIONS, ids=[name for name, _ in ADDED_SECTIONS])
+    def test_every_uv_run_is_locked(self, name: str, read: Callable[[], str]) -> None:
+        assert _unlocked_commands(read()) == [], name
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("run `uv run devbench next` now", ["uv run devbench next"], id="unlocked"),
+            pytest.param("run `uv run --locked devbench next` now", [], id="locked"),
+            pytest.param("uv run devbench a\nuv run --locked devbench b\n", ["uv run devbench a"], id="mixed"),
+            pytest.param("no command here", [], id="none"),
+        ],
+    )
+    def test_the_check_notices_an_unlocked_command(self, text: str, expected: list[str]) -> None:
+        assert _unlocked_commands(text) == expected

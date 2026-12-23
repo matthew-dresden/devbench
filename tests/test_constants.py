@@ -1096,3 +1096,86 @@ class TestSecretScanConstants:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
         ]
         assert len(assignments) == 1
+
+
+class TestSecretFixLoopConstants:
+    """Spec 2 FR-10 and FR-11: the executor fix loop's own budget, its files, its audit tags and its suppression rules.
+
+    The budget is asserted first: it is the one number the loop is built around, and it is deliberately not the
+    shared ``MAX_RETRY_ATTEMPTS`` (P-33).
+    """
+
+    @pytest.mark.unit
+    def test_the_fix_loop_has_its_own_budget_of_three_attempts(self) -> None:
+        from devbench.constants import DEFAULT_MAX_RETRY_ATTEMPTS, SECRET_FIX_MAX_ATTEMPTS
+
+        assert isinstance(SECRET_FIX_MAX_ATTEMPTS, int)
+        assert SECRET_FIX_MAX_ATTEMPTS == 3
+        assert SECRET_FIX_MAX_ATTEMPTS != DEFAULT_MAX_RETRY_ATTEMPTS
+
+    @pytest.mark.unit
+    def test_the_retry_exit_code_is_four_and_free_of_the_other_git_ops_codes(self) -> None:
+        from devbench.constants import SECRET_SCAN_RETRY_EXIT_CODE
+
+        assert SECRET_SCAN_RETRY_EXIT_CODE == 4
+        assert SECRET_SCAN_RETRY_EXIT_CODE not in (0, 1, 2, 3)
+
+    @pytest.mark.unit
+    def test_findings_files_live_in_the_workspace_devbench_directory(self) -> None:
+        from devbench.constants import SECRET_FINDINGS_DIR_NAME
+
+        assert SECRET_FINDINGS_DIR_NAME == ".devbench/secret-findings"
+
+    @pytest.mark.unit
+    def test_the_inline_suppression_marker_is_the_one_gitleaks_reads(self) -> None:
+        from devbench.constants import SECRET_SUPPRESSION_MARKER
+
+        assert SECRET_SUPPRESSION_MARKER == "gitleaks:allow"
+
+    @pytest.mark.unit
+    def test_a_fix_may_not_stage_a_gitleaks_rules_file_an_ignore_file_or_operator_config(self) -> None:
+        from devbench.constants import SECRET_FIX_FORBIDDEN_FILE_NAMES, SECRET_FIX_FORBIDDEN_PATH_PREFIX
+
+        assert SECRET_FIX_FORBIDDEN_FILE_NAMES == (".gitleaks.toml", ".gitleaksignore")
+        assert SECRET_FIX_FORBIDDEN_PATH_PREFIX == "backlog/config/"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("SECRET_SCAN_FAIL_TAG", "[SECRET_SCAN_FAIL]"),
+            ("SECRET_SCAN_BLOCKED_TAG", "[SECRET_SCAN_BLOCKED]"),
+            ("SECRET_FALSE_POSITIVE_SUSPECTED_TAG", "[SECRET_FALSE_POSITIVE_SUSPECTED]"),
+            ("SECRET_FALSE_POSITIVE_TAG", "[SECRET_FALSE_POSITIVE]"),
+            ("SECRET_FIX_FORBIDDEN_TAG", "[SECRET_FIX_FORBIDDEN]"),
+            ("SECRET_HISTORY_REWRITTEN_TAG", "[SECRET_HISTORY_REWRITTEN]"),
+            ("SECRET_HISTORY_REWRITE_FAILED_TAG", "[SECRET_HISTORY_REWRITE_FAILED]"),
+        ],
+    )
+    def test_audit_tag_spelling(self, name: str, value: str) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    def test_a_finding_is_resolved_by_a_push_a_merge_or_a_deferred_commit(self) -> None:
+        from devbench.constants import SECRET_FINDING_RESOLVED_BY_TAGS
+
+        assert SECRET_FINDING_RESOLVED_BY_TAGS == ("[BRANCH_PUSHED]", "[PR_MERGED]", "[COMMIT_DEFERRED]")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", ["SECRET_FIX_MAX_ATTEMPTS", "SECRET_FINDINGS_DIR_NAME"])
+    def test_each_loop_setting_is_defined_exactly_once(self, name: str) -> None:
+        """Nothing else hard-codes the budget or the directory: one assignment, in this module."""
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1

@@ -852,6 +852,24 @@ entry, audit comment lands as a commit-worthy diff), you see exactly what the
 orchestrator is doing. Interactive mode adds almost nothing beyond this except the
 ability to type instructions mid-run -- which is the one thing we recommend against.
 
+### What the unattended session can reach (settings isolation)
+
+By default `devbench start` isolates the orchestrator session from your own Claude
+Code configuration. It runs on exactly the model you set in `DEVBENCH_CLAUDE_MODEL`
+and loads none of your user, project or local settings, so your model choice, `env`
+block, plugins, skills, MCP servers and `CLAUDE.md` do not reach a run that nobody is
+watching and that runs under `bypassPermissions`. The `devbench-orchestrate` plugin
+and Claude Code's built-in tools are kept. A variable that you set only in the `env`
+block of a settings file (for example a model provider selection) is not loaded, so
+export it in the environment that starts `devbench start`. The trade-off is that your own commit guard, if you have one installed through those
+settings, no longer checks the commits an isolated run makes; their author identity
+comes from plain git config in the target clone. If you want your guard on unattended
+commits, set `orchestrate.inherit_user_settings: true` (or
+`DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS=true`) to restore the previous behavior.
+The startup log records which mode the run used. See
+[`orchestrate:` in the YAML reference](devbench-yaml-reference.md#orchestrate----orchestrator-runtime-tuning)
+for the key, its accepted values and the exact log line.
+
 ### What `make start` does on its own (auto-restart on SDK degradation)
 
 `make start` wraps `uv run python -m devbench.cli start` in a bounded while-loop.

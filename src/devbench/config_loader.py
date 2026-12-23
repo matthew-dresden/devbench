@@ -589,11 +589,20 @@ class OrchestrateConfig:
     climbs sharply and the run reaches its quota limit sooner. Bounding the
     thinking budget keeps a turn inside the cache window.
 
+    ``inherit_user_settings`` chooses whether the orchestrator session loads
+    the operator's Claude Code settings sources (user, project and local).
+    Unset or ``false``, the session loads none: only the devbench plugin is
+    present and the model is ``DEVBENCH_CLAUDE_MODEL``, so the operator's
+    model, ``env`` block, plugins, skills, MCP servers and ``CLAUDE.md`` do
+    not reach an unattended run. ``true`` restores the inherited behavior,
+    including any git hooks the operator's settings install.
+
     Every field is ``None`` when absent from YAML; ``config.py`` resolves
     env > YAML > default for the module-level ``MAX_CASCADE_DEPTH``,
     ``MAX_TRANSPORT_RESTARTS``, ``TRANSPORT_RESTART_BACKOFF_BASE_SECONDS``,
-    ``TRANSPORT_RESTART_BACKOFF_MAX_SECONDS``, ``ORCHESTRATE_EFFORT`` and
-    ``ORCHESTRATE_MAX_THINKING_TOKENS`` constants.
+    ``TRANSPORT_RESTART_BACKOFF_MAX_SECONDS``, ``ORCHESTRATE_EFFORT``,
+    ``ORCHESTRATE_MAX_THINKING_TOKENS`` and
+    ``ORCHESTRATE_INHERIT_USER_SETTINGS`` constants.
     """
 
     max_cascade_depth: int | None = None
@@ -602,6 +611,7 @@ class OrchestrateConfig:
     transport_restart_backoff_max_seconds: float | None = None
     effort: str | None = None
     max_thinking_tokens: int | None = None
+    inherit_user_settings: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -2047,6 +2057,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         effort=(str(orchestrate_raw["effort"]) if "effort" in orchestrate_raw else None),
         max_thinking_tokens=(
             int(orchestrate_raw["max_thinking_tokens"]) if "max_thinking_tokens" in orchestrate_raw else None
+        ),
+        inherit_user_settings=(
+            bool(orchestrate_raw["inherit_user_settings"]) if "inherit_user_settings" in orchestrate_raw else None
         ),
     )
 

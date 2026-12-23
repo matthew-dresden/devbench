@@ -195,9 +195,11 @@ from devbench.config import (
     BACKLOG_INDEX,
     BACKLOG_ROOT,
     BLOCKED_RECOVERY_WINDOW_SECONDS,
+    CLAUDE_MODEL,
     MAX_CASCADE_DEPTH,
     MAX_TRANSPORT_RESTARTS,
     ORCHESTRATE_EFFORT,
+    ORCHESTRATE_INHERIT_USER_SETTINGS,
     ORCHESTRATE_MAX_THINKING_TOKENS,
     REPO_LOCAL_PATHS,
     RUNTIME_CONFIG,
@@ -9097,6 +9099,37 @@ def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in base_env.items() if key not in _AGENT_ENV_STRIPPED_VARS}
 
 
+def _orchestrator_settings_options(inherit_user_settings: bool) -> tuple[dict[str, Any], str]:
+    """Choose which Claude Code settings sources the orchestrator session loads.
+
+    Without ``setting_sources`` the pinned ``claude-agent-sdk`` passes no
+    ``--setting-sources`` flag and Claude Code loads the user, project and
+    local sources. An unattended run then takes the operator's model, ``env``
+    block (including any git hook variables), plugins, skills, MCP servers and
+    ``CLAUDE.md`` from their interactive configuration, under
+    ``bypassPermissions``. Passing an empty list loads none of them. The
+    devbench plugin is unaffected because it is handed over through
+    ``plugins=``, and sub-agents run inside the orchestrator's Claude Code
+    process, so they follow the same sources.
+
+    The keyword arguments are returned as a dict, not a ``setting_sources``
+    value, because inheriting means leaving the argument out: ``None`` and
+    "absent" are the same to the SDK today, but only absence states the intent.
+
+    Args:
+        inherit_user_settings: ``True`` to load the operator's settings
+            sources (the resolved ``ORCHESTRATE_INHERIT_USER_SETTINGS``).
+
+    Returns:
+        A pair of the extra ``ClaudeAgentOptions`` keyword arguments (empty when
+        inheriting, ``{"setting_sources": []}`` when isolated) and the
+        human-readable list of sources for the session log line.
+    """
+    if inherit_user_settings:
+        return {}, "user, project, local (inherited)"
+    return {"setting_sources": []}, "none (isolated)"
+
+
 def _drop_console_log_handlers_after_redirect() -> None:
     """Detach console log handlers once std streams point at the log file.
 
@@ -9789,6 +9822,16 @@ def cmd_start(*argv: str) -> int:
     ``"transport-error-restart-cap-exhausted"`` (spec FR-3) and the
     always-fire ``orchestrator_stop`` notification below still fires.
 
+    **Settings isolation and model pin (spec 2 FR-5):** every SDK session is
+    started with ``model=DEVBENCH_CLAUDE_MODEL`` and, unless
+    ``orchestrate.inherit_user_settings`` (or
+    ``DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS``) is true, with
+    ``setting_sources=[]`` so the operator's user, project and local Claude
+    Code settings do not reach an unattended run. The devbench plugin still
+    loads through ``plugins=``. One INFO line naming the settings sources and
+    the model is logged before each session's ``query()``; see
+    :func:`_orchestrator_settings_options`.
+
     Equivalent to running ``claude --plugin-dir <plugin>`` and invoking
     the orchestrate skill interactively, but suitable for CI/unattended runs.
 
@@ -10001,6 +10044,8 @@ def cmd_start(*argv: str) -> int:
                 exception (#331 spec FR-1).
         """
         nonlocal _sdk_result_text
+        settings_options, settings_sources = _orchestrator_settings_options(ORCHESTRATE_INHERIT_USER_SETTINGS)
+        logger.info("orchestrator session: Claude Code settings sources %s; model %s", settings_sources, CLAUDE_MODEL)
         # The SDK's `query()` return-type annotation is the narrower
         # `AsyncIterator[...]` (no `aclose()`), but its actual runtime type is
         # always an async generator (the SDK implements it with `yield`).
@@ -10022,6 +10067,13 @@ def cmd_start(*argv: str) -> int:
                     # to a cold cache and re-uploads the whole prompt.
                     effort=cast("EffortLevel", ORCHESTRATE_EFFORT),
                     max_thinking_tokens=ORCHESTRATE_MAX_THINKING_TOKENS,
+                    # The model is pinned for the same reason: DEVBENCH_CLAUDE_MODEL
+                    # is required at start, so it must be the model the session
+                    # runs on rather than whatever the operator's settings name.
+                    model=CLAUDE_MODEL,
+                    # ``setting_sources=[]`` unless inheriting; see
+                    # _orchestrator_settings_options.
+                    **settings_options,
                 ),
             ),
         )

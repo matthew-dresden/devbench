@@ -238,6 +238,21 @@ orchestrate:
   transport_restart_backoff_base_seconds: 1.0
   transport_restart_backoff_max_seconds: 60.0
 
+  # Load the operator's Claude Code settings (user, project, local) into the
+  # orchestrator session. false (default): the session loads none; only the
+  # devbench plugin is present and the model is DEVBENCH_CLAUDE_MODEL.
+  # true: today's behavior; the operator's env block, plugins, skills, MCP
+  # servers and CLAUDE.md apply, including any git hooks they install.
+  #
+  # Trade-off: an isolated session does not get the operator's git variables,
+  # so its commits are not checked by the operator's own commit guard; their
+  # identity comes from plain git config. Set true to keep that guard on
+  # unattended commits.
+  # Only add this key to a config read by a devbench that knows it; an older
+  # release rejects it as an unknown key under orchestrate:.
+  # Override via DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS env var.
+  inherit_user_settings: false
+
 # ---------------------------------------------------------------------------
 # Report / cost estimation
 # ---------------------------------------------------------------------------

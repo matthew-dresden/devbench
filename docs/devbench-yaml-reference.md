@@ -230,9 +230,10 @@ orchestrate:
   transport_restart_backoff_max_seconds: 60.0 # ceiling on that doubling
   effort: high                                # reasoning effort for the orchestrator session
   max_thinking_tokens: 16000                  # ceiling on one turn's reasoning
+  inherit_user_settings: false                # load the operator's Claude Code settings
 ```
 
-All six keys are optional; each resolves **env > YAML > built-in default**.
+All seven keys are optional; each resolves **env > YAML > built-in default**.
 
 | Key | Env override | Default |
 | --- | --- | --- |
@@ -242,6 +243,7 @@ All six keys are optional; each resolves **env > YAML > built-in default**.
 | `transport_restart_backoff_max_seconds` | `DEVBENCH_TRANSPORT_RESTART_BACKOFF_MAX_SECONDS` | `60.0` |
 | `effort` | `DEVBENCH_ORCHESTRATE_EFFORT` | `high` |
 | `max_thinking_tokens` | `DEVBENCH_ORCHESTRATE_MAX_THINKING_TOKENS` | `16000` |
+| `inherit_user_settings` | `DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS` | `false` |
 
 **Effort and the thinking budget.** `effort` accepts `low`, `medium`, `high`,
 `xhigh` or `max`, and applies to the orchestrator SDK session and every agent
@@ -261,6 +263,53 @@ the interruption-and-recovery machinery described in
 
 Raise `effort` deliberately, and when you do, check that turns still finish
 inside the cache window rather than assuming more reasoning is free.
+
+**Settings isolation and the model pin.** `devbench start` runs the
+orchestrator under `bypassPermissions`, so what the session can reach matters.
+Left to the Claude Agent SDK default, a session loads every Claude Code settings
+source (user, project and local), which hands an unattended run the operator's
+interactive configuration: their model, `env` block (including any git hook
+variables), plugins, skills, MCP servers and `CLAUDE.md`. `inherit_user_settings`
+chooses between two modes. The accepted values for the environment variable are
+those of every other boolean setting: `1`, `0`, `true`, `false`, `yes`, `no`,
+`on` and `off`; anything else fails at start naming the variable, and a YAML
+value that is not a boolean fails the schema naming the key and the file.
+
+| Mode | `setting_sources` | What the session has |
+| --- | --- | --- |
+| `false` (default) | `[]` | Claude Code's built-in tools and the `devbench-orchestrate` plugin only. No user MCP servers, skills, plugins, `env` block or `CLAUDE.md`. |
+| `true` | not passed (SDK default: user, project, local) | The operator's settings as in an interactive session, plus the devbench plugin. |
+
+In both modes the model is `DEVBENCH_CLAUDE_MODEL`: it is passed to the session
+explicitly, so an operator's own model setting cannot replace the one the run
+was started with. The devbench plugin loads in both modes because it is passed
+through `plugins=`, which does not depend on settings sources. Sub-agents run
+inside the orchestrator's Claude Code process, so they follow the same sources.
+`GH_TOKEN` still reaches agents as before. A variable that you set only in the
+`env` block of a settings file (for example a model provider selection) is not
+loaded under isolation: export it in the environment that starts `devbench start`,
+or set `inherit_user_settings: true`.
+
+Before the first query of each session `devbench start` logs one INFO line on
+the `devbench.cli` logger naming the sources and the model, so the mode a run
+used is visible in the orchestrator log (`logs/orchestrator.log` under the
+workspace by default):
+
+```text
+orchestrator session: Claude Code settings sources none (isolated); model <DEVBENCH_CLAUDE_MODEL>
+orchestrator session: Claude Code settings sources user, project, local (inherited); model <DEVBENCH_CLAUDE_MODEL>
+```
+
+The trade-off is that isolation also removes the operator's guards from the
+orchestrator's own commits. An isolated session does not receive the operator's
+git variables, so its commits are not checked by the operator's commit guard;
+the author identity comes from plain git config in the target clone, because
+devbench sets none. An operator who wants their guard on unattended commits sets
+`inherit_user_settings: true`, which restores the behavior from before this key
+existed.
+
+Only add this key to a configuration read by a devbench release that knows it.
+An older release rejects it as an unknown key under `orchestrate:`.
 
 **Transport restarts.** When the Claude Agent SDK fails at its transport
 boundary, the orchestrator opens a fresh SDK session on the remaining backlog

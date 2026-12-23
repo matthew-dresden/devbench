@@ -716,6 +716,73 @@ class TestUseBedrockYamlFirst:
 
 
 @pytest.mark.unit
+class TestOrchestrateInheritUserSettingsResolution:
+    """``ORCHESTRATE_INHERIT_USER_SETTINGS`` resolves env > YAML > default.
+
+    The default is ``False``: an unattended orchestrator session does not load
+    the operator's Claude Code settings unless the operator opts in. Each case
+    re-imports ``config`` with a throwaway YAML and a controlled environment,
+    the same shape as :class:`TestUseBedrockYamlFirst`.
+    """
+
+    ENV_NAME = "DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS"
+
+    def _reload_with(self, tmp_path: Path, *, yaml_value: str | None, env_value: str | None) -> bool:
+        """Reload ``config`` under the given YAML and env values; return the resolved bool.
+
+        The module is reloaded once more with the ambient environment before
+        returning, so a failing assertion in the caller never leaves the
+        patched value behind for later tests.
+        """
+        orchestrate_block = "" if yaml_value is None else f"orchestrate:\n  inherit_user_settings: {yaml_value}\n"
+        config_path = tmp_path / "devbench.yaml"
+        config_path.write_text(f"repos:\n  example-org/git-repo:\n    default_branch: main\n{orchestrate_block}")
+        env_copy = {k: v for k, v in os.environ.items() if k != self.ENV_NAME}
+        env_copy["DEVBENCH_CONFIG_PATH"] = str(config_path)
+        if env_value is not None:
+            env_copy[self.ENV_NAME] = env_value
+        try:
+            with patch.dict(os.environ, env_copy, clear=True):
+                importlib.reload(config)
+                return config.ORCHESTRATE_INHERIT_USER_SETTINGS
+        finally:
+            importlib.reload(config)
+
+    def test_inherit_user_settings_default_is_false_with_no_env_and_no_yaml(self, tmp_path: Path) -> None:
+        from devbench.constants import DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS
+
+        resolved = self._reload_with(tmp_path, yaml_value=None, env_value=None)
+
+        assert DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS is False
+        assert resolved is False
+
+    @pytest.mark.parametrize(
+        ("yaml_value", "env_value", "expected"),
+        [
+            ("true", None, True),
+            ("false", None, False),
+            ("true", "false", False),
+            ("false", "true", True),
+            (None, "true", True),
+            (None, "off", False),
+            ("false", "YES", True),
+        ],
+    )
+    def test_inherit_user_settings_resolves_env_over_yaml_over_default(
+        self, tmp_path: Path, yaml_value: str | None, env_value: str | None, expected: bool
+    ) -> None:
+        resolved = self._reload_with(tmp_path, yaml_value=yaml_value, env_value=env_value)
+
+        assert resolved is expected
+
+    def test_inherit_user_settings_invalid_env_value_raises_naming_the_variable(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match=rf"{self.ENV_NAME} must be one of 1/0/true/false/yes/no/on/off") as exc:
+            self._reload_with(tmp_path, yaml_value="false", env_value="maybe")
+
+        assert "'maybe'" in str(exc.value)
+
+
+@pytest.mark.unit
 class TestAgentModelEnvOverrides:
     """ADR-25: DEVBENCH_AGENT_MODEL_<NAME> env vars override YAML at config-load time."""
 

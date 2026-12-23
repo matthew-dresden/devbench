@@ -1005,6 +1005,26 @@ DEFAULT_ORCHESTRATE_MAX_THINKING_TOKENS: int = 16000
 # config load rather than passed through to fail deep inside a session.
 VALID_ORCHESTRATE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
+# Whether the orchestrator SDK session loads the operator's Claude Code settings
+# (user, project and local sources).
+#
+# Left to the SDK default, an unattended run loads every one of them: the
+# operator's model, ``env`` block (including git hook variables), plugins,
+# skills, MCP servers and ``CLAUDE.md`` all apply, under ``bypassPermissions``,
+# in a session nobody is watching. The model the operator set for the run
+# (``DEVBENCH_CLAUDE_MODEL``) is then silently overridden by whatever their
+# interactive settings say. ``False`` isolates the session: no settings source
+# is loaded, only the devbench plugin is present, and the model is pinned.
+#
+# The trade-off is that the operator's own guards, which live in their
+# settings, no longer check an isolated run. ``True`` restores the inherited
+# behavior for operators who rely on them.
+#
+# Override:
+#   ``DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS``
+#     / ``orchestrate.inherit_user_settings``
+DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS: bool = False
+
 # Tag an agent writes inside a ``[BLOCKED]`` audit row when it cannot proceed
 # without a human: a decision reserved for the operator, or a repair no agent
 # tier is permitted to perform. ``reconcile-cascade`` treats an unanswered one

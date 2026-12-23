@@ -343,6 +343,10 @@
           "type": "integer",
           "minimum": 1,
           "description": "Ceiling on how many tokens one turn may spend reasoning. A turn that reasons for longer than the prompt-cache lifetime returns to a cold cache, so the whole prompt is re-uploaded and re-cached instead of read back, and the run reaches its quota limit sooner. Default: 16000."
+        },
+        "inherit_user_settings": {
+          "type": "boolean",
+          "description": "Load the operator's Claude Code settings sources into the orchestrator session (default false)."
         }
       }
     },

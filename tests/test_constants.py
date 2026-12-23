@@ -1003,3 +1003,13 @@ class TestMinutesPerHourConstant:
 
         assert "MINUTES_PER_HOUR" in vars(constants_module)
         assert constants_module.MINUTES_PER_HOUR == constants_module.SECONDS_PER_MINUTE == 60
+
+
+@pytest.mark.unit
+class TestOrchestrateInheritUserSettingsConstant:
+    """DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS keeps unattended runs isolated."""
+
+    def test_inherit_user_settings_default_is_false(self) -> None:
+        from devbench.constants import DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS
+
+        assert DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS is False

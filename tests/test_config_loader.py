@@ -4328,6 +4328,133 @@ class TestOrchestrateEffortAndThinkingBudget:
 
 
 # ---------------------------------------------------------------------------
+# orchestrate: inheriting the operator's Claude Code settings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestOrchestrateInheritUserSettings:
+    """``orchestrate.inherit_user_settings`` loads as ``None`` or a bool.
+
+    It must stay ``None`` when absent so ``config.py``'s env > YAML > default
+    chain reaches the isolated default instead of being pinned by a stray
+    ``False``. A non-boolean is rejected by the schema, at load, naming the key
+    and the file: a quoted ``"yes"`` is a string in YAML, and silently
+    coercing it would let a typo flip an unattended run between isolated and
+    inheriting the operator's settings.
+    """
+
+    @staticmethod
+    def _write(path: Path, content: str) -> Path:
+        path.write_text(textwrap.dedent(content), encoding="utf-8")
+        return path
+
+    def test_inherit_user_settings_absent_key_loads_as_none(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              max_cascade_depth: 3
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is None
+
+    def test_inherit_user_settings_absent_orchestrate_block_loads_as_none(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is None
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_inherit_user_settings_boolean_values_load_as_booleans(self, tmp_path: Path, value: bool) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            f"""\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_settings: {str(value).lower()}
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is value
+
+    def test_inherit_user_settings_coexists_with_sibling_orchestrate_keys(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              effort: low
+              inherit_user_settings: true
+              max_transport_restarts: 7
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is True
+        assert result.orchestrate.effort == "low"
+        assert result.orchestrate.max_transport_restarts == 7
+
+    @pytest.mark.parametrize("bad_value", ['"yes"', '"true"', "1", "0", "null"])
+    def test_inherit_user_settings_non_boolean_fails_schema_naming_key_and_file(
+        self, tmp_path: Path, bad_value: str
+    ) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            f"""\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_settings: {bad_value}
+            """,
+        )
+
+        with pytest.raises(ValueError, match=r"orchestrate\.inherit_user_settings") as excinfo:
+            load_runtime_config(cfg, {})
+
+        assert str(cfg) in str(excinfo.value)
+        assert "failed schema validation" in str(excinfo.value)
+
+    def test_inherit_user_settings_unknown_sibling_key_is_still_rejected(self, tmp_path: Path) -> None:
+        """Adding the key must not loosen ``additionalProperties: false``."""
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_setting: true
+            """,
+        )
+
+        with pytest.raises(ValueError, match="inherit_user_setting"):
+            load_runtime_config(cfg, {})
+
+
+# ---------------------------------------------------------------------------
 # git_ops: per-unit worktree isolation
 # ---------------------------------------------------------------------------
 

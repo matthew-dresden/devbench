@@ -9141,6 +9141,143 @@ class TestCmdStartNameFlag:
             cli._write_session_state_files(tmp_path, "../evil", 12345, [])
 
 
+class TestCmdStartSettingsIsolation:
+    """``cmd_start`` pins the model and isolates the session from user settings.
+
+    Without ``setting_sources`` the pinned ``claude-agent-sdk`` loads the
+    user, project and local Claude Code settings, so an unattended run takes
+    the operator's model, ``env`` block, plugins, skills and MCP servers instead
+    of ``DEVBENCH_CLAUDE_MODEL``. These tests assert on the keyword arguments
+    ``cmd_start`` hands to ``ClaudeAgentOptions`` and on the INFO line logged
+    before the first ``query()``.
+    """
+
+    PINNED_MODEL = "claude-pinned-orchestrator-model"
+
+    def _start(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, *, inherit: bool
+    ) -> tuple[dict[str, Any], list[list[str]]]:
+        """Run ``cmd_start`` once under a fake SDK.
+
+        Returns:
+            The keyword arguments passed to ``ClaudeAgentOptions``, and the
+            ``devbench.cli`` log messages already emitted at the moment
+            ``query()`` was called (one snapshot per call).
+        """
+        import sys
+
+        options_cls = MagicMock()
+        messages_at_query: list[list[str]] = []
+
+        async def one_message() -> object:
+            yield "test message"
+
+        def fake_query(**kwargs: object) -> object:
+            messages_at_query.append([record.getMessage() for record in caplog.records])
+            return one_message()
+
+        mock_sdk = _FakeSdkModule()
+        mock_sdk.ClaudeAgentOptions = options_cls
+        mock_sdk.query = fake_query
+
+        with (
+            caplog.at_level(logging.INFO, logger="devbench.cli"),
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli._resolve_plugin_path", return_value=tmp_path / "plugin"),
+            patch("devbench.cli.CLAUDE_MODEL", self.PINNED_MODEL),
+            patch("devbench.cli.ORCHESTRATE_INHERIT_USER_SETTINGS", inherit),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        assert options_cls.call_count == 1
+        return dict(options_cls.call_args.kwargs), messages_at_query
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_model_is_pinned_in_both_modes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        assert kwargs["model"] == self.PINNED_MODEL
+
+    @pytest.mark.unit
+    def test_setting_sources_is_an_empty_list_when_isolated(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=False)
+
+        assert "setting_sources" in kwargs
+        assert kwargs["setting_sources"] == []
+
+    @pytest.mark.unit
+    def test_setting_sources_is_omitted_when_inheriting(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=True)
+
+        assert "setting_sources" not in kwargs
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_devbench_plugin_still_loads_through_plugins(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        assert kwargs["plugins"] == [{"type": "local", "path": str(tmp_path / "plugin")}]
+        assert kwargs["permission_mode"] == "bypassPermissions"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("inherit", "expected"),
+        [
+            (
+                False,
+                "orchestrator session: Claude Code settings sources none (isolated); "
+                "model claude-pinned-orchestrator-model",
+            ),
+            (
+                True,
+                "orchestrator session: Claude Code settings sources user, project, local (inherited); "
+                "model claude-pinned-orchestrator-model",
+            ),
+        ],
+    )
+    def test_setting_sources_info_line_is_logged_once_before_the_first_query(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool, expected: str
+    ) -> None:
+        _, messages_at_query = self._start(tmp_path, caplog, inherit=inherit)
+
+        cli_records = [r for r in caplog.records if r.name == "devbench.cli" and r.getMessage() == expected]
+        assert len(cli_records) == 1
+        assert cli_records[0].levelno == logging.INFO
+        assert len(messages_at_query) == 1
+        assert expected in messages_at_query[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_kwargs_are_accepted_by_the_pinned_sdk(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        """The real ``ClaudeAgentOptions`` takes exactly what ``cmd_start`` passes.
+
+        Imported before the fake SDK is installed, so this is the pinned
+        package: a renamed or removed field fails here instead of at runtime
+        in an unattended session. An omitted ``setting_sources`` is the SDK's
+        ``None`` default, which means "load every source".
+        """
+        import claude_agent_sdk
+
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        options = claude_agent_sdk.ClaudeAgentOptions(**kwargs)
+
+        assert options.model == self.PINNED_MODEL
+        assert options.setting_sources == (None if inherit else [])
+
+
 class TestCmdStartScopeOverlap:
     """Tests for AC-192-4: scope-overlap detection + --allow-overlap flag.
 

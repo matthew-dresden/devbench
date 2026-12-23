@@ -244,8 +244,8 @@ Agents never know how repo paths are resolved. Multi-repo routing is invisible t
 
 ## Interactive vs Automated Gap
 
-With the plugin model, both modes load the same filesystem artifacts. The only difference is the
-session entry point:
+With the plugin model, both modes load the same filesystem artifacts. The differences are the
+session entry point and, by default, which Claude Code settings sources the session loads:
 
 | Concern | Interactive | Automated SDK | Gap |
 |---------|-------------|---------------|-----|
@@ -253,7 +253,7 @@ session entry point:
 | Agent/skill/hook behavior | Loaded from same filesystem artifacts | Same | None |
 | Repo context resolution | `uv run devbench` CLI via env vars | Same | None |
 | Safety hooks | `hooks/hooks.json` fires automatically | Same file fires when plugin loaded | None |
-| CLAUDE.md standards | Loaded via `settingSources` | Loaded via `settingSources` | None |
+| CLAUDE.md standards | Loaded via `settingSources` | Not loaded by default: `devbench start` isolates the session (`setting_sources=[]`); `orchestrate.inherit_user_settings: true` loads user, project and local sources | Intentional isolation default, see [`devbench-yaml-reference.md`](devbench-yaml-reference.md) |
 | Target repo CLAUDE.md | Executor agent reads it explicitly via `repo_path` | Same | None |
 
 ---
@@ -261,29 +261,38 @@ session entry point:
 ## SDK Bootstrap
 
 `uv run devbench start` (or `make start`) runs the orchestrate skill non-interactively via the
-Agent SDK:
+Agent SDK. The sketch below shows the options that decide what the session loads and which model
+it runs on; the real call is in `cmd_start` (`src/devbench/cli.py`) and also passes
+`permission_mode`, `env`, `effort` and `max_thinking_tokens`:
 
 ```python
-"""Thin SDK entry point for automated devbench execution."""
+"""Sketch of the SDK entry point for automated devbench execution."""
 import asyncio
 from pathlib import Path
 from claude_agent_sdk import query, ClaudeAgentOptions
 
 PLUGIN_PATH = Path(__file__).parent.parent.parent.parent / "plugin" / "devbench"
 
-async def run() -> None:
+async def run(model: str, inherit_user_settings: bool) -> None:
+    # Isolated by default: no settings source is loaded. Inheriting means
+    # leaving setting_sources out so the SDK default (user, project, local) applies.
+    settings_options = {} if inherit_user_settings else {"setting_sources": []}
     async for message in query(
-        prompt="Run the devbench:orchestrate skill to process the backlog until complete",
+        prompt="Run the devbench-orchestrate:orchestrate skill to process the backlog until complete",
         options=ClaudeAgentOptions(
-            setting_sources=["project"],
             plugins=[{"type": "local", "path": str(PLUGIN_PATH)}],
+            model=model,  # DEVBENCH_CLAUDE_MODEL, always passed explicitly
+            **settings_options,
         ),
     ):
         pass
-
-if __name__ == "__main__":
-    asyncio.run(run())
 ```
+
+`model` is `DEVBENCH_CLAUDE_MODEL` and `inherit_user_settings` is `orchestrate.inherit_user_settings`
+(default `false`, environment variable `DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS`). The devbench plugin
+loads in both modes because it is passed through `plugins=`, not through a settings source. The isolation
+default, what it removes and keeps, and the guard trade-off are described once in
+[`devbench-yaml-reference.md`](devbench-yaml-reference.md).
 
 The orchestrate skill and executor agent handle the full backlog lifecycle; no separate
 orchestrator or executor Python modules exist.

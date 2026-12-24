@@ -196,7 +196,13 @@ class SeededWorkspace:
 
 
 def _subprocess_env(root: Path, tmp_path: Path) -> dict[str, str]:
-    """The ambient environment without any devbench setting, plus the dummy credentials and workspace."""
+    """The ambient environment without any devbench setting, plus the dummy credentials, workspace and state dir.
+
+    ``XDG_STATE_HOME`` names a directory under ``tmp_path``, never the ambient value. Spec 2 Section 4.15
+    (E1-F0-S3-T1) adds a push broker that keeps staging repositories under ``$XDG_STATE_HOME``; no broker
+    code exists yet, so this closes the hazard in advance. Once the broker lands, the private directory
+    stops a ``devbench git-ops`` subprocess writing that staging state outside the test.
+    """
     env = {
         k: v for k, v in os.environ.items() if not k.startswith("DEVBENCH_") and k not in {"GH_TOKEN", "VIRTUAL_ENV"}
     }
@@ -207,6 +213,7 @@ def _subprocess_env(root: Path, tmp_path: Path) -> dict[str, str]:
             "DEVBENCH_CLAUDE_MODEL": "test-model",
             "GH_TOKEN": "dummy-token",
             "DEVBENCH_GH_TOKEN_FILE": str(tmp_path / "absent-token-file"),
+            "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
         }
     )
     return env

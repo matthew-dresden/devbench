@@ -16,6 +16,14 @@ layer parses, so a test run could drive an operator's status and report
 output.
 
 These tests pin the isolation itself, not a symptom of it.
+
+The push broker is covered the same way (spec 2 Section 10.2 rule 1). Spec 2 Section 4.15 has
+``devbench start`` host a push broker that keeps a socket and staging repositories under
+``$XDG_STATE_HOME`` and reads a GitHub token, so a ``cmd_start`` test running it would write under the
+real home and read the real token. ``TestConftestIsolatesPushBrokerState`` pins the per-test directory, the
+dummy token, the absent token file and the cleared ``DEVBENCH_BROKER_*`` variables;
+``TestAmbientPushBrokerStateCannotSteerTheSuite`` and ``TestPushBrokerStateDirectoryLifecycle``
+re-run that class in a child pytest to prove the override and the cleanup.
 """
 
 from __future__ import annotations
@@ -24,11 +32,71 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
+from devbench import config
+
 _ISOLATION_VARS = ("DEVBENCH_WORKSPACE_ROOT", "DEVBENCH_PROJECT_ROOT", "DEVBENCH_LOG_FILE")
+
+# The contract the push-broker fixture in conftest.py must keep. They are pinned here rather than
+# imported from conftest: a test that read the fixture's own constants could never disagree with it.
+_STATE_DIR_ROOT = Path("/tmp")
+# A Unix socket path is limited to about a hundred bytes and spec 2 Section 4.15 puts the broker's socket
+# under this directory, which rules out pytest's long temporary paths.
+_STATE_DIR_MAX_LENGTH = 40
+_DUMMY_GH_TOKEN = "dummy-token"
+_BROKER_ENV_PREFIX = "DEVBENCH_BROKER_"
+_PUSH_BROKER_CLASS = "TestConftestIsolatesPushBrokerState"
+
+# Pytest imports every test module during collection, which finishes before any fixture runs, so this
+# is the value the shell exported and not the one the push-broker fixture then installs.
+_AMBIENT_XDG_STATE_HOME = os.environ.get("XDG_STATE_HOME")
+
+# A child-pytest plugin that records the state directory each test sees once every fixture is set up.
+# It lets the parent check, after the child exits, that each directory is gone and none was reused.
+_STATE_DIR_RECORDER = """\
+import os
+from pathlib import Path
+
+
+def pytest_runtest_call(item):
+    with Path({record!r}).open("a", encoding="utf-8") as handle:
+        handle.write(os.environ["XDG_STATE_HOME"] + "\\n")
+"""
+
+
+def _run_isolation_class_in_child(
+    class_name: str,
+    env_overrides: Mapping[str, str],
+    extra_args: Sequence[str] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Run one class of this module in a child pytest that loads the real ``tests/conftest.py``.
+
+    The child runs a sibling class, never the class that launched it, so it cannot recurse. A synthetic
+    probe file would be collected without conftest, which is why the target is a class in this module.
+    """
+    env = dict(os.environ)
+    env.update(env_overrides)
+    env["DEVBENCH_ISOLATION_CHILD"] = "1"
+    repo_root = Path(__file__).resolve().parents[1]
+    target = f"tests/{Path(__file__).name}::{class_name}"
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", *extra_args],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def _state_home() -> Path:
+    value = os.environ.get("XDG_STATE_HOME")
+    assert value, "XDG_STATE_HOME must be set by conftest"
+    return Path(value)
 
 
 @pytest.mark.unit
@@ -82,26 +150,113 @@ class TestAmbientEnvironmentCannotSteerTheSuite:
         decoy_log = decoy / "orchestrator.log"
         decoy_log.write_text("pre-existing operator log line\n", encoding="utf-8")
 
-        env = dict(os.environ)
-        env["DEVBENCH_WORKSPACE_ROOT"] = str(decoy)
-        env["DEVBENCH_PROJECT_ROOT"] = str(decoy)
-        env["DEVBENCH_LOG_FILE"] = str(decoy_log)
-        env["DEVBENCH_SESSION_NAME"] = "decoy-session"
-        env.pop("DEVBENCH_ISOLATION_CHILD", None)
-        env["DEVBENCH_ISOLATION_CHILD"] = "1"
-        repo_root = Path(__file__).resolve().parents[1]
-        target = f"tests/{Path(__file__).name}::TestConftestForcesAnIsolatedWorkspace"
-
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider"],
-            cwd=repo_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
+        result = _run_isolation_class_in_child(
+            "TestConftestForcesAnIsolatedWorkspace",
+            {
+                "DEVBENCH_WORKSPACE_ROOT": str(decoy),
+                "DEVBENCH_PROJECT_ROOT": str(decoy),
+                "DEVBENCH_LOG_FILE": str(decoy_log),
+                "DEVBENCH_SESSION_NAME": "decoy-session",
+            },
         )
 
         assert result.returncode == 0, "conftest adopted the ambient workspace root:\n" + result.stdout + result.stderr
         # The decoy must be untouched: identical content, no new files.
         assert decoy_log.read_text(encoding="utf-8") == "pre-existing operator log line\n"
         assert list((decoy / ".devbench").iterdir()) == []
+
+
+@pytest.mark.unit
+class TestConftestIsolatesPushBrokerState:
+    """Every test gets a private broker state directory, a dummy token and no broker variables.
+
+    Run in-process by the suite and in a child pytest by the two classes below, which export hostile
+    ambient values first. Nothing here may launch a child pytest: the child runs this whole class.
+    """
+
+    def test_xdg_state_home_is_an_existing_empty_directory(self) -> None:
+        state_home = _state_home()
+        assert state_home.is_dir(), f"XDG_STATE_HOME={state_home} is not an existing directory"
+        assert list(state_home.iterdir()) == [], f"XDG_STATE_HOME={state_home} is not fresh"
+
+    def test_xdg_state_home_is_under_tmp(self) -> None:
+        state_home = _state_home()
+        assert state_home.is_relative_to(_STATE_DIR_ROOT), f"XDG_STATE_HOME={state_home} is outside {_STATE_DIR_ROOT}"
+
+    def test_xdg_state_home_is_short_enough_for_a_unix_socket(self) -> None:
+        state_home = str(_state_home())
+        assert len(state_home) <= _STATE_DIR_MAX_LENGTH, (
+            f"XDG_STATE_HOME={state_home} is {len(state_home)} characters, over {_STATE_DIR_MAX_LENGTH}"
+        )
+
+    def test_xdg_state_home_is_not_the_ambient_value(self) -> None:
+        assert str(_state_home()) != _AMBIENT_XDG_STATE_HOME, "conftest adopted the ambient XDG_STATE_HOME"
+
+    def test_gh_token_is_the_dummy(self) -> None:
+        assert os.environ.get("GH_TOKEN") == _DUMMY_GH_TOKEN
+
+    def test_token_file_is_an_absent_path_inside_the_state_directory(self) -> None:
+        token_file = config.GH_TOKEN_FILE
+        assert not token_file.exists(), f"{token_file} exists, so a test could read a real token from it"
+        assert token_file.is_relative_to(_state_home()), f"{token_file} is not inside the isolated state directory"
+
+    def test_get_gh_token_resolves_to_the_dummy(self) -> None:
+        """Behavioural pin: the token file is read first, so a real file would win over the env var."""
+        assert config.get_gh_token() == _DUMMY_GH_TOKEN
+
+    def test_no_broker_variable_is_set(self) -> None:
+        leaked = sorted(name for name in os.environ if name.startswith(_BROKER_ENV_PREFIX))
+        assert leaked == [], f"ambient broker variables reached the suite: {leaked}"
+
+
+@pytest.mark.unit
+class TestAmbientPushBrokerStateCannotSteerTheSuite:
+    def test_inherited_broker_state_and_token_are_overridden_not_adopted(self, tmp_path: Path) -> None:
+        """Re-run the isolation assertions in a child pytest with every hostile ambient value exported.
+
+        Same failure mode as the workspace root: a value exported by the developer's shell must be
+        replaced by conftest, not honoured. A broker adopting the decoy state directory would write its
+        socket and staging repositories into the developer's real state, and one adopting the ambient
+        token would read the developer's real credential.
+        """
+        decoy = tmp_path / "ambient-state-home"
+        decoy.mkdir()
+
+        result = _run_isolation_class_in_child(
+            _PUSH_BROKER_CLASS,
+            {
+                "XDG_STATE_HOME": str(decoy),
+                "GH_TOKEN": "hostile-ambient-gh-token",
+                "DEVBENCH_BROKER_SOCKET": str(decoy / "broker.sock"),
+                "DEVBENCH_BROKER_KEY": "hostile-ambient-broker-key",
+            },
+        )
+
+        assert result.returncode == 0, "conftest adopted ambient push broker state:\n" + result.stdout + result.stderr
+        assert list(decoy.iterdir()) == [], "the child run wrote into the ambient state directory"
+
+
+@pytest.mark.unit
+class TestPushBrokerStateDirectoryLifecycle:
+    def test_each_test_gets_its_own_directory_and_it_is_removed_at_teardown(self, tmp_path: Path) -> None:
+        """Observe the directories from outside the child, because the child cannot see its own teardown."""
+        record = tmp_path / "state-dirs.txt"
+        plugin_dir = tmp_path / "plugin"
+        plugin_dir.mkdir()
+        (plugin_dir / "state_dir_recorder.py").write_text(
+            _STATE_DIR_RECORDER.format(record=str(record)), encoding="utf-8"
+        )
+        python_path = os.pathsep.join(filter(None, [str(plugin_dir), os.environ.get("PYTHONPATH")]))
+
+        result = _run_isolation_class_in_child(
+            _PUSH_BROKER_CLASS,
+            {"PYTHONPATH": python_path},
+            extra_args=("-p", "state_dir_recorder"),
+        )
+
+        assert result.returncode == 0, "the isolation class failed in the child run:\n" + result.stdout + result.stderr
+        recorded = record.read_text(encoding="utf-8").splitlines()
+        assert len(recorded) > 1, "the child recorded fewer than two tests, so reuse cannot be detected"
+        assert len(set(recorded)) == len(recorded), f"a state directory was reused across tests: {recorded}"
+        survivors = [path for path in recorded if Path(path).exists()]
+        assert survivors == [], f"state directories survived teardown: {survivors}"

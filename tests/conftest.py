@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -60,6 +61,14 @@ from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 
 _WORKSPACE_ROOT = os.environ.get("DEVBENCH_WORKSPACE_ROOT", "/tmp/test-workspace")
 
+# Push-broker isolation (see ``_isolate_push_broker``). The dummy matches the placeholder the integration
+# conftest passes its subprocesses; it is deliberately not shaped like a real GitHub token.
+_DUMMY_GH_TOKEN = "dummy-token"
+_BROKER_ENV_PREFIX = "DEVBENCH_BROKER_"
+_PUSH_BROKER_STATE_ROOT = "/tmp"
+_PUSH_BROKER_STATE_PREFIX = "dvb-"
+_ABSENT_TOKEN_FILE_NAME = "absent-gh-token"
+
 
 @pytest.fixture(autouse=True)
 def _neutralise_transport_restart_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,6 +124,46 @@ def _neutralise_start_token_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     name, which a rename of the seam would cause.
     """
     monkeypatch.setattr("devbench.cli._token_push_errors", lambda repo_names: [], raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_push_broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give every test a private push-broker state directory and a dummy GitHub token.
+
+    Spec 2 Section 4.15 has ``devbench start`` host a push broker that keeps a socket and staging
+    repositories under ``$XDG_STATE_HOME`` and reads a GitHub token. A ``cmd_start`` test running it would
+    therefore write under the developer's home and read the developer's real token (spec 2 Section 10.2
+    rule 1). This fixture closes that hazard in advance and imports nothing the broker adds, so it holds
+    both before and after the broker lands. Per test, this fixture:
+
+    * points ``XDG_STATE_HOME`` at a fresh ``tempfile.mkdtemp`` directory directly under ``/tmp`` and
+      removes it at teardown. The directory is short on purpose: a Unix socket path is limited to about
+      a hundred bytes, which rules out pytest's long temporary paths;
+    * sets ``GH_TOKEN`` to a dummy and points ``devbench.config.GH_TOKEN_FILE`` at a path inside that
+      directory that does not exist, because ``get_gh_token`` reads the file before the environment;
+    * deletes every ``DEVBENCH_BROKER_*`` variable. Matched by prefix, so no constant is imported from
+      ``devbench.constants`` and a broker variable added later is covered without editing this fixture.
+
+    Every value is assigned, never inherited, and the fixture is suite-wide rather than opt-in, for the
+    same reasons as the workspace isolation and the fixtures above: an ambient value is the hazard, not
+    a configuration the suite may honour, and an opt-in list is one a future ``cmd_start`` test can
+    silently fail to join. That failure would be a broker writing to the real home directory, not a red
+    test.
+
+    ``tests/test_workspace_isolation.py`` pins all of this, including the override of hostile ambient
+    values and the removal of the directory.
+    """
+    state_dir = Path(tempfile.mkdtemp(prefix=_PUSH_BROKER_STATE_PREFIX, dir=_PUSH_BROKER_STATE_ROOT))
+    try:
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_dir))
+        monkeypatch.setenv("GH_TOKEN", _DUMMY_GH_TOKEN)
+        monkeypatch.setattr("devbench.config.GH_TOKEN_FILE", state_dir / _ABSENT_TOKEN_FILE_NAME)
+        ambient_broker_vars = [var for var in os.environ if var.startswith(_BROKER_ENV_PREFIX)]
+        for var in ambient_broker_vars:
+            monkeypatch.delenv(var)
+        yield
+    finally:
+        shutil.rmtree(state_dir)
 
 
 @pytest.fixture

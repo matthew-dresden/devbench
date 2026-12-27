@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import json
 import logging
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -12,13 +15,45 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 from git_identity import ensure_identity
-from test_integration.conftest import commit_file, empty_origin_clone, git, make_bare_origin
+from test_integration.conftest import (
+    ScriptedBroker,
+    commit_file,
+    empty_origin_clone,
+    git,
+    install_scripted_broker,
+    make_bare_origin,
+)
 from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
-from devbench import secret_scan
+from devbench import push_broker, secret_scan
 from devbench.github import git_ops as git_ops_module
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
 from devbench.secret_scan import Finding, SecretFindings, SecretScanError
+
+REMOTE_OPERATIONS_REPO = "example-org/git-repo"
+
+
+def install_real_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    origin: Any,
+    *,
+    remote_url: Callable[[str], str] | None = None,
+) -> push_broker.Broker:
+    """Route ``push_broker.client()`` to an in-process broker whose remote is *origin*'s bare repository.
+
+    The broker holds a dummy token and keeps its staging repositories under *tmp_path*. The remote is
+    substituted through the broker's own ``remote_url`` parameter, never through the checkout.
+    """
+    broker = push_broker.Broker(
+        repos={REMOTE_OPERATIONS_REPO: origin.clone},
+        token="dummy-token",
+        state_home=tmp_path / "state",
+        workspace_root=tmp_path / "workspace",
+        remote_url=remote_url or (lambda _repo: str(origin.bare)),
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +96,12 @@ class TestCommitAndPush:
         judge = GitOpsService()
         with pytest.raises(ValueError, match="Invalid branch name"):
             judge.commit_and_push("example-org/git-repo", tmp_path, "bad branch!", "msg", stage_all=True)
+
+    def test_rejects_a_branch_name_with_a_trailing_newline(self, tmp_path: Path) -> None:
+        """The shared branch pattern is anchored at the end of the string, so a newline cannot ride along."""
+        judge = GitOpsService()
+        with pytest.raises(ValueError, match="Invalid branch name"):
+            judge.commit_and_push("example-org/git-repo", tmp_path, "main\n", "msg", stage_all=True)
 
     def test_raises_on_git_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -321,7 +362,7 @@ class TestEnsureBranch:
         """
         Given: different branch, clean tree, target branch does not exist locally
         When: ensure_branch is called
-        Then: fetch origin is run, checkout -b uses origin/<default_branch> as base (AC-3/AC-7)
+        Then: origin is fetched through the broker, checkout -b uses origin/<default_branch> as base (AC-3/AC-7)
         """
         judge = GitOpsService()
         git_calls: list[list[str]] = []
@@ -337,12 +378,13 @@ class TestEnsureBranch:
 
         with (
             patch.object(judge, "_git", side_effect=stub),
+            patch.object(judge, "_fetch_origin") as fetch,
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
             judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
-        assert ["fetch", "origin"] in git_calls
+        fetch.assert_called_once_with("example-org/git-repo", tmp_path)
         assert ["checkout", "-b", "new-branch", "origin/main"] in git_calls
         assert ["checkout", "new-branch"] not in git_calls
 
@@ -413,6 +455,7 @@ class TestLocalOnlyMode:
 
         with (
             patch.object(judge, "_git", side_effect=stub),
+            patch.object(judge, "_fetch_origin") as fetch,
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
             patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg,
@@ -420,9 +463,7 @@ class TestLocalOnlyMode:
             mock_cfg.git_ops.local_only = True
             judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
-        assert ["fetch", "origin"] not in git_calls, (
-            "ensure_branch must NOT call 'git fetch origin' under local_only=true"
-        )
+        fetch.assert_not_called()
         assert ["checkout", "-b", "new-branch", "refs/heads/main"] in git_calls
         # Sanity: the origin-based form must NOT be used.
         assert ["checkout", "-b", "new-branch", "origin/main"] not in git_calls
@@ -498,8 +539,8 @@ class TestCreatePr:
         with pytest.raises(ValueError, match="not allowed"):
             judge.create_pr("evil/repo", "branch", "title", "body")
 
-    # _gh is invoked twice now: once for `pr list --head` (find_open_pr) and
-    # once for `pr create`. The list-call returns "[]" (no existing PR) so the
+    # _gh is invoked twice: once for the `find_open_pr` operation and
+    # once for `create_pr`. The list-call returns "[]" (no existing PR) so the
     # create path runs.
     _LIST_NO_EXISTING = (0, "[]", "")
 
@@ -513,14 +554,14 @@ class TestCreatePr:
                 (0, "https://github.com/org/repo/pull/42\n", ""),
             ],
         ):
-            url = judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "branch", "title", "body")
         assert url == "https://github.com/org/repo/pull/42"
 
     def test_raises_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", side_effect=[self._LIST_NO_EXISTING, (1, "", "error msg")]):
             with pytest.raises(RuntimeError, match="Failed to create PR"):
-                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+                judge.create_pr("example-org/git-repo", "branch", "title", "body")
 
     def test_gh_called_with_repo_flag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -529,12 +570,16 @@ class TestCreatePr:
             "_gh",
             side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
         ) as mock_gh:
-            judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "branch", "title", "body")
 
-        # Inspect the second call (the actual create); list-call kwargs already validated by find_open_pr coverage.
-        _, create_kwargs = mock_gh.call_args_list[1]
-        assert create_kwargs.get("cwd") == tmp_path
-        assert create_kwargs.get("repo") == "example-org/git-repo"
+        # Inspect the second call (the actual create); the first is find_open_pr.
+        create_args, create_kwargs = mock_gh.call_args_list[1]
+        assert create_args == ("create_pr", "example-org/git-repo")
+        assert {name: create_kwargs[name] for name in ("branch", "title", "body")} == {
+            "branch": "branch",
+            "title": "title",
+            "body": "body",
+        }
 
     def test_uses_base_branch_from_yaml_config(self, tmp_path: Path) -> None:
         """create_pr passes --base <branch> when YAML config has a default_branch."""
@@ -550,12 +595,10 @@ class TestCreatePr:
                 side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
             ) as mock_gh,
         ):
-            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body")
 
-        cmd_args, _ = mock_gh.call_args_list[1]
-        cmd = cmd_args[0]
-        base_idx = cmd.index("--base")
-        assert cmd[base_idx + 1] == "main2"
+        _, create_kwargs = mock_gh.call_args_list[1]
+        assert create_kwargs["base"] == "main2"
 
     def test_omits_base_branch_when_not_configured(self, tmp_path: Path) -> None:
         """create_pr omits --base when repo has no default_branch in YAML config."""
@@ -571,11 +614,10 @@ class TestCreatePr:
                 side_effect=[self._LIST_NO_EXISTING, (0, "https://github.com/org/repo/pull/1\n", "")],
             ) as mock_gh,
         ):
-            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            judge.create_pr("example-org/git-repo", "feature-branch", "title", "body")
 
-        cmd_args, _ = mock_gh.call_args_list[1]
-        cmd = cmd_args[0]
-        assert "--base" not in cmd
+        _, create_kwargs = mock_gh.call_args_list[1]
+        assert "base" not in create_kwargs
 
 
 class TestCreatePrExistingPrReuse:
@@ -598,33 +640,27 @@ class TestCreatePrExistingPrReuse:
             "_gh",
             return_value=(0, '[{"url":"https://github.com/org/repo/pull/20"}]', ""),
         ) as mock_gh:
-            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch")
         assert url == "https://github.com/org/repo/pull/20"
-        cmd_args, _ = mock_gh.call_args
-        assert "pr" in cmd_args[0]
-        assert "list" in cmd_args[0]
-        assert "--head" in cmd_args[0]
-        assert "branch" in cmd_args[0]
-        assert "--state" in cmd_args[0]
-        assert "open" in cmd_args[0]
+        mock_gh.assert_called_once_with("find_open_pr", "example-org/git-repo", branch="branch")
 
     def test_find_open_pr_returns_none_when_no_open_pr(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "[]", "")):
-            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch")
         assert url is None
 
     def test_find_open_pr_returns_none_on_gh_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "gh: not authenticated")):
-            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch")
         assert url is None
 
     def test_find_open_pr_returns_none_on_malformed_json(self, tmp_path: Path) -> None:
         """Defensive: future gh release that changes output format must not crash devbench."""
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "<html>", "")):
-            url = judge.find_open_pr("example-org/git-repo", "branch", repo_path=tmp_path)
+            url = judge.find_open_pr("example-org/git-repo", "branch")
         assert url is None
 
     def test_create_pr_reuses_existing_open_pr_url(self, tmp_path: Path) -> None:
@@ -633,12 +669,11 @@ class TestCreatePrExistingPrReuse:
         judge = GitOpsService()
         list_response = (0, '[{"url":"https://github.com/org/repo/pull/20"}]', "")
         with patch.object(judge, "_gh", side_effect=[list_response]) as mock_gh:
-            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body")
         assert url == "https://github.com/org/repo/pull/20"
         # Exactly one _gh call (the list call); the create call must not run.
         assert mock_gh.call_count == 1
-        cmd_args, _ = mock_gh.call_args_list[0]
-        assert "create" not in cmd_args[0]
+        assert mock_gh.call_args_list[0].args[0] == "find_open_pr"
 
     def test_create_pr_falls_through_to_create_when_no_existing(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -647,12 +682,11 @@ class TestCreatePrExistingPrReuse:
             "_gh",
             side_effect=[(0, "[]", ""), (0, "https://github.com/org/repo/pull/99\n", "")],
         ) as mock_gh:
-            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "feature-branch", "title", "body")
         assert url == "https://github.com/org/repo/pull/99"
         assert mock_gh.call_count == 2
         # Second call must be the actual create.
-        create_cmd_args, _ = mock_gh.call_args_list[1]
-        assert create_cmd_args[0][0:2] == ["pr", "create"]
+        assert mock_gh.call_args_list[1].args[0] == "create_pr"
 
 
 class TestMergePr:
@@ -666,26 +700,26 @@ class TestMergePr:
     def test_merges_successfully(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "", "")):
-            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42)
 
     def test_raises_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "merge failed")):
             with pytest.raises(RuntimeError, match="Failed to merge PR"):
-                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42)
 
     def test_gh_called_with_repo_flag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "", "")) as mock_gh:
-            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42)
 
-        _, kwargs = mock_gh.call_args
-        assert kwargs.get("cwd") == tmp_path
-        assert kwargs.get("repo") == "example-org/git-repo"
+        args, kwargs = mock_gh.call_args
+        assert args == ("merge_pr", "example-org/git-repo")
+        assert kwargs["pr"] == 42
 
-    def test_merge_pr_uses_resolved_strategy_flag(self, tmp_path: Path) -> None:
-        """Regression for #237: merge_pr passes the flag from the per-repo/top-level
-        resolved strategy, not the static global (which ignored YAML merge_strategy)."""
+    def test_merge_pr_uses_resolved_strategy(self, tmp_path: Path) -> None:
+        """Regression for #237: merge_pr passes the per-repo/top-level resolved strategy,
+        not the static global (which ignored YAML merge_strategy)."""
         from devbench.config import MergeStrategy
 
         judge = GitOpsService()
@@ -696,12 +730,11 @@ class TestMergePr:
                 return_value=MergeStrategy.REBASE,
             ) as mock_resolve,
         ):
-            judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+            judge.merge_pr("example-org/git-repo", 42)
 
         mock_resolve.assert_called_once_with("example-org/git-repo")
-        args, _ = mock_gh.call_args
-        assert "--rebase" in args[0]
-        assert "--squash" not in args[0]
+        _, kwargs = mock_gh.call_args
+        assert kwargs["strategy"] == "rebase"
 
 
 class TestCreateTag:
@@ -726,8 +759,8 @@ class TestCreateTag:
 
         assert order.mock_calls == [
             call.git(["tag", "-a", "v1.0.0", "-m", "Release 1.0"], tmp_path),
-            call.scan(tmp_path, "v1.0.0"),
-            call.push(["origin", "v1.0.0"], tmp_path, [receipt]),
+            call.scan("example-org/git-repo", tmp_path, "v1.0.0"),
+            call.push("example-org/git-repo", "tag", "v1.0.0", receipt),
         ]
 
 
@@ -768,18 +801,18 @@ class TestWaitForChecks:
         """Return a `_gh` side_effect: watch call -> head-SHA call -> N check-runs polls."""
         polls_iter = iter(check_runs_polls)
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return watch_result
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, cls._head_sha_json(head_sha), "")
-            if args and args[0] == "api":
+            if op == "check_runs":
                 try:
                     runs = next(polls_iter)
                 except StopIteration as exc:
                     raise AssertionError("check-runs API polled more times than the test stubbed") from exc
                 return (0, cls._check_runs_json(runs), "")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         return fake_gh
 
@@ -827,7 +860,7 @@ class TestWaitForChecks:
         _, kwargs = mock_gh.call_args_list[0]
         assert kwargs.get("timeout") == 999
 
-    def test_gh_called_with_repo_flag(self, tmp_path: Path) -> None:
+    def test_the_watch_names_the_repository(self, tmp_path: Path) -> None:
         from devbench.github import git_ops as git_ops_mod
 
         judge = GitOpsService()
@@ -839,8 +872,8 @@ class TestWaitForChecks:
         ):
             judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
-        _, kwargs = mock_gh.call_args_list[0]
-        assert kwargs.get("repo") == "example-org/git-repo"
+        args, _ = mock_gh.call_args_list[0]
+        assert args == ("pr_checks_watch", "example-org/git-repo")
 
     def test_no_checks_with_workflow_files_retries_then_succeeds(self, tmp_path: Path) -> None:
         """Issue #114: workflow exists but Actions has not enqueued yet.
@@ -858,17 +891,17 @@ class TestWaitForChecks:
         (workflows_dir / "ci.yml").write_text("on: push\n")
         watch_calls = {"n": 0}
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:3] == ["pr", "checks", "42"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 watch_calls["n"] += 1
                 if watch_calls["n"] == 1:
                     return (1, "", "no checks reported")
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, self._head_sha_json("sha-114-retry"), "")
-            if args and args[0] == "api":
+            if op == "check_runs":
                 return (0, self._check_runs_json([self._run("r1")]), "")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with (
             patch.object(judge, "_gh", side_effect=fake_gh),
@@ -913,13 +946,12 @@ class TestWaitForChecks:
 
         assert result is True
         calls = mock_gh.call_args_list
-        view_calls = [c for c in calls if c.args[0][:2] == ["pr", "view"]]
+        view_calls = [c for c in calls if c.args[0] == "pr_head_sha"]
         assert len(view_calls) == 1
-        assert view_calls[0].args[0] == ["pr", "view", "42", "--json", "headRefOid"]
-        api_calls = [c for c in calls if c.args[0][0] == "api"]
+        assert view_calls[0] == call("pr_head_sha", "example-org/git-repo", pr=42)
+        api_calls = [c for c in calls if c.args[0] == "check_runs"]
         assert len(api_calls) == 1
-        expected_endpoint = f"repos/example-org/git-repo/commits/{head_sha}/check-runs"
-        assert api_calls[0].args[0] == ["api", expected_endpoint, "--paginate"]
+        assert api_calls[0] == call("check_runs", "example-org/git-repo", sha=head_sha)
 
     def test_wait_for_checks_not_green_on_partial_registration(self, tmp_path: Path) -> None:
         """A check-run that first appears on a later poll resets stability. AC-1"""
@@ -945,7 +977,7 @@ class TestWaitForChecks:
             result = judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         assert result is True
-        api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
+        api_calls = [c for c in mock_gh.call_args_list if c.args[0] == "check_runs"]
         assert len(api_calls) == 3, "verdict must be withheld until the set is stable across 3 polls"
 
     def test_wait_for_checks_fail_fast_on_unstable_timeout(
@@ -974,7 +1006,7 @@ class TestWaitForChecks:
             result = judge.wait_for_checks("example-org/git-repo", 42, timeout=15, repo_path=tmp_path)
 
         assert result is False
-        api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
+        api_calls = [c for c in mock_gh.call_args_list if c.args[0] == "check_runs"]
         assert len(api_calls) == 2
         expected = (
             "wait_for_checks: PR #42 on example-org/git-repo: check set never stabilized "
@@ -1000,19 +1032,19 @@ class TestWaitForChecks:
             result = judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
 
         assert result is False
-        api_calls = [c for c in mock_gh.call_args_list if c.args[0][0] == "api"]
+        api_calls = [c for c in mock_gh.call_args_list if c.args[0] == "check_runs"]
         assert len(api_calls) == 1, "a failing conclusion must short-circuit further polling"
 
     def test_wait_for_checks_raises_when_head_sha_resolution_fails(self, tmp_path: Path) -> None:
         """A `gh pr view` failure on the head-SHA lookup surfaces loudly -- never swallowed into green."""
         judge = GitOpsService()
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (1, "", "gh: could not resolve to a PullRequest")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with (
             patch.object(judge, "_gh", side_effect=fake_gh),
@@ -1023,12 +1055,12 @@ class TestWaitForChecks:
     def test_wait_for_checks_raises_when_head_sha_json_malformed(self, tmp_path: Path) -> None:
         judge = GitOpsService()
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, "{not json", "")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with (
             patch.object(judge, "_gh", side_effect=fake_gh),
@@ -1039,12 +1071,12 @@ class TestWaitForChecks:
     def test_wait_for_checks_raises_when_head_sha_empty(self, tmp_path: Path) -> None:
         judge = GitOpsService()
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, self._head_sha_json(""), "")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with patch.object(judge, "_gh", side_effect=fake_gh), pytest.raises(RuntimeError, match="empty headRefOid"):
             judge.wait_for_checks("example-org/git-repo", 42, repo_path=tmp_path)
@@ -1052,14 +1084,14 @@ class TestWaitForChecks:
     def test_wait_for_checks_raises_when_check_runs_api_fails(self, tmp_path: Path) -> None:
         judge = GitOpsService()
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, self._head_sha_json("sha-api-fail"), "")
-            if args and args[0] == "api":
+            if op == "check_runs":
                 return (1, "", "gh: rate limited")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with (
             patch.object(judge, "_gh", side_effect=fake_gh),
@@ -1070,14 +1102,14 @@ class TestWaitForChecks:
     def test_wait_for_checks_raises_when_check_runs_json_malformed(self, tmp_path: Path) -> None:
         judge = GitOpsService()
 
-        def fake_gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-            if args[:2] == ["pr", "checks"]:
+        def fake_gh(op: str, repo: str, **_params: object) -> tuple[int, str, str]:
+            if op == "pr_checks_watch":
                 return (0, "All checks passed", "")
-            if args[:2] == ["pr", "view"]:
+            if op == "pr_head_sha":
                 return (0, self._head_sha_json("sha-bad-json"), "")
-            if args and args[0] == "api":
+            if op == "check_runs":
                 return (0, "{not json", "")
-            raise AssertionError(f"unexpected _gh call: {args}")
+            raise AssertionError(f"unexpected _gh call: {op}")
 
         with (
             patch.object(judge, "_gh", side_effect=fake_gh),
@@ -1133,6 +1165,7 @@ class TestUpdateParentSubmoduleRef:
 
         with (
             patch.object(judge, "_git", side_effect=capture_git),
+            patch.object(judge, "_fetch_origin"),
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.WORKSPACE_ROOT", tmp_path),
         ):
@@ -1140,7 +1173,7 @@ class TestUpdateParentSubmoduleRef:
 
         assert len(git_calls) == 4
         assert git_calls[0] == (["checkout", "main"], repo_path)
-        assert git_calls[1] == (["pull", "origin", "main"], repo_path)
+        assert git_calls[1] == (["merge", "refs/remotes/origin/main"], repo_path)
         assert git_calls[2] == (["add", "git-repo"], tmp_path)
         assert git_calls[3] == (["commit", "-m", "update submodule"], tmp_path)
 
@@ -1159,171 +1192,59 @@ class TestUpdateParentSubmoduleRef:
 
 
 class TestGitHelper:
-    """Test _git helper method.
-
-    #332 FR-3 / AC-9, AC-10, AC-11: ``_git()`` must authenticate on the same
-    ``GH_TOKEN`` the ``gh`` helper (:meth:`GitOpsService._gh`) already uses,
-    carried only through the subprocess environment -- never in ``argv``, a
-    remote URL, or a log line.
-    """
+    """Test _git helper method: it runs local git commands only; remote work is the broker's (spec 2 FR-15)."""
 
     def test_raises_runtime_error_on_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value="tok"),
-            patch("devbench.github.git_ops.run_command", return_value=(1, "", "fatal: error")),
-        ):
+        with patch("devbench.github.git_ops.run_command", return_value=(1, "", "fatal: error")):
             with pytest.raises(RuntimeError, match=r"git .* failed"):
                 judge._git(["status"], tmp_path)
 
     def test_returns_tuple_on_success(self, tmp_path: Path) -> None:
         judge = GitOpsService()
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value="tok"),
-            patch("devbench.github.git_ops.run_command", return_value=(0, "output", "")),
-        ):
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "output", "")):
             rc, stdout, stderr = judge._git(["status"], tmp_path)
         assert rc == 0
         assert stdout == "output"
 
-    def test_git_carries_gh_token_via_env(self, tmp_path: Path) -> None:
-        """AC-9: ``_git()`` resolves ``get_gh_token()`` and threads it through env."""
+    def test_a_local_subcommand_runs_with_the_process_environment_and_no_token(self, tmp_path: Path) -> None:
+        """A local-only subcommand (status) needs no GitHub token: it passes no environment at all."""
         judge = GitOpsService()
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value="tok-abc-123"),
-            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
-        ):
-            judge._git(["ls-remote", "origin"], tmp_path)
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run:
+            judge._git(["status"], tmp_path)
 
-        call_kwargs = mock_run.call_args.kwargs
-        assert call_kwargs["env"]["GH_TOKEN"] == "tok-abc-123"
+        assert "env" not in mock_run.call_args.kwargs
+        assert mock_run.call_args.args[0] == ["git", "status"]
 
-    def test_git_token_never_in_argv_or_remote_url(self, tmp_path: Path) -> None:
-        """AC-9: the token value never appears in any element of argv (incl. a remote URL)."""
+    def test_git_debug_log_never_contains_the_command_output_beyond_the_preview_limit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench.constants import RAW_RESPONSE_PREVIEW_CHARS
+
         judge = GitOpsService()
-        token = "tok-abc-123"
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value=token),
-            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
-        ):
-            judge._git(["ls-remote", "origin"], tmp_path)
-
-        cmd = mock_run.call_args.args[0]
-        assert all(token not in part for part in cmd), f"token leaked into argv: {cmd}"
-        assert all("@" not in part or token not in part for part in cmd), f"token leaked into a URL: {cmd}"
-
-    def test_git_debug_log_never_contains_token(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """AC-11: no log line emitted by ``_git()`` renders the token value."""
-        judge = GitOpsService()
-        token = "tok-super-secret-999"
         caplog.set_level(logging.DEBUG, logger="devbench.git_ops")
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value=token),
-            patch("devbench.github.git_ops.run_command", return_value=(0, "ok stdout", "")),
-        ):
-            judge._git(["ls-remote", "origin"], tmp_path)
-
-        assert token not in caplog.text
-
-    def test_git_failing_push_raises_with_stderr_surfaced(self, tmp_path: Path) -> None:
-        """AC-10: a failing push exits non-zero (via RuntimeError) with git's stderr surfaced."""
-        judge = GitOpsService()
-        stderr = "remote: No anonymous write access. fatal: Authentication failed for 'https://github.com/x/y.git/'"
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value="tok"),
-            patch("devbench.github.git_ops.run_command", return_value=(1, "", stderr)),
-        ):
-            with pytest.raises(RuntimeError, match="Authentication failed"):
-                judge._git(["ls-remote", "origin"], tmp_path)
-
-    def test_git_raises_when_token_unavailable(self, tmp_path: Path) -> None:
-        """A missing token fails fast at get_gh_token() before any subprocess runs, for a remote op."""
-        judge = GitOpsService()
-        with (
-            patch(
-                "devbench.github.git_ops.get_gh_token",
-                side_effect=RuntimeError("GitHub token not found. Provide it via ..."),
-            ),
-            patch("devbench.github.git_ops.run_command") as mock_run,
-        ):
-            with pytest.raises(RuntimeError, match="GitHub token not found"):
-                judge._git(["ls-remote", "origin"], tmp_path)
-        mock_run.assert_not_called()
-
-    def test_git_credential_helper_resolves_token_from_env_via_real_git(self, tmp_path: Path) -> None:
-        """The real ``credential.helper`` string _git() builds genuinely reads GH_TOKEN.
-
-        Captures the exact argv/env ``_git()`` constructs for a remote
-        subcommand (``push``), then re-executes it through git's own
-        ``credential fill`` plumbing -- the same mechanism a real ``git
-        push`` uses internally to fetch credentials -- so a shell syntax
-        bug in the inline helper (invisible to a fully-mocked test) fails
-        this test.
-        """
-        judge = GitOpsService()
-        token = "test-token-value-xyz"
-        captured_cmd: list[str] = []
-        captured_env: dict[str, str] | None = None
-
-        def _capture_run_command(
-            cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None
-        ) -> tuple[int, str, str]:
-            nonlocal captured_cmd, captured_env
-            captured_cmd = cmd
-            captured_env = env
-            return 0, "", ""
-
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value=token),
-            patch("devbench.github.git_ops.run_command", side_effect=_capture_run_command),
-        ):
-            judge._git(["ls-remote", "origin"], tmp_path)
-
-        # The first five elements are git plus two -c flags: an empty-valued
-        # credential.helper reset (so an ambient system/global helper cannot
-        # also answer, and potentially win over, this one) followed by the
-        # helper that reads GH_TOKEN. See GitOpsService._git's docstring.
-        helper_prefix = captured_cmd[:5]
-        assert helper_prefix[0] == "git"
-        assert helper_prefix[1] == "-c"
-        assert helper_prefix[2] == "credential.helper="
-        assert helper_prefix[3] == "-c"
-        assert helper_prefix[4].startswith("credential.helper=")
-
-        result = subprocess.run(
-            [*helper_prefix, "credential", "fill"],
-            input="protocol=https\nhost=github.com\n\n",
-            capture_output=True,
-            text=True,
-            env=captured_env,
-            cwd=tmp_path,
-            check=True,
-        )
-        assert f"password={token}" in result.stdout
-        assert "username=x-access-token" in result.stdout
-
-    def test_git_local_subcommand_never_calls_get_gh_token(self, tmp_path: Path) -> None:
-        """AC-E17-F2-S1-T3-1/2: a local-only subcommand (status) never resolves GH_TOKEN and runs with env=None."""
-        judge = GitOpsService()
-        with (
-            patch("devbench.github.git_ops.get_gh_token") as mock_token,
-            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
+        with patch(
+            "devbench.github.git_ops.run_command", return_value=(0, "x" * (RAW_RESPONSE_PREVIEW_CHARS + 50), "")
         ):
             judge._git(["status"], tmp_path)
 
-        mock_token.assert_not_called()
-        assert mock_run.call_args.kwargs["env"] is None
-        cmd = mock_run.call_args.args[0]
-        assert cmd == ["git", "status"]
+        assert "x" * (RAW_RESPONSE_PREVIEW_CHARS + 1) not in caplog.text
 
-    def test_git_local_add_and_commit_succeed_without_any_token(self, tmp_path: Path) -> None:
-        """AC-E17-F2-S1-T3-2: real ``git add``/``git commit`` through _git() succeed with no token resolvable.
+    def test_git_local_add_and_commit_succeed_without_any_token(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real ``git add``/``git commit`` through _git() never touch the broker or a token.
 
-        Reproduces the batch PR #334 CI symptom (get_gh_token raising
-        'GitHub token not found') and proves local subcommands never
-        trigger it: get_gh_token is patched to raise, and the two local
-        git operations must still complete against a real subprocess.
+        Reproduces the batch PR #334 CI symptom (a missing GitHub token) and proves local subcommands never
+        need one: no token is configured and the broker client raises if it is ever asked for.
         """
+        from devbench import push_broker
+
+        def refuse() -> object:
+            raise AssertionError("a local git command asked for the broker")
+
+        monkeypatch.setattr(push_broker, "client", refuse)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
         repo = tmp_path / "repo"
         repo.mkdir()
         for init_args in (
@@ -1335,14 +1256,9 @@ class TestGitHelper:
         (repo / "file.txt").write_text("hello\n")
 
         judge = GitOpsService()
-        with patch(
-            "devbench.github.git_ops.get_gh_token",
-            side_effect=RuntimeError("GitHub token not found. Provide it via ..."),
-        ) as mock_token:
-            judge._git(["add", "file.txt"], repo)
-            judge._git(["commit", "-m", "add file"], repo)
+        judge._git(["add", "file.txt"], repo)
+        judge._git(["commit", "-m", "add file"], repo)
 
-        mock_token.assert_not_called()
         log = subprocess.run(
             ["git", "-C", str(repo), "log", "--oneline"],
             capture_output=True,
@@ -1353,52 +1269,37 @@ class TestGitHelper:
 
 
 class TestGhHelper:
-    """Test _gh helper method."""
+    """``_gh`` sends one table operation to the broker and returns its ``(returncode, stdout, stderr)``."""
 
-    def test_calls_subprocess_with_token(self) -> None:
+    def test_sends_the_operation_the_repo_and_the_parameters(self, recorded_broker: ScriptedBroker) -> None:
+        recorded_broker.gh_answers["pr_head_sha"] = (0, "ok", "warn")
+
+        result = GitOpsService()._gh("pr_head_sha", "example-org/git-repo", pr=7)
+
+        assert result == (0, "ok", "warn")
+        assert recorded_broker.calls == [("gh", "pr_head_sha", {"repo": "example-org/git-repo", "pr": 7})]
+
+    def test_a_timeout_is_sent_only_when_given(self, recorded_broker: ScriptedBroker) -> None:
         judge = GitOpsService()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "ok"
-        mock_result.stderr = ""
 
-        with patch("devbench.github.git_ops.get_gh_token", return_value="test-token"):
-            with patch("devbench.github.git_ops.subprocess.run", return_value=mock_result) as mock_run:
-                rc, stdout, stderr = judge._gh(["pr", "list"])
+        judge._gh("pr_checks_watch", "example-org/git-repo", timeout=99, pr=7)
+        judge._gh("pr_checks_json", "example-org/git-repo", pr=7)
 
-        assert rc == 0
-        assert stdout == "ok"
-        call_kwargs = mock_run.call_args.kwargs
-        assert call_kwargs["env"]["GH_TOKEN"] == "test-token"
+        assert [entry[2] for entry in recorded_broker.calls] == [
+            {"repo": "example-org/git-repo", "pr": 7, "timeout": 99},
+            {"repo": "example-org/git-repo", "pr": 7},
+        ]
 
-    def test_appends_repo_flag_when_provided(self) -> None:
-        judge = GitOpsService()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = ""
-        mock_result.stderr = ""
+    def test_an_unreachable_broker_is_not_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench import push_broker
 
-        with patch("devbench.github.git_ops.get_gh_token", return_value="tok"):
-            with patch("devbench.github.git_ops.subprocess.run", return_value=mock_result) as mock_run:
-                judge._gh(["pr", "create", "--title", "T"], repo="example-org/git-repo")
+        def unavailable() -> object:
+            raise push_broker.BrokerUnavailable("/run/x/broker.sock", "ConnectionRefusedError")
 
-        cmd = mock_run.call_args.args[0]
-        assert "--repo" in cmd
-        assert "example-org/git-repo" in cmd
+        monkeypatch.setattr(push_broker, "client", unavailable)
 
-    def test_no_repo_flag_when_not_provided(self) -> None:
-        judge = GitOpsService()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = ""
-        mock_result.stderr = ""
-
-        with patch("devbench.github.git_ops.get_gh_token", return_value="tok"):
-            with patch("devbench.github.git_ops.subprocess.run", return_value=mock_result) as mock_run:
-                judge._gh(["pr", "list"])
-
-        cmd = mock_run.call_args.args[0]
-        assert "--repo" not in cmd
+        with pytest.raises(push_broker.BrokerUnavailable):
+            GitOpsService()._gh("find_open_pr", "example-org/git-repo", branch="x")
 
 
 @pytest.mark.unit
@@ -1409,7 +1310,8 @@ class TestCheckoutDefaultBranch:
         """
         Given: a repo with a default branch of 'main'
         When: checkout_default_branch is called
-        Then: git checkout <default_branch> and git pull origin <default_branch> are called
+        Then: git checkout <default_branch> runs, the branch is fetched through the broker and
+              origin/<default_branch> is merged (what git pull origin <default_branch> did)
         """
         judge = GitOpsService()
         git_calls: list[list[str]] = []
@@ -1420,16 +1322,13 @@ class TestCheckoutDefaultBranch:
 
         with (
             patch.object(judge, "_git", side_effect=capture_git),
+            patch.object(judge, "_fetch_origin") as fetch,
             patch.object(judge, "_get_default_branch", return_value="main"),
         ):
             judge.checkout_default_branch("example-org/git-repo", tmp_path)
 
-        assert ["checkout", "main"] in git_calls
-        assert ["pull", "origin", "main"] in git_calls
-        # Verify order: checkout before pull
-        checkout_idx = git_calls.index(["checkout", "main"])
-        pull_idx = git_calls.index(["pull", "origin", "main"])
-        assert checkout_idx < pull_idx
+        assert git_calls == [["checkout", "main"], ["merge", "refs/remotes/origin/main"]]
+        fetch.assert_called_once_with("example-org/git-repo", tmp_path, "main")
 
     def test_update_parent_submodule_ref_calls_checkout_default_branch(self, tmp_path: Path) -> None:
         """
@@ -1482,12 +1381,13 @@ class TestEnsureBranchNewBranchBase:
 
         with (
             patch.object(judge, "_git", side_effect=capture_git),
+            patch.object(judge, "_fetch_origin") as fetch,
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
             judge.ensure_branch("example-org/git-repo", tmp_path, "new-branch")
 
-        assert ["fetch", "origin"] in git_calls
+        fetch.assert_called_once_with("example-org/git-repo", tmp_path)
         assert ["checkout", "-b", "new-branch", "origin/main"] in git_calls
         # Plain checkout -b without the base must NOT appear
         assert ["checkout", "-b", "new-branch"] not in git_calls
@@ -1512,11 +1412,12 @@ class TestEnsureBranchNewBranchBase:
 
         with (
             patch.object(judge, "_git", side_effect=capture_git),
+            patch.object(judge, "_fetch_origin") as fetch,
             patch("devbench.github.git_ops.run_command", side_effect=run_command_responses),
         ):
             judge.ensure_branch("example-org/git-repo", tmp_path, "feature/x")
 
-        assert ["fetch", "origin"] not in git_calls
+        fetch.assert_not_called()
         assert ["checkout", "feature/x"] in git_calls
 
 
@@ -1533,7 +1434,7 @@ class TestConflictingPRError:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "GraphQL: CONFLICTING merge state")):
             with pytest.raises(ConflictingPRError):
-                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42)
 
     def test_merge_pr_raises_runtime_error_on_non_conflict_failure(self, tmp_path: Path) -> None:
         """
@@ -1544,7 +1445,7 @@ class TestConflictingPRError:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "some other error")):
             with pytest.raises(RuntimeError) as exc_info:
-                judge.merge_pr("example-org/git-repo", 42, repo_path=tmp_path)
+                judge.merge_pr("example-org/git-repo", 42)
         # Must not be a ConflictingPRError for generic failures
         assert type(exc_info.value) is RuntimeError
 
@@ -1557,7 +1458,7 @@ class TestRebaseAndForcePush:
         """
         Given: a repo with a default branch of 'main'
         When: rebase_and_force_push is called for 'feature/x'
-        Then: fetch origin, rebase origin/main, push --force-with-lease origin feature/x (AC-8)
+        Then: fetch origin through the broker, rebase origin/main, then a lease push of feature/x (AC-8)
         """
         judge = GitOpsService()
         receipt = ScanReceipt(repo_path=tmp_path, src_sha="b" * 40, commits=3)
@@ -1567,6 +1468,7 @@ class TestRebaseAndForcePush:
 
         with (
             patch.object(judge, "_git", order.git),
+            patch.object(judge, "_fetch_origin", order.fetch),
             patch.object(judge, "_get_default_branch", return_value="main"),
             patch.object(judge, "scan_before_push", order.scan),
             patch.object(judge, "_push", order.push),
@@ -1574,10 +1476,10 @@ class TestRebaseAndForcePush:
             judge.rebase_and_force_push("example-org/git-repo", tmp_path, "feature/x")
 
         assert order.mock_calls == [
-            call.git(["fetch", "origin"], tmp_path),
+            call.fetch("example-org/git-repo", tmp_path),
             call.git(["rebase", "origin/main"], tmp_path),
-            call.scan(tmp_path, "feature/x"),
-            call.push(["--force-with-lease", "origin", "feature/x"], tmp_path, [receipt]),
+            call.scan("example-org/git-repo", tmp_path, "feature/x"),
+            call.push("example-org/git-repo", "lease", "feature/x", receipt),
         ]
 
 
@@ -2026,28 +1928,28 @@ class TestGetLatestFailingRunId:
             '{"name":"lint","state":"FAILURE","link":"https://github.com/example-org/git-repo/actions/runs/12345/job/9"}]'
         )
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) == "12345"
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) == "12345"
 
     def test_returns_none_when_all_passing(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, '[{"name":"x","state":"SUCCESS","link":""}]', "")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) is None
 
     def test_returns_none_on_subprocess_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(1, "", "boom")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) is None
 
     def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "{not json", "")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) is None
 
     def test_returns_none_when_failure_has_no_run_id(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         gh_json = '[{"name":"x","state":"FAILURE","link":""}]'
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) is None
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) is None
 
     def test_skips_non_dict_entries_in_array(self, tmp_path: Path) -> None:
         # Defensive: gh API response may include non-dict entries (e.g. nulls).
@@ -2056,7 +1958,7 @@ class TestGetLatestFailingRunId:
             '[null, "string", {"name":"lint","state":"FAILURE","link":"https://github.com/x/y/actions/runs/77/job/9"}]'
         )
         with patch.object(judge, "_gh", return_value=(0, gh_json, "")):
-            assert judge.get_latest_failing_run_id("example-org/git-repo", 7, repo_path=tmp_path) == "77"
+            assert judge.get_latest_failing_run_id("example-org/git-repo", 7) == "77"
 
 
 class TestFetchRunLog:
@@ -2065,24 +1967,24 @@ class TestFetchRunLog:
     def test_returns_full_log_when_under_cap(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "short log\n", "")):
-            assert judge.fetch_run_log("example-org/git-repo", "1", 1024, repo_path=tmp_path) == "short log\n"
+            assert judge.fetch_run_log("example-org/git-repo", "1", 1024) == "short log\n"
 
     def test_trims_to_tail_when_over_cap(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         body = "head" + ("X" * 200) + "tailtail"
         with patch.object(judge, "_gh", return_value=(0, body, "")):
-            trimmed = judge.fetch_run_log("example-org/git-repo", "1", 8, repo_path=tmp_path)
+            trimmed = judge.fetch_run_log("example-org/git-repo", "1", 8)
         assert trimmed == "tailtail"
 
     def test_returns_empty_on_subprocess_failure(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(2, "", "boom")):
-            assert judge.fetch_run_log("example-org/git-repo", "1", 1024, repo_path=tmp_path) == ""
+            assert judge.fetch_run_log("example-org/git-repo", "1", 1024) == ""
 
     def test_max_bytes_zero_returns_full(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         with patch.object(judge, "_gh", return_value=(0, "abc", "")):
-            assert judge.fetch_run_log("example-org/git-repo", "1", 0, repo_path=tmp_path) == "abc"
+            assert judge.fetch_run_log("example-org/git-repo", "1", 0) == "abc"
 
 
 class TestPollPrReviewResolution:
@@ -2102,10 +2004,10 @@ class TestPollPrReviewResolution:
 
     @staticmethod
     def _patch_gh(judge: GitOpsService, view_payload: str, comments_payload: str):
-        def fake_gh(args, *_a, **_kw):
-            if args and args[0] == "pr":
+        def fake_gh(op, *_a, **_kw):
+            if op == "pr_review_state":
                 return (0, view_payload, "")
-            if args and args[0] == "api":
+            if op == "pr_review_comments":
                 return (0, comments_payload, "")
             return (1, "", "unexpected")
 
@@ -2118,7 +2020,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=("bot",),
                     decision_blocks=True,
                     settle_seconds=0,
@@ -2138,7 +2039,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=(),
                     decision_blocks=True,
                     settle_seconds=0,
@@ -2159,7 +2059,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=("github-copilot[bot]",),
                     decision_blocks=False,
                     settle_seconds=0,
@@ -2168,6 +2067,55 @@ class TestPollPrReviewResolution:
         assert resolution.resolved is False
         assert len(resolution.unresolved_comments) == 1
         assert resolution.unresolved_comments[0]["author"] == "github-copilot[bot]"
+
+    def test_an_unresolved_comment_carries_the_id_pr_reply_needs(self, tmp_path: Path) -> None:
+        """``devbench pr-reply <id> <thread-id>`` takes the review comment id, so the feedback record must hold it."""
+        judge = GitOpsService()
+        comments = [
+            {
+                "id": 987654,
+                "user": {"login": "github-copilot[bot]"},
+                "path": "src/x.py",
+                "line": 12,
+                "body": "use snake_case",
+                "created_at": "2026-12-23T10:00:00Z",
+            }
+        ]
+        with self._patch_gh(judge, self._gh_view_pr(decision="REVIEW_REQUIRED"), self._gh_comments(comments)):
+            resolution = judge.poll_pr_review_resolution(
+                "example-org/git-repo",
+                7,
+                agents=("github-copilot[bot]",),
+                decision_blocks=False,
+                settle_seconds=0,
+                poll_interval=0,
+            )
+
+        assert resolution.unresolved_comments == [
+            {
+                "id": 987654,
+                "author": "github-copilot[bot]",
+                "path": "src/x.py",
+                "line": 12,
+                "body": "use snake_case",
+                "created_at": "2026-12-23T10:00:00Z",
+            }
+        ]
+
+    def test_a_comment_without_an_id_is_recorded_with_id_zero(self, tmp_path: Path) -> None:
+        judge = GitOpsService()
+        comments = [{"user": {"login": "bot"}, "path": "a.py", "line": 1, "body": "x"}]
+        with self._patch_gh(judge, self._gh_view_pr(decision="REVIEW_REQUIRED"), self._gh_comments(comments)):
+            resolution = judge.poll_pr_review_resolution(
+                "example-org/git-repo",
+                7,
+                agents=("bot",),
+                decision_blocks=False,
+                settle_seconds=0,
+                poll_interval=0,
+            )
+
+        assert resolution.unresolved_comments[0]["id"] == 0
 
     def test_ignores_non_changes_requested_reviews(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -2180,7 +2128,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=(),
                     decision_blocks=True,
                     settle_seconds=0,
@@ -2195,7 +2142,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=("bot",),
                     decision_blocks=True,
                     settle_seconds=0,
@@ -2224,7 +2170,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=(),
                     decision_blocks=True,
                     settle_seconds=10,
@@ -2248,7 +2193,6 @@ class TestPollPrReviewResolution:
                 resolution = judge.poll_pr_review_resolution(
                     "example-org/git-repo",
                     7,
-                    repo_path=tmp_path,
                     agents=("github-copilot[bot]",),
                     decision_blocks=False,
                     settle_seconds=0,
@@ -2360,17 +2304,12 @@ class TestWaitForChecksAndClassify:
     ) -> object:
         """Classify pr_url using a stubbed _gh that returns from gh_responses.
 
-        gh_responses maps a discriminating substring of the args string to the
-        (rc, stdout, stderr) tuple to return.  Falls through to (1, '', '') when
-        no key matches.
+        gh_responses maps a broker operation name to the (rc, stdout, stderr) tuple
+        to return.  Falls through to (1, '', '') when no key matches.
         """
 
-        def fake_gh(args: list[str], **kwargs: object) -> tuple[int, str, str]:
-            joined = " ".join(args)
-            for key, response in gh_responses.items():
-                if key in joined:
-                    return response
-            return (1, "", "")
+        def fake_gh(op: str, repo: str, **kwargs: object) -> tuple[int, str, str]:
+            return gh_responses.get(op, (1, "", ""))
 
         with (
             patch.object(judge, "wait_for_checks", return_value=False),
@@ -2427,8 +2366,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("9999"), ""),
-                "run view": (0, self._run_log_with_marker("[E3-F2-S1-T5]"), ""),
+                "pr_checks_json": (0, self._one_failing_check_json("9999"), ""),
+                "run_log_failed": (0, self._run_log_with_marker("[E3-F2-S1-T5]"), ""),
             },
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
@@ -2443,8 +2382,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("1001"), ""),
-                "run view": (0, "[E5-F1-S1-T2] commit abc\nrest of output", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("1001"), ""),
+                "run_log_failed": (0, "[E5-F1-S1-T2] commit abc\nrest of output", ""),
             },
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
@@ -2459,8 +2398,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("2002", "TIMED_OUT"), ""),
-                "run view": (0, "line1\nline2 prefix [E10-F3-S2-T1] commit xyz suffix\nline3", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("2002", "TIMED_OUT"), ""),
+                "run_log_failed": (0, "line1\nline2 prefix [E10-F3-S2-T1] commit xyz suffix\nline3", ""),
             },
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
@@ -2475,8 +2414,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("3003"), ""),
-                "run view": (0, "line1\nline2\nstep result=fail [E7-F1-S1-T1]", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("3003"), ""),
+                "run_log_failed": (0, "line1\nline2\nstep result=fail [E7-F1-S1-T1]", ""),
             },
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
@@ -2495,8 +2434,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("5005"), ""),
-                "run view": (0, "step 1: checkout\nstep 2: test run\nFAIL: test_foo failed\nno marker", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("5005"), ""),
+                "run_log_failed": (0, "step 1: checkout\nstep 2: test run\nFAIL: test_foo failed\nno marker", ""),
             },
         )
         assert result is CIResult.FAILED_UNKNOWN
@@ -2510,8 +2449,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("6006"), ""),
-                "run view": (0, "[E1-F1-S1-T1] commit aaa\n[E2-F1-S1-T2] commit bbb\nFAIL", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("6006"), ""),
+                "run_log_failed": (0, "[E1-F1-S1-T1] commit aaa\n[E2-F1-S1-T2] commit bbb\nFAIL", ""),
             },
         )
         assert result is CIResult.FAILED_UNKNOWN
@@ -2525,8 +2464,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("7007"), ""),
-                "run view": (1, "", "error fetching log"),
+                "pr_checks_json": (0, self._one_failing_check_json("7007"), ""),
+                "run_log_failed": (1, "", "error fetching log"),
             },
         )
         assert result is CIResult.FAILED_UNKNOWN
@@ -2542,7 +2481,7 @@ class TestWaitForChecksAndClassify:
             judge,
             pr_url,
             tmp_path,
-            {"--json name,state,link": (0, checks_json, "")},
+            {"pr_checks_json": (0, checks_json, "")},
         )
         assert result is CIResult.FAILED_UNKNOWN
 
@@ -2554,7 +2493,7 @@ class TestWaitForChecksAndClassify:
             judge,
             pr_url,
             tmp_path,
-            {"--json name,state,link": (1, "", "error")},
+            {"pr_checks_json": (1, "", "error")},
         )
         assert result is CIResult.FAILED_UNKNOWN
 
@@ -2566,7 +2505,7 @@ class TestWaitForChecksAndClassify:
             judge,
             pr_url,
             tmp_path,
-            {"--json name,state,link": (0, "not valid json {{{", "")},
+            {"pr_checks_json": (0, "not valid json {{{", "")},
         )
         assert result is CIResult.FAILED_UNKNOWN
 
@@ -2605,8 +2544,8 @@ class TestWaitForChecksAndClassify:
             pr_url,
             tmp_path,
             {
-                "--json name,state,link": (0, self._one_failing_check_json("8008"), ""),
-                "run view": (0, "[E4-F2-S1-T3] commit aaa\n[E4-F2-S1-T3] commit bbb", ""),
+                "pr_checks_json": (0, self._one_failing_check_json("8008"), ""),
+                "run_log_failed": (0, "[E4-F2-S1-T3] commit aaa\n[E4-F2-S1-T3] commit bbb", ""),
             },
         )
         assert isinstance(result, CIResult.FAILED_KNOWN_TASK)
@@ -2644,18 +2583,18 @@ def _push_literal_contexts(source: str) -> set[str]:
 
 @pytest.mark.unit
 class TestPushLiteralStructure:
-    """AC-34: the string "push" appears only where an upload is gated or a push is refused."""
+    """AC-34: the string "push" appears only in the set of remote subcommands ``_git`` refuses."""
 
     SOURCE_PATH: ClassVar[Path] = Path(__file__).resolve().parents[2] / "src" / "devbench" / "github" / "git_ops.py"
-    ALLOWED: ClassVar[set[str]] = {"_push", "_REMOTE_GIT_SUBCOMMANDS", "_git", "delete_remote_checkpoint"}
+    ALLOWED: ClassVar[set[str]] = {"_REMOTE_GIT_SUBCOMMANDS"}
 
-    def test_the_push_literal_is_confined_to_the_gate(self) -> None:
+    def test_the_push_literal_is_confined_to_the_refusal(self) -> None:
         contexts = _push_literal_contexts(self.SOURCE_PATH.read_text(encoding="utf-8"))
 
         assert contexts <= self.ALLOWED, (
-            f"the string 'push' appears outside the gate: {sorted(contexts - self.ALLOWED)}"
+            f"the string 'push' appears outside the refusal: {sorted(contexts - self.ALLOWED)}"
         )
-        assert {"_push", "_git", "_REMOTE_GIT_SUBCOMMANDS"} <= contexts
+        assert contexts == {"_REMOTE_GIT_SUBCOMMANDS"}
 
     @pytest.mark.parametrize(
         ("source", "expected"),
@@ -2678,10 +2617,10 @@ class TestPushLiteralStructure:
 
 @pytest.fixture
 def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """A local bare ``origin`` and a clone with a pushed baseline; credentials are a dummy."""
-    monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
+    """A local bare ``origin``, a clone with a pushed baseline and an in-process broker pushing to that bare repo."""
     origin = make_bare_origin(tmp_path)
-    return SimpleNamespace(tmp_path=tmp_path, bare=origin.bare, clone=origin.clone, base=origin.base)
+    broker = install_real_broker(monkeypatch, tmp_path, origin)
+    return SimpleNamespace(tmp_path=tmp_path, bare=origin.bare, clone=origin.clone, base=origin.base, broker=broker)
 
 
 @pytest.mark.unit
@@ -2695,7 +2634,7 @@ class TestScanBeforePush:
         first = commit_file(remote.clone, "one.txt", "content\n", "first unpushed")
         tip = commit_file(remote.clone, "two.txt", "content\n", "second unpushed")
 
-        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert receipt == ScanReceipt(repo_path=remote.clone, src_sha=tip, commits=2)
         scanner.verify_scanner.assert_called_once_with()
@@ -2713,7 +2652,7 @@ class TestScanBeforePush:
         subprocess.run(["git", "-C", str(remote.bare), "update-ref", "-d", "refs/heads/feature/x"], check=True)
         assert git(remote.clone, "rev-parse", "refs/remotes/origin/feature/x") == tip
 
-        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert receipt.commits == 2
         scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=2, timeout=None)
@@ -2721,7 +2660,7 @@ class TestScanBeforePush:
     def test_an_up_to_date_branch_returns_a_zero_commit_receipt_without_scanning(
         self, remote: SimpleNamespace, scanner: SimpleNamespace
     ) -> None:
-        receipt = GitOpsService().scan_before_push(remote.clone, "main")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "main")
 
         assert receipt == ScanReceipt(repo_path=remote.clone, src_sha=remote.base, commits=0)
         scanner.verify_scanner.assert_called_once_with()
@@ -2741,7 +2680,7 @@ class TestScanBeforePush:
         git(remote.clone, "checkout", "-q", "-b", "feature/x")
         tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
 
-        receipt = GitOpsService().scan_before_push(remote.clone, "feature/x")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert receipt.commits == 1
         scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=1, timeout=None)
@@ -2749,12 +2688,12 @@ class TestScanBeforePush:
     def test_a_first_push_to_an_empty_remote_scans_the_whole_history(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scanner: SimpleNamespace
     ) -> None:
-        monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
-        _, clone = empty_origin_clone(tmp_path)
+        bare, clone = empty_origin_clone(tmp_path)
+        install_real_broker(monkeypatch, tmp_path, SimpleNamespace(bare=bare, clone=clone))
         commit_file(clone, "a.txt", "content\n", "one")
         tip = commit_file(clone, "b.txt", "content\n", "two")
 
-        receipt = GitOpsService().scan_before_push(clone, "main")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, clone, "main")
 
         assert receipt.commits == 2
         scanner.scan_range.assert_called_once_with(clone, tip, [], expected_commits=2, timeout=None)
@@ -2767,18 +2706,18 @@ class TestScanBeforePush:
         git(remote.clone, "merge", "-q", "--no-ff", "-m", "merge side", "side")
 
         with pytest.raises(SecretScanError, match="merge commit in push range"):
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         scanner.scan_range.assert_not_called()
 
     def test_an_unresolvable_source_is_a_scan_error(self, remote: SimpleNamespace) -> None:
         with pytest.raises(SecretScanError, match="cannot be resolved"):
-            GitOpsService().scan_before_push(remote.clone, "no-such-branch")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "no-such-branch")
 
     @pytest.mark.parametrize("source", ["-x", "--all", ""])
     def test_a_source_that_is_not_a_revision_name_is_refused(self, remote: SimpleNamespace, source: str) -> None:
         with pytest.raises(SecretScanError, match="not a revision name"):
-            GitOpsService().scan_before_push(remote.clone, source)
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, source)
 
     def test_an_annotated_tag_is_resolved_to_the_tag_object_and_scanned_as_its_commit(
         self, remote: SimpleNamespace, scanner: SimpleNamespace
@@ -2788,7 +2727,7 @@ class TestScanBeforePush:
         tag_object = git(remote.clone, "rev-parse", "v1")
         assert tag_object != tip
 
-        receipt = GitOpsService().scan_before_push(remote.clone, "v1")
+        receipt = GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "v1")
 
         assert receipt.src_sha == tag_object
         assert receipt.commits == 1
@@ -2798,7 +2737,7 @@ class TestScanBeforePush:
         git(remote.clone, "checkout", "-q", "-b", "feature/x")
         tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
 
-        GitOpsService().scan_before_push(remote.clone, "feature/x", timeout=20)
+        GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x", timeout=20)
 
         scanner.scan_range.assert_called_once_with(remote.clone, tip, [remote.base], expected_commits=1, timeout=20)
         assert scanner.scan_commit_messages.call_args.kwargs == {"timeout": 20}
@@ -2810,7 +2749,7 @@ class TestScanBeforePush:
         tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
         caplog.set_level(logging.INFO, logger="devbench.github.git_ops")
 
-        GitOpsService().scan_before_push(remote.clone, "feature/x")
+        GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert f"[SECRET_SCAN_PASSED] {tip[:7]} commits=1" in caplog.text
 
@@ -2823,7 +2762,7 @@ class TestScanBeforePush:
         scanner.scan_range.return_value = (finding,)
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert raised.value.findings == (finding,)
         assert raised.value.source == "push-range"
@@ -2837,7 +2776,7 @@ class TestScanBeforePush:
         scanner.scan_commit_messages.return_value = (finding,)
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert raised.value.findings == (finding,)
         assert raised.value.source == "commit-message"
@@ -2853,7 +2792,7 @@ class TestScanBeforePush:
         scanner.scan_commit_messages.return_value = (in_message,)
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert raised.value.findings == (in_content, in_message)
         assert raised.value.source == "push-range"
@@ -2866,7 +2805,7 @@ class TestScanBeforePush:
         scanner.scan_range.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 1 were expected")
 
         with pytest.raises(SecretScanError, match="scanned 0 commit"):
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
     def test_a_missing_scanner_stops_the_gate_before_any_git_work(
         self, remote: SimpleNamespace, scanner: SimpleNamespace
@@ -2874,15 +2813,22 @@ class TestScanBeforePush:
         scanner.verify_scanner.side_effect = secret_scan.SecretScanUnavailable("gitleaks is required")
 
         with pytest.raises(secret_scan.SecretScanUnavailable):
-            GitOpsService().scan_before_push(remote.clone, "main")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "main")
 
         scanner.scan_range.assert_not_called()
 
-    def test_an_unreachable_remote_is_a_git_failure_not_a_scan_outcome(self, remote: SimpleNamespace) -> None:
-        git(remote.clone, "remote", "set-url", "origin", str(remote.tmp_path / "does-not-exist.git"))
+    def test_an_unreachable_remote_is_a_git_failure_not_a_scan_outcome(
+        self, remote: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        install_real_broker(
+            monkeypatch,
+            remote.tmp_path,
+            remote,
+            remote_url=lambda _repo: str(remote.tmp_path / "does-not-exist.git"),
+        )
 
         with pytest.raises(RuntimeError, match="ls-remote"):
-            GitOpsService().scan_before_push(remote.clone, "main")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "main")
 
 
 @pytest.mark.unit
@@ -2894,8 +2840,14 @@ class TestScanBeforePushFailsClosedOnUnexpectedGitOutput:
     RECORD = "\x1e"
 
     @staticmethod
-    def _git_prints(monkeypatch: pytest.MonkeyPatch, subcommand: str, stdout: str) -> None:
-        """Make ``GitOpsService._git`` answer *subcommand* with *stdout*; every other command runs for real."""
+    def _git_prints(monkeypatch: pytest.MonkeyPatch, remote: SimpleNamespace, subcommand: str, stdout: str) -> None:
+        """Make *subcommand* print *stdout*; every other command runs for real.
+
+        ``ls-remote`` is the broker's now, so its listing is answered by the broker; the rest is local git.
+        """
+        if subcommand == "ls-remote":
+            monkeypatch.setattr(remote.broker, "ls_remote", lambda _repo, _patterns: stdout)
+            return
         real = GitOpsService._git
 
         def answer(self: GitOpsService, args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
@@ -2952,17 +2904,17 @@ class TestScanBeforePushFailsClosedOnUnexpectedGitOutput:
     ) -> None:
         git(remote.clone, "checkout", "-q", "-b", "feature/x")
         commit_file(remote.clone, "one.txt", "content\n", "mine")
-        self._git_prints(monkeypatch, subcommand, stdout)
+        self._git_prints(monkeypatch, remote, subcommand, stdout)
 
         with pytest.raises(SecretScanError, match=reason):
-            GitOpsService().scan_before_push(remote.clone, "feature/x")
+            GitOpsService().scan_before_push(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         scanner.scan_commit_messages.assert_not_called()
 
 
 @pytest.mark.unit
 class TestGitPushGuard:
-    """AC-34: ``_git`` refuses every push argv except the exact checkpoint delete form."""
+    """AC-34: ``_git`` refuses every push argv; the exact checkpoint delete form goes to the broker, not to git."""
 
     @pytest.mark.parametrize(
         "args",
@@ -2987,21 +2939,22 @@ class TestGitPushGuard:
     )
     def test_refuses_every_other_push_form(self, tmp_path: Path, args: list[str]) -> None:
         with patch("devbench.github.git_ops.run_command") as mock_run:
-            with pytest.raises(RuntimeError, match=r"push must go through GitOpsService\._push"):
+            with pytest.raises(RuntimeError, match=r"git push must go through push_broker\.client\(\)"):
                 GitOpsService()._git(args, tmp_path)
 
         mock_run.assert_not_called()
 
-    def test_allows_the_exact_checkpoint_delete_form(self, tmp_path: Path) -> None:
-        with (
-            patch("devbench.github.git_ops.get_gh_token", return_value="dummy-token"),
-            patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as mock_run,
-        ):
-            GitOpsService()._git(CHECKPOINT_DELETE, tmp_path)
+    def test_the_exact_checkpoint_delete_form_never_runs_git_and_asks_the_broker(
+        self, tmp_path: Path, recorded_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, tmp_path)
 
-        cmd = mock_run.call_args.args[0]
-        assert cmd[-4:] == CHECKPOINT_DELETE
-        assert mock_run.call_args.kwargs["env"]["GH_TOKEN"] == "dummy-token"
+        with patch("devbench.github.git_ops.run_command") as mock_run:
+            result = GitOpsService()._git(CHECKPOINT_DELETE, tmp_path)
+
+        mock_run.assert_not_called()
+        assert result == (0, "", "")
+        assert recorded_broker.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, "E1-F1-S1-T1")]
 
     @pytest.mark.parametrize("args", [["stash", "push", "--message", "m"], ["log", "--grep", "push"], ["status"]])
     def test_other_subcommands_are_not_affected(self, tmp_path: Path, args: list[str]) -> None:
@@ -3025,169 +2978,90 @@ class TestGitPushGuard:
         assert "input_text" not in mock_run.call_args.kwargs
 
 
-@pytest.fixture
-def pushes(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Intercept the one network call (the push itself) and record its argv; every other git call runs for real."""
-    from devbench.github import git_ops
-
-    real = git_ops.run_command
-    recorded: list[list[str]] = []
-
-    def intercept(cmd: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
-        if "push" in cmd:
-            recorded.append(cmd)
-            return (0, "", "")
-        return real(cmd, *args, **kwargs)
-
-    monkeypatch.setattr(git_ops, "run_command", intercept)
-    return recorded
-
-
 @pytest.mark.unit
 class TestPush:
-    """AC-34: ``_push`` is the only upload path and re-checks every source against a receipt."""
+    """AC-34: ``_push`` is the only upload request; it re-checks the ref against its receipt, then asks the broker."""
 
     def _scanned(self, remote: SimpleNamespace, branch: str = "feature/x") -> ScanReceipt:
+        """A branch with one commit and the receipt a clean scan of it would have returned."""
         git(remote.clone, "checkout", "-q", "-b", branch)
-        commit_file(remote.clone, "one.txt", "content\n", "mine")
-        return GitOpsService().scan_before_push(remote.clone, branch)
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        return ScanReceipt(repo_path=remote.clone, src_sha=tip, commits=1)
 
-    def test_pushes_when_every_source_matches_a_receipt(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
+    def test_asks_the_broker_for_the_object_the_receipt_scanned(
+        self, remote: SimpleNamespace, recorded_broker: ScriptedBroker
+    ) -> None:
         receipt = self._scanned(remote)
 
-        GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+        GitOpsService()._push(REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt)
 
-        assert [cmd[-3:] for cmd in pushes] == [["push", "origin", "feature/x"]]
-        assert pushes[0][0] == "git"
+        assert recorded_broker.calls == [("push", REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt.src_sha)]
 
     def test_a_real_push_lands_on_the_bare_origin(self, remote: SimpleNamespace) -> None:
         receipt = self._scanned(remote)
 
-        GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+        GitOpsService()._push(REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt)
 
         advertised = subprocess.run(["git", "ls-remote", str(remote.bare)], capture_output=True, text=True, check=True)
         assert f"{receipt.src_sha}\trefs/heads/feature/x" in advertised.stdout
 
-    def test_forwards_the_timeout(self, remote: SimpleNamespace) -> None:
+    @pytest.mark.parametrize(
+        ("kind", "namespace"),
+        [pytest.param("branch", "heads"), pytest.param("lease", "heads"), pytest.param("tag", "tags")],
+    )
+    def test_each_kind_resolves_its_own_ref_namespace(
+        self, remote: SimpleNamespace, recorded_broker: ScriptedBroker, kind: str, namespace: str
+    ) -> None:
         receipt = self._scanned(remote)
-        judge = GitOpsService()
-        real = judge._run_git
-        seen: list[int | None] = []
+        git(remote.clone, "tag", "-a", "feature/x", "-m", "same name as the branch")
+        tag_object = git(remote.clone, "rev-parse", "refs/tags/feature/x")
+        scanned = ScanReceipt(
+            repo_path=remote.clone,
+            src_sha=tag_object if namespace == "tags" else receipt.src_sha,
+            commits=1,
+        )
 
-        def spy(args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
-            if args[0] == "push":
-                seen.append(kwargs.get("timeout"))
-                return (0, "", "")
-            return real(args, cwd, **kwargs)
+        GitOpsService()._push(REMOTE_OPERATIONS_REPO, kind, "feature/x", scanned)
 
-        with patch.object(judge, "_run_git", side_effect=spy):
-            judge._push(["origin", "feature/x"], remote.clone, [receipt], timeout=20)
+        assert recorded_broker.calls == [("push", REMOTE_OPERATIONS_REPO, kind, "feature/x", scanned.src_sha)]
 
-        assert seen == [20]
-
-    def test_refuses_when_the_source_moved_after_the_scan(
-        self, remote: SimpleNamespace, pushes: list[list[str]]
+    def test_refuses_when_the_ref_moved_after_the_scan(
+        self, remote: SimpleNamespace, recorded_broker: ScriptedBroker
     ) -> None:
         receipt = self._scanned(remote)
         commit_file(remote.clone, "late.txt", "content\n", "added after the scan")
 
         with pytest.raises(SecretScanError, match="push source changed after scan"):
-            GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+            GitOpsService()._push(REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt)
 
-        assert pushes == []
+        assert recorded_broker.calls == []
 
-    def test_refuses_a_source_that_has_no_receipt(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
-        receipt = self._scanned(remote)
-        git(remote.clone, "checkout", "-q", "-b", "other", "main")
-        commit_file(remote.clone, "unscanned.txt", "content\n", "never scanned")
-
-        with pytest.raises(SecretScanError, match="push source changed after scan"):
-            GitOpsService()._push(["origin", "other"], remote.clone, [receipt])
-
-        assert pushes == []
-
-    def test_a_second_name_for_a_scanned_commit_needs_no_new_scan(
-        self, remote: SimpleNamespace, pushes: list[list[str]]
+    def test_refuses_a_ref_that_no_longer_resolves(
+        self, remote: SimpleNamespace, recorded_broker: ScriptedBroker
     ) -> None:
-        receipt = self._scanned(remote)
-        git(remote.clone, "branch", "alias")
-
-        GitOpsService()._push(["origin", "alias"], remote.clone, [receipt])
-
-        assert [cmd[-3:] for cmd in pushes] == [["push", "origin", "alias"]]
-
-    def test_refuses_a_receipt_for_another_repository(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
-        receipt = self._scanned(remote)
-        foreign = ScanReceipt(repo_path=remote.tmp_path / "elsewhere", src_sha=receipt.src_sha, commits=1)
-
-        with pytest.raises(SecretScanError, match="push source changed after scan"):
-            GitOpsService()._push(["origin", "feature/x"], remote.clone, [foreign])
-
-        assert pushes == []
-
-    def test_refuses_a_source_that_no_longer_resolves(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
         receipt = self._scanned(remote)
         git(remote.clone, "checkout", "-q", "main")
         git(remote.clone, "branch", "-q", "-D", "feature/x")
 
         with pytest.raises(SecretScanError, match="cannot be resolved"):
-            GitOpsService()._push(["origin", "feature/x"], remote.clone, [receipt])
+            GitOpsService()._push(REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt)
 
-        assert pushes == []
+        assert recorded_broker.calls == []
 
-    def test_allows_force_with_lease_for_a_scanned_source(
-        self, remote: SimpleNamespace, pushes: list[list[str]]
+    def test_a_broker_refusal_reaches_the_caller(
+        self, remote: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         receipt = self._scanned(remote)
-
-        GitOpsService()._push(["--force-with-lease", "origin", "feature/x"], remote.clone, [receipt])
-
-        assert [cmd[-4:] for cmd in pushes] == [["push", "--force-with-lease", "origin", "feature/x"]]
-
-    def test_allows_a_lease_with_an_expected_value(self, remote: SimpleNamespace, pushes: list[list[str]]) -> None:
-        receipt = self._scanned(remote)
-
-        GitOpsService()._push(["--force-with-lease=feature/x:abc", "origin", "feature/x"], remote.clone, [receipt])
-
-        assert pushes[0][-4:] == ["push", "--force-with-lease=feature/x:abc", "origin", "feature/x"]
-
-    def test_validates_the_source_side_of_a_src_dst_refspec(
-        self, remote: SimpleNamespace, pushes: list[list[str]]
-    ) -> None:
-        receipt = self._scanned(remote)
-
-        GitOpsService()._push(["origin", "feature/x:refs/heads/renamed"], remote.clone, [receipt])
-
-        assert pushes[0][-3:] == ["push", "origin", "feature/x:refs/heads/renamed"]
-
-    @pytest.mark.parametrize(
-        ("args", "reason"),
-        [
-            pytest.param([], "no remote", id="empty"),
-            pytest.param(["origin"], "explicit refspec", id="no-refspec"),
-            pytest.param(["--all", "origin"], "option '--all'", id="all"),
-            pytest.param(["--mirror", "origin"], "option '--mirror'", id="mirror"),
-            pytest.param(["--tags", "origin"], "option '--tags'", id="tags"),
-            pytest.param(["--follow-tags", "origin", "feature/x"], "option '--follow-tags'", id="follow-tags"),
-            pytest.param(["--delete", "origin", "feature/x"], "option '--delete'", id="delete"),
-            pytest.param(["--force", "origin", "feature/x"], "option '--force'", id="force"),
-            pytest.param(["-f", "origin", "feature/x"], "option '-f'", id="short-force"),
-            pytest.param(["origin", "+feature/x"], "forced refspec", id="plus-refspec"),
-            pytest.param(["origin", ":feature/x"], "no source", id="delete-refspec"),
-            pytest.param(
-                ["--receive-pack=evil", "origin", "feature/x"], "option '--receive-pack=evil'", id="receive-pack"
+        monkeypatch.setattr(
+            remote.broker,
+            "push",
+            MagicMock(
+                side_effect=SecretFindings((Finding("github-pat", "a.py", 1, SHA_1, "push-range"),), "push-range")
             ),
-        ],
-    )
-    def test_refuses_push_shapes_the_receipts_cannot_cover(
-        self, remote: SimpleNamespace, pushes: list[list[str]], args: list[str], reason: str
-    ) -> None:
-        receipt = self._scanned(remote)
+        )
 
-        with pytest.raises(RuntimeError, match=f"_push refuses.*{reason}"):
-            GitOpsService()._push(args, remote.clone, [receipt])
-
-        assert pushes == []
+        with pytest.raises(SecretFindings):
+            GitOpsService()._push(REMOTE_OPERATIONS_REPO, "branch", "feature/x", receipt)
 
 
 @pytest.mark.unit
@@ -3207,11 +3081,11 @@ class TestPushBranch:
             judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
 
         assert order.mock_calls == [
-            call.scan(tmp_path, "feature/x"),
-            call.push(["origin", "feature/x"], tmp_path, [receipt]),
+            call.scan("example-org/git-repo", tmp_path, "feature/x"),
+            call.push("example-org/git-repo", "branch", "feature/x", receipt),
         ]
 
-    def test_never_adds_a_force_flag_or_a_broad_push_option(self, tmp_path: Path) -> None:
+    def test_pushes_a_plain_branch_never_a_lease_or_a_tag(self, tmp_path: Path) -> None:
         judge = GitOpsService()
         receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=0)
 
@@ -3221,9 +3095,7 @@ class TestPushBranch:
         ):
             judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
 
-        (pushed_args, _, _), _ = mock_push.call_args
-        assert pushed_args == ["origin", "feature/x"]
-        assert not any(arg.startswith(("-", "+")) for arg in pushed_args)
+        mock_push.assert_called_once_with("example-org/git-repo", "branch", "feature/x", receipt)
 
     def test_a_finding_stops_the_push(self, tmp_path: Path) -> None:
         judge = GitOpsService()
@@ -3301,8 +3173,8 @@ class TestCommitAndPushRoutesEveryPushThroughTheGate:
             judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
 
         assert order.mock_calls == [
-            call.scan(tmp_path, "feature/x"),
-            call.push(["origin", "feature/x"], tmp_path, [receipt]),
+            call.scan("example-org/git-repo", tmp_path, "feature/x"),
+            call.push("example-org/git-repo", "branch", "feature/x", receipt),
         ]
         assert not any(c and c[0] == "push" for c in git_calls)
 
@@ -3443,12 +3315,12 @@ class TestCreatePrTextScan:
         scanner.scan_text.side_effect = record_scan
         gh_calls = [self.NO_EXISTING_PR, (0, "https://github.com/org/repo/pull/7\n", "")]
 
-        def gh(args: list[str], **kwargs: object) -> tuple[int, str, str]:
-            order.gh(args[:2])
+        def gh(op: str, repo: str, **kwargs: object) -> tuple[int, str, str]:
+            order.gh(op)
             return gh_calls.pop(0)
 
         with patch.object(judge, "_gh", side_effect=gh):
-            url = judge.create_pr("example-org/git-repo", "branch", "the title", "the body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "branch", "the title", "the body")
 
         assert url == "https://github.com/org/repo/pull/7"
         (text,), kwargs = scanner.scan_text.call_args
@@ -3456,9 +3328,9 @@ class TestCreatePrTextScan:
         assert "the body" in text
         assert kwargs == {"source": "pr-text"}
         assert order.mock_calls == [
-            call.gh(["pr", "list"]),
+            call.gh("find_open_pr"),
             call.scan(text, source="pr-text"),
-            call.gh(["pr", "create"]),
+            call.gh("create_pr"),
         ]
 
     def test_a_finding_refuses_the_pull_request(self, tmp_path: Path, scanner: SimpleNamespace) -> None:
@@ -3468,11 +3340,11 @@ class TestCreatePrTextScan:
 
         with patch.object(judge, "_gh", return_value=self.NO_EXISTING_PR) as mock_gh:
             with pytest.raises(SecretFindings) as raised:
-                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+                judge.create_pr("example-org/git-repo", "branch", "title", "body")
 
         assert raised.value.findings == (finding,)
         assert raised.value.source == "pr-text"
-        assert [c.args[0][:2] for c in mock_gh.call_args_list] == [["pr", "list"]]
+        assert [c.args[0] for c in mock_gh.call_args_list] == ["find_open_pr"]
 
     def test_a_scanner_problem_refuses_the_pull_request(self, tmp_path: Path, scanner: SimpleNamespace) -> None:
         judge = GitOpsService()
@@ -3480,9 +3352,9 @@ class TestCreatePrTextScan:
 
         with patch.object(judge, "_gh", return_value=self.NO_EXISTING_PR) as mock_gh:
             with pytest.raises(SecretScanError):
-                judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+                judge.create_pr("example-org/git-repo", "branch", "title", "body")
 
-        assert [c.args[0][:2] for c in mock_gh.call_args_list] == [["pr", "list"]]
+        assert [c.args[0] for c in mock_gh.call_args_list] == ["find_open_pr"]
 
     def test_reusing_an_open_pull_request_sends_no_text_and_scans_nothing(
         self, tmp_path: Path, scanner: SimpleNamespace
@@ -3491,7 +3363,7 @@ class TestCreatePrTextScan:
         existing = (0, '[{"url": "https://github.com/org/repo/pull/9"}]', "")
 
         with patch.object(judge, "_gh", return_value=existing):
-            url = judge.create_pr("example-org/git-repo", "branch", "title", "body", repo_path=tmp_path)
+            url = judge.create_pr("example-org/git-repo", "branch", "title", "body")
 
         assert url == "https://github.com/org/repo/pull/9"
         scanner.scan_text.assert_not_called()
@@ -3582,27 +3454,27 @@ class TestUnpushedRange:
     def test_returns_the_new_commits_newest_first_and_the_boundary_below_them(self, remote: SimpleNamespace) -> None:
         branch = _fold_branch(remote)
 
-        commits, boundary = GitOpsService().unpushed_range(remote.clone, "feature/x")
+        commits, boundary = GitOpsService().unpushed_range(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
 
         assert commits == [branch.tip, branch.flagged]
         assert boundary == [remote.base]
 
     def test_a_branch_the_remote_already_has_has_no_new_commits(self, remote: SimpleNamespace) -> None:
-        assert GitOpsService().unpushed_range(remote.clone, "main") == ([], [])
+        assert GitOpsService().unpushed_range(REMOTE_OPERATIONS_REPO, remote.clone, "main") == ([], [])
 
     def test_a_first_push_to_an_empty_remote_has_no_boundary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("devbench.github.git_ops.get_gh_token", lambda: "dummy-token")
-        _, clone = empty_origin_clone(tmp_path)
+        bare, clone = empty_origin_clone(tmp_path)
+        install_real_broker(monkeypatch, tmp_path, SimpleNamespace(bare=bare, clone=clone))
         first = commit_file(clone, "a.txt", "content\n", "one")
         second = commit_file(clone, "b.txt", "content\n", "two")
 
-        assert GitOpsService().unpushed_range(clone, "main") == ([second, first], [])
+        assert GitOpsService().unpushed_range(REMOTE_OPERATIONS_REPO, clone, "main") == ([second, first], [])
 
     def test_a_source_that_does_not_resolve_is_refused(self, remote: SimpleNamespace) -> None:
         with pytest.raises(SecretScanError, match="cannot be resolved"):
-            GitOpsService().unpushed_range(remote.clone, "no-such-branch")
+            GitOpsService().unpushed_range(REMOTE_OPERATIONS_REPO, remote.clone, "no-such-branch")
 
 
 @pytest.mark.unit
@@ -3930,3 +3802,477 @@ class TestStagedSecretSuppressions:
 
     def test_nothing_staged_lists_nothing(self, tmp_path: Path) -> None:
         assert GitOpsService().staged_secret_suppressions(_real_repo(tmp_path)) == []
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-15: every remote git and GitHub operation goes through push_broker.client()
+# ---------------------------------------------------------------------------
+
+SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "devbench"
+
+
+@pytest.fixture
+def recorded_broker(monkeypatch: pytest.MonkeyPatch) -> ScriptedBroker:
+    """Route every ``push_broker.client()`` call of ``git_ops`` to the shared recording stand-in."""
+    return install_scripted_broker(monkeypatch)
+
+
+def _parse(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _call_sites(tree: ast.AST, attribute: str) -> list[ast.Call]:
+    """Every call of ``<anything>.<attribute>(...)`` in *tree*."""
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attribute
+    ]
+
+
+def _functions_calling_client(tree: ast.AST) -> set[str]:
+    """Names of the functions whose body calls ``push_broker.client()``."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for inner in ast.walk(node):
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "client"
+                and isinstance(inner.func.value, ast.Name)
+                and inner.func.value.id == "push_broker"
+            ):
+                found.add(node.name)
+    return found
+
+
+def _literals_passed_to(tree: ast.AST, callee: str, position: int, *, inside: str | None = None) -> set[str]:
+    """The string literals given at *position* to every call of the function or method *callee*.
+
+    *inside* limits the search to the body of the function of that name.
+    """
+    scope: ast.AST = tree
+    if inside is not None:
+        scope = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == inside)
+    found: set[str] = set()
+    for node in ast.walk(scope):
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+        argument = node.args[position] if len(node.args) > position else None
+        if name == callee and isinstance(argument, ast.Constant):
+            found.add(str(argument.value))
+    return found
+
+
+@pytest.mark.unit
+class TestEveryRemoteCallSiteGoesThroughTheBroker:
+    """AC-60: a structural test enumerates every remote call site and asserts each goes through the client."""
+
+    GIT_OPS = SOURCE_ROOT / "github" / "git_ops.py"
+    CLI = SOURCE_ROOT / "cli.py"
+    SECURITY = SOURCE_ROOT / "github" / "security.py"
+
+    def test_every_gh_site_names_an_operation_in_the_broker_table(self) -> None:
+        from devbench import push_broker
+
+        sites = _call_sites(_parse(self.GIT_OPS), "_gh") + _call_sites(_parse(self.CLI), "_gh")
+
+        assert sites, "no GitOpsService._gh site was found: the enumeration itself is broken"
+        for site in sites:
+            first = site.args[0]
+            assert isinstance(first, ast.Constant), f"line {site.lineno}: the operation must be a literal name"
+            assert first.value in push_broker.GH_OPERATIONS, f"line {site.lineno}: {first.value!r} is not in the table"
+
+    def test_every_table_entry_has_a_caller_and_every_caller_is_in_the_table(self) -> None:
+        from devbench import push_broker
+
+        used: set[str] = set()
+        for path in (self.GIT_OPS, self.CLI):
+            used |= {
+                str(site.args[0].value)
+                for site in _call_sites(_parse(path), "_gh")
+                if isinstance(site.args[0], ast.Constant)
+            }
+        cli_tree, security_tree = _parse(self.CLI), _parse(self.SECURITY)
+        used |= _literals_passed_to(cli_tree, "_gh_api_repo_value", 1)
+        used |= _literals_passed_to(cli_tree, "gh", 0, inside="_check_repo_open_prs")
+        used |= {"security_api"} if _call_sites(security_tree, "security_api") else set()
+
+        assert used == set(push_broker.GH_OPERATIONS)
+
+    def test_the_direct_gh_sites_of_cli_and_security_go_through_the_client(self) -> None:
+        cli_tree, security_tree = _parse(self.CLI), _parse(self.SECURITY)
+
+        assert {"_gh_api_repo_value", "_check_repo_open_prs"} <= _functions_calling_client(cli_tree)
+        assert "_gh_api" in _functions_calling_client(security_tree)
+
+    def test_git_ops_reaches_the_remote_only_through_the_client(self) -> None:
+        reaching = _functions_calling_client(_parse(self.GIT_OPS))
+
+        assert {
+            "_gh",
+            "_push",
+            "scan_before_push",
+            "unpushed_range",
+            "_fetch_origin",
+            "_delete_remote_checkpoint",
+            "reply_review_thread",
+        } <= reaching
+
+    def test_no_module_but_the_broker_runs_gh_or_a_remote_git_command_directly(self) -> None:
+        """No ``gh`` argv and no remote git subcommand is built outside ``push_broker.py``.
+
+        The one exception is ``GitOpsService._fetch_from_staging``: it fetches from the local staging path the
+        broker returned, over the file protocol, with no credential. The test pins that its source is that
+        ``staging`` variable and not a URL.
+        """
+        remote_subcommands = {"push", "fetch", "pull", "ls-remote", "clone"}
+        offenders: list[str] = []
+        staging_fetches: list[ast.List] = []
+        for path in sorted(SOURCE_ROOT.rglob("*.py")):
+            if path.name == "push_broker.py":
+                continue
+            tree = _parse(path)
+            owner = {
+                id(child): fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef) for child in ast.walk(fn)
+            }
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.List) or not node.elts:
+                    continue
+                words = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if not words or (words[0] == "git" and "stash" in words[1:3]):
+                    continue  # `git stash push` is a local stash, not a remote push
+                is_gh = words[0] == "gh"
+                is_remote_git = (words[0] == "git" and bool(remote_subcommands & set(words[1:4]))) or (
+                    words[0] in remote_subcommands and len(words) > 1
+                )
+                if not (is_gh or is_remote_git):
+                    continue
+                if path == self.GIT_OPS and owner.get(id(node)) == "_fetch_from_staging":
+                    staging_fetches.append(node)
+                    continue
+                offenders.append(f"{path.relative_to(SOURCE_ROOT)}:{node.lineno}: {words[:4]}")
+
+        assert offenders == [], f"remote work outside push_broker.py: {offenders}"
+        assert len(staging_fetches) == 1
+        assert any(isinstance(e, ast.Name) and e.id == "staging" for e in staging_fetches[0].elts)
+
+    @pytest.mark.parametrize("subcommand", ["push", "fetch", "pull", "ls-remote", "clone"])
+    def test_git_refuses_a_remote_subcommand_and_never_runs_it(self, tmp_path: Path, subcommand: str) -> None:
+        with patch("devbench.github.git_ops.run_command") as run:
+            with pytest.raises(RuntimeError, match=r"push_broker\.client\(\)"):
+                GitOpsService()._git([subcommand, "origin"], tmp_path)
+
+        run.assert_not_called()
+
+    def test_the_checkpoint_delete_form_goes_to_the_broker(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, tmp_path)
+
+        with patch("devbench.github.git_ops.run_command") as run:
+            GitOpsService()._git(["push", "origin", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1"], tmp_path)
+
+        run.assert_not_called()
+        assert recorded_broker.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, "E1-F1-S1-T1")]
+
+    def test_a_delete_from_a_directory_that_is_no_configured_checkout_is_refused(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        with pytest.raises(RuntimeError, match="not a configured checkout"):
+            GitOpsService()._git(["push", "origin", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1"], tmp_path)
+
+        assert recorded_broker.calls == []
+
+
+@pytest.mark.unit
+class TestGhSitesSendTheirOperationAndParameters:
+    """Each ``GitOpsService._gh`` site sends its table operation and the parameters the broker builds argv from."""
+
+    @pytest.mark.parametrize(
+        ("call", "operation", "params"),
+        [
+            pytest.param(
+                lambda svc, path: svc.find_open_pr(REMOTE_OPERATIONS_REPO, "feature/x"),
+                "find_open_pr",
+                {"branch": "feature/x"},
+                id="find_open_pr",
+            ),
+            pytest.param(
+                lambda svc, path: svc.merge_pr(REMOTE_OPERATIONS_REPO, 42),
+                "merge_pr",
+                {"pr": 42, "strategy": "squash"},
+                id="merge_pr",
+            ),
+            pytest.param(
+                lambda svc, path: svc.get_latest_failing_run_id(REMOTE_OPERATIONS_REPO, 42),
+                "pr_checks_json",
+                {"pr": 42},
+                id="pr_checks_json",
+            ),
+            pytest.param(
+                lambda svc, path: svc.fetch_run_log(REMOTE_OPERATIONS_REPO, "9001", 100),
+                "run_log_failed",
+                {"run_id": "9001"},
+                id="run_log_failed",
+            ),
+        ],
+    )
+    def test_the_operation_and_parameters(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, call: Any, operation: str, params: dict[str, Any]
+    ) -> None:
+        with patch("devbench.github.git_ops.resolve_merge_strategy") as strategy:
+            strategy.return_value.value = "squash"
+            call(GitOpsService(), tmp_path)
+
+        assert recorded_broker.calls == [("gh", operation, {"repo": REMOTE_OPERATIONS_REPO, **params})]
+
+    def test_create_pr_sends_the_base_only_when_one_is_configured(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        from devbench.config_loader import RepoConfig, RuntimeConfig
+
+        recorded_broker.gh_answers["find_open_pr"] = (0, "[]", "")
+        recorded_broker.gh_answers["create_pr"] = (0, "https://github.com/org/repo/pull/1\n", "")
+        configured = RuntimeConfig(repos={REMOTE_OPERATIONS_REPO: RepoConfig(default_branch="main2")})
+        with patch("devbench.github.git_ops.RUNTIME_CONFIG", configured):
+            GitOpsService().create_pr(REMOTE_OPERATIONS_REPO, "feature/x", "T", "B")
+        unconfigured = RuntimeConfig(repos={REMOTE_OPERATIONS_REPO: RepoConfig(default_branch=None)})
+        with patch("devbench.github.git_ops.RUNTIME_CONFIG", unconfigured):
+            GitOpsService().create_pr(REMOTE_OPERATIONS_REPO, "feature/x", "T", "B")
+
+        creates = [call_[2] for call_ in recorded_broker.calls if call_[:2] == ("gh", "create_pr")]
+        assert creates == [
+            {"repo": REMOTE_OPERATIONS_REPO, "branch": "feature/x", "title": "T", "body": "B", "base": "main2"},
+            {"repo": REMOTE_OPERATIONS_REPO, "branch": "feature/x", "title": "T", "body": "B"},
+        ]
+
+
+SITE_HEAD = "a" * 40
+
+
+def _drive_gh_sites() -> list[Any]:
+    """One driver per remote call site: each calls a method or function that sends a ``gh`` request."""
+    from devbench import cli
+    from devbench.github import security
+
+    return [
+        pytest.param(
+            lambda svc: svc.find_open_pr(REMOTE_OPERATIONS_REPO, "feature/x"), {"find_open_pr"}, id="find_open_pr"
+        ),
+        pytest.param(
+            lambda svc: svc.create_pr(REMOTE_OPERATIONS_REPO, "feature/x", "T", "B"),
+            {"find_open_pr", "create_pr"},
+            id="create_pr",
+        ),
+        pytest.param(lambda svc: svc.merge_pr(REMOTE_OPERATIONS_REPO, 42), {"merge_pr"}, id="merge_pr"),
+        pytest.param(
+            lambda svc: svc.wait_for_checks(REMOTE_OPERATIONS_REPO, 42, 5),
+            {"pr_checks_watch", "pr_head_sha", "check_runs"},
+            id="wait_for_checks",
+        ),
+        pytest.param(
+            lambda svc: svc._resolve_pr_head_sha(REMOTE_OPERATIONS_REPO, 42), {"pr_head_sha"}, id="pr_head_sha"
+        ),
+        pytest.param(
+            lambda svc: svc._confirm_check_quorum(REMOTE_OPERATIONS_REPO, 42, 5),
+            {"pr_head_sha", "check_runs"},
+            id="check_runs",
+        ),
+        pytest.param(
+            lambda svc: svc._find_failing_run_id_from_checks(REMOTE_OPERATIONS_REPO, 42),
+            {"pr_checks_json"},
+            id="pr_checks_json-for-the-failing-run",
+        ),
+        pytest.param(
+            lambda svc: svc._fetch_failing_run_log(REMOTE_OPERATIONS_REPO, "9001"),
+            {"run_log_failed"},
+            id="run_log_failed-for-the-failing-run",
+        ),
+        pytest.param(
+            lambda svc: svc.get_latest_failing_run_id(REMOTE_OPERATIONS_REPO, 42),
+            {"pr_checks_json"},
+            id="pr_checks_json",
+        ),
+        pytest.param(
+            lambda svc: svc.fetch_run_log(REMOTE_OPERATIONS_REPO, "9001", 100), {"run_log_failed"}, id="run_log_failed"
+        ),
+        pytest.param(
+            lambda svc: svc._fetch_pr_review_state(REMOTE_OPERATIONS_REPO, 42),
+            {"pr_review_state", "pr_review_comments"},
+            id="pr_review_state-and-comments",
+        ),
+        pytest.param(
+            lambda svc: cli._check_merge_fetch_pr_state(svc, REMOTE_OPERATIONS_REPO, "E1-F0-S3-T1", "feature/x"),
+            {"list_prs_for_head"},
+            id="list_prs_for_head",
+        ),
+        pytest.param(
+            lambda svc: cli._check_repo_default_branch(REMOTE_OPERATIONS_REPO, "main", 5),
+            {"repo_default_branch"},
+            id="repo_default_branch",
+        ),
+        pytest.param(
+            lambda svc: cli._check_repo_push_permission(REMOTE_OPERATIONS_REPO, 5),
+            {"repo_push_permission"},
+            id="repo_push_permission",
+        ),
+        pytest.param(
+            lambda svc: cli._check_repo_open_prs(REMOTE_OPERATIONS_REPO, "feat/x", 5),
+            {"list_open_prs"},
+            id="list_open_prs",
+        ),
+        pytest.param(
+            lambda svc: security._gh_api(
+                REMOTE_OPERATIONS_REPO, f"repos/{REMOTE_OPERATIONS_REPO}/vulnerability-alerts", "PUT"
+            ),
+            {"security_api"},
+            id="security_api",
+        ),
+    ]
+
+
+@pytest.mark.unit
+class TestTheBrokerTableAcceptsWhatEverySiteSends:
+    """Each site's request is fed to the broker's own argv builder, so a renamed parameter is refused here."""
+
+    def test_the_drivers_reach_every_operation_in_the_table(self) -> None:
+        driven = set().union(*(param.values[1] for param in _drive_gh_sites()))
+
+        assert driven == set(push_broker.GH_OPERATIONS)
+
+    @pytest.mark.parametrize(("drive", "operations"), _drive_gh_sites())
+    def test_each_site_sends_a_request_the_table_accepts(
+        self, recorded_broker: ScriptedBroker, drive: Callable[[GitOpsService], object], operations: set[str]
+    ) -> None:
+        recorded_broker.gh_answers.update(
+            {
+                "find_open_pr": (0, "[]", ""),
+                "create_pr": (0, "https://github.com/example-org/git-repo/pull/1\n", ""),
+                "pr_head_sha": (0, json.dumps({"headRefOid": SITE_HEAD}), ""),
+                "pr_review_state": (0, json.dumps({"reviewDecision": "", "reviews": []}), ""),
+                "pr_review_comments": (0, "[]", ""),
+            }
+        )
+        with (
+            patch("devbench.github.git_ops.resolve_merge_strategy") as strategy,
+            contextlib.suppress(Exception),  # what a site does with the answer is not under test; its request is
+        ):
+            strategy.return_value.value = "squash"
+            drive(GitOpsService())
+
+        requests = list(recorded_broker.gh_calls())
+        requests += [
+            ("security_api", {"repo": repo, "endpoint": endpoint, "method": method, "fields": fields})
+            for repo, endpoint, method, fields in recorded_broker.security_calls()
+        ]
+        assert {op for op, _ in requests} == operations
+        for op, params in requests:
+            request = {name: value for name, value in params.items() if name not in ("repo", "timeout")}
+            assert push_broker.GH_OPERATIONS[op].argv(op, params["repo"], request), f"{op} was refused"
+
+
+CHECKPOINT_ID_BOUNDARIES = [
+    pytest.param("E1-F1-S1-T1", True, id="a-unit-id"),
+    pytest.param("a", True, id="one-character"),
+    pytest.param("E1-F1-S1-T1\n", False, id="trailing-newline"),
+    pytest.param("-x", False, id="leading-hyphen"),
+    pytest.param("a/b", False, id="slash"),
+    pytest.param("", False, id="empty"),
+]
+
+
+@pytest.mark.unit
+class TestOneCheckpointIdPattern:
+    """The client's delete guard and the broker's ``delete_checkpoint`` accept and refuse exactly the same ids."""
+
+    @pytest.mark.parametrize(("unit_id", "valid"), CHECKPOINT_ID_BOUNDARIES)
+    def test_the_client_guard_and_the_broker_agree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_id: str, valid: bool
+    ) -> None:
+        with patch.object(GitOpsService, "_delete_remote_checkpoint") as delete:
+            with contextlib.suppress(RuntimeError):
+                GitOpsService()._git(["push", "origin", "--delete", f"refs/devbench/checkpoint/{unit_id}"], tmp_path)
+        broker = push_broker.Broker(
+            repos={REMOTE_OPERATIONS_REPO: tmp_path},
+            token="dummy-token",
+            state_home=tmp_path / "state",
+            workspace_root=tmp_path / "workspace",
+        )
+        broker_deleted = MagicMock()
+        monkeypatch.setattr(broker, "_delete_from_staging", broker_deleted)
+        with contextlib.suppress(push_broker.BrokerRefused):
+            broker.delete_checkpoint(REMOTE_OPERATIONS_REPO, unit_id)
+
+        assert delete.called is valid, f"the client guard disagrees about {unit_id!r}"
+        assert broker_deleted.called is valid, f"the broker disagrees about {unit_id!r}"
+
+
+@pytest.mark.unit
+class TestFetchFromStaging:
+    """The CLI's half of ``git fetch origin``: it fetches the broker's staged branches over the file protocol."""
+
+    def test_fetches_the_staged_heads_into_the_remote_tracking_namespace(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as run:
+            GitOpsService()._fetch_from_staging("/state/staging/org__repo.git", tmp_path)
+
+        assert run.call_args.args[0] == [
+            "git",
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "/state/staging/org__repo.git",
+            "+refs/devbench/remote/heads/*:refs/remotes/origin/*",
+        ]
+        assert run.call_args.kwargs["cwd"] == tmp_path
+
+    def test_a_failed_fetch_is_a_runtime_error_with_git_s_reason(self, tmp_path: Path) -> None:
+        with patch("devbench.github.git_ops.run_command", return_value=(128, "", "fatal: not a git repository")):
+            with pytest.raises(RuntimeError, match=r"staging repository failed \(exit 128\): fatal: not a git"):
+                GitOpsService()._fetch_from_staging("/nowhere", tmp_path)
+
+    def test_fetch_origin_asks_the_broker_for_one_branch_or_all_of_them(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        judge = GitOpsService()
+        with patch.object(judge, "_fetch_from_staging") as local_fetch:
+            judge._fetch_origin(REMOTE_OPERATIONS_REPO, tmp_path)
+            judge._fetch_origin(REMOTE_OPERATIONS_REPO, tmp_path, "main")
+
+        assert recorded_broker.calls == [
+            ("fetch", REMOTE_OPERATIONS_REPO, "*"),
+            ("fetch", REMOTE_OPERATIONS_REPO, "main"),
+        ]
+        assert local_fetch.call_args_list == [call(recorded_broker.staging, tmp_path)] * 2
+
+
+@pytest.mark.unit
+class TestReplyReviewThread:
+    """``reply_review_thread`` scans the text, then asks the broker to post it."""
+
+    def test_a_clean_reply_goes_to_the_broker(self, recorded_broker: ScriptedBroker) -> None:
+        GitOpsService().reply_review_thread(REMOTE_OPERATIONS_REPO, 12, "345", "Thanks, fixed.")
+
+        assert recorded_broker.calls == [("reply_review_thread", REMOTE_OPERATIONS_REPO, 12, "345", "Thanks, fixed.")]
+
+    def test_a_secret_in_the_reply_is_refused_before_the_broker_is_asked(
+        self, recorded_broker: ScriptedBroker, scanner: SimpleNamespace
+    ) -> None:
+        finding = Finding("github-pat", None, 1, None, "pr-text")
+        scanner.scan_text.return_value = (finding,)
+
+        with pytest.raises(SecretFindings) as raised:
+            GitOpsService().reply_review_thread(REMOTE_OPERATIONS_REPO, 12, "345", "leaked")
+
+        assert raised.value.findings == (finding,)
+        assert raised.value.source == "pr-text"
+        assert recorded_broker.calls == []
+
+    def test_an_unknown_repo_is_refused(self, recorded_broker: ScriptedBroker) -> None:
+        with pytest.raises(ValueError, match="not allowed"):
+            GitOpsService().reply_review_thread("evil/repo", 12, "345", "hi")
+
+        assert recorded_broker.calls == []

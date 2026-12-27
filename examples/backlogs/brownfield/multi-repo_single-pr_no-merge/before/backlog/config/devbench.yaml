@@ -153,8 +153,9 @@ git_ops:
   auto_finalize: true
 
   # Auto-merge: after the post-finalize CI watcher reports GREEN, the
-  # orchestrator runs `gh pr merge --squash` automatically. ON because we
-  # want zero manual steps; the only gate is CI green + PR-review settle.
+  # orchestrator runs `devbench merge-batch-pr`, which squash-merges through
+  # the push broker. ON because we want zero manual steps; the only gate is
+  # CI green + PR-review settle.
   auto_merge: true
 
   # PR review-comment polling: poll `gh pr view` between CI-pass and merge for

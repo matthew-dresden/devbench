@@ -292,8 +292,10 @@ class GitOpsConfig:
             ``<workspace>/.devbench/auto-finalize-fired-<repo>.marker``
             prevents duplicate invocations. Defaults to ``False``.
         auto_merge: When ``True``, the orchestrate skill automatically
-            invokes ``gh pr merge --<merge_strategy>`` once the post-E7
-            CI watcher reports GREEN. Requires ``auto_finalize: true``
+            runs ``devbench merge-batch-pr <repo>`` once the post-E7
+            CI watcher reports GREEN. The command merges the batch PR
+            through the push broker with the resolved ``merge_strategy``.
+            Requires ``auto_finalize: true``
             AND ``defer_pr: true``. Incompatible with ``local_only: true``.
             When the E7 watcher is absent, emits
             ``[AUTO_MERGE_SKIPPED] no_ci_watcher`` and skips. A marker

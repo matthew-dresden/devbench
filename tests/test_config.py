@@ -215,7 +215,7 @@ class TestGetAnthropicApiKey:
 
 @pytest.mark.unit
 class TestMergeStrategy:
-    """Test MergeStrategy enum values, flags, and env var validation."""
+    """Test MergeStrategy enum values and env var validation."""
 
     def test_valid_values(self) -> None:
         from devbench.config import MergeStrategy
@@ -223,13 +223,6 @@ class TestMergeStrategy:
         assert MergeStrategy("merge") is MergeStrategy.MERGE
         assert MergeStrategy("squash") is MergeStrategy.SQUASH
         assert MergeStrategy("rebase") is MergeStrategy.REBASE
-
-    def test_flag_property(self) -> None:
-        from devbench.config import MergeStrategy
-
-        assert MergeStrategy.MERGE.flag == "--merge"
-        assert MergeStrategy.SQUASH.flag == "--squash"
-        assert MergeStrategy.REBASE.flag == "--rebase"
 
     def test_invalid_value_raises_runtime_error(self) -> None:
         with patch.dict(os.environ, {"DEVBENCH_MERGE_STRATEGY": "fast-forward"}, clear=False):

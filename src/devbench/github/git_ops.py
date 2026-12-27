@@ -4,43 +4,48 @@ All methods validate the target repository against the allow-list before
 performing any operation.
 
 Nothing leaves the machine unscanned (spec 2 FR-9). :meth:`GitOpsService.scan_before_push`
-scans exactly what a push would upload, :meth:`GitOpsService._push` is the only method that runs
-an object-uploading ``git push``, and :meth:`GitOpsService._git` refuses every other push form.
+scans exactly what a push would upload, and :meth:`GitOpsService._push` is the only method that asks for
+an object-uploading push.
+
+Every remote git and GitHub operation runs in the push broker (spec 2 FR-15), never in this process:
+:meth:`GitOpsService._push`, :meth:`GitOpsService._gh`, the remote reads and the checkpoint delete all call
+``push_broker.client()``, and :meth:`GitOpsService._git` refuses every remote git subcommand. The scan here
+is early feedback; the broker repeats it in its staging repository with its own verified gitleaks.
 """
 
 import json
 import logging
-import os
 import re
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from devbench import secret_scan
+from devbench import push_broker, secret_scan
 from devbench.config import (
     CHECK_QUORUM_POLL_INTERVAL_SECONDS,
     CHECK_QUORUM_STABLE_POLLS,
     CHECK_REGISTRATION_DELAY_SECONDS,
     CHECK_REGISTRATION_RETRIES,
-    GH_API_TIMEOUT,
     GITHUB_CHECK_TIMEOUT_SECONDS,
+    REPO_LOCAL_PATHS,
     RUNTIME_CONFIG,
     WORKSPACE_ROOT,
-    get_gh_token,
     resolve_merge_strategy,
     validate_repo,
 )
 from devbench.config_loader import get_configured_default_branch
 from devbench.constants import (
+    BROKER_REMOTE_REFS_NAMESPACE,
     RAW_RESPONSE_PREVIEW_CHARS,
     SECRET_FIX_FORBIDDEN_FILE_NAMES,
     SECRET_FIX_FORBIDDEN_PATH_PREFIX,
     SECRET_SUPPRESSION_MARKER,
 )
+from devbench.git_quarantine import CHECKPOINT_REF_PREFIX
 from devbench.utils.process import run_command
 
 # ---------------------------------------------------------------------------
@@ -60,31 +65,10 @@ _FAILING_CHECK_STATES: frozenset[str] = frozenset({"FAILURE", "TIMED_OUT", "CANC
 #: action_required, stale) refuses the merge immediately.
 _GOOD_CHECK_CONCLUSIONS: frozenset[str] = frozenset({"success", "neutral", "skipped"})
 
-#: #332 FR-3 / D-5: inline git credential helper, scoped to a single
-#: invocation via ``git -c credential.helper=<this>`` (never written to
-#: persistent git config). It answers a credential "get" request by reading
-#: ``GH_TOKEN`` from the subprocess environment -- the token is never placed
-#: in argv, a remote URL, or a log line. "store"/"erase" requests are
-#: ignored (no output), so this helper never persists or evicts anything.
-_GIT_CREDENTIAL_HELPER = '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$GH_TOKEN"; }; f'
-
-#: Git subcommands that touch a remote and therefore require GH_TOKEN
-#: authentication. :meth:`GitOpsService._git` resolves the token env and
-#: registers the inline credential helper only when the subcommand in its
-#: ``args`` (the first element) is a member of this set. Every other
-#: subcommand -- add, commit, status, diff, stash, rev-parse, checkout,
-#: rebase, tag, etc. -- is local-only and runs with ``env=None``, never
-#: calling :func:`get_gh_token`, so purely local git operations succeed
-#: even when no token is configured.
+#: Git subcommands that touch a remote. :meth:`GitOpsService._git` refuses every one of them: remote work
+#: runs in the push broker, which holds the GitHub token (spec 2 FR-15). The one exception it routes is the
+#: checkpoint-ref delete form, which goes to the broker's ``delete_checkpoint`` operation.
 _REMOTE_GIT_SUBCOMMANDS: frozenset[str] = frozenset({"push", "fetch", "pull", "ls-remote", "clone"})
-
-#: The only ref :meth:`GitOpsService._git` may delete on the remote: a checkpoint ref. A delete
-#: uploads no objects, so it needs no scan.
-_CHECKPOINT_REF_RE = re.compile(r"^refs/devbench/checkpoint/[A-Za-z0-9][A-Za-z0-9-]*$")
-
-#: The only push option :meth:`GitOpsService._push` accepts besides a remote and refspecs. A lease
-#: changes whether the remote accepts the push, never what is uploaded.
-_PUSH_LEASE_OPTION = "--force-with-lease"
 
 #: Object types a remote ref may point at that ``git rev-list --not`` can exclude.
 _EXCLUDABLE_OBJECT_TYPES: frozenset[str] = frozenset({"commit", "tag"})
@@ -250,8 +234,10 @@ class ReviewResolution:
             ``reviewer``, ``state``, ``body``, ``submitted_at``.
         unresolved_comments: List of structured comment records (one per
             unresolved inline / review comment authored by an allowlisted
-            bot). Each entry is a dict with keys ``author``, ``path``,
-            ``line``, ``body``, ``created_at``.
+            bot). Each entry is a dict with keys ``id`` (the review comment
+            id ``devbench pr-reply`` takes as its thread id), ``author``,
+            ``path``, ``line``, ``body``, ``created_at``. An ``id`` of ``0`` means GitHub supplied none for
+            that comment; ``devbench pr-reply`` refuses it.
         elapsed_seconds: How long the poll loop ran before exit. Useful
             for telemetry / debugging.
     """
@@ -263,16 +249,14 @@ class ReviewResolution:
     elapsed_seconds: float = 0.0
 
 
-# Allowlist pattern for git branch names: starts with alphanumeric, allows
-# alphanumerics, dots, hyphens, underscores, and single forward slashes.
-# Consecutive special chars (e.g. '//', '..', '/-') are rejected to match
-# git ref naming rules (git-check-ref-format).
-_BRANCH_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9_]|[.\-/][a-zA-Z0-9_])*$")
-
-
 def _require_valid_branch_name(branch: str) -> None:
-    """Raise ``ValueError`` unless *branch* matches :data:`_BRANCH_RE`."""
-    if not _BRANCH_RE.match(branch):
+    """Raise ``ValueError`` unless *branch* matches :data:`push_broker.BRANCH_NAME_RE`.
+
+    The pattern is the broker's, so a name accepted here is never refused there: it starts with an
+    alphanumeric and allows alphanumerics, dots, hyphens, underscores and single forward slashes.
+    Consecutive special characters (``//``, ``..``, ``/-``) are rejected to match git ref naming rules.
+    """
+    if not push_broker.BRANCH_NAME_RE.match(branch):
         raise ValueError(
             f"Invalid branch name '{branch}'. "
             "Branch names must start with an alphanumeric character and contain only "
@@ -370,7 +354,7 @@ class GitOpsService:
         Args:
             repo: GitHub repository in ``owner/name`` format.
             repo_path: Local filesystem path to the repository.
-            branch: Branch name to switch to or create.  Must match ``_BRANCH_RE``.
+            branch: Branch name to switch to or create.  Must match ``push_broker.BRANCH_NAME_RE``.
 
         Raises:
             ValueError: If the repo is not in the allow-list, or the branch
@@ -403,7 +387,7 @@ class GitOpsService:
             default_branch = self._get_default_branch(repo_path, repo=repo)
             self._git(["checkout", "-b", branch, f"refs/heads/{default_branch}"], repo_path)
         else:
-            self._git(["fetch", "origin"], repo_path)
+            self._fetch_origin(repo, repo_path)
             default_branch = self._get_default_branch(repo_path, repo=repo)
             self._git(["checkout", "-b", branch, f"origin/{default_branch}"], repo_path)
 
@@ -518,7 +502,7 @@ class GitOpsService:
         Full operation sequence:
 
         1. Validate *repo* against the allow-list (``validate_repo``).
-        2. Validate *branch* format against ``_BRANCH_RE`` (allowlist pattern that
+        2. Validate *branch* format against ``push_broker.BRANCH_NAME_RE`` (allowlist pattern that
            rejects consecutive special characters per git ref naming rules).
         3. Stage the unit's Manifest paths (or the whole tree when ``stage_all``).
         4. ``git status --porcelain`` -- check whether anything was staged.
@@ -549,7 +533,7 @@ class GitOpsService:
             branch: The branch name the repository is already on (set up by
                 :meth:`ensure_branch` before the executor runs).  Used for
                 validation, remote state detection, and push target.  Must match
-                ``_BRANCH_RE``: starts with an alphanumeric character; subsequent
+                ``push_broker.BRANCH_NAME_RE``: starts with an alphanumeric character; subsequent
                 characters are alphanumerics, underscores, or a single separator
                 (``.``, ``-``, or ``/``) followed by an alphanumeric/underscore.
             message: Commit message.
@@ -596,12 +580,11 @@ class GitOpsService:
         self.logger.info("Committed and pushed to %s on %s", branch, repo)
 
     def push_branch(self, repo: str, repo_path: Path, branch: str) -> None:
-        """Scan *branch* for secrets, then push it to ``origin``.
+        """Scan *branch* for secrets, then push it to the remote through the broker.
 
         The one place a branch is pushed (FR-1 steps 1 to 3): refuse under ``git_ops.local_only``,
         validate the repo and the branch name, :meth:`scan_before_push`, then :meth:`_push` with the
-        receipt. Never adds a force flag, a lease, a ``+`` refspec, ``--mirror``, ``--all`` or
-        ``--tags``.
+        receipt. A plain ``branch`` push: never a force, a lease, ``--mirror``, ``--all`` or ``--tags``.
 
         Raises:
             ValueError: If the repo is not in the allow-list or the branch name is invalid.
@@ -612,8 +595,8 @@ class GitOpsService:
         self._refuse_if_local_only("push_branch")
         validate_repo(repo)
         _require_valid_branch_name(branch)
-        receipt = self.scan_before_push(repo_path, branch)
-        self._push(["origin", branch], repo_path, [receipt])
+        receipt = self.scan_before_push(repo, repo_path, branch)
+        self._push(repo, "branch", branch, receipt)
 
     def commit_local(
         self,
@@ -659,7 +642,7 @@ class GitOpsService:
         self._git(["commit", "-m", message], repo_path)
         self.logger.info("Committed locally to %s on %s (push deferred)", branch, repo)
 
-    def find_open_pr(self, repo: str, branch: str, *, repo_path: Path | None = None) -> str | None:
+    def find_open_pr(self, repo: str, branch: str) -> str | None:
         """Return the URL of an open PR on ``branch``, or ``None`` if none exists.
 
         Issue #129: ``create_pr`` is invoked a second time on a branch when the
@@ -669,11 +652,7 @@ class GitOpsService:
         this helper first so a pre-existing open PR is reused instead.
         """
         validate_repo(repo)
-        rc, stdout, _ = self._gh(
-            ["pr", "list", "--head", branch, "--state", "open", "--json", "url"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, _ = self._gh("find_open_pr", repo, branch=branch)
         if rc != 0:
             return None
         try:
@@ -685,7 +664,7 @@ class GitOpsService:
         url = entries[0].get("url")
         return url if isinstance(url, str) and url else None
 
-    def create_pr(self, repo: str, branch: str, title: str, body: str, *, repo_path: Path | None = None) -> str:
+    def create_pr(self, repo: str, branch: str, title: str, body: str) -> str:
         """Create a pull request and return its URL.
 
         If an open PR already exists on ``branch``, returns that PR's URL
@@ -699,7 +678,6 @@ class GitOpsService:
             branch: Source branch for the PR.
             title: PR title.
             body: PR body/description.
-            repo_path: Local filesystem path to the repository.
 
         Returns:
             The URL of the (newly-created or pre-existing) pull request.
@@ -717,7 +695,7 @@ class GitOpsService:
         """
         validate_repo(repo)
 
-        existing_url = self.find_open_pr(repo, branch, repo_path=repo_path)
+        existing_url = self.find_open_pr(repo, branch)
         if existing_url:
             self.logger.info(
                 "Open PR already exists on %s for branch %s; reusing %s",
@@ -732,20 +710,8 @@ class GitOpsService:
             raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_PR_TEXT)
 
         base_branch = get_configured_default_branch(repo, RUNTIME_CONFIG)
-        cmd: list[str] = [
-            "pr",
-            "create",
-            "--head",
-            branch,
-            "--title",
-            title,
-            "--body",
-            body,
-        ]
-        if base_branch:
-            cmd += ["--base", base_branch]
-
-        rc, stdout, stderr = self._gh(cmd, cwd=repo_path, repo=repo)
+        optional: dict[str, Any] = {"base": base_branch} if base_branch else {}
+        rc, stdout, stderr = self._gh("create_pr", repo, branch=branch, title=title, body=body, **optional)
         if rc != 0:
             raise RuntimeError(f"Failed to create PR on {repo}: {stderr.strip()}")
 
@@ -753,7 +719,7 @@ class GitOpsService:
         self.logger.info("Created PR: %s", pr_url)
         return pr_url
 
-    def merge_pr(self, repo: str, pr_number: int, *, repo_path: Path | None = None) -> None:
+    def merge_pr(self, repo: str, pr_number: int) -> None:
         """Merge a pull request using the effective merge strategy for *repo*.
 
         The strategy is resolved by :func:`devbench.config.resolve_merge_strategy`
@@ -764,7 +730,6 @@ class GitOpsService:
         Args:
             repo: GitHub repository in ``owner/name`` format.
             pr_number: The PR number to merge.
-            repo_path: Local filesystem path to the repository.
 
         Raises:
             ValueError: If the repo is not in the allow-list.
@@ -773,11 +738,7 @@ class GitOpsService:
         validate_repo(repo)
 
         strategy = resolve_merge_strategy(repo)
-        rc, _, stderr = self._gh(
-            ["pr", "merge", str(pr_number), strategy.flag],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, _, stderr = self._gh("merge_pr", repo, pr=pr_number, strategy=strategy.value)
         if rc != 0:
             if "CONFLICTING" in stderr:
                 raise ConflictingPRError(f"PR #{pr_number} on {repo} is in CONFLICTING state: {stderr.strip()}")
@@ -810,8 +771,8 @@ class GitOpsService:
         if findings:
             raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_COMMIT_MESSAGE)
         self._git(["tag", "-a", tag, "-m", message], repo_path)
-        receipt = self.scan_before_push(repo_path, tag)
-        self._push(["origin", tag], repo_path, [receipt])
+        receipt = self.scan_before_push(repo, repo_path, tag)
+        self._push(repo, "tag", tag, receipt)
         self.logger.info("Created and pushed tag %s on %s", tag, repo)
 
     def wait_for_checks(
@@ -886,14 +847,9 @@ class GitOpsService:
         # post-loop block emits the canonical refuse-to-merge error.
         workflow_files: list[Path] = []
         for attempt in range(CHECK_REGISTRATION_RETRIES + 1):
-            rc, stdout, stderr = self._gh(
-                ["pr", "checks", str(pr_number), "--watch"],
-                timeout=effective_timeout,
-                cwd=repo_path,
-                repo=repo,
-            )
+            rc, stdout, stderr = self._gh("pr_checks_watch", repo, timeout=effective_timeout, pr=pr_number)
             if rc == 0:
-                return self._confirm_check_quorum(repo, pr_number, repo_path, effective_timeout)
+                return self._confirm_check_quorum(repo, pr_number, effective_timeout)
             if "no checks reported" not in stderr:
                 self.logger.warning(
                     "Checks did not pass for PR #%d on %s: %s",
@@ -938,7 +894,7 @@ class GitOpsService:
         )
         return False
 
-    def _resolve_pr_head_sha(self, repo: str, pr_number: int, repo_path: Path | None) -> str:
+    def _resolve_pr_head_sha(self, repo: str, pr_number: int) -> str:
         """Resolve the current head commit SHA of *pr_number* via ``gh pr view``.
 
         Used by :meth:`_confirm_check_quorum` (db-328 / FR-15) to pin the
@@ -948,11 +904,7 @@ class GitOpsService:
         response -- a head SHA that cannot be resolved must never be
         swallowed into a green verdict.
         """
-        rc, stdout, stderr = self._gh(
-            ["pr", "view", str(pr_number), "--json", "headRefOid"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, stderr = self._gh("pr_head_sha", repo, pr=pr_number)
         if rc != 0:
             raise RuntimeError(
                 f"wait_for_checks: failed to resolve head SHA for PR #{pr_number} on {repo}: {stderr.strip()}"
@@ -973,7 +925,6 @@ class GitOpsService:
         self,
         repo: str,
         pr_number: int,
-        repo_path: Path | None,
         timeout: int,
     ) -> bool:
         """Gate the ``gh pr checks --watch`` rc==0 verdict on a stable, head-SHA-pinned quorum.
@@ -994,7 +945,7 @@ class GitOpsService:
         returns ``False``. This is an active readiness poll bounded by
         *timeout*, not a sleep-based synchronization primitive.
         """
-        head_sha = self._resolve_pr_head_sha(repo, pr_number, repo_path)
+        head_sha = self._resolve_pr_head_sha(repo, pr_number)
 
         start = time.monotonic()
         deadline = start + max(0, int(timeout))
@@ -1006,11 +957,7 @@ class GitOpsService:
 
         while True:
             poll_count += 1
-            rc, stdout, stderr = self._gh(
-                ["api", f"repos/{repo}/commits/{head_sha}/check-runs", "--paginate"],
-                cwd=repo_path,
-                repo=None,
-            )
+            rc, stdout, stderr = self._gh("check_runs", repo, sha=head_sha)
             if rc != 0:
                 raise RuntimeError(
                     f"wait_for_checks: failed to query check-runs for PR #{pr_number} on {repo} "
@@ -1139,13 +1086,12 @@ class GitOpsService:
             return CIResult.GREEN
 
         # Phase 2: attribute the failure.
-        return self._classify_ci_failure(repo, pr_number, repo_path)
+        return self._classify_ci_failure(repo, pr_number)
 
     def _classify_ci_failure(
         self,
         repo: str,
         pr_number: int,
-        repo_path: Path,
     ) -> CIResultType:
         """Perform failure attribution and return the appropriate CIResult.
 
@@ -1155,11 +1101,11 @@ class GitOpsService:
         marker is found in the failing job log; :attr:`CIResult.FAILED_UNKNOWN`
         otherwise.
         """
-        run_id = self._find_failing_run_id_from_checks(repo, pr_number, repo_path)
+        run_id = self._find_failing_run_id_from_checks(repo, pr_number)
         if run_id is None:
             return CIResult.FAILED_UNKNOWN
 
-        log_text = self._fetch_failing_run_log(repo, run_id, repo_path)
+        log_text = self._fetch_failing_run_log(repo, run_id)
         if not log_text:
             return CIResult.FAILED_UNKNOWN
 
@@ -1173,18 +1119,13 @@ class GitOpsService:
         self,
         repo: str,
         pr_number: int,
-        repo_path: Path,
     ) -> str | None:
         """Return the run ID for the first failing check on *pr_number*.
 
         Returns ``None`` when no failing check is found, the ``gh`` command
         fails, the JSON is malformed, or the job link does not contain a run ID.
         """
-        rc, stdout, _ = self._gh(
-            ["pr", "checks", str(pr_number), "--json", "name,state,link"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, _ = self._gh("pr_checks_json", repo, pr=pr_number)
         if rc != 0 or not stdout.strip():
             return None
         try:
@@ -1203,18 +1144,13 @@ class GitOpsService:
         self,
         repo: str,
         run_id: str,
-        repo_path: Path,
     ) -> str:
         """Fetch the failing run log for *run_id*.
 
         Returns the log text, or the empty string when the ``gh`` command
         fails or the response is blank.
         """
-        rc_log, log_text, _ = self._gh(
-            ["run", "view", run_id, "--log-failed"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc_log, log_text, _ = self._gh("run_log_failed", repo, run_id=run_id)
         if rc_log != 0 or not log_text.strip():
             return ""
         return log_text
@@ -1223,8 +1159,6 @@ class GitOpsService:
         self,
         repo: str,
         pr_number: int,
-        *,
-        repo_path: Path | None = None,
     ) -> str | None:
         """Return the run ID of the most recent failing CI run for *pr_number*.
 
@@ -1239,11 +1173,7 @@ class GitOpsService:
         Used by :func:`devbench.cli._emit_ci_failure_feedback` (issue #115).
         """
         validate_repo(repo)
-        rc, stdout, _ = self._gh(
-            ["pr", "checks", str(pr_number), "--json", "name,state,link"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, _ = self._gh("pr_checks_json", repo, pr=pr_number)
         if rc != 0 or not stdout.strip():
             return None
         try:
@@ -1269,8 +1199,6 @@ class GitOpsService:
         repo: str,
         run_id: str,
         max_bytes: int,
-        *,
-        repo_path: Path | None = None,
     ) -> str:
         """Return the trimmed log for a failing GitHub Actions run.
 
@@ -1282,11 +1210,7 @@ class GitOpsService:
         caller falls back to a generic feedback message.
         """
         validate_repo(repo)
-        rc, stdout, _ = self._gh(
-            ["run", "view", str(run_id), "--log-failed"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, _ = self._gh("run_log_failed", repo, run_id=str(run_id))
         if rc != 0:
             return ""
         if max_bytes <= 0 or len(stdout) <= max_bytes:
@@ -1299,7 +1223,6 @@ class GitOpsService:
         repo: str,
         pr_number: int,
         *,
-        repo_path: Path | None = None,
         agents: tuple[str, ...] | list[str] = (),
         decision_blocks: bool = True,
         settle_seconds: int = 60,
@@ -1325,7 +1248,7 @@ class GitOpsService:
         unresolved_reviews: list[dict[str, str | int]] = []
         unresolved_comments: list[dict[str, str | int]] = []
         while True:
-            review_decision, reviews, comments = self._fetch_pr_review_state(repo, pr_number, repo_path=repo_path)
+            review_decision, reviews, comments = self._fetch_pr_review_state(repo, pr_number)
             unresolved_reviews = self._select_unresolved_reviews(reviews, agents_set, decision_blocks, review_decision)
             unresolved_comments = self._select_unresolved_bot_comments(comments, agents_set)
             blocking_decision = decision_blocks and review_decision == "CHANGES_REQUESTED"
@@ -1354,8 +1277,6 @@ class GitOpsService:
         self,
         repo: str,
         pr_number: int,
-        *,
-        repo_path: Path | None,
     ) -> tuple[str, list[dict[str, object]], list[dict[str, object]]]:
         """Return ``(review_decision, reviews_list, comments_list)`` for a PR.
 
@@ -1366,11 +1287,7 @@ class GitOpsService:
         """
         import json as _json
 
-        rc, stdout, _ = self._gh(
-            ["pr", "view", str(pr_number), "--json", "reviewDecision,reviews"],
-            cwd=repo_path,
-            repo=repo,
-        )
+        rc, stdout, _ = self._gh("pr_review_state", repo, pr=pr_number)
         review_decision = ""
         reviews: list[dict[str, object]] = []
         if rc == 0 and stdout.strip():
@@ -1383,11 +1300,7 @@ class GitOpsService:
             except _json.JSONDecodeError:
                 pass
 
-        rc, stdout, _ = self._gh(
-            ["api", f"repos/{repo}/pulls/{pr_number}/comments"],
-            cwd=repo_path,
-            repo=None,
-        )
+        rc, stdout, _ = self._gh("pr_review_comments", repo, pr=pr_number)
         comments: list[dict[str, object]] = []
         if rc == 0 and stdout.strip():
             try:
@@ -1454,8 +1367,10 @@ class GitOpsService:
                 continue
             line_value = comment.get("line")
             line_int = int(line_value) if isinstance(line_value, int) else 0
+            identifier = comment.get("id")
             result.append(
                 {
+                    "id": identifier if isinstance(identifier, int) and not isinstance(identifier, bool) else 0,
                     "author": login,
                     "path": str(comment.get("path") or ""),
                     "line": line_int,
@@ -1466,11 +1381,11 @@ class GitOpsService:
         return result
 
     def checkout_default_branch(self, repo: str, repo_path: Path) -> None:
-        """Check out the default branch and pull latest changes.
+        """Check out the default branch and bring it up to date with the remote.
 
-        Runs ``git checkout <default_branch>`` followed by
-        ``git pull origin <default_branch>`` so the working tree is on a
-        clean, up-to-date default branch after a merge.
+        Runs ``git checkout <default_branch>``, fetches the branch through the broker (:meth:`_fetch_origin`)
+        and merges ``refs/remotes/origin/<default_branch>``, which is what ``git pull origin
+        <default_branch>`` did, so the working tree is on a clean, up-to-date default branch after a merge.
 
         Args:
             repo: GitHub repository in ``owner/name`` format.
@@ -1484,7 +1399,8 @@ class GitOpsService:
         self._refuse_if_local_only("checkout_default_branch")
         default_branch = self._get_default_branch(repo_path, repo=repo)
         self._git(["checkout", default_branch], repo_path)
-        self._git(["pull", "origin", default_branch], repo_path)
+        self._fetch_origin(repo, repo_path, default_branch)
+        self._git(["merge", f"refs/remotes/origin/{default_branch}"], repo_path)
         self.logger.info("Checked out default branch %s in %s", default_branch, repo_path)
 
     def rebase_and_force_push(self, repo: str, repo_path: Path, branch: str) -> None:
@@ -1493,9 +1409,9 @@ class GitOpsService:
         Used as a one-time conflict recovery step when ``merge_pr`` raises
         :class:`ConflictingPRError`.  Runs:
 
-        1. ``git fetch origin``
+        1. Fetch ``origin`` through the broker (:meth:`_fetch_origin`)
         2. ``git rebase origin/<default_branch>``
-        3. :meth:`scan_before_push` on the rebased branch, then the lease push
+        3. :meth:`scan_before_push` on the rebased branch, then the ``lease`` push
            (``--force-with-lease``) through :meth:`_push`
 
         Args:
@@ -1511,10 +1427,10 @@ class GitOpsService:
         """
         self._refuse_if_local_only("rebase_and_force_push")
         default_branch = self._get_default_branch(repo_path, repo=repo)
-        self._git(["fetch", "origin"], repo_path)
+        self._fetch_origin(repo, repo_path)
         self._git(["rebase", f"origin/{default_branch}"], repo_path)
-        receipt = self.scan_before_push(repo_path, branch)
-        self._push(["--force-with-lease", "origin", branch], repo_path, [receipt])
+        receipt = self.scan_before_push(repo, repo_path, branch)
+        self._push(repo, "lease", branch, receipt)
         self.logger.info("Rebased %s onto origin/%s and force-pushed", branch, default_branch)
 
     def update_parent_submodule_ref(self, repo: str, repo_path: Path, message: str) -> None:
@@ -1554,14 +1470,51 @@ class GitOpsService:
     # Secret-scan push gate (spec 2 FR-9)
     # ------------------------------------------------------------------
 
-    def scan_before_push(self, repo_path: Path, src: str, *, timeout: int | None = None) -> ScanReceipt:
+    def scan_before_push(self, repo: str, repo_path: Path, src: str, *, timeout: int | None = None) -> ScanReceipt:
         """Scan exactly what a push of *src* (a branch, tag or commit id) would upload.
 
+        Early feedback for the caller: the broker repeats this scan in its staging repository with its own
+        verified gitleaks before anything leaves the machine (FR-15), because an agent controls this
+        process's ``PATH``. The steps are :meth:`scan_against_listing`'s, with the server's live
+        advertisement read through the broker (``ls-remote``).
+
+        Args:
+            repo: The canonical ``org/repo`` the push targets; the broker resolves its own checkout.
+            repo_path: The repository to scan.
+            src: The branch, tag or commit id about to be pushed.
+            timeout: Overrides the default scan and git timeouts (a checkpoint deadline).
+
+        Returns:
+            A :class:`ScanReceipt` that :meth:`_push` checks before it asks the broker to upload anything.
+
+        Raises:
+            SecretFindings: A secret is in the content or a message of an unpushed commit.
+            SecretScanUnavailable: The scanner or its rules cannot be used.
+            SecretScanError: *src* does not resolve, the range holds a merge commit, or the scan
+                result cannot be trusted.
+            RuntimeError: A git command fails, or the broker cannot list the remote.
+            BrokerUnavailable: Inside an agent session, no broker answers.
+        """
+        return self.scan_against_listing(
+            repo_path, src, lambda: push_broker.client().ls_remote(repo, []), timeout=timeout
+        )
+
+    def scan_against_listing(
+        self,
+        repo_path: Path,
+        src: str,
+        advertised: Callable[[], str],
+        *,
+        timeout: int | None = None,
+    ) -> ScanReceipt:
+        """Scan exactly what a push of *src* would upload, given the remote's advertisement (FR-9).
+
         1. Verify the scanner (:func:`secret_scan.verify_scanner`).
-        2. List every object id the server advertises with ``git ls-remote origin``. Push
-           negotiation uploads only objects those refs do not reach, so this is the exact exclusion
-           set. Local remote-tracking refs are never trusted: they go stale after a remote deletion.
-        3. Keep the advertised ids that exist locally; the rest cannot be negotiated and are dropped.
+        2. Read the server's advertisement with *advertised* (``git ls-remote`` output: every object id the
+           server holds under any ref). Push negotiation uploads only objects those refs do not reach, so
+           this is the exact exclusion set. Local remote-tracking refs are never trusted: they go stale
+           after a remote deletion.
+        3. Keep the advertised ids that exist in *repo_path*; the rest cannot be negotiated and are dropped.
         4. Walk ``<src> --not <kept ids>`` to find the new commits and the boundary below them.
         5. No new commit means nothing is uploaded: return a zero-commit receipt without scanning.
            A merge commit in the range is refused, because gitleaks scans patches and a merge's
@@ -1570,25 +1523,20 @@ class GitOpsService:
            commits (gitleaks exits 0 on a revision it cannot resolve), then scan every commit
            message.
 
-        Args:
-            repo_path: The repository to scan.
-            src: The branch, tag or commit id about to be pushed.
-            timeout: Overrides the default scan and git timeouts (a checkpoint deadline).
-
-        Returns:
-            A :class:`ScanReceipt` that :meth:`_push` checks before it uploads anything.
+        Both the CLI (:meth:`scan_before_push`) and the broker's staging scan call this, so the two scans
+        compute the same range.
 
         Raises:
             SecretFindings: A secret is in the content or a message of an unpushed commit.
             SecretScanUnavailable: The scanner or its rules cannot be used.
             SecretScanError: *src* does not resolve, the range holds a merge commit, or the scan
                 result cannot be trusted.
-            RuntimeError: ``git ls-remote`` or another git command fails (an unreachable remote).
+            RuntimeError: A git command fails.
         """
         secret_scan.verify_scanner()
         src_sha = self._resolve_object(repo_path, src, timeout=timeout)
         src_commit = self._resolve_object(repo_path, src, peel_to_commit=True, timeout=timeout)
-        excluded = self._advertised_objects_known_locally(repo_path, timeout=timeout)
+        excluded = self._advertised_objects_known_locally(repo_path, advertised(), timeout=timeout)
         new_commits, boundary = self._unpushed_commits(repo_path, src_commit, excluded, timeout=timeout)
         if not new_commits:
             return self._passed(repo_path, src_sha, 0)
@@ -1630,9 +1578,8 @@ class GitOpsService:
             raise secret_scan.SecretScanError("the push source did not resolve to an object id")
         return object_id
 
-    def _advertised_objects_known_locally(self, repo_path: Path, *, timeout: int | None) -> list[str]:
-        """Return the commit and tag ids the server advertises that also exist in this repository."""
-        _, listing, _ = self._git(["ls-remote", "origin"], repo_path, timeout=timeout)
+    def _advertised_objects_known_locally(self, repo_path: Path, listing: str, *, timeout: int | None) -> list[str]:
+        """Return the commit and tag ids in the ``git ls-remote`` *listing* that also exist in this repository."""
         advertised: list[str] = []
         for line in listing.splitlines():
             object_id = line.split("\t", 1)[0].strip()
@@ -1730,59 +1677,40 @@ class GitOpsService:
         if findings:
             raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_STAGED)
 
-    def _push(self, args: list[str], cwd: Path, receipts: Sequence[ScanReceipt], *, timeout: int | None = None) -> None:
-        """Run an object-uploading ``git push``: the only method that does.
+    def _push(self, repo: str, kind: str, ref: str, receipt: ScanReceipt) -> None:
+        """Ask the broker to push *ref*: the only method that requests an object-uploading push.
 
-        Right before pushing, every refspec source is resolved again and must equal the object a
-        receipt scanned, so nothing changes between the scan and the push. Options and refspec
-        shapes the receipts cannot cover (``--all``, ``--mirror``, ``--tags``, a delete, a ``+``
-        refspec, an unknown option) are refused.
+        The broker fetches *ref* from the checkout into its staging repository, requires it to equal the
+        object *receipt* scanned (so nothing changes between the scan and the push), repeats the scan there
+        and pushes from staging. The three kinds are the only shapes it accepts: ``branch`` and ``tag`` are
+        plain pushes and ``lease`` is ``--force-with-lease``; a delete, ``--all``, ``--mirror`` and ``+``
+        refspecs are not expressible.
 
         Args:
-            args: The arguments after ``git push``: an optional ``--force-with-lease``, the remote,
-                then one or more refspecs.
-            cwd: The repository.
-            receipts: Receipts from :meth:`scan_before_push`; one must match each refspec source.
-            timeout: Overrides the default command timeout.
+            repo: The canonical ``org/repo`` to push to.
+            kind: ``branch``, ``tag`` or ``lease``.
+            ref: The branch or tag name.
+            receipt: The receipt of :meth:`scan_before_push` for *ref*.
 
         Raises:
-            RuntimeError: *args* has a shape the gate refuses, or git fails.
-            SecretScanError: A refspec source does not resolve or moved after the scan.
+            RuntimeError: Git fails, in the broker or here.
+            SecretScanError: *ref* does not resolve, or moved after the scan.
+            SecretFindings: The broker's own scan found a secret.
+            BrokerRefused: The broker refused the request.
         """
-        for source in self._push_sources(args):
-            resolved = self._resolve_object(cwd, source, timeout=timeout)
-            if not any(receipt.repo_path == cwd and receipt.src_sha == resolved for receipt in receipts):
-                raise secret_scan.SecretScanError("push source changed after scan")
-        self._run_git(["push", *args], cwd, timeout=timeout)
-
-    @staticmethod
-    def _push_sources(args: Sequence[str]) -> list[str]:
-        """Return the source side of each refspec in *args*, or raise ``RuntimeError`` for a refused shape."""
-        positionals: list[str] = []
-        for arg in args:
-            if not arg.startswith("-"):
-                positionals.append(arg)
-            elif arg != _PUSH_LEASE_OPTION and not arg.startswith(f"{_PUSH_LEASE_OPTION}="):
-                raise RuntimeError(f"_push refuses option '{arg}': it can upload objects no scan receipt covers")
-        if not positionals:
-            raise RuntimeError("_push refuses a push with no remote")
-        if len(positionals) == 1:
-            raise RuntimeError("_push refuses a push with no explicit refspec: it would send unscanned refs")
-        sources: list[str] = []
-        for refspec in positionals[1:]:
-            if refspec.startswith("+"):
-                raise RuntimeError(f"_push refuses forced refspec '{refspec}'")
-            source = refspec.partition(":")[0]
-            if not source:
-                raise RuntimeError(f"_push refuses refspec '{refspec}': it has no source (a delete)")
-            sources.append(source)
-        return sources
+        namespace = "tags" if kind == "tag" else "heads"
+        resolved = self._resolve_object(receipt.repo_path, f"refs/{namespace}/{ref}")
+        if resolved != receipt.src_sha:
+            raise secret_scan.SecretScanError("push source changed after scan")
+        push_broker.client().push(repo, kind, ref, receipt.src_sha)
 
     # ------------------------------------------------------------------
     # Secret-fix loop primitives (spec 2 FR-10, FR-11)
     # ------------------------------------------------------------------
 
-    def unpushed_range(self, repo_path: Path, src: str, *, timeout: int | None = None) -> tuple[list[str], list[str]]:
+    def unpushed_range(
+        self, repo: str, repo_path: Path, src: str, *, timeout: int | None = None
+    ) -> tuple[list[str], list[str]]:
         """Return ``(new commits, boundary commits)`` of a push of *src*; the new commits come newest first.
 
         The range :meth:`scan_before_push` scans, read from the server's live advertisement. The history fold
@@ -1791,10 +1719,12 @@ class GitOpsService:
         Raises:
             SecretScanError: *src* does not resolve, the range holds a merge commit, or git printed an
                 unexpected line.
-            RuntimeError: ``git ls-remote`` or another git command fails (an unreachable remote).
+            RuntimeError: A git command fails or the broker cannot list the remote.
         """
         src_commit = self._resolve_object(repo_path, src, peel_to_commit=True, timeout=timeout)
-        excluded = self._advertised_objects_known_locally(repo_path, timeout=timeout)
+        excluded = self._advertised_objects_known_locally(
+            repo_path, push_broker.client().ls_remote(repo, []), timeout=timeout
+        )
         return self._unpushed_commits(repo_path, src_commit, excluded, timeout=timeout)
 
     def staged_secret_suppressions(self, repo_path: Path) -> list[str]:
@@ -1987,17 +1917,74 @@ class GitOpsService:
             )
         return stdout.strip().removeprefix("origin/")
 
-    @staticmethod
-    def _env_with_gh_token() -> dict[str, str]:
-        """Return a copy of the process environment with ``GH_TOKEN`` set.
+    # ------------------------------------------------------------------
+    # Remote work: every operation goes through the push broker (spec 2 FR-15)
+    # ------------------------------------------------------------------
 
-        Shared by :meth:`_git` and :meth:`_gh` so every git/gh subprocess
-        authenticates against the same resolved token
-        (:func:`get_gh_token`) without duplicating the merge logic. Raises
-        ``RuntimeError`` (via :func:`get_gh_token`) when no token can be
-        resolved, before any subprocess runs.
+    def _fetch_origin(self, repo: str, repo_path: Path, branch: str | None = None) -> None:
+        """Fetch the remote's branches (or just *branch*) into ``refs/remotes/origin/*`` of *repo_path*.
+
+        The broker fetches from the remote into its staging repository and names it; this process then
+        fetches from staging over the file protocol, which needs no credential. What ``git fetch origin``
+        did in one step is two steps, and the checkout's own ``origin`` configuration plays no part.
+
+        Raises:
+            RuntimeError: The broker's fetch or the local fetch from staging fails.
         """
-        return {**os.environ, "GH_TOKEN": get_gh_token()}
+        staging = push_broker.client().fetch(repo, branch or "*")
+        self._fetch_from_staging(staging, repo_path)
+
+    def _fetch_from_staging(self, staging: str, repo_path: Path) -> None:
+        """Fetch the broker's staged copy of the remote branches into ``refs/remotes/origin/*``.
+
+        The one ``git fetch`` that runs in this process: its source is a local staging path the broker
+        returned, so it touches no network and no credential.
+        """
+        refspec = f"+{BROKER_REMOTE_REFS_NAMESPACE}/heads/*:refs/remotes/origin/*"
+        rc, _, stderr = run_command(["git", "fetch", "--no-tags", "--quiet", staging, refspec], cwd=repo_path)
+        if rc != 0:
+            raise RuntimeError(f"git fetch from the broker's staging repository failed (exit {rc}): {stderr.strip()}")
+
+    @staticmethod
+    def _canonical_repo_for(repo_path: Path) -> str:
+        """Return the configured ``org/repo`` whose checkout is *repo_path*.
+
+        Raises:
+            RuntimeError: *repo_path* is not a configured checkout.
+        """
+        resolved = repo_path.resolve()
+        for repo, path in REPO_LOCAL_PATHS.items():
+            if path.resolve() == resolved:
+                return repo
+        raise RuntimeError(f"{repo_path} is not a configured checkout; the broker names repositories, never paths")
+
+    def _delete_remote_checkpoint(self, repo_path: Path, ref: str) -> None:
+        """Ask the broker to delete the checkpoint *ref* of the repository checked out at *repo_path*."""
+        repo = self._canonical_repo_for(repo_path)
+        push_broker.client().delete_checkpoint(repo, ref.removeprefix(f"{CHECKPOINT_REF_PREFIX}/"))
+
+    def reply_review_thread(self, repo: str, pr_number: int, thread_id: str, body: str) -> None:
+        """Post *body* as a reply on a pull-request review thread, through the broker.
+
+        The text is scanned here first (early feedback); the broker scans it again before anything is posted.
+
+        Args:
+            repo: The canonical ``org/repo`` the pull request belongs to.
+            pr_number: The pull-request number.
+            thread_id: The numeric id of a review comment in the thread.
+            body: The reply text.
+
+        Raises:
+            ValueError: The repo is not in the allow-list.
+            SecretFindings: The reply holds a secret (``source="pr-text"``); nothing is posted.
+            SecretScanProblem: The scanner is unavailable or its result cannot be trusted.
+            RuntimeError: GitHub refuses the reply.
+        """
+        validate_repo(repo)
+        findings = secret_scan.scan_text(body, source=secret_scan.SOURCE_PR_TEXT)
+        if findings:
+            raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_PR_TEXT)
+        push_broker.client().reply_review_thread(repo, pr_number, thread_id, body)
 
     def _git(
         self,
@@ -2007,81 +1994,45 @@ class GitOpsService:
         timeout: int | None = None,
         input_text: str | None = None,
     ) -> tuple[int, str, str]:
-        """Run a ``git`` command, raising ``RuntimeError`` on failure.
+        """Run a local ``git`` command, raising ``RuntimeError`` on failure.
 
-        Every ``push`` argv is refused except the exact checkpoint-ref delete form
-        ``["push", "origin", "--delete", "refs/devbench/checkpoint/<id>"]``, which uploads no
-        objects. An upload goes through :meth:`_push`, which requires a secret-scan receipt, so a
-        caller that reaches for ``_git`` cannot push unscanned content (spec 2 FR-9).
+        Remote subcommands (:data:`_REMOTE_GIT_SUBCOMMANDS`) are refused: they run in the push broker, which
+        holds the GitHub token and pushes only from its own staging repository (spec 2 FR-15). The one form
+        accepted is the exact checkpoint-ref delete ``["push", "origin", "--delete",
+        "refs/devbench/checkpoint/<id>"]``, which uploads no objects and goes to the broker's
+        ``delete_checkpoint`` operation. An upload is :meth:`_push`, which requires a secret-scan receipt,
+        so a caller that reaches for ``_git`` cannot push anything (spec 2 FR-9).
 
         *timeout* overrides the default command timeout and *input_text* is written to the child's
-        standard input; both are forwarded to :func:`run_command` only when given.
-
-        Token resolution and the inline credential helper are scoped to
-        remote-touching subcommands only -- those listed in
-        :data:`_REMOTE_GIT_SUBCOMMANDS` (``push``, ``fetch``, ``pull``,
-        ``ls-remote``, ``clone``), determined from ``args[0]``. For those
-        subcommands, this method authenticates on the same ``GH_TOKEN``
-        :meth:`_gh` uses (:func:`get_gh_token`), carried only through the
-        subprocess environment. An inline ``credential.helper``, scoped to
-        this invocation via ``-c`` (never a remote URL), reads the token from
-        that environment variable at credential-fetch time, so it never
-        appears in ``argv``, a remote URL, or a log line (spec Section 13
-        D-5). A missing token fails fast here, before any subprocess runs.
-
-        The first ``-c credential.helper=`` (empty value) resets git's
-        accumulated helper list before registering ours -- git config
-        merges ``credential.helper`` entries across scopes rather than
-        replacing them, so without the reset an ambient system/global
-        helper would still be consulted alongside (and could still win
-        over) the token-backed one, which is exactly the stale-credential
-        failure mode this method exists to eliminate.
-
-        Every other (local-only) subcommand -- add, commit, status, diff,
-        stash, rev-parse, checkout, rebase, tag, etc. -- never touches a
-        remote, so it runs with ``env=None`` (inherits the parent process
-        environment unchanged) and never calls :func:`get_gh_token`. This
-        keeps local-only git operations working even when no token is
-        configured, e.g. a CI unit-test job that exports no ``GH_TOKEN``.
+        standard input; both are forwarded to :func:`run_command` only when given. Every command here is
+        local, so none needs a token and each runs with the process environment unchanged.
 
         Raises:
-            RuntimeError: For a refused push argv, a missing token on a remote subcommand, or a
-                non-zero git exit.
-        """
-        is_checkpoint_delete = (
-            len(args) == 4 and args[1:3] == ["origin", "--delete"] and _CHECKPOINT_REF_RE.fullmatch(args[3]) is not None
-        )
-        if args and args[0] == "push" and not is_checkpoint_delete:
-            raise RuntimeError("push must go through GitOpsService._push")
-        return self._run_git(args, cwd, timeout=timeout, input_text=input_text)
-
-    def _run_git(
-        self,
-        args: list[str],
-        cwd: Path,
-        *,
-        timeout: int | None = None,
-        input_text: str | None = None,
-    ) -> tuple[int, str, str]:
-        """Run ``git`` with *args* and raise ``RuntimeError`` on a non-zero exit.
-
-        The shared runner behind :meth:`_git` and :meth:`_push`. It applies no push policy: callers
-        own that. Token handling is described on :meth:`_git`.
+            RuntimeError: For a remote subcommand, or a non-zero git exit.
         """
         subcommand = args[0] if args else ""
         if subcommand in _REMOTE_GIT_SUBCOMMANDS:
-            env: dict[str, str] | None = self._env_with_gh_token()
-            cmd = ["git", "-c", "credential.helper=", "-c", f"credential.helper={_GIT_CREDENTIAL_HELPER}"] + args
-        else:
-            env = None
-            cmd = ["git"] + args
+            # The only remote delete allowed is a checkpoint ref, whose id the broker validates with the same
+            # pattern. A delete uploads no objects, so it needs no scan.
+            checkpoint_prefix = f"{CHECKPOINT_REF_PREFIX}/"
+            is_checkpoint_delete = (
+                len(args) == 4
+                and args[1:3] == ["origin", "--delete"]
+                and args[3].startswith(checkpoint_prefix)
+                and push_broker.CHECKPOINT_UNIT_ID_RE.match(args[3].removeprefix(checkpoint_prefix)) is not None
+            )
+            if not is_checkpoint_delete:
+                raise RuntimeError(f"git {subcommand} must go through push_broker.client()")
+            self._delete_remote_checkpoint(cwd, args[3])
+            return 0, "", ""
+        cmd = ["git"] + args
         self.logger.debug("git cmd=%r cwd=%s", cmd, cwd)
         extra: dict[str, Any] = {}
         if timeout is not None:
             extra["timeout"] = timeout
         if input_text is not None:
             extra["input_text"] = input_text
-        rc, stdout, stderr = run_command(cmd, cwd=cwd, env=env, **extra)
+        rc, stdout, stderr = run_command(cmd, cwd=cwd, **extra)
         self.logger.debug(
             "git exit=%d stdout=%r stderr=%r",
             rc,
@@ -2094,38 +2045,28 @@ class GitOpsService:
 
     def _gh(
         self,
-        args: list[str],
+        op: str,
+        repo: str,
+        *,
         timeout: int | None = None,
-        cwd: Path | None = None,
-        repo: str | None = None,
+        **params: str | int,
     ) -> tuple[int, str, str]:
-        """Run a ``gh`` CLI command with the configured token.
+        """Run one operation of the broker's ``gh`` table for *repo*; return ``(returncode, stdout, stderr)``.
 
         Args:
-            args: Arguments to pass to ``gh``.
-            timeout: Maximum seconds to wait.
-            cwd: Working directory.
-            repo: GitHub repository in ``owner/name`` format.  When provided,
-                ``--repo`` is prepended to *args* so ``gh`` targets the correct
-                repository instead of inferring it from fork metadata.
+            op: The table operation (``find_open_pr``, ``create_pr``, ``merge_pr``, ...). The broker builds
+                the exact ``gh`` argv from *op* and *params*; nothing else can be asked of it.
+            repo: GitHub repository in ``owner/name`` format; the broker targets it with ``--repo`` or in
+                the API path.
+            timeout: Maximum seconds the broker lets ``gh`` run. Omitted, the configured API timeout applies.
+            **params: The operation's parameters (branch, PR number, run id, ...).
+
+        Raises:
+            subprocess.TimeoutExpired: ``gh`` ran past *timeout*.
+            BrokerRefused: The broker refused the request (an unknown operation or an invalid parameter).
+            RuntimeError: ``gh`` cannot run.
         """
-        env = self._env_with_gh_token()
-        effective_timeout = timeout if timeout is not None else GH_API_TIMEOUT
-        repo_args = ["--repo", repo] if repo else []
-        cmd = ["gh"] + args + repo_args
-        self.logger.debug("gh cmd=%r cwd=%s", cmd, cwd)
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
-            env=env,
-            cwd=cwd,
-        )
-        self.logger.debug(
-            "gh exit=%d stdout=%r stderr=%r",
-            result.returncode,
-            result.stdout[:RAW_RESPONSE_PREVIEW_CHARS] if result.stdout else "",
-            result.stderr[:RAW_RESPONSE_PREVIEW_CHARS] if result.stderr else "",
-        )
-        return result.returncode, result.stdout, result.stderr
+        request: dict[str, object] = {"repo": repo, **params}
+        if timeout is not None:
+            request["timeout"] = timeout
+        return push_broker.client().gh(op, request)

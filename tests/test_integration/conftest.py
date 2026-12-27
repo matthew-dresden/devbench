@@ -8,6 +8,9 @@
 * ``fake_token`` and ``assert_secret_absent``: tokens built at runtime from a seeded generator so no
   token-shaped literal is committed (rule 8), and the one place that proves a secret value did not
   reach a log, an audit comment, stdout, stderr or a findings file (rule 10, AC-41).
+* ``isolated_state_home``, ``ScriptedBroker`` and ``install_scripted_broker``: the private broker state
+  directory of the running test, and the one scripted stand-in for ``push_broker.client()`` that the
+  unit tests of ``git_ops``, ``security`` and the CLI share.
 
 Credentials are always a dummy: ``GH_TOKEN`` is a placeholder and ``DEVBENCH_GH_TOKEN_FILE`` points
 at an absent path (rule 1), and the remote is a local path, which ignores credentials.
@@ -22,14 +25,15 @@ import shutil
 import string
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from git_identity import ensure_identity
 
-from devbench import secret_scan
+from devbench import push_broker, secret_scan
 from devbench.constants import GITLEAKS_VERSION
 
 TOKEN_ALPHABET = string.ascii_letters + string.digits
@@ -198,10 +202,10 @@ class SeededWorkspace:
 def _subprocess_env(root: Path, tmp_path: Path) -> dict[str, str]:
     """The ambient environment without any devbench setting, plus the dummy credentials, workspace and state dir.
 
-    ``XDG_STATE_HOME`` names a directory under ``tmp_path``, never the ambient value. Spec 2 Section 4.15
-    (E1-F0-S3-T1) adds a push broker that keeps staging repositories under ``$XDG_STATE_HOME``; no broker
-    code exists yet, so this closes the hazard in advance. Once the broker lands, the private directory
-    stops a ``devbench git-ops`` subprocess writing that staging state outside the test.
+    ``XDG_STATE_HOME`` names a directory under ``tmp_path``, never the ambient value. The in-process push
+    broker (spec 2 Section 4.15) keeps staging repositories under ``$XDG_STATE_HOME``; the private directory
+    stops a ``devbench`` subprocess that runs the broker in process (no ``DEVBENCH_BROKER_SOCKET``) writing that
+    staging state outside the test.
     """
     env = {
         k: v for k, v in os.environ.items() if not k.startswith("DEVBENCH_") and k not in {"GH_TOKEN", "VIRTUAL_ENV"}
@@ -220,13 +224,27 @@ def _subprocess_env(root: Path, tmp_path: Path) -> dict[str, str]:
 
 
 @pytest.fixture
-def seed_workspace(bare_origin: BareOrigin, tmp_path: Path) -> Callable[..., SeededWorkspace]:
+def seed_workspace(
+    bare_origin: BareOrigin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[..., SeededWorkspace]]:
     """Return a factory that seeds a minimal workspace (Section 10.2 rule 2) around ``bare_origin``.
 
     ``mode`` is ``"multi-pr"`` (one branch and PR per unit) or ``"single-branch"`` (one shared branch,
     ``defer_pr`` on, for ``git-ops-finalize``). ``status`` is the unit's status in the index and file.
     The clone is checked out on the branch the chosen mode commits to.
+
+    Every remote operation of a command run in the workspace goes through a push broker, as it does in an
+    agent session: the factory hosts one in the test process and puts its socket and key in the workspace
+    environment. The broker's remote is the bare origin, handed to it as its own ``remote_url`` and never
+    set through the checkout, and it is stopped when the test ends. Its state directory is the private
+    ``XDG_STATE_HOME`` that the suite-wide isolation fixture in ``tests/conftest.py`` creates (short enough
+    for a Unix socket path) and removes; it is read here, at fixture setup, so a test that later changes the
+    ambient variable cannot move the broker. In production the broker's process is the workspace's own, so
+    ``secret_scan.WORKSPACE_ROOT`` there is the seeded workspace; here the broker lives in the test process,
+    so it is pointed at the seeded workspace to match.
     """
+    servers: list[push_broker.BrokerServer] = []
+    broker_state_home = isolated_state_home()
 
     def seed(*, mode: str = "multi-pr", status: str = "in-progress") -> SeededWorkspace:
         root = tmp_path / "ws"
@@ -259,17 +277,30 @@ def seed_workspace(bare_origin: BareOrigin, tmp_path: Path) -> Callable[..., See
         )
         branch = SINGLE_BRANCH if mode == "single-branch" else f"backlog/{UNIT_ID.lower()}"
         git(bare_origin.clone, "checkout", "-q", "-b", branch)
+        monkeypatch.setattr(secret_scan, "WORKSPACE_ROOT", root)
+        broker = push_broker.Broker(
+            repos={REPO: bare_origin.clone},
+            token="dummy-token",
+            state_home=broker_state_home,
+            workspace_root=root,
+            remote_url=lambda _repo: str(bare_origin.bare),
+        )
+        server = push_broker.BrokerServer(broker)
+        server.start()
+        servers.append(server)
         return SeededWorkspace(
             root=root,
             clone=bare_origin.clone,
             bare=bare_origin.bare,
             unit_file=unit_file,
-            env=_subprocess_env(root, tmp_path),
+            env={**_subprocess_env(root, tmp_path), **server.environment},
             branch=branch,
             findings_dir=root / ".devbench" / "secret-findings",
         )
 
-    return seed
+    yield seed
+    for server in servers:
+        server.stop()
 
 
 def assert_secret_absent(
@@ -306,3 +337,86 @@ def assert_secret_absent(
         for finding in document.get("findings", []):
             extra = set(finding) - FINDING_KEYS
             assert not extra, f"{path.name} holds finding keys outside the Section 5.7 shape: {sorted(extra)}"
+
+
+def isolated_state_home() -> Path:
+    """The private ``XDG_STATE_HOME`` that the suite-wide ``_isolate_push_broker`` fixture gives the running test.
+
+    The directory is short enough for a Unix socket path and is removed when the test ends, so a test that needs a
+    broker's state directory reads it here instead of making another.
+    """
+    return Path(os.environ["XDG_STATE_HOME"])
+
+
+GhAnswer = tuple[int, str, str] | Exception
+
+
+class ScriptedBroker:
+    """A stand-in for ``push_broker.client()``: records every typed operation and answers from a script.
+
+    ``gh`` answers ``gh_answers[op]`` or else ``gh_default``; an answer that is an exception is raised.
+    ``security_api`` answers ``security_answer``, ``ls_remote`` answers ``listing`` and ``fetch`` names ``staging``.
+    ``calls`` holds every operation in order; ``gh_calls``, ``security_calls`` and ``replies`` are its narrower views.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.gh_default: GhAnswer = (0, "", "")
+        self.gh_answers: dict[str, GhAnswer] = {}
+        self.security_answer: tuple[int, str] = (0, "")
+        self.listing = ""
+        self.staging = "/nonexistent/staging.git"
+
+    def push(self, repo: str, kind: str, ref: str, expected_sha: str) -> None:
+        self.calls.append(("push", repo, kind, ref, expected_sha))
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Sequence[str], snapshot_sha: str) -> None:
+        self.calls.append(("mirror_checkpoints", repo, list(unit_ids), snapshot_sha))
+
+    def delete_checkpoint(self, repo: str, unit_id: str) -> None:
+        self.calls.append(("delete_checkpoint", repo, unit_id))
+
+    def fetch(self, repo: str, ref: str) -> str:
+        self.calls.append(("fetch", repo, ref))
+        return self.staging
+
+    def ls_remote(self, repo: str, patterns: Sequence[str]) -> str:
+        self.calls.append(("ls_remote", repo, list(patterns)))
+        return self.listing
+
+    def gh(self, op: str, params: Mapping[str, Any]) -> tuple[int, str, str]:
+        self.calls.append(("gh", op, dict(params)))
+        answer = self.gh_answers.get(op, self.gh_default)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def security_api(self, repo: str, endpoint: str, method: str, fields: Mapping[str, str]) -> tuple[int, str]:
+        self.calls.append(("security_api", repo, endpoint, method, dict(fields)))
+        return self.security_answer
+
+    def reply_review_thread(self, repo: str, pr: int, thread_id: str, body: str) -> None:
+        self.calls.append(("reply_review_thread", repo, pr, thread_id, body))
+
+    def operations(self) -> list[str]:
+        """The operation names in call order; a ``gh`` call is ``gh:<op>``."""
+        return [str(entry[0]) if entry[0] != "gh" else f"gh:{entry[1]}" for entry in self.calls]
+
+    def gh_calls(self) -> list[tuple[str, dict[str, Any]]]:
+        """Each ``gh`` call as ``(op, params)``."""
+        return [(entry[1], entry[2]) for entry in self.calls if entry[0] == "gh"]
+
+    def security_calls(self) -> list[tuple[str, str, str, dict[str, str]]]:
+        """Each ``security_api`` call as ``(repo, endpoint, method, fields)``."""
+        return [(entry[1], entry[2], entry[3], entry[4]) for entry in self.calls if entry[0] == "security_api"]
+
+    def replies(self) -> list[tuple[str, int, str, str]]:
+        """Each review-thread reply as ``(repo, pr, thread_id, body)``."""
+        return [(entry[1], entry[2], entry[3], entry[4]) for entry in self.calls if entry[0] == "reply_review_thread"]
+
+
+def install_scripted_broker(monkeypatch: pytest.MonkeyPatch) -> ScriptedBroker:
+    """Route every ``push_broker.client()`` call of the running test to a fresh :class:`ScriptedBroker`."""
+    scripted = ScriptedBroker()
+    monkeypatch.setattr(push_broker, "client", lambda: scripted)
+    return scripted

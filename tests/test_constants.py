@@ -1179,3 +1179,123 @@ class TestSecretFixLoopConstants:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
         ]
         assert len(assignments) == 1
+
+
+class TestPushBrokerConstants:
+    """Spec 2 FR-15: the push broker's settings are named constants, defined once in constants.py."""
+
+    @pytest.mark.unit
+    def test_a_broker_request_may_take_ten_minutes(self) -> None:
+        """P-68: one push request covers the staging fetch, the scan and the push of a large range."""
+        from devbench.constants import BROKER_REQUEST_TIMEOUT_SECONDS
+
+        assert isinstance(BROKER_REQUEST_TIMEOUT_SECONDS, int)
+        assert BROKER_REQUEST_TIMEOUT_SECONDS == 600
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("BROKER_SOCKET_ENV_VAR", "DEVBENCH_BROKER_SOCKET"),
+            ("BROKER_KEY_ENV_VAR", "DEVBENCH_BROKER_KEY"),
+            ("BROKER_KEY_HEADER", "X-Devbench-Broker-Key"),
+            ("BROKER_STATE_DIR_NAME", "devbench"),
+            ("BROKER_RUN_DIR_NAME", "run"),
+            ("BROKER_STAGING_DIR_NAME", "push-staging"),
+            ("BROKER_SOCKET_FILE_NAME", "broker.sock"),
+            ("BROKER_REMOTE_REFS_NAMESPACE", "refs/devbench/remote"),
+            ("BROKER_SCAN_REFS_NAMESPACE", "refs/devbench/scan"),
+            ("GITHUB_REMOTE_URL_TEMPLATE", "https://github.com/{repo}.git"),
+        ],
+    )
+    def test_names_and_locations(self, name: str, value: str) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("BROKER_WORKSPACE_HASH_LENGTH", 16),
+            ("BROKER_SESSION_HASH_LENGTH", 8),
+            ("BROKER_RUN_DIR_MODE", 0o755),
+            ("BROKER_STAGING_DIR_MODE", 0o700),
+            ("BROKER_SOCKET_MODE", 0o600),
+            ("BROKER_BIND_UMASK", 0o177),
+            ("BROKER_LOGGED_NAME_MAX_CHARS", 64),
+            ("BROKER_REDACTION_MARKER", "[redacted]"),
+            ("BROKER_HANDLER_READ_TIMEOUT_SECONDS", 60),
+            (
+                "BROKER_GITHUB_TOKEN_ENV_VARS",
+                ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"),
+            ),
+        ],
+    )
+    def test_the_sizes_modes_markers_and_variables_the_broker_uses(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    def test_the_socket_is_the_bind_umask_complement_of_owner_only(self) -> None:
+        """The umask a bind runs under leaves exactly the socket mode, so the socket is never briefly wider."""
+        from devbench.constants import BROKER_BIND_UMASK, BROKER_SOCKET_MODE
+
+        assert BROKER_SOCKET_MODE == 0o777 & ~BROKER_BIND_UMASK
+
+    @pytest.mark.unit
+    def test_a_handler_may_wait_long_enough_for_a_client_to_send_the_largest_request(self) -> None:
+        """The read timeout is per read, so it must outlast any pause a client makes while sending 8 MiB."""
+        from devbench.constants import BROKER_HANDLER_READ_TIMEOUT_SECONDS, BROKER_REQUEST_TIMEOUT_SECONDS
+
+        assert 30 <= BROKER_HANDLER_READ_TIMEOUT_SECONDS < BROKER_REQUEST_TIMEOUT_SECONDS
+
+    @pytest.mark.unit
+    def test_the_broker_limits_are_positive_and_at_least_their_working_floor(self) -> None:
+        from devbench.constants import (
+            BROKER_GH_TIMEOUT_MAX_SECONDS,
+            BROKER_KEY_BYTES,
+            BROKER_MAX_REQUEST_BYTES,
+            BROKER_RESPONSE_GRACE_SECONDS,
+        )
+
+        assert BROKER_RESPONSE_GRACE_SECONDS > 0
+        assert BROKER_GH_TIMEOUT_MAX_SECONDS >= 3600
+        assert BROKER_KEY_BYTES >= 32
+        assert BROKER_MAX_REQUEST_BYTES >= 1024 * 1024
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "BROKER_REQUEST_TIMEOUT_SECONDS",
+            "BROKER_SOCKET_ENV_VAR",
+            "BROKER_KEY_ENV_VAR",
+            "GITHUB_REMOTE_URL_TEMPLATE",
+            "BROKER_WORKSPACE_HASH_LENGTH",
+            "BROKER_SESSION_HASH_LENGTH",
+            "BROKER_RUN_DIR_MODE",
+            "BROKER_STAGING_DIR_MODE",
+            "BROKER_SOCKET_MODE",
+            "BROKER_BIND_UMASK",
+            "BROKER_LOGGED_NAME_MAX_CHARS",
+            "BROKER_REDACTION_MARKER",
+            "BROKER_HANDLER_READ_TIMEOUT_SECONDS",
+            "BROKER_GITHUB_TOKEN_ENV_VARS",
+        ],
+    )
+    def test_each_setting_is_defined_exactly_once(self, name: str) -> None:
+        """The constants module assigns the setting exactly once."""
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1

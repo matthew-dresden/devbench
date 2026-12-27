@@ -240,6 +240,8 @@ Agents never know how repo paths are resolved. Multi-repo routing is invisible t
 | `devbench green-green-check <id> <test_node_id> [...]` | Orchestrator-only: machine-observe that the named test(s) PASS before and after a `refactor` task's production change; writes `GREEN_GREEN_OBSERVED` on success |
 | `devbench mark-done <id>` | Done-gate verification + status update |
 | `devbench git-ops <id>` | Deterministic: branch → commit → push → PR → CI wait → merge |
+| `devbench merge-batch-pr <repo>` | Single-branch mode: merge the open batch PR through the push broker |
+| `devbench pr-reply <id> <thread-id> --message <text>` | Reply to a PR review thread through the push broker, after a secret scan |
 | `devbench validate-backlog` | Check backlog integrity before each cycle |
 
 ---
@@ -257,6 +259,7 @@ session entry point and, by default, which Claude Code settings sources the sess
 | Safety hooks | `hooks/hooks.json` fires automatically | Same file fires when plugin loaded | None |
 | CLAUDE.md standards | Loaded via `settingSources` | Not loaded by default: `devbench start` isolates the session (`setting_sources=[]`); `orchestrate.inherit_user_settings: true` loads user, project and local sources | Intentional isolation default, see [`devbench-yaml-reference.md`](devbench-yaml-reference.md) |
 | Target repo CLAUDE.md | Executor agent reads it explicitly via `repo_path` | Same | None |
+| Push broker | None: commands act in process with the token they read | Hosted by `devbench start`; commands in the session call it over a Unix socket | The broker is part of `devbench start` only; see [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) |
 
 ---
 

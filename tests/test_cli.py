@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import types
 from collections.abc import Callable, Generator, Iterator, Sequence
@@ -19,11 +20,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from git_identity import ensure_identity
+from test_integration.conftest import ScriptedBroker, install_scripted_broker, isolated_state_home
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
 
-from devbench import cli
+from devbench import cli, push_broker
 from devbench.backlog.proposal import Proposal
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 from devbench.constants import (
@@ -14153,6 +14155,25 @@ class TestCmdPromoteProposalTestValidatesSource:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def in_process_gh_broker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> push_broker.Broker:
+    """An in-process broker for ``org/repo-a`` holding a dummy token, so ``gh`` runs through the broker's own argv.
+
+    ``devbench check`` and ``start`` read the repository through the push broker. These tests keep faking the
+    ``gh`` subprocess (``subprocess.run`` is patched), so the broker builds the real argv and the fake answers it.
+    """
+    broker = push_broker.Broker(
+        repos={"org/repo-a": tmp_path},
+        token="dummy-token",
+        state_home=tmp_path / "broker-state",
+        workspace_root=tmp_path / "broker-workspace",
+        remote_url=lambda repo: repo,
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
+
+
+@pytest.mark.usefixtures("in_process_gh_broker")
 class TestCmdCheck:
     """devbench check: pre-flight readiness check across all repos in devbench.yaml."""
 
@@ -16108,7 +16129,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -16135,7 +16155,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -16168,7 +16187,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -16195,7 +16213,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=None,
                 mgr=mgr,
             )
@@ -16238,7 +16255,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16257,7 +16273,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16277,7 +16292,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16301,7 +16315,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=mgr,
             )
@@ -16334,7 +16347,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -26706,6 +26718,7 @@ SCANNER_MESSAGE = "secret scanner: gitleaks X is required before devbench can pu
 GIT_MESSAGE = "git 2.44 or later is required (found 2.43.0); upgrade git"
 
 
+@pytest.mark.usefixtures("in_process_gh_broker")
 class TestCmdCheckSecretScanPreflight:
     """AC-32 and AC-57 in process: the scanner, git and token checks join the pre-flight error list."""
 
@@ -26855,41 +26868,138 @@ class TestCmdCheckSecretScanPreflight:
         assert "the GitHub token cannot push (permissions.push is false)" in capsys.readouterr().out
 
 
+@pytest.fixture
+def scripted_broker(monkeypatch: pytest.MonkeyPatch) -> ScriptedBroker:
+    """Route every ``push_broker.client()`` call of the test to the shared scripted double."""
+    return install_scripted_broker(monkeypatch)
+
+
 class TestCheckRepoPushPermission:
-    """``_check_repo_push_permission`` reads ``.permissions.push`` from ``gh api repos/<repo>``."""
+    """``_check_repo_push_permission`` reads ``.permissions.push`` of the repository through the broker."""
 
-    @staticmethod
-    def _completed(stdout: str, returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+    def test_true_passes(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, "true\n", "")
 
-    def test_true_passes(self) -> None:
-        with patch("devbench.cli.subprocess.run", return_value=self._completed("true\n")) as run:
-            assert cli._check_repo_push_permission("acme/x", timeout=5) is None
-
-        assert run.call_args.args[0] == ["gh", "api", "repos/acme/x", "--jq", ".permissions.push"]
+        assert cli._check_repo_push_permission("acme/x", timeout=5) is None
+        assert scripted_broker.gh_calls() == [("repo_push_permission", {"repo": "acme/x", "timeout": 5})]
 
     @pytest.mark.parametrize("value", ["false", "null", "", "maybe"])
-    def test_anything_but_true_is_reported_with_the_value_read(self, value: str) -> None:
-        with patch("devbench.cli.subprocess.run", return_value=self._completed(f"{value}\n")):
-            error = cli._check_repo_push_permission("acme/x", timeout=5)
+    def test_anything_but_true_is_reported_with_the_value_read(
+        self, scripted_broker: ScriptedBroker, value: str
+    ) -> None:
+        scripted_broker.gh_default = (0, f"{value}\n", "")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
 
         shown = value or "missing"
         assert error == f"acme/x: the GitHub token cannot push (permissions.push is {shown})"
 
-    def test_a_timeout_is_reported(self) -> None:
-        with patch("devbench.cli.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="gh", timeout=5)):
-            error = cli._check_repo_push_permission("acme/x", timeout=5)
+    def test_a_timeout_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = subprocess.TimeoutExpired(cmd="gh", timeout=5)
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
 
         assert error is not None
         assert "timed out after 5s" in error
 
-    def test_a_gh_failure_is_reported(self) -> None:
-        with patch("devbench.cli.subprocess.run", return_value=self._completed("", returncode=1, stderr="no auth")):
-            error = cli._check_repo_push_permission("acme/x", timeout=5)
+    def test_a_gh_failure_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (1, "", "no auth")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
 
         assert error is not None
         assert "'gh api repos/acme/x' failed" in error
         assert "no auth" in error
+
+    def test_a_missing_token_is_reported_as_the_failure(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = RuntimeError("GitHub token not found. Provide it via the file at 'x' or GH_TOKEN")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert error.startswith("acme/x: ")
+        assert "GitHub token not found" in error
+
+
+class TestPreflightReadsGoThroughTheBroker:
+    """AC-60: the preflight's two ``gh`` reads (default branch, open PRs) are broker operations."""
+
+    def test_the_default_branch_is_asked_as_its_own_operation(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, "main\n", "")
+
+        assert cli._check_repo_default_branch("acme/x", "main", timeout=7) is None
+        assert scripted_broker.gh_calls() == [("repo_default_branch", {"repo": "acme/x", "timeout": 7})]
+
+    def test_open_prs_on_the_single_branch_are_listed_through_the_broker(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, '[{"number": 4, "title": "t"}]', "")
+
+        error = cli._check_repo_open_prs("acme/x", "feat/one", timeout=9)
+
+        assert error is not None
+        assert "open PR(s) already exist on branch 'feat/one'" in error
+        assert scripted_broker.gh_calls() == [("list_open_prs", {"repo": "acme/x", "branch": "feat/one", "timeout": 9})]
+
+    @pytest.mark.parametrize("stdout", ["[]", ""])
+    def test_no_open_pr_is_no_error(self, scripted_broker: ScriptedBroker, stdout: str) -> None:
+        scripted_broker.gh_default = (0, stdout, "")
+
+        assert cli._check_repo_open_prs("acme/x", "feat/one", timeout=9) is None
+
+    def test_an_open_pr_listing_that_times_out_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = subprocess.TimeoutExpired(cmd="gh", timeout=9)
+
+        error = cli._check_repo_open_prs("acme/x", "feat/one", timeout=9)
+
+        assert error is not None
+        assert "timed out after 9s" in error
+
+    def test_check_merge_lists_the_prs_of_a_branch_through_the_broker(self, scripted_broker: ScriptedBroker) -> None:
+        from devbench.github.git_ops import GitOpsService
+
+        scripted_broker.gh_default = (
+            0,
+            json.dumps([{"number": 42, "state": "OPEN", "mergedAt": None, "url": "u"}]),
+            "",
+        )
+
+        rc, records = cli._check_merge_fetch_pr_state(GitOpsService(), "acme/x", "E1-F1-S1-T1", "backlog/e1")
+
+        assert rc == 0
+        assert records[0]["number"] == 42
+        assert scripted_broker.gh_calls() == [("list_prs_for_head", {"repo": "acme/x", "branch": "backlog/e1"})]
+
+
+class TestMainReportsBrokerFailures:
+    """A broker failure ends the command with exit 1 and its one-line tag on stderr; nothing falls back."""
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> int:
+        def command() -> int:
+            raise failure
+
+        monkeypatch.setitem(cli._COMMANDS, "check", (command, 0, "check"))
+        monkeypatch.setattr("sys.argv", ["devbench", "check"])
+        return cli.main()
+
+    def test_an_unavailable_broker_exits_1_with_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench import push_broker
+
+        rc = self._run(monkeypatch, push_broker.BrokerUnavailable("/run/x/broker.sock", "ConnectionRefusedError"))
+
+        assert rc == 1
+        assert "[BROKER_UNAVAILABLE] /run/x/broker.sock" in capsys.readouterr().err
+
+    def test_a_refused_request_exits_1_with_the_reason(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench import push_broker
+
+        rc = self._run(monkeypatch, push_broker.BrokerRefused("push", "repository 'x/y' is not configured"))
+
+        assert rc == 1
+        assert "[BROKER_REFUSED] push: repository 'x/y' is not configured" in capsys.readouterr().err
 
 
 class TestScannerPreflightErrorsHelper:
@@ -27059,7 +27169,7 @@ class TestCmdStartPushPermissionPreflight:
         import sys
 
         mock_sdk, options, query = TestCmdStartScannerPreflight._sdk()
-        failure = "acme/a: 'gh api repos/acme/a' failed -- check gh auth status (stderr: no auth)"
+        failure = "acme/a: 'gh api repos/acme/a' failed (stderr: no auth); check the GitHub token: the token file"
 
         with (
             patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
@@ -27115,8 +27225,8 @@ class TestCmdStartPushPermissionPreflight:
             assert cli.cmd_start() == 1
 
         assert [call.args for call in gh_value.call_args_list] == [
-            ("acme/a", ".permissions.push", 7),
-            ("acme/b", ".permissions.push", 7),
+            ("acme/a", "repo_push_permission", 7),
+            ("acme/b", "repo_push_permission", 7),
         ]
 
     def test_a_token_that_can_push_reaches_the_sdk(self, tmp_path: Path) -> None:
@@ -27438,8 +27548,6 @@ class _CliSandbox:
         local_only: bool = False,
         push: str = "true",
     ) -> None:
-        import shutil
-
         real_git = shutil.which("git")
         assert real_git is not None
         self.workspace = tmp_path / "ws"
@@ -27478,9 +27586,12 @@ class _CliSandbox:
         )
         if gitleaks_prints is not None:
             self._tool("gitleaks", f'echo "{gitleaks_prints}"\n')
+        # The push broker `start` hosts binds a Unix socket under XDG_STATE_HOME; the suite-wide isolation
+        # fixture already gives the test a state directory short enough for a socket path, and removes it.
         self.env = {
             "PATH": str(self.bin_dir),
             "HOME": str(tmp_path / "home"),
+            "XDG_STATE_HOME": str(isolated_state_home()),
             "DEVBENCH_CONFIG_PATH": str(config),
             "DEVBENCH_WORKSPACE_ROOT": str(self.workspace),
             "DEVBENCH_CLAUDE_MODEL": "test-model",
@@ -28289,9 +28400,9 @@ class TestSecretHistoryFoldWiring:
         rc = self._run(tmp_path, mock_ops, wu, defer=defer)
 
         assert rc == 0
-        mock_ops.unpushed_range.assert_called_once_with(tmp_path, branch)
+        mock_ops.unpushed_range.assert_called_once_with(FIX_LOOP_REPO, tmp_path, branch)
         mock_ops.fold_fix_into_unpushed.assert_called_once_with(tmp_path, branch, SHA_FLAGGED, SHA_BASE)
-        mock_ops.scan_before_push.assert_called_once_with(tmp_path, branch)
+        mock_ops.scan_before_push.assert_called_once_with(FIX_LOOP_REPO, tmp_path, branch)
         names = [c[0] for c in mock_ops.method_calls]
         commit = "commit_local" if defer else "commit_and_push"
         assert names.index("fold_fix_into_unpushed") < names.index("scan_before_push") < names.index(commit)
@@ -28453,3 +28564,688 @@ class TestFinalizeKeepsExitOne:
         assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_BLOCKED] source=push-range")
         assert not (tmp_path / ".devbench").exists()
         _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-15 (AC-59, AC-65): `devbench start` hosts the push broker
+# ---------------------------------------------------------------------------
+
+BROKER_TEST_TOKEN = "ghp_" + "b" * 36
+
+
+class _CapturingOptions:
+    """A stand-in for ``ClaudeAgentOptions`` that records the keyword arguments it was built with."""
+
+    instances: ClassVar[list[_CapturingOptions]] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        _CapturingOptions.instances.append(self)
+
+
+class TestCmdStartHostsTheBroker:
+    """AC-59: the broker starts before the first SDK call, serves the agent environment and stops on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _broker_state(self, monkeypatch: pytest.MonkeyPatch, verified_scanner: MagicMock) -> Path:
+        """The distinctive token these tests look for, a stub scanner and an empty list of captured options."""
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @staticmethod
+    def _sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    def _start(tmp_path: Path, sdk: Any, *argv: str) -> int:
+        import sys
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            return cli.cmd_start(*argv)
+
+    def test_the_broker_answers_before_the_first_sdk_call_and_the_agent_gets_its_socket_and_key(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench import push_broker
+        from devbench.config import REPO_LOCAL_PATHS
+
+        repo = next(iter(REPO_LOCAL_PATHS))
+        answers: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            env = kwargs["options"].kwargs["env"]
+            agent_side = push_broker.RemoteBroker(env["DEVBENCH_BROKER_SOCKET"], env["DEVBENCH_BROKER_KEY"])
+            with pytest.raises(push_broker.BrokerRefused, match="unit id"):
+                agent_side.delete_checkpoint(repo, "bad id")
+            answers.append("the broker refused a bad unit id")
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.INFO, logger="devbench.push_broker"):
+            rc = self._start(tmp_path, self._sdk(mock_query))
+
+        assert rc == 0
+        assert answers == ["the broker refused a bad unit id"]
+        assert "[BROKER_STARTED]" in caplog.text
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_start_adds_no_token_to_the_environment_it_passes_to_the_agent_session(self, tmp_path: Path) -> None:
+        """What start passes holds the socket and the key. The SDK still builds the child environment from
+        ``os.environ`` plus this mapping, so an exported ``GH_TOKEN`` reaches agents until the agent sandbox lands."""
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        rc = self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert env["DEVBENCH_BROKER_SOCKET"].endswith("broker.sock")
+        assert len(env["DEVBENCH_BROKER_KEY"]) >= 32
+        assert not any(BROKER_TEST_TOKEN in value for value in env.values()), "the token reached the agent environment"
+        assert sorted(set(env) & {"GH_TOKEN"}) == []
+
+    def test_the_token_is_in_no_log_record_and_no_file_the_broker_wrote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, _broker_state: Path
+    ) -> None:
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.DEBUG):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert BROKER_TEST_TOKEN not in caplog.text
+        for path in _broker_state.rglob("*"):
+            if path.is_file():
+                assert BROKER_TEST_TOKEN.encode() not in path.read_bytes()
+
+    def test_the_socket_and_the_staging_repositories_live_under_the_state_home(self, tmp_path: Path) -> None:
+        from devbench import push_broker
+
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        assert sockets == [str(push_broker.socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT))]
+        staging = push_broker.Broker.from_environment()._working_directory()
+        assert staging.is_relative_to(isolated_state_home())
+
+    def test_a_named_session_hosts_the_broker_on_a_socket_of_its_own(self, tmp_path: Path) -> None:
+        from devbench import push_broker
+
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query), "--name", "x")
+
+        expected = push_broker.socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT, "x")
+        assert sockets == [str(expected)]
+        assert expected.name != "broker.sock"
+
+    def test_a_run_directory_that_cannot_be_created_fails_the_run_with_the_start_tag_before_the_sdk_is_launched(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "[BROKER_START_FAILED]" in caplog.text
+        assert "cannot prepare the broker run directory" in capsys.readouterr().err
+
+    def test_the_socket_exists_while_the_session_runs_and_is_gone_after(self, tmp_path: Path) -> None:
+        seen: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            seen.append(Path(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"]).is_socket())
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert seen == [True]
+        assert not Path(env["DEVBENCH_BROKER_SOCKET"]).exists()
+
+    def test_the_broker_stops_when_the_run_raises(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=ValueError("the run failed")),
+            caplog.at_level(logging.INFO, logger="devbench.push_broker"),
+            pytest.raises(ValueError, match="the run failed"),
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert "[BROKER_STARTED]" in caplog.text
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_the_broker_stops_on_sigterm_and_the_handler_uses_the_in_process_client(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC-65: the SIGTERM handler runs inside ``devbench start``, where the socket variable is unset."""
+        import signal
+
+        from devbench import push_broker
+
+        chosen: list[type] = []
+
+        def requeue(*_args: object, **_kwargs: object) -> None:
+            chosen.append(type(push_broker.client()))
+
+        def deliver_sigterm(_run: Any, _name: str) -> Any:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=deliver_sigterm),
+            patch("devbench.cli._requeue_in_flight_wu", side_effect=requeue),
+            patch("devbench.cli._find_in_flight_wu", return_value=object()),
+            caplog.at_level(logging.INFO, logger="devbench.push_broker"),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 0
+        assert chosen == [push_broker.Broker]
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_under_local_only_no_broker_starts_and_the_agent_gets_no_broker_variables(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", True)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.INFO, logger="devbench.push_broker"):
+            rc = self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert sorted(set(env) & {"DEVBENCH_BROKER_SOCKET"}) == []
+        assert "[BROKER_STARTED]" not in caplog.text
+
+    def test_a_broker_that_cannot_start_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.push_broker.BrokerServer.start", side_effect=RuntimeError("cannot bind the socket")),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "cannot bind the socket" in capsys.readouterr().err
+
+    def test_an_unusable_scanner_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], verified_scanner: MagicMock
+    ) -> None:
+        import sys
+
+        from devbench import secret_scan
+
+        verified_scanner.side_effect = secret_scan.SecretScanUnavailable("gitleaks is required")
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        sdk = self._sdk(mock_query)
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            pytest.raises(SystemExit) as raised,
+        ):
+            cli.cmd_start()
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "gitleaks is required" in capsys.readouterr().err
+
+    def test_a_missing_token_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "GitHub token not found" in capsys.readouterr().err
+
+
+class TestGhApiRepoValueNamesTheTokenSource:
+    """The preflight read goes through the broker, so a failure points at the token source, not at ``gh auth``."""
+
+    def test_a_failed_read_says_to_check_the_token_file_or_gh_token(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_answers["repo_default_branch"] = (1, "", "HTTP 401 Bad credentials")
+
+        value, error = cli._gh_api_repo_value("acme/a", "repo_default_branch", 5)
+
+        assert value == ""
+        assert error is not None
+        assert error.endswith(
+            "(stderr: HTTP 401 Bad credentials); check the GitHub token: the token file or GH_TOKEN, "
+            "see docs/cli-reference.md#github-token"
+        )
+        assert "gh auth status" not in error
+
+
+class TestAgentSessionEnvironment:
+    """``_agent_session_environment`` adds the broker's variables and withholds any variable holding the token."""
+
+    def test_with_no_broker_the_environment_is_the_plain_agent_environment(self) -> None:
+        env = cli._agent_session_environment({"A": "1", "VIRTUAL_ENV": "/v"}, None)
+
+        assert env == {"A": "1"}
+
+    def test_a_variable_holding_the_token_is_withheld_and_the_broker_variables_are_added(self, tmp_path: Path) -> None:
+        from devbench import push_broker
+
+        broker = push_broker.Broker(
+            repos={},
+            token=BROKER_TEST_TOKEN,
+            state_home=tmp_path,
+            workspace_root=tmp_path,
+            remote_url=lambda repo: repo,
+        )
+        server = push_broker.BrokerServer(broker)
+
+        env = cli._agent_session_environment(
+            {
+                "KEEP": "value",
+                "GH_TOKEN": BROKER_TEST_TOKEN,
+                "EMBEDDED": f"https://x:{BROKER_TEST_TOKEN}@github.com/o/r.git",
+                "VIRTUAL_ENV": "/v",
+            },
+            server,
+        )
+
+        assert env == {"KEEP": "value", **server.environment}
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-15 (AC-64): merge-batch-pr and pr-reply send the agents' merge and reply to the broker
+# ---------------------------------------------------------------------------
+
+
+BATCH_REPO = "example-org/git-repo"
+BATCH_PR_URL = "https://github.com/example-org/git-repo/pull/42"
+
+
+def _answer_that_the_batch_pr_is_open(broker: ScriptedBroker) -> None:
+    broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": BATCH_PR_URL}]), "")
+
+
+class TestMergeBatchPr:
+    """``devbench merge-batch-pr <repo>`` finds the open batch PR and merges it through the broker."""
+
+    @pytest.fixture(autouse=True)
+    def _single_branch(self, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker) -> str:
+        _answer_that_the_batch_pr_is_open(scripted_broker)
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", "feat/batch")
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", False)
+        return cli.format_single_branch_name(
+            "feat/batch", cli.get_effective_branch_prefix(BATCH_REPO, cli.RUNTIME_CONFIG)
+        )
+
+    def test_merges_the_open_pr_with_the_resolved_strategy_and_exits_0(
+        self, scripted_broker: ScriptedBroker, _single_branch: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.config import MergeStrategy
+
+        with patch("devbench.github.git_ops.resolve_merge_strategy", return_value=MergeStrategy.REBASE) as resolve:
+            rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 0
+        resolve.assert_called_once_with(BATCH_REPO)
+        assert scripted_broker.gh_calls() == [
+            ("find_open_pr", {"repo": BATCH_REPO, "branch": _single_branch}),
+            ("merge_pr", {"repo": BATCH_REPO, "pr": 42, "strategy": "rebase"}),
+        ]
+        printed = json.loads(capsys.readouterr().out)
+        assert printed == {"repo": BATCH_REPO, "pr_url": BATCH_PR_URL, "pr_number": 42, "merged": True}
+
+    def test_the_batch_branch_carries_the_branch_prefix_configured_for_the_repo(
+        self, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker
+    ) -> None:
+        from devbench.config_loader import GitOpsConfig, RepoConfig, RuntimeConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            RuntimeConfig(
+                repos={BATCH_REPO: RepoConfig(branch_prefix="wg_004")}, git_ops=GitOpsConfig(single_branch="feat/batch")
+            ),
+        )
+
+        assert cli.cmd_merge_batch_pr(BATCH_REPO) == 0
+        assert scripted_broker.gh_calls()[0] == ("find_open_pr", {"repo": BATCH_REPO, "branch": "wg_004/feat/batch"})
+
+    def test_a_short_repo_name_is_resolved(self, scripted_broker: ScriptedBroker) -> None:
+        assert cli.cmd_merge_batch_pr("git-repo") == 0
+        assert scripted_broker.gh_calls()[0][1]["repo"] == BATCH_REPO
+
+    def test_no_open_batch_pr_exits_1_naming_the_repo_and_merges_nothing(
+        self, scripted_broker: ScriptedBroker, _single_branch: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, "[]", "")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert BATCH_REPO in err
+        assert _single_branch in err
+        assert [op for op, _ in scripted_broker.gh_calls()] == ["find_open_pr"]
+
+    def test_a_merge_gh_refuses_exits_1_with_its_reason(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["merge_pr"] = (1, "", "Pull request is not mergeable")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "Pull request is not mergeable" in capsys.readouterr().err
+
+    def test_a_conflicting_pr_exits_1(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["merge_pr"] = (1, "", "GraphQL: CONFLICTING merge state")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "CONFLICTING" in capsys.readouterr().err
+
+    def test_a_pr_url_with_no_number_exits_1_and_merges_nothing(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": "https://github.com/x/y/pull/new"}]), "")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "pull request number" in capsys.readouterr().err
+        assert [op for op, _ in scripted_broker.gh_calls()] == ["find_open_pr"]
+
+    def test_without_single_branch_it_exits_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", None)
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "git_ops.single_branch" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_under_local_only_it_exits_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", True)
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "local_only" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_an_unknown_repo_exits_1(self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]) -> None:
+        rc = cli.cmd_merge_batch_pr("not-a-configured-repo")
+
+        assert rc == 1
+        assert "not-a-configured-repo" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_an_unreachable_broker_is_not_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench import push_broker
+
+        def unavailable() -> object:
+            raise push_broker.BrokerUnavailable("/run/x/broker.sock", "ConnectionRefusedError")
+
+        monkeypatch.setattr(push_broker, "client", unavailable)
+
+        with pytest.raises(push_broker.BrokerUnavailable):
+            cli.cmd_merge_batch_pr(BATCH_REPO)
+
+
+class TestPrReply:
+    """``devbench pr-reply <id> <thread-id> --message <text>`` posts through the broker and records it."""
+
+    @pytest.fixture
+    def unit_file(self, tmp_path: Path) -> Path:
+        path = tmp_path / "E1-F0-S3-T1.md"
+        path.write_text("# E1-F0-S3-T1: Sample\n\n## Status: in-review\n\n## Comments\n\n", encoding="utf-8")
+        return path
+
+    @pytest.fixture(autouse=True)
+    def _unit_context(
+        self, tmp_path: Path, unit_file: Path, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker
+    ) -> None:
+        _answer_that_the_batch_pr_is_open(scripted_broker)
+        unit = types.SimpleNamespace(id="E1-F0-S3-T1", repo=BATCH_REPO)
+        monkeypatch.setattr(cli, "_resolve_git_ops_context", lambda _unit_id: (unit, BATCH_REPO, tmp_path))
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: unit_file)
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", None)
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", lambda *_a, **_k: ())
+
+    def test_posts_the_reply_and_appends_pr_reply(
+        self, scripted_broker: ScriptedBroker, unit_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "Fixed in the next push.")
+
+        assert rc == 0
+        assert scripted_broker.replies() == [(BATCH_REPO, 42, "345", "Fixed in the next push.")]
+        assert "[PR_REPLY] 345" in unit_file.read_text(encoding="utf-8")
+        printed = json.loads(capsys.readouterr().out)
+        assert printed == {"unit_id": "E1-F0-S3-T1", "pr_number": 42, "thread_id": "345", "posted": True}
+
+    def test_the_pr_is_the_open_pr_on_the_units_own_branch(self, scripted_broker: ScriptedBroker) -> None:
+        cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        (op, params), *_ = scripted_broker.gh_calls()
+        assert op == "find_open_pr"
+        assert params["branch"] == cli.format_branch_name(
+            "E1-F0-S3-T1", cli.get_effective_branch_prefix(BATCH_REPO, cli.RUNTIME_CONFIG)
+        )
+
+    def test_a_secret_in_the_text_exits_1_with_the_blocked_tag_and_posts_nothing(
+        self,
+        scripted_broker: ScriptedBroker,
+        unit_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import secret_scan
+
+        finding = secret_scan.Finding("github-pat", None, 1, None, secret_scan.SOURCE_PR_TEXT)
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", lambda *_a, **_k: (finding,))
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "the key is ghp_secret")
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+        assert "[PR_REPLY]" not in unit_file.read_text(encoding="utf-8")
+        assert "ghp_secret" not in unit_file.read_text(encoding="utf-8")
+
+    def test_a_scanner_that_cannot_be_trusted_exits_1_and_posts_nothing(
+        self,
+        scripted_broker: ScriptedBroker,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import secret_scan
+
+        def broken(*_args: object, **_kwargs: object) -> tuple[()]:
+            raise secret_scan.SecretScanError("gitleaks timed out or could not start")
+
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", broken)
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "[SECRET_SCAN_ERROR]" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+
+    def test_no_open_pr_exits_1_and_posts_nothing(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, "[]", "")
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "no open pull request" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+
+    def test_a_pr_url_with_no_number_exits_1(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": "https://github.com/x/y/pull/new"}]), "")
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "pull request number" in capsys.readouterr().err
+
+    def test_a_reply_github_refuses_surfaces_as_exit_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def refuse(*_args: object) -> None:
+            raise RuntimeError("Failed to reply on review thread 345 of PR #42: HTTP 404")
+
+        monkeypatch.setattr(scripted_broker, "reply_review_thread", refuse)
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "HTTP 404" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            pytest.param(("E1-F0-S3-T1", "345"), "--message", id="no-message"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message"), "--message requires a value", id="message-without-value"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message", "  "), "must not be empty", id="blank-message"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message", "x", "--force"), "unknown flag", id="unknown-flag"),
+            pytest.param(("E1-F0-S3-T1", "--message", "x"), "<thread-id>", id="thread-id-is-a-flag"),
+            pytest.param(("E1-F0-S3-T1", "PRRT_abc", "--message", "x"), "numeric", id="thread-id-not-numeric"),
+            pytest.param(("E1-F0-S3-T1", "0", "--message", "x"), "GitHub supplied no id", id="thread-id-zero"),
+        ],
+    )
+    def test_bad_arguments_exit_1_with_usage(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...], expected: str
+    ) -> None:
+        rc = cli.cmd_pr_reply(*argv)
+
+        assert rc == 1
+        assert expected in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+        assert scripted_broker.replies() == []
+
+
+class TestBrokerCommandRegistry:
+    """Section 14: the two new commands are registered with their ``--help`` descriptions."""
+
+    def test_merge_batch_pr(self) -> None:
+        func, min_args, description = cli._COMMANDS["merge-batch-pr"]
+
+        assert func is cli.cmd_merge_batch_pr
+        assert min_args == 1
+        assert description == ("Merge the open single-branch batch PR through the broker: merge-batch-pr <repo>")
+
+    def test_pr_reply(self) -> None:
+        func, min_args, description = cli._COMMANDS["pr-reply"]
+
+        assert func is cli.cmd_pr_reply
+        assert min_args == 2
+        assert description == (
+            "Reply to a PR review thread through the broker: pr-reply <id> <thread-id> --message <text>"
+        )
+        assert "pr-reply" in cli._VARIADIC_COMMANDS
+
+
+class TestEmitPrBotFeedbackCarriesTheCommentId:
+    """The feedback file is what the executor reads; ``pr-reply`` needs each comment's id from it."""
+
+    def test_an_id_of_zero_is_carried_unchanged_and_a_missing_id_is_not_invented(self, tmp_path: Path) -> None:
+        zero = {"id": 0, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"}
+        resolution = types.SimpleNamespace(review_decision="", unresolved_reviews=[], unresolved_comments=[zero])
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            path = cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 1)
+            resolution.unresolved_comments = [{"author": "bot"}]
+            with pytest.raises(KeyError):
+                cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 2)
+
+        assert json.loads(path.read_text(encoding="utf-8"))["unresolved_comments"] == [zero]
+
+    def test_each_unresolved_comment_keeps_its_id(self, tmp_path: Path) -> None:
+        resolution = types.SimpleNamespace(
+            review_decision="CHANGES_REQUESTED",
+            unresolved_reviews=[],
+            unresolved_comments=[
+                {"id": 555, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"},
+            ],
+        )
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            path = cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 1)
+
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["unresolved_comments"] == [
+            {"id": 555, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"}
+        ]

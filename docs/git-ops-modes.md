@@ -95,7 +95,7 @@ No YAML required. Each work unit's `git-ops` invocation:
 2. Pushes + creates a PR.
 3. Waits for green CI.
 4. (Optional) polls for PR-bot review feedback per `pr_review_resolution`.
-5. Merges via `gh pr merge`.
+5. Merges the PR (`gh pr merge`, run by the [push broker](#who-can-push)).
 6. Updates the parent submodule pointer if `update_submodule: true`.
 
 The work unit transitions `in-progress` -> `done` in one shot.
@@ -130,8 +130,8 @@ wraps `gh pr checks --watch` and classifies the outcome into one of four
   `[CI_GREEN]` and returns rc=0. **The PR is left open for human merge
   by default.** When `git_ops.auto_merge: true` is set (requires
   `git_ops.auto_finalize: true`), the orchestrator's auto-merge check
-  (SKILL.md step 11c) invokes `gh pr merge` automatically once the CI
-  watcher reports GREEN.
+  (SKILL.md step 11c) runs `devbench merge-batch-pr <repo>` (a merge through
+  the push broker) automatically once the CI watcher reports GREEN.
 
 - `CIResult.FAILED_KNOWN_TASK(task_id)` -- the failing job's log
   contains exactly one `[E<n>-...-T<n>]` commit marker that traces the
@@ -165,7 +165,7 @@ CI turns green.
 |-----------------|--------------|-----------|
 | `false` (default) | `false` (default) | Manual flow preserved: operator runs `devbench git-ops-finalize` by hand; merge is a human decision. |
 | `true` | `false` | Orchestrate skill invokes `git-ops-finalize` once every actionable unit reaches a terminal state. PR is created and CI is watched (see [Post-finalize CI watching](#post-finalize-ci-watching-and-failure-resolution)); **not merged** -- merging stays a human decision. |
-| `true` | `true` | Same as above; after the CI watcher reports GREEN, the skill invokes `gh pr merge` using the top-level `merge_strategy` config. Emits `[BATCH_PR_MERGED] <pr_url>` on the orchestrator log. |
+| `true` | `true` | Same as above; after the CI watcher reports GREEN, the skill runs `devbench merge-batch-pr <repo>`, which merges through the push broker with the resolved `merge_strategy`. Emits `[BATCH_PR_MERGED] <pr_url>` on the orchestrator log. |
 | `false` | `true` | **Rejected at config-load time.** `auto_merge: true` requires `auto_finalize: true`. |
 
 Re-entry guards prevent duplicate operations: a marker file at
@@ -278,6 +278,8 @@ What changes vs. single-branch + defer-PR mode:
 - No push exists, so there is no secret scan: `git-ops` commits with no staged scan,
   and gitleaks does not need to be installed. See
   [Secret scan before every push](#secret-scan-before-every-push).
+- No broker is hosted and no token is needed: `devbench start` neither starts a push broker nor reads a
+  GitHub token. See [Who can push](#who-can-push).
 - The pre-flight `devbench check` inverts its origin assertion: it
   REQUIRES the absence of an `origin` remote and flags any target repo
   that has one as misconfigured. Neither `devbench check` nor `devbench start`
@@ -315,15 +317,16 @@ except `git_ops.local_only: true`, which pushes nothing and so needs neither the
 |---|---|
 | The commit in `git-ops` and `git-ops-finalize` | The **staged** changes, after staging and before `git commit`. A secret stays out of local history in the common case; the range scan below is the guarantee. Not run under `git_ops.local_only: true`, which pushes nothing. |
 | Every branch push (`git-ops`, `git-ops-finalize`) | The commits the server lacks, plus every one of their commit messages. |
-| An annotated tag | The tag message, then the commits the tag would upload. |
+| An annotated tag | The tag message and the message of every tag it points to, even when the commit at the end is already on the server (a tag that ends at a tree or a blob is refused), then the commits the tag would upload. The broker does this in its staging repository. |
 | The rebase and lease push after a merge conflict | The rebased branch, after the rebase and before the push. |
-| A pull request | The title and body: the only free text devbench sends to the GitHub API. Reusing an open pull request sends no text and needs no scan. |
+| A pull request | The title and body, which are free text sent to the GitHub API. Reusing an open pull request sends no text and needs no scan. |
+| A review-thread reply (`pr-reply`) | The reply text, by the caller and again by the broker. A finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and posts nothing. |
 
 ### How the range is computed
 
-1. `git ls-remote origin` lists every object the server advertises. Local remote-tracking refs are never
-   trusted, because they go stale after a remote deletion. Advertised ids the clone does not hold are
-   dropped, since they cannot be negotiated.
+1. `git ls-remote` of the remote (run by the push broker) lists every object the server advertises. Local
+   remote-tracking refs are never trusted, because they go stale after a remote deletion. Advertised ids the
+   repository being scanned does not hold are dropped, since they cannot be negotiated.
 2. The new commits are those reachable from the pushed ref and from none of the advertised ids. A merge
    commit in that range is refused: gitleaks scans patches, and a merge's conflict resolution has none.
 3. gitleaks scans the range, and devbench requires the number of commits it reports to equal the number of
@@ -333,10 +336,14 @@ except `git_ops.local_only: true`, which pushes nothing and so needs neither the
 5. Right before the push, each pushed ref is resolved again and must still name the object that was
    scanned, so nothing changes between the check and the push.
 
-`GitOpsService._push` is the only method that uploads objects. `GitOpsService._git` refuses every `push`
-argument list except the delete of a checkpoint ref (`origin --delete` of `refs/devbench/checkpoint/<id>`),
-which uploads nothing. A branch already up to date on the server has nothing new to scan: the gate still
-verifies the scanner, then skips the scan and returns a receipt for zero commits.
+`GitOpsService._push` is the only method that asks for an upload, and what it asks is a typed request to the
+push broker (a `branch`, `tag` or `lease` push of one named ref), never a `git push` argument list.
+`GitOpsService._git` refuses every remote subcommand (`push`, `fetch`, `pull`, `ls-remote`, `clone`); the one
+form it routes is the delete of a checkpoint ref (`origin --delete` of `refs/devbench/checkpoint/<id>`), which
+uploads nothing and goes to the broker's `delete_checkpoint`. The scan in `git-ops` and `git-ops-finalize` is
+early feedback: the broker repeats it in its staging repository before anything is uploaded
+([Who can push](#who-can-push)). A branch already up to date on the server has nothing new to scan: the gate
+still verifies the scanner, then skips the scan and returns a receipt for zero commits.
 
 ### What a repository cannot change
 
@@ -440,7 +447,9 @@ the email never reach a log, an audit comment, stdout, stderr or a file.
 
 `devbench check` and `devbench start` verify, before anything runs, that gitleaks at the pinned version is
 on `PATH`, that git is 2.44 or later, and that the GitHub token can push (`permissions.push`). Each failure
-exits 1 with the fix; `start` exits before it launches the SDK. The token is checked with one `gh api` call
+exits 1 with the fix; `start` exits before it launches the SDK. The token is read from the token file or
+`GH_TOKEN` ([GitHub token](cli-reference.md#github-token)); with neither, `start` exits 1 with
+`<repo>: GitHub token not found...`. The token is checked with one `gh api` call
 per configured repo, each bounded by `DEVBENCH_CHECK_GH_API_TIMEOUT` (seconds). When the operator rules file
 `backlog/config/gitleaks.toml` exists, both commands also refuse it unless it has the form described in
 [What a repository cannot change](#what-a-repository-cannot-change).
@@ -465,7 +474,60 @@ as a backstop for what the local scan cannot see; the local scan is the guarante
 The `guard-destructive-git.sh` hook refuses every agent `git push`, also with
 `DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1`. Pushes belong to `uv run --locked devbench git-ops <id>`, which scans
 every push for secrets. A pattern guard cannot see a push hidden inside a script, so this is a first line
-of defence, not a sandbox.
+of defence, not a sandbox. [Who can push](#who-can-push) says what stands behind it.
+
+### Who can push
+
+Only the push broker pushes. `devbench start` hosts it: a Python component that runs in the `start` process,
+which reads the GitHub token once ([where the token comes from](cli-reference.md#github-token)), holds it in
+memory and performs every remote git and `gh` operation as a typed request (`git-ops`, `git-ops-finalize`,
+`check-merge`, `merge-batch-pr` and `pr-reply` all call it; see
+[Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) for the operations and the
+transport). For requests that reach the broker, agents have no push path of their own through devbench, and
+they can ask for only the fixed operations, built from a repository name devbench is configured for and a
+branch or ID that passes its pattern check. The broker checks the shape and the repository, not the intent: a
+holder of the per-run key can request any typed operation, including a `lease` push of any branch and the
+merge of any pull request with any of the three strategies.
+
+A push is safe against what an agent can plant in the checkout it writes:
+
+- The broker fetches the ref from the checkout into its own **staging repository** (under
+  `$XDG_STATE_HOME/devbench/push-staging/`, see [Broker state directory](cli-reference.md#broker-state-directory)) and pushes from there. A
+  `pre-push` hook, `core.fsmonitor`, `url.<base>.insteadOf` or `remote.origin.pushurl` in the checkout never
+  runs and never redirects the push, and the remote URL is built from the repo name, never read from the
+  checkout.
+- The broker scans in staging with the gitleaks it verified when it started. For requests that reach the
+  broker, a fake `gitleaks` first on an agent's `PATH`, even one that always reports clean, changes nothing:
+  the agent's own scan is early feedback, and the broker repeats it.
+- The broker pushes the object id it scanned, not a ref name, so a ref that moves after the scan changes
+  nothing. For an annotated tag it also scans the tag's message and the message of every tag it points to.
+
+Inside an agent session `DEVBENCH_BROKER_SOCKET` is set, and a command that cannot reach the broker exits 1
+with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. Outside a
+session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
+same operations run in process with your token. An agent
+that unsets `DEVBENCH_BROKER_SOCKET` gets that in-process path too: its own `PATH` decides which `gitleaks`
+runs and the token it reads (the token file, then an inherited `GH_TOKEN`) does the pushing, until agent
+sessions are sandboxed (E1-F0-S3-T2). Under `git_ops.local_only: true` there is no remote, so no broker starts.
+
+`devbench start` adds only the socket and a per-run key to the agent environment; the key only unlocks the typed
+operations and is not a GitHub credential. It cannot take anything out of the environment it runs in: the SDK
+builds each agent's environment from the one `devbench start` runs in plus those two variables, so a
+`GH_TOKEN` you exported before `start` is still inherited by every agent. Until agent sessions are sandboxed
+(E1-F0-S3-T2), the broker keeps the push path and the token out of the typed operations agents run, and it
+cannot hide a token an agent can read from its environment, from disk or from a credential helper, so keep
+the token out of agent reach where you can.
+
+These limits hold until the agent sandbox and the broker hardening follow-up, because agents and the broker
+run as the same operating-system user:
+
+- `git`, `gh` and the credential helper's `sh` are found through `PATH`.
+- The broker pins the scanner's path and version, not its bytes.
+- The token is in the environment of the running `git` and `gh` children, so same-user processes can see it for
+  the life of each request.
+- Stopping the broker does not cancel a request that is already running.
+- The [staging root](cli-reference.md#broker-state-directory) is created mode 0700 and the run directory mode 0755 (narrowed by the umask); a directory
+  that already exists is left as found.
 
 ## See also
 

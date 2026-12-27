@@ -32,7 +32,7 @@ from test_integration.conftest import (
     write_fake_scanner,
 )
 
-from devbench import secret_scan
+from devbench import push_broker, secret_scan
 from devbench.constants import GITLEAKS_VERSION
 from devbench.github import git_ops
 from devbench.github.git_ops import GitOpsService
@@ -49,9 +49,21 @@ class RecordedCall:
 
 
 @pytest.fixture(autouse=True)
-def _dummy_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A local-path remote ignores credentials; nothing may read a developer's real token (rule 1)."""
-    monkeypatch.setattr(git_ops, "get_gh_token", lambda: "dummy-token")
+def _broker(bare_origin: BareOrigin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> push_broker.Broker:
+    """Run every remote operation in an in-process broker whose remote is the bare origin.
+
+    A local-path remote ignores credentials and the broker holds a dummy: nothing may read a developer's real
+    token (rule 1). The remote is substituted through the broker's own ``remote_url``, never through the checkout.
+    """
+    broker = push_broker.Broker(
+        repos={ALLOWED_REPO: bare_origin.clone},
+        token="dummy-token",
+        state_home=tmp_path / "state",
+        workspace_root=tmp_path / "workspace",
+        remote_url=lambda _repo: str(bare_origin.bare),
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
 
 
 @pytest.fixture
@@ -67,6 +79,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> list[RecordedCall]:
 
     monkeypatch.setattr(secret_scan, "run_command", spy)
     monkeypatch.setattr(git_ops, "run_command", spy)
+    monkeypatch.setattr(push_broker, "run_command", spy)
     return calls
 
 
@@ -91,14 +104,14 @@ class TestRangeScanAgainstABareOrigin:
         commit_file(bare_origin.clone, "one.txt", "one\n", "first")
         tip = commit_file(bare_origin.clone, "two.txt", "two\n", "second")
 
-        receipt = GitOpsService().scan_before_push(bare_origin.clone, "feature/x")
+        receipt = GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x")
 
         assert receipt.commits == 2
         assert receipt.src_sha == tip
         (scan,) = _gitleaks_scans(recorded)
         assert f"--log-opts={tip} --not {bare_origin.base}" in scan.cmd
         assert "2 commits scanned" in scan.stderr
-        assert any(call.cmd[-2:] == ["ls-remote", "origin"] for call in recorded)
+        assert any("ls-remote" in call.cmd for call in recorded), "the server's advertisement is read, by the broker"
 
     def test_a_stale_remote_tracking_ref_does_not_hide_a_secret(
         self, bare_origin: BareOrigin, pinned_scanner: Path, caplog: pytest.LogCaptureFixture
@@ -107,12 +120,12 @@ class TestRangeScanAgainstABareOrigin:
         _branch(bare_origin)
         leak = commit_file(bare_origin.clone, "src/leak.py", f'TOKEN = "{token}"\n', "add a credential")
         git(bare_origin.clone, "push", "-q", "origin", "feature/x")
-        assert GitOpsService().scan_before_push(bare_origin.clone, "feature/x").commits == 0
+        assert GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x").commits == 0
         subprocess.run(["git", "-C", str(bare_origin.bare), "update-ref", "-d", "refs/heads/feature/x"], check=True)
         assert git(bare_origin.clone, "rev-parse", "refs/remotes/origin/feature/x") == leak
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(bare_origin.clone, "feature/x")
+            GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x")
 
         assert [(f.rule_id, f.file, f.line, f.commit, f.source) for f in raised.value.findings] == [
             ("github-pat", "src/leak.py", 1, leak, "push-range")
@@ -123,7 +136,7 @@ class TestRangeScanAgainstABareOrigin:
     def test_an_up_to_date_branch_returns_a_zero_commit_receipt_without_a_range_scan(
         self, bare_origin: BareOrigin, pinned_scanner: Path, recorded: list[RecordedCall]
     ) -> None:
-        receipt = GitOpsService().scan_before_push(bare_origin.clone, "main")
+        receipt = GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "main")
 
         assert receipt.commits == 0
         assert receipt.src_sha == bare_origin.base
@@ -184,7 +197,7 @@ class TestARepositoryCannotSuppressTheScan:
         assert control.returncode == 0, "the suppression did not work for an ordinary scan, so this test proves nothing"
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(bare_origin.clone, "feature/x")
+            GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x")
 
         commits = {finding.commit for finding in raised.value.findings}
         assert leak in commits
@@ -204,7 +217,7 @@ class TestMessagesAreScanned:
         leak = commit_file(bare_origin.clone, "ok.txt", "clean content\n", f"use the credential {token}")
 
         with pytest.raises(SecretFindings) as raised:
-            GitOpsService().scan_before_push(bare_origin.clone, "feature/x")
+            GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x")
 
         (finding,) = raised.value.findings
         assert finding.source == "commit-message"

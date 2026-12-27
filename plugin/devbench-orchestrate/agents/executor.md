@@ -388,13 +388,19 @@ When the orchestrator re-invokes you after `git-ops` returned exit code `3`, the
   "attempt": 1,
   "review_decision": "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | "...",
   "unresolved_reviews": [{"reviewer": "...", "state": "...", "body": "...", "submitted_at": "..."}],
-  "unresolved_comments": [{"author": "...", "path": "...", "line": 12, "body": "...", "created_at": "..."}]
+  "unresolved_comments": [{"id": 987654, "author": "...", "path": "...", "line": 12, "body": "...", "created_at": "..."}]
 }
 ```
 
 Read each unresolved comment's `path` + `line` + `body`. Address the specific issue inline (modifying the line clears the inline thread automatically when the next push lands). For free-form review bodies (`unresolved_reviews`), apply the requested change; if the request is out of scope or contradicts the work-unit's spec, log a `log-comment` explaining the disagreement -- the operator can then decide whether to amend the spec or override the bot.
 
-When the executor commits a fix that addresses every entry in the feedback payload, end your turn. The orchestrator re-runs git-ops; the next poll cycle re-checks the PR's review state. Threads that reference unchanged lines may stay unresolved on GitHub even after a valid fix; in that case reply on the thread with a brief explanation so the next poll iteration sees them as RESOLVED.
+When the executor commits a fix that addresses every entry in the feedback payload, end your turn. The orchestrator re-runs git-ops; the next poll cycle re-checks the PR's review state. Threads that reference unchanged lines may stay unresolved on GitHub even after a valid fix; in that case reply on the thread with a brief explanation so the next poll iteration sees them as RESOLVED:
+
+```
+uv run --locked devbench pr-reply <id> <thread-id> --message "<brief explanation>"
+```
+
+`<id>` is the work unit and `<thread-id>` is the `id` of the comment in the payload. devbench adds no GitHub credential to your environment, and you never run `gh` or `git push` yourself (a `GH_TOKEN` the operator exported before `devbench start` is still inherited until the agent sandbox, E1-F0-S3-T2, lands: never use it; see `docs/git-ops-modes.md#who-can-push`). `pr-reply` posts the reply through the push broker. It scans the text for secrets first (a finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and nothing is posted: reword the reply and run it again, never quote a credential) and appends `[PR_REPLY] <thread-id>` to the work unit's comments on success.
 
 ## Secret-scan feedback
 

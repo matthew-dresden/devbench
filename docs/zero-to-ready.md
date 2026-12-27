@@ -50,8 +50,11 @@ Verify each tool is present before cloning.
 | Claude Code CLI | any | `claude --version` |
 | jq | 1.6+ | `jq --version` |
 | python3 (system) with PyYAML | 3.9+ | `python3 -c 'import yaml'` |
+| GitHub token | with the scopes in [GitHub token](cli-reference.md#github-token) | `uv run --locked devbench check` after Step 7 confirms it can push |
 
 gitleaks is pinned to one exact version, like uv, and devbench scans every push with it ([Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push)). The pin and the installer live in the devbench checkout, so install it in [Step 2](#install-gitleaks), after cloning, not now. A workspace with `git_ops.local_only: true` pushes nothing and needs neither gitleaks nor git 2.44.
+
+`make start` also needs a [GitHub token](cli-reference.md#github-token), because every push, fetch and `gh` call is a request to the push broker that `devbench start` hosts ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)); `make start-interactive` hosts no broker; its commands read the same token when they push. Put the token in place before [Step 10](#step-10-launch). A `git_ops.local_only: true` workspace needs no token.
 
 Install the other missing tools using your OS package manager for git and jq, and `npm install -g @anthropic-ai/claude-code` for Claude Code. uv is the one tool whose version is not a minimum: install exactly the version in the table, never the latest. [Toolchain pins](releasing.md#toolchain-pins) says how to install that version, how to stop Homebrew moving it, and how to pin it in a VS Code devcontainer.
 
@@ -828,6 +831,8 @@ For the complete rule list (22 rules as of v-next), see
 
 ## Step 10: Launch
 
+Before you launch, confirm that the [GitHub token](cli-reference.md#github-token) from [Prerequisites](#prerequisites) is in place.
+
 ### Non-interactive mode (recommended)
 
 Non-interactive mode runs the orchestrator as a headless Claude Agent SDK process. This
@@ -841,7 +846,7 @@ make -C $DEVBENCH_DIR start
 ```
 
 **Without make:** run `uv run --project $DEVBENCH_DIR python -m devbench.cli start` with
-the same environment variables set.
+the same environment variables set and the token file or `GH_TOKEN` in place.
 
 **Why non-interactive is the default:** the orchestrator's lifecycle (claim -> implement
 -> review -> retry -> git-ops -> mark-done) is deterministic and self-correcting. The

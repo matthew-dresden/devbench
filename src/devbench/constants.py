@@ -1399,3 +1399,92 @@ SECRET_HISTORY_REWRITE_FAILED_TAG: str = "[SECRET_HISTORY_REWRITE_FAILED]"
 
 # A finding stays unresolved until one of these audit comments is newer than its `[SECRET_SCAN_FAIL]`.
 SECRET_FINDING_RESOLVED_BY_TAGS: tuple[str, ...] = ("[BRANCH_PUSHED]", "[PR_MERGED]", "[COMMIT_DEFERRED]")
+
+# ---------------------------------------------------------------------------
+# Push broker (spec 2 FR-15): the component that holds the GitHub credential and runs every
+# remote git and GitHub operation. `devbench start` hosts it; commands inside an agent session call it.
+# ---------------------------------------------------------------------------
+
+# Seconds one broker request may take: a push request covers the staging fetch, the scan and the push of a
+# large range (P-68). A `gh` request that asks for longer (a CI watch) extends its own client deadline.
+BROKER_REQUEST_TIMEOUT_SECONDS: int = 600
+
+# Seconds the client waits beyond a `gh` request's own timeout, so the broker's timeout answer arrives first.
+BROKER_RESPONSE_GRACE_SECONDS: int = 30
+
+# Longest `timeout` a `gh` request may ask for: one day. A CI watch is the longest legitimate use.
+BROKER_GH_TIMEOUT_MAX_SECONDS: int = 86400
+
+# The environment variables `devbench start` adds to the agent environment. The key is not a GitHub
+# credential: it only unlocks the typed operations.
+BROKER_SOCKET_ENV_VAR: str = "DEVBENCH_BROKER_SOCKET"
+BROKER_KEY_ENV_VAR: str = "DEVBENCH_BROKER_KEY"
+
+# The request header that carries the per-run key.
+BROKER_KEY_HEADER: str = "X-Devbench-Broker-Key"
+
+# Random bytes in the per-run key (it is sent as URL-safe text).
+BROKER_KEY_BYTES: int = 32
+
+# Seconds between the server loop's checks for a stop request: how long stopping the broker can take.
+BROKER_STOP_POLL_SECONDS: float = 0.05
+
+# Largest request body the broker reads; a larger one is refused unread.
+BROKER_MAX_REQUEST_BYTES: int = 8 * 1024 * 1024
+
+# Seconds the broker's connection handler waits for the next piece of a request. It bounds how long a client that
+# connects and stops sending can hold a handler thread; it is per read, so a client that keeps sending a large
+# body is never cut off.
+BROKER_HANDLER_READ_TIMEOUT_SECONDS: int = 60
+
+# Hex characters kept of the SHA-256 digest that names a workspace's broker state directories, and of the one that
+# names a named session's socket.
+BROKER_WORKSPACE_HASH_LENGTH: int = 16
+BROKER_SESSION_HASH_LENGTH: int = 8
+
+# Modes of what the broker creates: the run directory is readable by other users and not writable by them (the
+# process umask may narrow it, and a directory that already exists is left as found), the staging root holds
+# copies of private history and is private to the operator's user, and the socket is owner-only. The bind
+# umask leaves exactly the socket mode on the socket file as it is created.
+BROKER_RUN_DIR_MODE: int = 0o755
+BROKER_STAGING_DIR_MODE: int = 0o700
+BROKER_SOCKET_MODE: int = 0o600
+BROKER_BIND_UMASK: int = 0o177
+
+# Most characters of request-supplied text that a refusal reason or a log line echoes.
+BROKER_LOGGED_NAME_MAX_CHARS: int = 64
+
+# What replaces the GitHub token in any text the broker returns.
+BROKER_REDACTION_MARKER: str = "[redacted]"
+
+# The variables `git` and `gh` read a GitHub token from. A local git command the broker runs inherits none of
+# them; a remote one gets the broker's token as `GH_TOKEN`.
+BROKER_GITHUB_TOKEN_ENV_VARS: tuple[str, ...] = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
+
+# Where the broker keeps its state, under `$XDG_STATE_HOME` (default `~/.local/state`): the socket in
+# `<state>/devbench/run/<workspace-hash>/` and the staging repositories in
+# `<state>/devbench/push-staging/<workspace-hash>/`.
+BROKER_STATE_DIR_NAME: str = "devbench"
+BROKER_RUN_DIR_NAME: str = "run"
+BROKER_STAGING_DIR_NAME: str = "push-staging"
+BROKER_SOCKET_FILE_NAME: str = "broker.sock"
+
+# The namespace inside a staging repository that holds the remote's heads as the last `fetch` request (or the
+# broker's own last push of a branch) left them. The CLI fetches `refs/remotes/origin/*` from it, and a `lease`
+# push expects the remote to still hold the value recorded here, as `--force-with-lease` does with a
+# remote-tracking ref. Only a `fetch` request or the broker's own push of that ref refreshes it; the scan's
+# refresh never moves it.
+BROKER_REMOTE_REFS_NAMESPACE: str = "refs/devbench/remote"
+
+# The namespace inside a staging repository that mirrors the remote's heads and tags for the scan of a push.
+# A push request refreshes it first so the scan excludes exactly the commits the remote already holds; it is
+# kept apart from `BROKER_REMOTE_REFS_NAMESPACE` so that refresh never moves a `lease` push's expected value.
+BROKER_SCAN_REFS_NAMESPACE: str = "refs/devbench/scan"
+
+# The remote the broker pushes to, built from the canonical `org/repo` name and never read from a checkout.
+GITHUB_REMOTE_URL_TEMPLATE: str = "https://github.com/{repo}.git"

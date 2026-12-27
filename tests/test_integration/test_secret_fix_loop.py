@@ -130,14 +130,27 @@ def _subcommand(argv: list[str]) -> str:
 
 
 @pytest.fixture
-def loop(seed_workspace: Callable[..., SeededWorkspace], tmp_path: Path, pinned_scanner: Path) -> LoopWorkspace:
+def loop(
+    seed_workspace: Callable[..., SeededWorkspace],
+    tmp_path: Path,
+    pinned_scanner: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> LoopWorkspace:
     ws = seed_workspace()
+    # GitHub calls run in the push broker, which the seeded workspace hosts in this process, so the fake ``gh``
+    # goes on this process's PATH. The recording ``git`` wrapper stays on the command's own PATH: it records what
+    # the ``devbench`` command runs, as before.
+    gh_dir = tmp_path / "loop-gh"
+    gh_dir.mkdir()
+    gh = gh_dir / "gh"
+    gh.write_text(GH_SCRIPT, encoding="utf-8")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{gh_dir}{os.pathsep}{os.environ['PATH']}")
     tools = tmp_path / "loop-tools"
     tools.mkdir()
-    for name, body in (("gh", GH_SCRIPT), ("git", GIT_WRAPPER)):
-        script = tools / name
-        script.write_text(body, encoding="utf-8")
-        script.chmod(0o755)
+    wrapper = tools / "git"
+    wrapper.write_text(GIT_WRAPPER, encoding="utf-8")
+    wrapper.chmod(0o755)
     real_git = shutil.which("git")
     assert real_git is not None
     argv_log = tmp_path / "git-argv.log"

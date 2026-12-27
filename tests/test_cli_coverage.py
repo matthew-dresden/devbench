@@ -19,6 +19,7 @@ from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
 
 from devbench import cli as cli_mod
+from devbench import push_broker
 from devbench.backlog.work_unit import WorkUnit
 
 # ---------------------------------------------------------------------------
@@ -986,6 +987,25 @@ class TestCheckRepoOrigin:
         assert "no 'origin'" in err
 
 
+@pytest.fixture
+def gh_through_the_broker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> push_broker.Broker:
+    """An in-process broker for ``acme/x`` holding a dummy token, so the preflight reads run through its ``gh`` argv.
+
+    The preflight's ``gh`` reads are push-broker operations (spec 2 FR-15). These tests keep faking the ``gh``
+    subprocess, so the broker builds the real command and the fake answers it.
+    """
+    broker = push_broker.Broker(
+        repos={"acme/x": tmp_path},
+        token="dummy-token",
+        state_home=tmp_path / "state",
+        workspace_root=tmp_path / "workspace",
+        remote_url=lambda repo: repo,
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
+
+
+@pytest.mark.usefixtures("gh_through_the_broker")
 class TestCheckRepoDefaultBranch:
     def test_returns_none_when_configured_default_unset(self) -> None:
         assert cli_mod._check_repo_default_branch("acme/x", None, timeout=5) is None
@@ -1012,6 +1032,7 @@ class TestCheckRepoDefaultBranch:
             assert cli_mod._check_repo_default_branch("acme/x", "main", timeout=5) is None
 
 
+@pytest.mark.usefixtures("gh_through_the_broker")
 class TestCheckRepoOpenPrs:
     def test_timeout_returns_error(self) -> None:
         with patch(

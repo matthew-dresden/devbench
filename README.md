@@ -157,7 +157,7 @@ Full per-command details, flags, and examples live in [docs/cli-reference.md](do
 |-------|----------|
 | **Backlog read** | `status`, `next`, `report`, `watch`, `hook-tail`, `list-proposals`, `validate-backlog`, `read-unit` |
 | **Backlog write** | `claim`, `set-status`, `mark-done`, `decline`, `start`, `promote` |
-| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `ensure-branch`, `git-ops`, `git-ops-finalize` |
+| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `ensure-branch`, `git-ops`, `git-ops-finalize`, `merge-batch-pr`, `pr-reply` |
 | **Amendment workflow** | `request-amendment`, `apply-amendment`, `reject-amendment` |
 | **Proposal workflow** | `write-proposal`, `materialise-proposal`, `sweep-proposals`, `promote-proposal`, `reject-proposal`, `add-dep` |
 
@@ -338,7 +338,7 @@ claude --plugin-dir /path/to/devbench/plugin/devbench
 
 Setting `DEVBENCH_SAFE_PERMISSIONS=1` when invoking `make start-interactive` selects the no-flag variant above. This is the safe-mode opt-out for environments that require explicit permission prompts.
 
-**Non-interactive (equivalent to `make start`)**
+**Non-interactive (equivalent to `make start`, with the token file or `GH_TOKEN` in place)**
 
 ```bash
 DEVBENCH_WORKSPACE_ROOT=/path/to/my-backlog \
@@ -444,16 +444,16 @@ Restarting picks up where you left off: `done` units are skipped and `in-progres
 
 The judge layer uses your existing Claude Code OAuth credentials; no separate Anthropic API key is needed as long as you are logged into Claude Code (`claude` in terminal). See [docs/llm-authentication.md](docs/llm-authentication.md) for details. Alternatively set `DEVBENCH_USE_BEDROCK=1` to route LLM calls through AWS Bedrock.
 
-### GitHub pre-configured token
+### GitHub token
 
-If `GH_TOKEN` is already set, the start scripts skip the `gh auth` flow:
+`make start` needs a GitHub token in the token file or `GH_TOKEN`, unless `git_ops.local_only` is set. [docs/cli-reference.md#github-token](docs/cli-reference.md#github-token) has the scopes, the lookup order, the file format and what happens without one.
 
 ```bash
 export GH_TOKEN="ghp_your_token_here"
-make start-interactive
+make start
 ```
 
-Both start modes authenticate with GitHub (or skip when `GH_TOKEN` is set), grant required scopes (repo, workflow, read:org, admin:repo_hook, security_events), and launch the orchestrator.
+`make start-interactive` launches Claude Code directly and starts no broker: the devbench commands its agents run read the token from the same two sources when they first need a remote operation.
 
 ## Troubleshooting
 
@@ -480,6 +480,8 @@ unset GH_TOKEN
 gh auth refresh -h github.com -s repo -s workflow -s read:org -s admin:repo_hook -s security_events
 export GH_TOKEN="$(gh auth token)"
 ```
+
+devbench reads the token file before `GH_TOKEN`, so a stale token in that file wins over the refreshed variable: update or remove the token file as well. [docs/cli-reference.md#github-token](docs/cli-reference.md#github-token) says where the file is and what it holds.
 
 ### Want to re-process a completed unit
 

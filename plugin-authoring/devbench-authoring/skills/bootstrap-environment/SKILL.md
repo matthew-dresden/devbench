@@ -178,7 +178,7 @@ devbench scans everything it pushes with a pinned gitleaks and refuses to push w
 uv run --locked devbench check
 ```
 
-Read the output for the secret scanner line (`secret scanner: gitleaks ... is required before devbench can push`) and the git line (`git 2.44 or later is required`). Neither appears when the scanner is installed at the pinned version and git is new enough. Under `git_ops.local_only: true` the check does not look for the scanner, because nothing is pushed.
+Read the output for the secret scanner line (`secret scanner: gitleaks ... is required before devbench can push`) and the git line (`git 2.44 or later is required`). Neither appears when the scanner is installed at the pinned version and git is new enough. Under `git_ops.local_only: true` the check does not look for the scanner, because nothing is pushed. A `GitHub token not found` line in the output means the token source is missing, not the scanner; see `docs/cli-reference.md#github-token`.
 
 On a scanner line, report:
 

@@ -199,7 +199,7 @@ After collecting values, validate the executor_model and judge_model choices aga
 
 The `git_ops:` section controls the git workflow.
 
-Prerequisite to tell the operator: every mode except `local_only` pushes, and every push is scanned with gitleaks at the pinned version, so the scanner must be installed (`make print-gitleaks-version` prints the version, `make install-gitleaks` installs it, `devbench check` verifies it). The scan has no key in `devbench.yaml`: it is not configurable and cannot be turned off. Under `local_only: true` nothing is pushed, so the scanner is not required.
+Prerequisite to tell the operator: every mode except `local_only` pushes, and every push is scanned with gitleaks at the pinned version, so the scanner must be installed (`make print-gitleaks-version` prints the version, `make install-gitleaks` installs it, `devbench check` verifies it). The scan has no key in `devbench.yaml`: it is not configurable and cannot be turned off. Under `local_only: true` nothing is pushed, so the scanner is not required. Every mode except `local_only` also needs a GitHub token (`docs/cli-reference.md#github-token`).
 
 Sub-fields:
 

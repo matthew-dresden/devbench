@@ -82,6 +82,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -110,7 +111,7 @@ def _pre_parse_config(argv: list[str]) -> None:
 
 _pre_parse_config(sys.argv)
 
-from devbench import secret_scan
+from devbench import push_broker, secret_scan
 from devbench.backlog.amendment import (
     REVIEW_FAILURES_DIR_NAME,
     AmendmentError,
@@ -3512,35 +3513,32 @@ def _check_repo_origin(repo_name: str, target: Path, timeout: int, local_only: b
     return True, None
 
 
-def _gh_api_repo_value(repo_name: str, jq_filter: str, timeout: int) -> tuple[str, str | None]:
-    """Return ``(value, error)`` for ``gh api repos/<repo> --jq <jq_filter>``.
+def _gh_api_repo_value(repo_name: str, op: str, timeout: int) -> tuple[str, str | None]:
+    """Return ``(value, error)`` for the repository read the broker operation *op* performs.
 
-    On success *error* is ``None`` and *value* is the stripped output; on any failure *value* is
-    empty and *error* is the actionable message.
+    *op* is ``repo_default_branch`` or ``repo_push_permission``: ``gh api repos/<repo> --jq <field>``, run in
+    the push broker with the GitHub token it holds. On success *error* is ``None`` and *value* is the stripped
+    output; on any failure *value* is empty and *error* is the actionable message.
     """
     try:
-        api_result = subprocess.run(
-            ["gh", "api", f"repos/{repo_name}", "--jq", jq_filter],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
+        returncode, stdout, stderr = push_broker.client().gh(op, {"repo": repo_name, "timeout": timeout})
     except subprocess.TimeoutExpired:
         return "", f"{repo_name}: 'gh api repos/{repo_name}' timed out after {timeout}s"
-    if api_result.returncode != 0:
+    except RuntimeError as exc:
+        return "", f"{repo_name}: {exc}"
+    if returncode != 0:
         return "", (
-            f"{repo_name}: 'gh api repos/{repo_name}' failed -- check gh auth status "
-            f"(stderr: {api_result.stderr.strip()})"
+            f"{repo_name}: 'gh api repos/{repo_name}' failed (stderr: {stderr.strip()}); check the GitHub token: "
+            "the token file or GH_TOKEN, see docs/cli-reference.md#github-token"
         )
-    return api_result.stdout.strip(), None
+    return stdout.strip(), None
 
 
 def _check_repo_default_branch(repo_name: str, configured_default: str | None, timeout: int) -> str | None:
     """Return an error string when the remote default_branch disagrees with config, else None."""
     if not configured_default:
         return None
-    remote_default, error = _gh_api_repo_value(repo_name, ".default_branch", timeout)
+    remote_default, error = _gh_api_repo_value(repo_name, "repo_default_branch", timeout)
     if error is not None:
         return error
     if remote_default == configured_default:
@@ -3555,7 +3553,7 @@ def _check_repo_default_branch(repo_name: str, configured_default: str | None, t
 
 def _check_repo_push_permission(repo_name: str, timeout: int) -> str | None:
     """Return an error string unless the GitHub token may push to *repo_name* (``permissions.push``)."""
-    value, error = _gh_api_repo_value(repo_name, ".permissions.push", timeout)
+    value, error = _gh_api_repo_value(repo_name, "repo_push_permission", timeout)
     if error is not None:
         return error
     if value == "true":
@@ -3566,32 +3564,18 @@ def _check_repo_push_permission(repo_name: str, timeout: int) -> str | None:
 def _check_repo_open_prs(repo_name: str, single_branch: str, timeout: int) -> str | None:
     """Return an error string when an open PR already targets *single_branch*, else None."""
     try:
-        pr_result = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                repo_name,
-                "--head",
-                single_branch,
-                "--state",
-                "open",
-                "--json",
-                "number,title",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
+        returncode, stdout, _ = push_broker.client().gh(
+            "list_open_prs", {"repo": repo_name, "branch": single_branch, "timeout": timeout}
         )
     except subprocess.TimeoutExpired:
         return f"{repo_name}: 'gh pr list' for {single_branch} timed out after {timeout}s"
-    if pr_result.returncode != 0 or pr_result.stdout.strip() in ("[]", ""):
+    except RuntimeError as exc:
+        return f"{repo_name}: {exc}"
+    if returncode != 0 or stdout.strip() in ("[]", ""):
         return None
     return (
         f"{repo_name}: open PR(s) already exist on branch {single_branch!r}: "
-        f"{pr_result.stdout.strip()} -- close or merge before launching to "
+        f"{stdout.strip()} -- close or merge before launching to "
         "avoid conflicting feat-branch creation"
     )
 
@@ -5728,7 +5712,7 @@ def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_pa
 
     assert_staged_matches_manifest(repo_path, manifest_files)
 
-    fold_rc = _fold_secret_fix_into_history(ops, unit_id, wu_file, repo_path, branch)
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, canonical_repo, wu_file, repo_path, branch)
     if fold_rc is not None:
         return fold_rc
 
@@ -6203,7 +6187,6 @@ def _emit_ci_failure_feedback(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     attempt: int,
 ) -> tuple[Path | None, str]:
     """Fetch the failing run log, write it to disk, return (path, summary).
@@ -6216,11 +6199,11 @@ def _emit_ci_failure_feedback(
 
     summary_default = f"CI checks failed for PR #{pr_number} on {canonical_repo}; attempt {attempt}; log unavailable."
 
-    run_id = ops.get_latest_failing_run_id(canonical_repo, pr_number, repo_path=repo_path)
+    run_id = ops.get_latest_failing_run_id(canonical_repo, pr_number)
     if run_id is None:
         return None, summary_default
 
-    log_text = ops.fetch_run_log(canonical_repo, run_id, CI_FAILURE_LOG_BYTES, repo_path=repo_path)
+    log_text = ops.fetch_run_log(canonical_repo, run_id, CI_FAILURE_LOG_BYTES)
     if not log_text.strip():
         return None, summary_default
 
@@ -6241,7 +6224,6 @@ def _handle_ci_failure(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
@@ -6267,7 +6249,6 @@ def _handle_ci_failure(
         unit_id=unit_id,
         canonical_repo=canonical_repo,
         pr_number=pr_number,
-        repo_path=repo_path,
         attempt=next_attempt,
     )
 
@@ -6311,7 +6292,6 @@ def _handle_pr_review_resolution(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
@@ -6343,7 +6323,6 @@ def _handle_pr_review_resolution(
     resolution = ops.poll_pr_review_resolution(
         canonical_repo,
         pr_number,
-        repo_path=repo_path,
         agents=PR_REVIEW_AGENTS,
         decision_blocks=PR_REVIEW_DECISION_BLOCKS,
         settle_seconds=PR_REVIEW_SETTLE_SECONDS,
@@ -6435,6 +6414,7 @@ def _emit_pr_bot_feedback(
         ],
         "unresolved_comments": [
             {
+                "id": c["id"],
                 "author": c.get("author", ""),
                 "path": c.get("path", ""),
                 "line": c.get("line", 0),
@@ -6982,7 +6962,7 @@ def _oldest_flagged_commit(flagged: Sequence[str], unpushed_newest_first: Sequen
 
 
 def _fold_secret_fix_into_history(
-    ops: GitOpsService, unit_id: str, wu_file: Path, repo_path: Path, branch: str
+    ops: GitOpsService, unit_id: str, canonical_repo: str, wu_file: Path, repo_path: Path, branch: str
 ) -> int | None:
     """FR-11: fold the executor's staged fix into the flagged unpushed commit before the normal commit.
 
@@ -7008,7 +6988,7 @@ def _fold_secret_fix_into_history(
                 f"the findings file {_secret_findings_relative_path(unit_id, attempt)} names no commit to fold into"
             )
         try:
-            unpushed, boundary = ops.unpushed_range(repo_path, branch)
+            unpushed, boundary = ops.unpushed_range(canonical_repo, repo_path, branch)
         except secret_scan.SecretScanError as exc:
             raise SecretHistoryRewriteError(f"cannot read the unpushed range: {exc}") from None
         if len(boundary) != 1:
@@ -7023,8 +7003,16 @@ def _fold_secret_fix_into_history(
     message = f"{SECRET_HISTORY_REWRITTEN_TAG} {rewritten} commit(s) from {boundary[0][:7]}"
     logger.info("%s", message)
     BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
-    ops.scan_before_push(repo_path, branch)
+    ops.scan_before_push(canonical_repo, repo_path, branch)
     return None
+
+
+def _unit_branch(unit_id: str, canonical_repo: str, single_branch: str | None) -> str:
+    """The branch a unit's work is on: the shared ``single_branch`` when configured, else the unit's own branch."""
+    branch_prefix = get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG)
+    if single_branch:
+        return format_single_branch_name(single_branch, branch_prefix)
+    return format_branch_name(unit_id, branch_prefix)
 
 
 def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path) -> int:
@@ -7032,12 +7020,7 @@ def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: P
     from devbench.config import DEFER_PR, SINGLE_BRANCH
     from devbench.github.git_ops import GitOpsService
 
-    branch_prefix = get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG)
-    branch = (
-        format_single_branch_name(SINGLE_BRANCH, branch_prefix)
-        if SINGLE_BRANCH
-        else format_branch_name(unit_id, branch_prefix)
-    )
+    branch = _unit_branch(unit_id, canonical_repo, SINGLE_BRANCH)
 
     ops = GitOpsService()
     wu_file = _resolve_unit_file(unit)
@@ -7086,14 +7069,14 @@ def _git_ops_standard(
     manifest_files = [r.file for r in parse_manifest(wu_file.read_text(encoding="utf-8"))]
     assert_staged_matches_manifest(repo_path, manifest_files)
 
-    fold_rc = _fold_secret_fix_into_history(ops, unit_id, wu_file, repo_path, branch)
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, canonical_repo, wu_file, repo_path, branch)
     if fold_rc is not None:
         return fold_rc
 
     ops.commit_and_push(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed and pushed %s", unit_id)
 
-    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body, repo_path=repo_path)
+    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body)
     logger.info("Created PR: %s", pr_url)
 
     if wu_file is not None:
@@ -7118,7 +7101,6 @@ def _git_ops_standard(
             unit_id=unit_id,
             canonical_repo=canonical_repo,
             pr_number=pr_number,
-            repo_path=repo_path,
             wu_file=wu_file,
             mgr=mgr,
         )
@@ -7132,7 +7114,6 @@ def _git_ops_standard(
         unit_id=unit_id,
         canonical_repo=canonical_repo,
         pr_number=pr_number,
-        repo_path=repo_path,
         wu_file=wu_file,
         mgr=mgr,
     )
@@ -7254,10 +7235,7 @@ def _check_merge_fetch_pr_state(
     with rc=1. rc=0 + empty list means no PR found for the branch (caller
     treats as still-in-review with `pr_state=no-pr-found`).
     """
-    rc, stdout, stderr = ops._gh(
-        ["pr", "list", "--head", branch, "--state", "all", "--json", "number,state,mergedAt,url"],
-        repo=canonical_repo,
-    )
+    rc, stdout, stderr = ops._gh("list_prs_for_head", canonical_repo, branch=branch)
     if rc != 0:
         print(
             f"ERROR: gh pr list failed for {unit_id} (head={branch}): {stderr.strip()}",
@@ -7400,7 +7378,7 @@ def _finalize_merge_and_submodule(
     from devbench.github.git_ops import ConflictingPRError
 
     try:
-        ops.merge_pr(canonical_repo, pr_number, repo_path=repo_path)
+        ops.merge_pr(canonical_repo, pr_number)
     except ConflictingPRError:
         logger.warning(
             "PR #%d on %s is CONFLICTING -- rebasing and retrying merge once",
@@ -7409,7 +7387,7 @@ def _finalize_merge_and_submodule(
         )
         ops.rebase_and_force_push(canonical_repo, repo_path, branch)
         try:
-            ops.merge_pr(canonical_repo, pr_number, repo_path=repo_path)
+            ops.merge_pr(canonical_repo, pr_number)
         except Exception as retry_exc:
             print(
                 f"ERROR: Merge retry failed for PR #{pr_number} on {canonical_repo}: {retry_exc}",
@@ -7731,8 +7709,8 @@ def _run_git_ops_finalize(repo_name: str) -> int:
     # already-open PR.  Without this check, every restart of a finalize
     # cycle that hits an already-pushed branch fires a misleading
     # ":git: PR opened" Slack ping even though nothing was opened.
-    pre_existing_pr = ops.find_open_pr(canonical_repo, branch, repo_path=repo_path)
-    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body, repo_path=repo_path)
+    pre_existing_pr = ops.find_open_pr(canonical_repo, branch)
+    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body)
     logger.info("Created PR: %s", pr_url)
 
     # Issue #219 + #220: fire ``pr_opened`` Slack ping ONLY when this run
@@ -7758,6 +7736,155 @@ def _run_git_ops_finalize(repo_name: str) -> int:
         mgr=mgr,
         repo=canonical_repo,
     )
+
+
+def _pr_number_from_url(pr_url: str) -> int | None:
+    """The pull-request number at the end of ``https://github.com/<org>/<repo>/pull/<n>``, or ``None``."""
+    last = pr_url.rstrip("/").rsplit("/", 1)[-1]
+    return int(last) if last.isdigit() else None
+
+
+def _find_batch_pr(ops: GitOpsService, repo_name: str) -> tuple[str, str, int]:
+    """Return ``(canonical repo, PR url, PR number)`` of the open single-branch batch PR of *repo_name*.
+
+    Raises:
+        ValueError: The repo or ``git_ops.single_branch`` is not configured, ``git_ops.local_only`` is true
+            (there is no PR), or no open batch PR exists; the message says which and names the repo.
+    """
+    from devbench.config import SINGLE_BRANCH
+
+    if RUNTIME_CONFIG.git_ops.local_only:
+        raise ValueError("merge-batch-pr is not available when git_ops.local_only is true: there is no PR")
+    if not SINGLE_BRANCH:
+        raise ValueError("merge-batch-pr requires git_ops.single_branch to be set in devbench.yaml")
+    canonical_repo = resolve_repo(repo_name)
+    validate_repo(canonical_repo)
+    branch = format_single_branch_name(SINGLE_BRANCH, get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG))
+    pr_url = ops.find_open_pr(canonical_repo, branch)
+    if pr_url is None:
+        raise ValueError(f"no open batch PR for branch {branch} in {canonical_repo}")
+    pr_number = _pr_number_from_url(pr_url)
+    if pr_number is None:
+        raise ValueError(f"cannot read the pull request number from {pr_url}")
+    return canonical_repo, pr_url, pr_number
+
+
+def cmd_merge_batch_pr(repo_name: str) -> int:
+    """Merge the open single-branch batch PR of *repo_name* through the push broker: ``merge-batch-pr <repo>``.
+
+    The orchestrate skill's auto-merge step calls it (spec 2 FR-15): devbench adds no GitHub credential to the agent
+    environment, so the merge is a broker request, not a ``gh`` call the agent makes itself (a ``GH_TOKEN`` exported
+    before ``devbench start`` is still inherited by agents until the agent sandbox, E1-F0-S3-T2, lands; see
+    ``docs/git-ops-modes.md``, "Who can push"). Finds the open PR on the ``single_branch`` with
+    :meth:`GitOpsService.find_open_pr` and merges it with the strategy :meth:`GitOpsService.merge_pr` resolves
+    (``DEVBENCH_MERGE_STRATEGY``, then the per-repo and top-level ``merge_strategy``, then ``squash``).
+
+    Returns 0 after the merge and prints one JSON line; 1 when the repo or ``git_ops.single_branch`` is not
+    configured, under ``git_ops.local_only`` (there is no PR), when no open batch PR exists (the message names the
+    repo and branch), or when GitHub refuses the merge.
+    """
+    from devbench.github.git_ops import ConflictingPRError, GitOpsService
+
+    ops = GitOpsService()
+    try:
+        canonical_repo, pr_url, pr_number = _find_batch_pr(ops, repo_name)
+        ops.merge_pr(canonical_repo, pr_number)
+    except (ValueError, ConflictingPRError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    logger.info("Merged batch PR #%d on %s", pr_number, canonical_repo)
+    print(json.dumps({"repo": canonical_repo, "pr_url": pr_url, "pr_number": pr_number, "merged": True}))
+    return 0
+
+
+_PR_REPLY_USAGE = "usage: pr-reply <id> <thread-id> --message <text>"
+
+
+def _read_pr_reply_argv(argv: tuple[str, ...]) -> tuple[str, str, str]:
+    """Read ``pr-reply`` arguments into ``(unit id, thread id, message)``.
+
+    Raises:
+        ValueError: An argument is missing, unknown or invalid; the message says which.
+    """
+    positional: list[str] = []
+    message: str | None = None
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--message":
+            if not args:
+                raise ValueError("--message requires a value")
+            message = args.pop(0)
+        elif arg.startswith("-") and arg != "-":
+            raise ValueError(f"unknown flag for 'pr-reply': {arg!r}")
+        else:
+            positional.append(arg)
+    if len(positional) != 2:
+        raise ValueError("pr-reply needs <id> and <thread-id>")
+    unit_id, thread_id = positional
+    if not thread_id.isdigit():
+        raise ValueError(f"<thread-id> must be the numeric id of a review comment, got {thread_id!r}")
+    if int(thread_id) == 0:
+        raise ValueError("<thread-id> must not be 0: GitHub supplied no id for that comment")
+    if message is None:
+        raise ValueError("pr-reply requires --message")
+    if not message.strip():
+        raise ValueError("--message must not be empty")
+    return unit_id, thread_id, message
+
+
+def _parse_pr_reply_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
+    """Parse ``pr-reply`` arguments, or print the usage error to stderr and return ``None``."""
+    try:
+        return _read_pr_reply_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_PR_REPLY_USAGE}", file=sys.stderr)
+        return None
+
+
+def cmd_pr_reply(*argv: str) -> int:
+    """Reply to a pull-request review thread through the push broker: ``pr-reply <id> <thread-id> --message <text>``.
+
+    The executor calls it to reply (spec 2 FR-15): devbench adds no GitHub credential to the agent environment, so
+    the reply is a broker request (a ``GH_TOKEN`` exported before ``devbench start`` is still inherited by agents
+    until the agent sandbox, E1-F0-S3-T2, lands; see ``docs/git-ops-modes.md``, "Who can push"). ``<id>`` is the
+    work unit, whose open PR the reply goes to; ``<thread-id>`` is the numeric id of a review comment in the thread
+    (the ``id`` of an entry in the ``pr-bot`` feedback file). The text is scanned for secrets first, here and again
+    in the broker; a finding exits 1 with ``[SECRET_SCAN_BLOCKED] source=pr-text`` and nothing is posted.
+    Otherwise the reply is posted and ``[PR_REPLY] <thread-id>`` is appended to the unit's audit comments.
+
+    Returns 0 on success; 1 on bad arguments, a secret in the text, no open PR for the unit, or a refused reply.
+    """
+    from devbench.github.git_ops import GitOpsService
+
+    parsed = _parse_pr_reply_argv(argv)
+    if parsed is None:
+        return 1
+    unit_id, thread_id, message = parsed
+    from devbench.config import SINGLE_BRANCH
+
+    unit, canonical_repo, _repo_path = _resolve_git_ops_context(unit_id)
+    wu_file = _resolve_unit_file(unit)
+    ops = GitOpsService()
+    pr_url = ops.find_open_pr(canonical_repo, _unit_branch(unit_id, canonical_repo, SINGLE_BRANCH))
+    if pr_url is None:
+        print(f"ERROR: no open pull request for {unit_id} in {canonical_repo}", file=sys.stderr)
+        return 1
+    pr_number = _pr_number_from_url(pr_url)
+    if pr_number is None:
+        print(f"ERROR: cannot read the pull request number from {pr_url}", file=sys.stderr)
+        return 1
+    try:
+        ops.reply_review_thread(canonical_repo, pr_number, thread_id, message)
+    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+        return _report_secret_scan_outcome(exc, wu_file)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if wu_file is not None:
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", f"[PR_REPLY] {thread_id}")
+    print(json.dumps({"unit_id": unit_id, "pr_number": pr_number, "thread_id": thread_id, "posted": True}))
+    return 0
 
 
 def cmd_watch(watch_interval: int = 0) -> int:
@@ -9557,6 +9684,47 @@ def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in base_env.items() if key not in _AGENT_ENV_STRIPPED_VARS}
 
 
+def _agent_session_environment(base_env: Mapping[str, str], broker: push_broker.BrokerServer | None) -> dict[str, str]:
+    """Return the environment of an agent session: the agent environment plus the broker's socket and key.
+
+    Agents reach every remote operation through the broker (spec 2 FR-15), so the session gets
+    ``DEVBENCH_BROKER_SOCKET`` and ``DEVBENCH_BROKER_KEY`` (the key is not a GitHub credential). Any variable
+    whose value holds the GitHub token the broker holds is left out of the returned mapping, whatever its name,
+    so ``start`` adds no token to the environment it passes on. That does not remove a variable the SDK
+    inherits: it builds the child environment from ``os.environ`` plus this mapping, so a ``GH_TOKEN`` exported
+    before ``start`` still reaches agents until the agent sandbox (E1-F0-S3-T2) lands. With no broker
+    (``git_ops.local_only``) the result is the plain agent environment.
+    """
+    environment = _agent_environment(base_env)
+    if broker is None:
+        return environment
+    return {**broker.withhold_token(environment), **broker.environment}
+
+
+def _start_broker(session_name: str, stack: ExitStack) -> push_broker.BrokerServer | None:
+    """Start the push broker for this session on *stack*, or return ``None`` when the workspace has no remote.
+
+    ``devbench start`` hosts the push broker, the component that holds the GitHub token and performs every remote
+    git and GitHub operation (spec 2 FR-15). It starts before the SDK is launched, and closing *stack* stops it
+    on every exit path. Under ``git_ops.local_only`` no remote operation exists, so no broker starts and no token
+    is required.
+
+    Raises:
+        SystemExit: The broker cannot start (no GitHub token, gitleaks absent or not the pinned version, the
+            socket cannot be bound); the reason is logged as ``[BROKER_START_FAILED]`` and printed to stderr,
+            and the SDK is never launched.
+    """
+    if RUNTIME_CONFIG.git_ops.local_only:
+        return None
+    try:
+        broker = push_broker.Broker.from_environment()
+        return stack.enter_context(push_broker.BrokerServer(broker, session=session_name))
+    except (RuntimeError, secret_scan.SecretScanProblem) as exc:
+        logger.error("[BROKER_START_FAILED] %s", exc)
+        print(f"ERROR: the push broker could not start: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
 def _orchestrator_settings_options(inherit_user_settings: bool) -> tuple[dict[str, Any], str]:
     """Choose which Claude Code settings sources the orchestrator session loads.
 
@@ -10301,6 +10469,15 @@ def cmd_start(*argv: str) -> int:
     ``"transport-error-restart-cap-exhausted"`` (spec FR-3) and the
     always-fire ``orchestrator_stop`` notification below still fires.
 
+    **Push broker (spec 2 FR-15):** before the first SDK call ``start`` hosts the push broker
+    (:class:`~devbench.push_broker.BrokerServer`): the push broker, the component that holds the GitHub token and
+    performs every remote git and GitHub operation. The agent environment gets ``DEVBENCH_BROKER_SOCKET`` and
+    ``DEVBENCH_BROKER_KEY`` (:func:`_agent_session_environment`); ``start`` adds no token to it, though a
+    ``GH_TOKEN`` exported before ``start`` is still inherited by the agents. The broker stops on every
+    exit path (a normal end, an exception, SIGTERM): the ``ExitStack`` that :func:`_start_broker` enters it on is
+    closed in the outermost ``finally``. Under ``git_ops.local_only`` no broker starts. A broker that cannot
+    start exits 1 (``SystemExit``) before the SDK is launched.
+
     **Settings isolation and model pin (spec 2 FR-5):** every SDK session is
     started with ``model=DEVBENCH_CLAUDE_MODEL`` and, unless
     ``orchestrate.inherit_user_settings`` (or
@@ -10462,6 +10639,11 @@ def cmd_start(*argv: str) -> int:
     # legacy bare ``"clean"`` that hid whether the backlog was finished.
     _sdk_result_text: str | None = None
 
+    # The push broker this session hosts: started just before the SDK run, stopped by closing the stack in the
+    # outermost finally.
+    _broker_stack = ExitStack()
+    _broker_server: push_broker.BrokerServer | None = None
+
     async def _run() -> None:
         """Iterate SDK messages with an inactivity net and cooperative teardown.
 
@@ -10537,7 +10719,7 @@ def cmd_start(*argv: str) -> int:
                 options=ClaudeAgentOptions(
                     plugins=[{"type": "local", "path": str(plugin_path)}],
                     permission_mode="bypassPermissions",
-                    env=_agent_environment(os.environ),
+                    env=_agent_session_environment(os.environ, _broker_server),
                     # Pinned rather than inherited. Without these the session
                     # picks up the ambient Claude Code effort, so an unattended
                     # run's cost profile depends on whatever the operator's
@@ -10617,6 +10799,9 @@ def cmd_start(*argv: str) -> int:
     _quota_drain_requested: bool = False
     try:
         try:
+            # The broker starts before the first SDK call (spec 2 FR-15); the outermost finally stops it. It
+            # starts inside this try so a start failure still restores the session name and the SIGTERM handler.
+            _broker_server = _start_broker(parsed.name, _broker_stack)
             _loop_result = _drive_orchestrate_with_quota_resume(_run, parsed.name)
             _quota_drain_requested = _loop_result.quota_drain_requested
             if _loop_result.terminal_rc is not None:
@@ -10666,6 +10851,8 @@ def cmd_start(*argv: str) -> int:
         _stop_reason = _label_stop_reason(exc)
         raise
     finally:
+        # Spec 2 FR-15: the broker stops on every exit path (normal, exception, SIGTERM).
+        _broker_stack.close()
         _fire_orchestrator_stop_notification(_stop_reason)
         # Issue #209: drop the PID file on clean exit so a fresh start does
         # not trip the alive-check on a stale entry.  Best-effort: missing /
@@ -13909,6 +14096,16 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
     "ensure-branch": (cmd_ensure_branch, 1, "Create or switch to work unit branch: ensure-branch <id>"),
     "git-ops": (cmd_git_ops, 1, "Run git operations for a work unit: git-ops <id>"),
     "git-ops-finalize": (cmd_git_ops_finalize, 1, "Push single branch and create PR: git-ops-finalize <repo>"),
+    "merge-batch-pr": (
+        cmd_merge_batch_pr,
+        1,
+        "Merge the open single-branch batch PR through the broker: merge-batch-pr <repo>",
+    ),
+    "pr-reply": (
+        cmd_pr_reply,
+        2,
+        "Reply to a PR review thread through the broker: pr-reply <id> <thread-id> --message <text>",
+    ),
     "check-merge": (
         cmd_check_merge,
         1,
@@ -14195,6 +14392,8 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         "add-dep",
         "remove-dep",
         "decline",
+        # Spec 2 FR-15: --message <text> is multi-token like decline's --reason.
+        "pr-reply",
         # FR-4.6 (E4-F4-S1-T2): variadic trailing test node ids.
         "green-green-check",
         "hold",
@@ -14408,6 +14607,20 @@ def _dispatch_watch_commands(
     return None
 
 
+def _run_command(func: Callable[..., int], args: list[str]) -> int:
+    """Run a command function; a broker that is unreachable or refuses ends it with exit 1 and its one-line tag.
+
+    Nothing falls back to a direct ``git`` or ``gh`` call (spec 2 FR-15): the command reports
+    ``[BROKER_UNAVAILABLE] <socket>: <reason>`` or ``[BROKER_REFUSED] <op>: <reason>`` on stderr and fails.
+    """
+    try:
+        return func(*args)
+    except push_broker.BrokerError as exc:
+        logger.error("%s", exc)
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     """Parse arguments and dispatch to the appropriate command."""
     setup_logging()
@@ -14483,7 +14696,7 @@ def main() -> int:
         if len(args) > min_args + 1:
             print(f"Warning: ignoring {len(args) - min_args - 1} extra argument(s)", file=sys.stderr)
         sliced_args = list(args[: min_args + 1]) if len(args) > min_args else list(args[:min_args])
-    return func(*sliced_args)
+    return _run_command(func, sliced_args)
 
 
 if __name__ == "__main__":

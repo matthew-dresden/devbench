@@ -8,6 +8,7 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import MagicMock
 
 # ---------------------------------------------------------------------------
 # Workspace isolation (issue #292).
@@ -57,6 +58,7 @@ import pytest
 from fixtures.data import WORK_UNIT_MARKDOWN_TEMPLATE as _WORK_UNIT_TEMPLATE
 from git_identity import ensure_identity
 
+from devbench import secret_scan
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 
 _WORKSPACE_ROOT = os.environ.get("DEVBENCH_WORKSPACE_ROOT", "/tmp/test-workspace")
@@ -352,6 +354,18 @@ def fresh_config(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
 # at function/class level OR ``pytestmark`` at module level) keep that
 # marker -- the hook is purely additive.
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def verified_scanner(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Stand in for ``secret_scan.verify_scanner`` so a broker can start without the real gitleaks.
+
+    Returns the stub: its ``return_value`` is the path the broker records as the scanner it verified, and a test
+    sets ``side_effect`` to make the verification fail.
+    """
+    stub = MagicMock(return_value=Path("/verified/gitleaks"))
+    monkeypatch.setattr(secret_scan, "verify_scanner", stub)
+    return stub
 
 
 def pytest_configure(config: pytest.Config) -> None:

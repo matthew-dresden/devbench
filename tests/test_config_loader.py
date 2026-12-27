@@ -7,6 +7,7 @@ configured branch lookup, and PR base-branch wiring.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import re
 import textwrap
@@ -4539,3 +4540,80 @@ class TestGitOpsIsolateWorktrees:
 
         assert result.git_ops.single_branch == "feat/everything"
         assert result.git_ops.isolate_worktrees is False
+
+
+@pytest.mark.unit
+class TestAutoMergeDescriptionsNameTheBrokerCommand:
+    """The three places an operator reads what ``git_ops.auto_merge`` does say what the orchestrate skill runs now.
+
+    The skill's auto-merge step (11c-f) runs ``devbench merge-batch-pr <repo>``, which merges through the push broker
+    with the resolved ``merge_strategy``. The skill no longer runs ``gh pr merge`` itself (spec 2 FR-15, AC-64), so no
+    description of the setting may say it does.
+    """
+
+    REPO_ROOT = Path(__file__).parent.parent
+    SOURCES = ("the GitOpsConfig docstring", "sample-config.yaml", "config-schema.json")
+
+    @staticmethod
+    def _docstring_entry() -> str:
+        doc = inspect.cleandoc(GitOpsConfig.__doc__ or "")
+        match = re.search(r"^    auto_merge: (.*?)(?=^    \w+: |\Z)", doc, flags=re.MULTILINE | re.DOTALL)
+        assert match is not None, "the GitOpsConfig docstring has no auto_merge entry"
+        return " ".join(match.group(1).split())
+
+    @classmethod
+    def _sample_comment(cls) -> str:
+        lines = (cls.REPO_ROOT / "sample-config.yaml").read_text(encoding="utf-8").splitlines()
+        setting = lines.index("  auto_merge: false")
+        comment: list[str] = []
+        for line in reversed(lines[:setting]):
+            if not line.startswith("  #"):
+                break
+            comment.append(line.removeprefix("  #").strip())
+        assert comment, "sample-config.yaml has no comment above git_ops.auto_merge"
+        return " ".join(reversed(comment))
+
+    @classmethod
+    def _schema_description(cls) -> str:
+        schema = json.loads((cls.REPO_ROOT / "src" / "devbench" / "config-schema.json").read_text(encoding="utf-8"))
+        return " ".join(schema["properties"]["git_ops"]["properties"]["auto_merge"]["description"].split())
+
+    @classmethod
+    def _description(cls, source: str) -> str:
+        return {
+            "the GitOpsConfig docstring": cls._docstring_entry,
+            "sample-config.yaml": cls._sample_comment,
+            "config-schema.json": cls._schema_description,
+        }[source]()
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_says_the_skill_runs_merge_batch_pr(self, source: str) -> None:
+        assert "devbench merge-batch-pr <repo>" in self._description(source)
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_says_the_merge_goes_through_the_push_broker_with_the_resolved_strategy(
+        self, source: str
+    ) -> None:
+        description = self._description(source)
+
+        assert "push broker" in description
+        assert "merge_strategy" in description
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_does_not_say_the_skill_invokes_gh_pr_merge(self, source: str) -> None:
+        assert "gh pr merge" not in self._description(source)
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_keeps_the_conditions_of_the_setting(self, source: str) -> None:
+        description = self._description(source)
+
+        assert "auto_finalize: true" in description
+        assert "defer_pr: true" in description
+        assert "local_only: true" in description
+        assert "[AUTO_MERGE_SKIPPED] no_ci_watcher" in description
+        assert "auto-merge-fired-<repo>.marker" in description
+
+    def test_the_helpers_find_the_text_they_describe(self) -> None:
+        """Guard the extraction: each helper returns the whole description, not an empty or truncated slice."""
+        for source in self.SOURCES:
+            assert "post-E7 CI" in self._description(source), source

@@ -4,8 +4,9 @@ Enables and queries CodeQL, Dependabot, and secret scanning
 on allowed repositories. Internal structure splits the responsibilities
 into three single-responsibility helper layers per SRP / E213 hardening:
 
-- ``_fetch_*`` -- subprocess + ``gh api`` calls (one reason to change:
-  the GitHub API surface).
+- ``_fetch_*`` -- ``gh api`` calls through the push broker (one reason to
+  change: the GitHub API surface). The broker holds the GitHub token and
+  accepts only the allowlisted endpoints and methods devbench calls here.
 - ``_parse_*_alerts`` -- JSON -> ``SecurityFinding`` translation per
   alert category (one reason to change: GitHub's alert payload schemas).
 - ``get_security_report`` -- aggregation: orchestrates fetch + parse
@@ -15,13 +16,12 @@ into three single-responsibility helper layers per SRP / E213 hardening:
 
 import json
 import logging
-import os
 import re
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from devbench.config import ALLOWED_REPOS, GH_API_TIMEOUT, get_gh_token, validate_repo
+from devbench import push_broker
+from devbench.config import ALLOWED_REPOS, validate_repo
 from devbench.constants import (
     CODEQL_QUERY_SUITE,
     CODEQL_STATE,
@@ -113,30 +113,17 @@ class SecurityReport:
         return len(self.findings) == 0
 
 
-def _gh_api(endpoint: str, method: str = "GET", **kwargs: str) -> tuple[int, str]:
-    """Execute a GitHub API call via gh CLI.
+def _gh_api(repo: str, endpoint: str, method: str = "GET", **kwargs: str) -> tuple[int, str]:
+    """Execute a GitHub API call for *repo* through the push broker.
 
-    Returns ``(exit_code, output)``. Validates each kwarg
-    key/value pair before extending the argv (TD-4 defence-in-depth).
-    Raises ``ValueError`` on suspicious input rather than silently
-    forwarding it to ``subprocess.run``.
+    Returns ``(exit_code, output)``. Validates each kwarg key/value pair
+    before the request is made (TD-4 defence-in-depth), raising
+    ``ValueError`` on suspicious input. The broker repeats the check against
+    its allowlist of endpoints, methods and field values, and runs ``gh``
+    with the token it alone holds.
     """
     _validate_gh_kwargs(kwargs)
-    token = get_gh_token()
-    cmd = ["gh", "api", endpoint, "-X", method]
-    for key, value in kwargs.items():
-        cmd.extend(["-f", f"{key}={value}"])
-
-    env_with_token = {"GH_TOKEN": token}
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=GH_API_TIMEOUT,
-        env={**os.environ, **env_with_token},
-        check=False,
-    )
-    return result.returncode, result.stdout
+    return push_broker.client().security_api(repo, endpoint, method, kwargs)
 
 
 def enable_security_features(repo: str) -> dict[str, bool]:
@@ -148,15 +135,16 @@ def enable_security_features(repo: str) -> dict[str, bool]:
     results: dict[str, bool] = {}
 
     # Dependabot vulnerability alerts
-    rc, _ = _gh_api(f"repos/{repo}/vulnerability-alerts", "PUT")
+    rc, _ = _gh_api(repo, f"repos/{repo}/vulnerability-alerts", "PUT")
     results["dependabot_alerts"] = rc == 0
 
     # Automated security fixes
-    rc, _ = _gh_api(f"repos/{repo}/automated-security-fixes", "PUT")
+    rc, _ = _gh_api(repo, f"repos/{repo}/automated-security-fixes", "PUT")
     results["automated_fixes"] = rc == 0
 
     # CodeQL default setup
     rc, output = _gh_api(
+        repo,
         f"repos/{repo}/code-scanning/default-setup",
         "PATCH",
         state=CODEQL_STATE,
@@ -168,6 +156,7 @@ def enable_security_features(repo: str) -> dict[str, bool]:
 
     # Secret scanning
     rc, _ = _gh_api(
+        repo,
         f"repos/{repo}",
         "PATCH",
         **{
@@ -192,7 +181,7 @@ def _fetch_alerts(category: str, endpoint: str, repo: str) -> list[dict] | None:
     for DEBUG-level logging without leaking the raw payload to judge
     feedback (TD-2).
     """
-    rc, output = _gh_api(endpoint)
+    rc, output = _gh_api(repo, endpoint)
     if rc != 0:
         return None
     try:

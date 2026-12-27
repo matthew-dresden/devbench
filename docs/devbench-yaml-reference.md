@@ -135,6 +135,8 @@ timeouts:
 
 Environment variable overrides are applied by `config.py` (not this module).
 
+**`gh_api`** (integer, seconds) is the default for a `gh` call that names no timeout and is not checked against a ceiling. **`github_check`** (integer, seconds) is at most 86400, the longest `gh` timeout the push broker accepts.
+
 **`orchestrator_inactivity`** (integer, seconds, default `1800`) -- FR-17 (issues
 db-262 / db-325). Bounds how long `devbench start`'s `_run` SDK message loop
 will await the next message (`agen.__anext__()`) before treating the session
@@ -285,7 +287,11 @@ explicitly, so an operator's own model setting cannot replace the one the run
 was started with. The devbench plugin loads in both modes because it is passed
 through `plugins=`, which does not depend on settings sources. Sub-agents run
 inside the orchestrator's Claude Code process, so they follow the same sources.
-`GH_TOKEN` still reaches agents as before. A variable that you set only in the
+While the push broker runs, `devbench start` adds `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY` to the
+agent environment in both modes. It does not remove a `GH_TOKEN` you exported: agents inherit the environment
+`start` runs in, so that variable still reaches them until the agent sandbox lands (see
+[Who can push](git-ops-modes.md#who-can-push)). Under `git_ops.local_only: true` no broker runs and nothing is
+added. A variable that you set only in the
 `env` block of a settings file (for example a model provider selection) is not
 loaded under isolation: export it in the environment that starts `devbench start`,
 or set `inherit_user_settings: true`.

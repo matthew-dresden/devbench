@@ -6,6 +6,8 @@ that ships: no doc, skill, script or workflow repeats them, so a version bump is
 
 from __future__ import annotations
 
+import inspect
+import json
 import re
 import tomllib
 from collections.abc import Callable
@@ -14,7 +16,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from devbench import constants
+from devbench import cli, config, constants, push_broker
+from devbench.github.git_ops import GitOpsService
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS = REPO_ROOT / "docs"
@@ -273,7 +276,7 @@ class TestGitOpsModesDoc:
     @pytest.mark.parametrize(
         "needle",
         [
-            "git ls-remote origin",
+            "git ls-remote",
             "branch push",
             "annotated tag",
             "pull request",
@@ -538,10 +541,51 @@ def _git_ops_modes_secret_section() -> str:
     return _section(_read("docs/git-ops-modes.md"), "### When a secret is found")
 
 
+def _skill_auto_merge_step() -> str:
+    """The orchestrate skill's step 11c-f: the sub-step that merges the batch PR once CI is green."""
+    start = SKILL_TEXT.index("11c. **Auto-merge check**")
+    lines = SKILL_TEXT[start : SKILL_TEXT.index("\n## ", start)].splitlines()
+    merge = [line for line in lines if line.startswith("   f. When CI is GREEN")]
+    assert len(merge) == 1, "step 11c must have exactly one sub-step f"
+    return merge[0]
+
+
+def _executor_pr_bot_section() -> str:
+    return _section(EXECUTOR_TEXT, "## PR review-comment feedback (issue #116)")
+
+
+def _architecture_broker_section() -> str:
+    return _section(_read("docs/architecture.md"), "### Push broker and agent isolation")
+
+
+def _git_ops_modes_who_can_push() -> str:
+    return _section(_read("docs/git-ops-modes.md"), "### Who can push")
+
+
+def _cli_reference_command(name: str) -> str:
+    return _section(_read("docs/cli-reference.md"), f"### `{name}`")
+
+
+def _cli_reference_section(heading: str) -> str:
+    return _section(_read("docs/cli-reference.md"), f"## {heading}")
+
+
 ADDED_SECTIONS: tuple[tuple[str, Callable[[], str]], ...] = (
     ("SKILL.md exit 4 entry", _skill_exit_four_entry),
     ("executor Secret-scan feedback", _executor_secret_section),
     ("git-ops-modes When a secret is found", _git_ops_modes_secret_section),
+    ("SKILL.md step 11c-f merge", _skill_auto_merge_step),
+    ("executor PR review-comment feedback", _executor_pr_bot_section),
+    ("architecture Push broker and agent isolation", _architecture_broker_section),
+    ("git-ops-modes Who can push", _git_ops_modes_who_can_push),
+    ("cli-reference merge-batch-pr", lambda: _cli_reference_command("merge-batch-pr")),
+    ("cli-reference pr-reply", lambda: _cli_reference_command("pr-reply")),
+    ("cli-reference GitHub token", lambda: _cli_reference_section("GitHub token")),
+    (
+        "cli-reference Broker state directory",
+        lambda: _cli_reference_section("Broker state directory"),
+    ),
+    ("README GitHub token", lambda: _section(_read("README.md"), "### GitHub token")),
 )
 
 
@@ -886,3 +930,1363 @@ class TestAddedInstructionsRunTheLockedCommand:
     )
     def test_the_check_notices_an_unlocked_command(self, text: str, expected: list[str]) -> None:
         assert _unlocked_commands(text) == expected
+
+
+# ---------------------------------------------------------------------------
+# AC-64, AC-66: the push broker (spec 2 FR-15, Section 8)
+# ---------------------------------------------------------------------------
+
+TYPED_OPERATIONS = (
+    "push",
+    "mirror_checkpoints",
+    "delete_checkpoint",
+    "fetch",
+    "ls_remote",
+    "gh",
+    "reply_review_thread",
+)
+
+
+@pytest.mark.unit
+class TestOrchestrateSkillMergesThroughTheBroker:
+    """AC-64: step 11c-f calls ``merge-batch-pr`` and the skill holds no raw ``gh pr merge``."""
+
+    def test_step_11c_f_runs_merge_batch_pr_with_the_locked_command(self) -> None:
+        step = _skill_auto_merge_step()
+
+        assert "uv run --locked devbench merge-batch-pr <repo>" in step
+
+    def test_the_skill_contains_no_raw_gh_pr_merge(self) -> None:
+        assert "gh pr merge" not in SKILL_TEXT
+
+    def test_the_step_still_writes_the_marker_and_the_audit_row_on_success(self) -> None:
+        step = _skill_auto_merge_step()
+
+        assert "[BATCH_PR_MERGED]" in step
+        assert "write the marker file" in step
+
+    def test_the_step_says_the_command_merges_with_the_resolved_strategy_through_the_broker(self) -> None:
+        step = _skill_auto_merge_step()
+
+        assert "merge_strategy" in step
+        assert "broker" in step
+        assert re.search(r"exit `0`[^.]*merged", step)
+
+
+@pytest.mark.unit
+class TestExecutorRepliesThroughTheBroker:
+    """AC-64: the executor answers a review thread with ``pr-reply`` and holds no GitHub credential."""
+
+    def test_the_section_tells_the_executor_to_use_the_locked_pr_reply_command(self) -> None:
+        section = _executor_pr_bot_section()
+
+        assert "uv run --locked devbench pr-reply <id> <thread-id> --message" in section
+
+    def test_the_section_says_devbench_adds_no_credential_and_the_executor_never_runs_gh(self) -> None:
+        section = _executor_pr_bot_section()
+
+        assert "adds no GitHub credential" in section
+        assert "never run `gh`" in section
+        assert "docs/git-ops-modes.md#who-can-push" in section
+
+    def test_the_thread_id_comes_from_the_comment_id_in_the_payload(self) -> None:
+        section = _executor_pr_bot_section()
+
+        assert '"id": 987654' in section
+        assert "`id` of the comment" in section
+
+    def test_the_section_explains_the_scan_and_the_audit_comment(self) -> None:
+        section = _executor_pr_bot_section()
+
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text" in section
+        assert "[PR_REPLY]" in section
+
+    def test_the_agent_holds_no_raw_gh_reply_instruction_anywhere(self) -> None:
+        assert not re.search(r"gh api [^\n]*replies", EXECUTOR_TEXT)
+        assert "gh pr comment" not in EXECUTOR_TEXT
+
+
+@pytest.mark.unit
+class TestAgentCredentialClaimsMatchWhatIsEnforced:
+    """Until the agent sandbox (E1-F0-S3-T2) lands, an exported ``GH_TOKEN`` is inherited by every agent, so no
+    prompt, doc or docstring says agents hold no credential, that the in-process path fails closed, or that agents
+    cannot write the broker's run directory. Each says what devbench does: it adds no credential."""
+
+    #: Claims the code does not enforce yet: an inherited ``GH_TOKEN`` is a credential, the in-process path uses
+    #: it, and the run directory (mode 0755, same operating-system user) is writable by an agent.
+    FLAT_CLAIMS = (
+        "hold no GitHub credential",
+        "holds no GitHub credential",
+        "hold no credential",
+        "fails closed (FR-16)",
+        "can read but not write",
+    )
+
+    CLAIM_FILES = (
+        "README.md",
+        "docs/architecture.md",
+        "docs/cli-reference.md",
+        "docs/git-ops-modes.md",
+        "plugin/devbench-orchestrate/agents/executor.md",
+        "plugin/devbench-orchestrate/skills/orchestrate/SKILL.md",
+        "src/devbench/cli.py",
+        "src/devbench/push_broker.py",
+    )
+
+    @pytest.mark.parametrize("relative", CLAIM_FILES)
+    def test_no_file_makes_a_claim_the_code_does_not_enforce_yet(self, relative: str) -> None:
+        text = _read(relative)
+
+        assert [claim for claim in self.FLAT_CLAIMS if claim in text] == [], relative
+
+    def test_the_orchestrate_step_says_devbench_adds_no_credential_and_links_who_can_push(self) -> None:
+        step = _skill_auto_merge_step()
+
+        assert "adds no GitHub credential" in step
+        assert "E1-F0-S3-T2" in step
+        assert "docs/git-ops-modes.md#who-can-push" in step
+
+    def test_the_merge_batch_pr_reference_says_an_exported_token_is_still_inherited(self) -> None:
+        reference = _cli_reference_command("merge-batch-pr")
+
+        assert "adds no GitHub credential" in reference
+        assert "still inherited" in reference
+        assert "E1-F0-S3-T2" in reference
+        assert "git-ops-modes.md#who-can-push" in reference
+
+    def test_the_executor_section_says_an_exported_token_is_still_inherited(self) -> None:
+        section = _executor_pr_bot_section()
+
+        assert "still inherited" in section
+        assert "E1-F0-S3-T2" in section
+
+    @pytest.mark.parametrize(
+        "documented",
+        [
+            pytest.param(lambda: cli.cmd_merge_batch_pr, id="cmd_merge_batch_pr"),
+            pytest.param(lambda: cli.cmd_pr_reply, id="cmd_pr_reply"),
+            pytest.param(lambda: push_broker.client, id="client"),
+            pytest.param(lambda: push_broker.BrokerServer, id="BrokerServer"),
+        ],
+    )
+    def test_each_docstring_names_the_sandbox_task_and_who_can_push(self, documented: Callable[[], object]) -> None:
+        docstring = inspect.getdoc(documented())
+
+        assert docstring is not None
+        assert "E1-F0-S3-T2" in docstring
+        assert "Who can push" in docstring
+
+
+@pytest.mark.unit
+class TestStartPreflightAndBrokerFailures:
+    """``start`` runs its preflight before it tries the broker, so the broker-start message covers only what the
+    preflight cannot see."""
+
+    def _broker_paragraph(self) -> str:
+        start = _cli_reference_command("start")
+        return next(block for block in start.split("\n\n") if block.startswith("**Push broker (spec 2 FR-15):**"))
+
+    def test_the_broker_start_failures_are_limited_to_what_the_preflight_cannot_see(self) -> None:
+        paragraph = self._broker_paragraph()
+
+        failures = re.search(r"A broker that cannot start[^.]*\.", paragraph)
+        assert failures is not None
+        assert "another broker already serving the socket" in failures.group(0)
+        assert "cannot be bound" in failures.group(0)
+        assert "token" not in failures.group(0).lower()
+        assert "gitleaks" not in failures.group(0)
+        assert "ERROR: the push broker could not start: <reason>" in failures.group(0)
+
+    def test_the_preflight_is_named_for_a_missing_token_and_an_unusable_gitleaks(self) -> None:
+        paragraph = self._broker_paragraph()
+
+        assert "preflight" in paragraph
+        assert "(#github-token)" in paragraph
+        assert "git-ops-modes.md#requirements-and-preflight" in paragraph
+        assert "unusable gitleaks" in paragraph
+
+
+@pytest.mark.unit
+class TestArchitectureBrokerSection:
+    """AC-66: the architecture doc has the broker section: diagram, typed operations, why agents hold no credential."""
+
+    HEADING = "### Push broker and agent isolation"
+
+    def test_the_heading_exists_once(self) -> None:
+        assert _read("docs/architecture.md").splitlines().count(self.HEADING) == 1
+
+    def test_the_section_has_a_process_diagram_of_start_the_broker_and_the_agents(self) -> None:
+        section = _architecture_broker_section()
+
+        assert "```mermaid" in section
+        assert "devbench start" in section
+        assert "Push broker" in section
+        assert "agent" in section.lower()
+
+    @pytest.mark.parametrize("operation", TYPED_OPERATIONS)
+    def test_the_section_lists_every_typed_operation(self, operation: str) -> None:
+        assert f"`{operation}" in _architecture_broker_section()
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            "Unix socket",
+            "per-run key",
+            "staging repository",
+            "XDG_STATE_HOME",
+            "[BROKER_UNAVAILABLE]",
+            "[BROKER_REFUSED]",
+            "DEVBENCH_BROKER_SOCKET",
+            "no fallback",
+            "git-ops-modes.md#who-can-push",
+        ],
+    )
+    def test_the_section_covers(self, needle: str) -> None:
+        assert needle in _architecture_broker_section()
+
+    def test_the_section_explains_why_agents_hold_no_credential(self) -> None:
+        section = _architecture_broker_section()
+
+        assert "#### Why the broker holds the credential" in section
+        assert "devbench adds no GitHub credential to the agent environment" in section
+        assert "still inherited by agents until the agent sandbox lands" in section
+        assert "git-ops-modes.md#who-can-push" in section
+        assert "fsmonitor" in section
+        assert "insteadOf" in section
+
+    def test_the_contents_do_not_need_a_new_numbered_section(self) -> None:
+        """The section is a ``###`` under section 3, so the numbered contents and every anchor stay put."""
+        text = _read("docs/architecture.md")
+
+        assert (
+            text.index("## 3. Construction (components)") < text.index(self.HEADING) < text.index("## 4. Process flow")
+        )
+
+
+@pytest.mark.unit
+class TestGitOpsModesWhoCanPush:
+    """AC-66: ``docs/git-ops-modes.md`` has ``### Who can push`` inside the secret-scan section (the broker part)."""
+
+    def test_the_heading_exists_once_inside_the_secret_scan_section(self) -> None:
+        text = _read("docs/git-ops-modes.md")
+        scan_section = _section(text, "## Secret scan before every push")
+
+        assert text.splitlines().count("### Who can push") == 1
+        assert "### Who can push" in scan_section
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            "only the push broker",
+            "staging repository",
+            "agents have no",
+            "[BROKER_UNAVAILABLE]",
+            "devbench start",
+            "architecture.md#push-broker-and-agent-isolation",
+        ],
+    )
+    def test_the_subsection_covers(self, needle: str) -> None:
+        assert needle.lower() in _git_ops_modes_who_can_push().lower()
+
+    def test_the_agents_never_push_subsection_points_at_it(self) -> None:
+        assert "#who-can-push" in _section(_read("docs/git-ops-modes.md"), "### Agents never push")
+
+
+@pytest.mark.unit
+class TestCliReferenceBrokerCommands:
+    """AC-66: ``docs/cli-reference.md`` documents both new commands and the broker note for the Git operations."""
+
+    TEXT = _read("docs/cli-reference.md")
+
+    @pytest.mark.parametrize("name", ["merge-batch-pr", "pr-reply"])
+    def test_each_command_has_one_heading_in_the_git_operations_section(self, name: str) -> None:
+        assert self.TEXT.splitlines().count(f"### `{name}`") == 1
+        assert f"### `{name}`" in _section(self.TEXT, "## Git operations")
+
+    def test_merge_batch_pr_documents_the_exit_codes_and_the_strategy(self) -> None:
+        section = _cli_reference_command("merge-batch-pr")
+
+        assert "uv run --locked devbench merge-batch-pr <repo>" in section
+        assert "merge_strategy" in section
+        assert "`0`" in section
+        assert "`1`" in section
+        assert "single_branch" in section
+
+    def test_pr_reply_documents_the_arguments_the_scan_and_the_audit_comment(self) -> None:
+        section = _cli_reference_command("pr-reply")
+
+        assert "uv run --locked devbench pr-reply <id> <thread-id> --message <text>" in section
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text" in section
+        assert "[PR_REPLY] <thread-id>" in section
+        assert "review comment" in section
+
+    def test_the_git_operations_section_says_remote_work_goes_through_the_broker_inside_a_session(self) -> None:
+        intro = _section(self.TEXT, "## Git operations").split("### ", 1)[0]
+
+        assert "broker" in intro
+        assert "DEVBENCH_BROKER_SOCKET" in intro
+        assert "[BROKER_UNAVAILABLE]" in intro
+        assert "architecture.md#push-broker-and-agent-isolation" in intro
+
+
+@pytest.mark.unit
+class TestDocsMatchWhatTheBrokerEnforces:
+    """The broker docs state what the code does: who holds the guarantee, what start adds, where the token is read."""
+
+    #: Docs that once said ``devbench start`` withholds the token from the agent environment.
+    TOKEN_ENVIRONMENT_DOCS = (
+        "docs/architecture.md",
+        "docs/cli-reference.md",
+        "docs/devbench-yaml-reference.md",
+        "docs/git-ops-modes.md",
+        "README.md",
+    )
+
+    def test_secret_scanning_names_the_brokers_staging_scan_as_the_guarantee(self) -> None:
+        text = _read("docs/secret-scanning.md")
+        layers = _section(text, "## The four layers")
+        runtime = _section(text, "## The runtime layer")
+
+        for section in (layers, runtime):
+            assert "push broker" in section
+            assert "staging repository" in section
+            assert "git-ops-modes.md#who-can-push" in section
+        assert "early feedback" in runtime
+        assert "in process" in runtime
+        assert "the guarantee" in runtime.lower()
+        guarantee_row = next(line for line in layers.splitlines() if "**The guarantee**" in line)
+        assert "broker" in guarantee_row.split("**The guarantee**", 1)[1].split(";", 1)[0]
+
+    @pytest.mark.parametrize("relative", TOKEN_ENVIRONMENT_DOCS)
+    def test_no_doc_says_start_withholds_the_token_from_the_agent_environment(self, relative: str) -> None:
+        """The SDK builds an agent's environment from ``os.environ`` plus ``options.env``, so leaving a key out of
+        ``options.env`` removes nothing that an exported ``GH_TOKEN`` put in ``os.environ``."""
+        claims = [
+            block
+            for block in _read(relative).split("\n\n")
+            if re.search(r"withh[eo]ld", block, flags=re.IGNORECASE) and "token" in block.lower()
+        ]
+
+        assert claims == [], relative
+
+    def test_the_yaml_reference_says_an_exported_gh_token_still_reaches_agents(self) -> None:
+        text = _read("docs/devbench-yaml-reference.md")
+
+        paragraph = next(block for block in text.split("\n\n") if "DEVBENCH_BROKER_SOCKET" in block)
+        assert "GH_TOKEN" in paragraph
+        assert "still reaches" in paragraph
+        assert "git-ops-modes.md#who-can-push" in paragraph
+
+    def test_who_can_push_says_what_start_adds_and_that_an_exported_token_is_still_inherited(self) -> None:
+        section = _git_ops_modes_who_can_push()
+
+        paragraph = next(block for block in section.split("\n\n") if "adds only the socket and a per-run key" in block)
+        assert "GH_TOKEN" in paragraph
+        assert "still inherited" in paragraph
+        assert "E1-F0-S3-T2" in paragraph
+
+    def test_the_cli_reference_says_start_does_not_remove_an_exported_token(self) -> None:
+        section = _cli_reference_section("GitHub token")
+
+        assert "does not remove" in section
+        assert "git-ops-modes.md#who-can-push" in section
+        assert "does not remove" in _cli_reference_command("start")
+
+    def test_the_cli_reference_says_the_broker_reads_the_token_once(self) -> None:
+        section = _cli_reference_section("GitHub token")
+
+        assert "reads it once" in section
+        assert "`devbench start` reads it once" not in section
+        assert "preflight" in section
+        assert "the broker reads the GitHub token once" in _cli_reference_command("start")
+
+    def test_the_token_file_is_documented_as_the_code_reads_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``get_gh_token`` returns the trimmed file content whole, so a shell ``export`` line is not unwrapped."""
+        line = 'export GH_TOKEN="placeholder"'
+        token_file = tmp_path / "token"
+        token_file.write_text(f"  {line}\n", encoding="utf-8")
+        monkeypatch.setattr(config, "GH_TOKEN_FILE", token_file)
+        section = _cli_reference_section("GitHub token")
+
+        assert config.get_gh_token() == line
+        assert "does not parse shell syntax" in section
+        assert "export GH_TOKEN" in section
+        assert "scripts/start.sh" in section
+
+    def test_xdg_state_home_is_documented_once_in_the_cli_reference(self) -> None:
+        section = _cli_reference_section("Broker state directory")
+
+        for needle in (
+            "`XDG_STATE_HOME`",
+            "optional",
+            "`~/.local/state`",
+            "absolute path",
+            "relative",
+            "about 100 bytes",
+            "`--name`",
+            "exit 1",
+            "[BROKER_START_FAILED]",
+        ):
+            assert needle in section, needle
+        documenting = [
+            path.name for path in sorted(DOCS.glob("*.md")) if "~/.local/state" in path.read_text(encoding="utf-8")
+        ]
+        assert documenting == ["cli-reference.md"]
+
+    def test_the_socket_length_figures_are_the_ones_the_broker_builds(self, tmp_path: Path) -> None:
+        home = Path("/h")
+        plain = len(str(push_broker.socket_path(home, tmp_path))) - len(str(home))
+        named = len(str(push_broker.socket_path(home, tmp_path, "any-name"))) - len(str(home))
+        section = _cli_reference_section("Broker state directory")
+
+        assert named - plain == 9
+        assert f"{plain} bytes" in section
+        assert f"{named} bytes" in section
+
+    def test_the_start_command_names_the_failure_tag_and_the_state_directory_section(self) -> None:
+        start = _cli_reference_command("start")
+
+        assert "[BROKER_START_FAILED]" in start
+        assert "(#broker-state-directory)" in start
+
+    @pytest.mark.parametrize("relative", ["docs/architecture.md", "docs/git-ops-modes.md"])
+    def test_the_other_docs_link_to_the_state_directory_entry_instead_of_repeating_it(self, relative: str) -> None:
+        text = _read(relative)
+
+        assert "cli-reference.md#broker-state-directory" in text
+        assert "[BROKER_START_FAILED]" not in text
+
+    def test_the_mirror_checkpoints_row_says_it_has_no_caller_yet(self) -> None:
+        row = next(
+            line for line in _architecture_broker_section().splitlines() if line.startswith("| `mirror_checkpoints(")
+        )
+
+        assert "no caller yet" in row
+        assert "E1-F2-S1-T1" in row
+
+    def test_the_architecture_section_claims_no_agent_unwritable_state_the_code_does_not_enforce(self) -> None:
+        section = _architecture_broker_section()
+
+        for claim in ("agents can read but not write", "the agent cannot write"):
+            assert claim not in section, claim
+        enforced = next(line for line in section.splitlines() if line.startswith("**What is enforced"))
+        for needle in (
+            "mode 0600",
+            "per-run key",
+            "staging repositories",
+            "typed operations",
+            "sandbox",
+            "same operating-system user",
+        ):
+            assert needle in enforced, needle
+
+    def test_the_cli_reference_says_where_the_broker_reads_the_token_and_in_what_order(self) -> None:
+        text = _read("docs/cli-reference.md")
+        section = _section(text, "## GitHub token")
+
+        assert "DEVBENCH_GH_TOKEN_FILE" in section
+        assert "~/.gh_token_env" in section
+        assert section.index("DEVBENCH_GH_TOKEN_FILE") < section.index("`GH_TOKEN` environment variable")
+        assert "optional" in section
+        assert "keyring" in section
+        assert "does not satisfy `start`" in section
+        assert "(#github-token)" in _cli_reference_command("start")
+
+    def test_the_token_file_variable_is_documented_in_one_doc_only(self) -> None:
+        documenting = [
+            path.name
+            for path in sorted(DOCS.glob("*.md"))
+            if "DEVBENCH_GH_TOKEN_FILE" in path.read_text(encoding="utf-8")
+        ]
+
+        assert documenting == ["cli-reference.md"]
+
+
+@pytest.mark.unit
+class TestReadmeTokenSection:
+    """README: the token section states the prerequisite ``make start`` now enforces, and points at the one entry."""
+
+    HEADING = "### GitHub token"
+
+    def test_the_section_states_the_token_prerequisite_for_make_start(self) -> None:
+        section = _section(_read("README.md"), self.HEADING)
+
+        for needle in (
+            "make start",
+            "`git_ops.local_only`",
+            "`GH_TOKEN`",
+            "token file",
+            "docs/cli-reference.md#github-token",
+        ):
+            assert needle in section, needle
+
+    def test_the_expired_token_steps_say_to_update_or_remove_the_token_file_too(self) -> None:
+        """The token file is read before ``GH_TOKEN``, so refreshing only the variable leaves the stale token."""
+        section = _section(_read("README.md"), "### GitHub token expired")
+
+        assert "token file" in section
+        assert "before `GH_TOKEN`" in section
+        assert "update or remove" in section
+        assert "docs/cli-reference.md#github-token" in section
+        assert "DEVBENCH_GH_TOKEN_FILE" not in section, "the variable is documented in one doc only"
+
+    def test_the_section_documents_the_interactive_mode_as_starting_no_broker(self) -> None:
+        section = _section(_read("README.md"), self.HEADING)
+
+        assert "make start-interactive" in section
+        assert "no broker" in section
+
+    @pytest.mark.parametrize("stale", ["start scripts", "Both start modes", "### GitHub pre-configured token"])
+    def test_the_readme_no_longer_describes_scripts_no_make_target_calls(self, stale: str) -> None:
+        assert stale not in _read("README.md")
+
+    def test_every_make_start_target_the_section_names_exists(self) -> None:
+        makefile = _read("Makefile")
+        section = _section(_read("README.md"), self.HEADING)
+
+        for target in ("start", "start-interactive"):
+            assert f"make {target}" in section
+            assert f"\n{target}:" in makefile
+
+
+# ---------------------------------------------------------------------------
+# The pages a reader meets around the broker: the architecture diagrams, the walkthroughs and the example that end
+# at ``make start``, and the ``pr-reply`` audit comment. Each states what the broker work changed, once, and links
+# the one section that holds the detail.
+# ---------------------------------------------------------------------------
+
+MERMAID_EDGE = re.compile(r'^\s*(\w+)\s*(?:--\s*"[^"]*"\s*)?-->\s*(\w+)', re.MULTILINE)
+GITHUB_TOKEN_HEADING = "## GitHub token"
+GITHUB_TOKEN_ANCHOR = _github_anchor(GITHUB_TOKEN_HEADING)
+TOKEN_SCOPES = ("repo", "workflow", "read:org", "admin:repo_hook", "security_events")
+
+
+def _mermaid(text: str) -> str:
+    """The one mermaid diagram that ``text`` holds."""
+    blocks = re.findall(r"```mermaid\n(.*?)```", text, flags=re.DOTALL)
+    assert len(blocks) == 1, f"expected one mermaid diagram, found {len(blocks)}"
+    return blocks[0]
+
+
+def _mermaid_edges(diagram: str) -> set[tuple[str, str]]:
+    return set(MERMAID_EDGE.findall(diagram))
+
+
+def _mermaid_node_label(diagram: str, node: str) -> str:
+    match = re.search(rf'\b{node}\["([^"]*)"\]', diagram)
+    assert match is not None, f"the diagram defines no node {node}"
+    return match.group(1)
+
+
+def _before_first_subsection(section: str) -> str:
+    """The part of a ``##`` section that comes before its first ``###`` subsection."""
+    return section.split("\n### ", 1)[0]
+
+
+@pytest.mark.unit
+class TestArchitectureDiagramsRouteRemoteWorkThroughTheBroker:
+    """The overview, the component diagram and the process flow show every remote operation going through the broker."""
+
+    TEXT = _read("docs/architecture.md")
+    OVERVIEW = "## 1. Overview"
+    COMPONENTS = "## 3. Construction (components)"
+    PROCESS_FLOW = "## 4. Process flow (orchestration loop)"
+
+    def _diagram(self, heading: str) -> str:
+        """The diagram a ``##`` section opens with, ahead of any subsection that carries a diagram of its own."""
+        return _mermaid(_before_first_subsection(_section(self.TEXT, heading)))
+
+    def test_the_overview_reaches_the_target_repos_only_through_the_broker(self) -> None:
+        diagram = self._diagram(self.OVERVIEW)
+        edges = _mermaid_edges(diagram)
+
+        assert ("CLI", "Broker") in edges
+        assert ("Broker", "TargetRepos") in edges
+        assert {source for source, target in edges if target == "TargetRepos"} == {"Broker"}
+        assert "Push broker" in _mermaid_node_label(diagram, "Broker")
+
+    def test_the_overview_still_shows_the_cli_writing_the_backlog_and_the_local_checkouts(self) -> None:
+        diagram = self._diagram(self.OVERVIEW)
+        edges = _mermaid_edges(diagram)
+
+        assert ("CLI", "Backlog") in edges
+        assert ("CLI", "Checkouts") in edges
+        assert "local git" in _mermaid_node_label(diagram, "Checkouts")
+
+    def test_the_component_diagram_puts_the_broker_module_between_its_callers_and_the_remote(self) -> None:
+        diagram = self._diagram(self.COMPONENTS)
+        edges = _mermaid_edges(diagram)
+
+        assert {("CLI", "Broker"), ("GitHub", "Broker"), ("Broker", "Remote")} <= edges
+        assert {source for source, target in edges if target == "Remote"} == {"Broker"}
+        assert "push_broker.py" in _mermaid_node_label(diagram, "Broker")
+        assert "GitHub" in _mermaid_node_label(diagram, "Remote")
+
+    def test_the_component_diagram_keeps_the_broker_inside_the_python_source_group(self) -> None:
+        diagram = self._diagram(self.COMPONENTS)
+        source_group = diagram.split('subgraph Source["src/devbench/ (Python)"]', 1)[1].split("\n  end", 1)[0]
+
+        assert "Broker[" in source_group
+
+    def test_the_process_flow_sends_git_ops_through_the_cli_and_the_broker(self) -> None:
+        diagram = self._diagram(self.PROCESS_FLOW)
+
+        assert "participant Broker as push broker" in diagram
+        assert "Skill->>Git: git-ops <id>" not in diagram
+        assert "Skill->>CLI: git-ops <id>" in diagram
+        assert "CLI->>Broker:" in diagram
+        assert "Broker->>Git:" in diagram
+
+
+@pytest.mark.unit
+class TestCliReferencePrReplyAuditComment:
+    """``pr-reply`` records a refusal on the unit, as ``git-ops`` does, and the reference says so."""
+
+    def test_a_finding_also_appends_an_audit_comment_to_the_unit_without_the_secret(self) -> None:
+        sentences = re.split(r"(?<=\.)\s+", _cli_reference_command("pr-reply"))
+        audit = [sentence for sentence in sentences if "audit comment" in sentence]
+
+        assert len(audit) == 1
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text" in audit[0]
+        assert "unit" in audit[0]
+        assert "rule, file and line" in audit[0]
+        assert "never the secret" in audit[0]
+
+    def test_a_scanner_problem_is_recorded_the_same_way(self) -> None:
+        section = _cli_reference_command("pr-reply")
+
+        assert re.search(r"\[SECRET_SCAN_ERROR\][^.]*audit comment", section)
+
+
+@pytest.mark.unit
+class TestGithubTokenScopes:
+    """The scopes the token needs are stated once, in the section every other page links."""
+
+    def test_the_cli_reference_section_lists_every_scope(self) -> None:
+        section = _cli_reference_section("GitHub token")
+
+        for scope in TOKEN_SCOPES:
+            assert f"`{scope}`" in section, scope
+
+    def test_the_readme_section_links_the_scopes_instead_of_listing_them(self) -> None:
+        section = _section(_read("README.md"), "### GitHub token")
+
+        assert "the scopes" in section
+        assert f"docs/cli-reference.md#{GITHUB_TOKEN_ANCHOR}" in section
+        for scope in TOKEN_SCOPES[2:]:
+            assert scope not in section, scope
+
+
+@pytest.mark.unit
+class TestWalkthroughsThatEndAtMakeStartNameTheToken:
+    """A reader following a clean-machine walkthrough meets the token prerequisite before ``make start`` exits 1."""
+
+    ZERO_TO_READY = _read("docs/zero-to-ready.md")
+    ONBOARDING = _read("docs/onboarding.md")
+    ONBOARDING_LAUNCH = "## Step 5: make start -- launch the orchestrator"
+    LINK = f"cli-reference.md#{GITHUB_TOKEN_ANCHOR}"
+
+    def test_the_link_target_is_a_real_heading_of_the_cli_reference(self) -> None:
+        assert GITHUB_TOKEN_HEADING in _read("docs/cli-reference.md").splitlines()
+
+    def test_zero_to_ready_has_a_prerequisites_row_that_links_the_one_section(self) -> None:
+        row = next(
+            line
+            for line in _section(self.ZERO_TO_READY, "## Prerequisites").splitlines()
+            if line.startswith("| GitHub token")
+        )
+
+        assert self.LINK in row
+        assert "scopes" in row
+        assert "uv run --locked devbench check" in row
+        assert _unlocked_commands(row) == []
+
+    def test_zero_to_ready_prerequisites_say_what_supplies_the_token_and_what_does_not_count(self) -> None:
+        section = _section(self.ZERO_TO_READY, "## Prerequisites")
+
+        assert self.LINK in section
+        assert "git_ops.local_only" in section
+        canonical = _section(_read("docs/cli-reference.md"), GITHUB_TOKEN_HEADING)
+        for needle in ("token file", "`GH_TOKEN`", "keyring", "exits 1"):
+            assert needle in canonical, needle
+
+    def test_zero_to_ready_step_10_names_the_token_before_the_launch_command(self) -> None:
+        step = _section(self.ZERO_TO_READY, "## Step 10: Launch")
+        launch = step.index("make -C $DEVBENCH_DIR start")
+
+        assert self.LINK in step[:launch]
+        assert "GitHub token" in step[:launch]
+
+    def test_onboarding_step_5_names_the_token_before_the_launch_command(self) -> None:
+        step = _section(self.ONBOARDING, self.ONBOARDING_LAUNCH)
+        launch = step.index("make -C $DEVBENCH_DIR start")
+
+        for needle in ("GitHub token", "git_ops.local_only", "exits 1", self.LINK):
+            assert needle in step[:launch], needle
+
+    def test_the_canonical_section_says_a_local_only_run_needs_no_token(self) -> None:
+        canonical = _flat_section_text(_section(_read("docs/cli-reference.md"), GITHUB_TOKEN_HEADING))
+
+        assert "Under `git_ops.local_only: true` nothing is pushed and no token is needed." in canonical
+
+    def test_onboarding_prerequisite_5_exempts_local_only_and_links_the_one_section(self) -> None:
+        (item,) = [
+            " ".join(block.split())
+            for block in re.split(r"\n(?=\d+\. )", _section(self.ONBOARDING, "## Prerequisites"))
+            if block.startswith("5. **GitHub token**")
+        ]
+
+        assert "unless `git_ops.local_only` is set" in item
+        assert self.LINK in item
+        assert "keyring login alone does not count" in item
+
+    def test_onboarding_step_4_says_check_needs_the_token(self) -> None:
+        step = _flat_section_text(
+            _section(self.ONBOARDING, "## Step 4: bootstrap-environment -- clone repos and run make validate")
+        )
+
+        assert f"(`check` also needs the [GitHub token]({self.LINK}): a `GitHub token not found` line" in step
+
+    def test_configure_devbench_tells_the_operator_about_the_token_next_to_the_scanner_prerequisite(self) -> None:
+        skill = _read("plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md")
+        prerequisite = next(
+            line
+            for line in _section(skill, "## Step 7 -- git_ops section").splitlines()
+            if line.startswith("Prerequisite to tell the operator")
+        )
+
+        for needle in ("GitHub token", "local_only"):
+            assert needle in prerequisite, needle
+        assert f"docs/cli-reference.md#{GITHUB_TOKEN_ANCHOR}" in prerequisite
+        assert "DEVBENCH_GH_TOKEN_FILE" not in prerequisite
+
+    @pytest.mark.parametrize("text", [ZERO_TO_READY, ONBOARDING], ids=["zero-to-ready", "onboarding"])
+    def test_neither_walkthrough_restates_the_lookup_rules(self, text: str) -> None:
+        """The token file variable, its default path and its format live in the one section both link."""
+        assert "DEVBENCH_GH_TOKEN_FILE" not in text
+        assert ".gh_token_env" not in text
+
+
+@pytest.mark.unit
+class TestBrownfieldExampleReadme:
+    """The brownfield example's README says what ``make start`` needs and what its merge step runs."""
+
+    PATH = "examples/backlogs/brownfield/multi-repo_single-pr_no-merge/README.md"
+    TEXT = _read(PATH)
+
+    def _row(self, prefix: str) -> str:
+        return next(line for line in self.TEXT.splitlines() if line.startswith(prefix))
+
+    def test_the_token_row_marks_the_token_required_and_says_what_counts(self) -> None:
+        row = self._row("| `GH_TOKEN`")
+
+        assert "(optional)" not in row
+        assert "required" in row
+        assert "git_ops.local_only" in row
+
+    def test_the_token_row_links_the_one_section_and_the_link_resolves(self) -> None:
+        match = re.search(r"\]\(([^)]*)\)", self._row("| `GH_TOKEN`"))
+        assert match is not None
+        target, _, anchor = match.group(1).partition("#")
+        resolved = ((REPO_ROOT / self.PATH).parent / target).resolve()
+
+        assert resolved == (DOCS / "cli-reference.md").resolve()
+        assert anchor == GITHUB_TOKEN_ANCHOR
+        assert GITHUB_TOKEN_HEADING in resolved.read_text(encoding="utf-8").splitlines()
+
+    @pytest.mark.parametrize("stale", ["start scripts", "skip the interactive", "DEVBENCH_GH_TOKEN_FILE"])
+    def test_the_readme_no_longer_says_a_start_script_handles_the_login(self, stale: str) -> None:
+        assert stale not in self.TEXT
+
+    def test_the_no_manual_merge_row_names_the_command_that_merges_and_the_broker(self) -> None:
+        row = self._row("| **No manual merge gate**")
+
+        assert "devbench merge-batch-pr" in row
+        assert "push broker" in row
+
+
+def _block_with(section: str, needle: str) -> str:
+    """The one paragraph or list item of *section* that holds *needle*, with its line breaks collapsed."""
+    blocks = [" ".join(block.split()) for block in re.split(r"\n\n|\n(?=- )", section) if needle in block]
+    assert len(blocks) == 1, f"expected exactly one block holding {needle!r}, found {len(blocks)}"
+    return blocks[0]
+
+
+def _sentences_with(text: str, needle: str) -> list[str]:
+    """Every sentence of *text* that holds *needle*, with its line breaks collapsed.
+
+    A heading, a paragraph, a list item and a table row each start a new block, so a sentence never runs across them.
+    """
+    found = []
+    for block in re.split(r"\n\n|\n(?=[-|])", text):
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z`*|(])", " ".join(block.split())):
+            if needle in sentence:
+                found.append(sentence)
+    return found
+
+
+@pytest.mark.unit
+class TestWhatIsScannedNamesEveryFreeTextThatIsSent:
+    """A pull request's title and body are not the only free text devbench sends: ``pr-reply`` sends a reply."""
+
+    TEXT = _read("docs/git-ops-modes.md")
+
+    def test_no_sentence_calls_the_pull_request_text_the_only_free_text(self) -> None:
+        assert "only free text" not in " ".join(self.TEXT.split())
+
+    def test_a_review_thread_reply_row_says_who_scans_it_and_what_a_finding_does(self) -> None:
+        scanned = _section(self.TEXT, "### What is scanned")
+        rows = [line for line in scanned.splitlines() if line.startswith("| A review-thread reply")]
+
+        assert len(rows) == 1
+        for needle in (
+            "`pr-reply`",
+            "caller",
+            "broker",
+            "`[SECRET_SCAN_BLOCKED] source=pr-text`",
+            "exits 1",
+            "posts nothing",
+        ):
+            assert needle in rows[0], needle
+
+
+@pytest.mark.unit
+class TestWhoCanPushQualifiesWhatTheBrokerGuarantees:
+    """The broker's guarantees hold for requests that reach it; an agent that unsets the socket variable gets the
+    in-process path, which the section says in one sentence."""
+
+    QUALIFIER = "for requests that reach the broker"
+
+    def test_the_no_push_path_claim_is_qualified(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "no push path of their own")
+
+        assert self.QUALIFIER in block.lower()
+
+    def test_the_fake_scanner_claim_is_qualified(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "changes nothing")
+
+        assert self.QUALIFIER in block.lower()
+
+    def test_one_sentence_says_what_an_agent_that_unsets_the_socket_variable_gets(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "unsets")
+
+        for needle in ("`DEVBENCH_BROKER_SOCKET`", "in-process path", "`PATH`", "`gitleaks`", "token", "E1-F0-S3-T2"):
+            assert needle in block, needle
+
+
+@pytest.mark.unit
+class TestArchitectureNamesTheThreePreflightReads:
+    """The preflight reads the default branch, the push permission and the open pull requests: three operations."""
+
+    def test_the_gh_row_names_each_preflight_operation(self) -> None:
+        text = _read("docs/architecture.md")
+        row = next(
+            line for line in _architecture_broker_section().splitlines() if line.startswith("| `gh(op, params)`")
+        )
+
+        for operation in ("repo_default_branch", "repo_push_permission", "list_open_prs"):
+            assert f"`{operation}`" in row, operation
+        assert "preflight's two" not in " ".join(text.split())
+
+
+@pytest.mark.unit
+class TestBrokerUnavailableShowsItsReason:
+    """``BrokerUnavailableError`` renders as ``[BROKER_UNAVAILABLE] <socket>: <reason>``; every doc shows all of it."""
+
+    @pytest.mark.parametrize("relative", ["docs/architecture.md", "docs/cli-reference.md", "docs/git-ops-modes.md"])
+    def test_every_mention_carries_the_reason(self, relative: str) -> None:
+        text = _read(relative)
+
+        assert "[BROKER_UNAVAILABLE]" in text
+        assert re.findall(r"\[BROKER_UNAVAILABLE\](?! <socket>: <reason>)", text) == []
+
+    def test_the_documented_shape_is_what_the_error_renders(self) -> None:
+        rendered = str(push_broker.BrokerUnavailableError("/run/broker.sock", "connection refused"))
+
+        assert rendered == "[BROKER_UNAVAILABLE] /run/broker.sock: connection refused"
+
+
+@pytest.mark.unit
+class TestBrownfieldExampleConfigDescribesTheBrokerMerge:
+    """The example ``devbench.yaml`` describes auto_merge as ``devbench merge-batch-pr``, as the example README does."""
+
+    TEXT = _read("examples/backlogs/brownfield/multi-repo_single-pr_no-merge/before/backlog/config/devbench.yaml")
+
+    def test_the_auto_merge_comment_names_the_command_and_the_broker(self) -> None:
+        start = self.TEXT.index("# Auto-merge:")
+        comment = " ".join(
+            line.lstrip("# ").strip()
+            for line in self.TEXT[start : self.TEXT.index("auto_merge: true", start)].splitlines()
+        )
+
+        assert "`devbench merge-batch-pr`" in comment
+        assert "push broker" in comment
+        assert "squash" in comment
+
+    def test_no_comment_says_the_orchestrator_runs_gh_pr_merge(self) -> None:
+        assert "gh pr merge" not in self.TEXT
+
+
+@pytest.mark.unit
+class TestTheInProcessScanIsNotAttributedToGitOpsAlone:
+    """``git-ops-finalize`` runs the staged-changes scan and the push scans in process, as ``git-ops`` does, so no doc
+    credits the in-process scan to ``git-ops`` alone."""
+
+    GIT_OPS = "`git-ops`"
+    FINALIZE = "`git-ops-finalize`"
+    #: A phrase that limits something to ``git-ops``: "`git-ops` only", "`git-ops` alone" or "only `git-ops`".
+    LIMITING_CLAIM = re.compile(r"`git-ops` (?:only|alone)|\bonly (?:in |by |for )?`git-ops`(?!-)")
+    #: The Changes Manifest docs that describe the in-process scan or the commands that run it.
+    SCAN_DOCS = (
+        "README.md",
+        "docs/architecture.md",
+        "docs/cli-reference.md",
+        "docs/git-ops-modes.md",
+        "docs/secret-scanning.md",
+    )
+
+    def test_both_commands_reach_the_one_staged_scan_the_docs_describe(self) -> None:
+        assert "self._refuse_staged_secrets(" in inspect.getsource(GitOpsService.commit_and_push)
+        assert "ops.commit_and_push(" in inspect.getsource(cli._git_ops_standard)
+        assert "ops.commit_and_push(" in inspect.getsource(cli._run_git_ops_finalize)
+
+    def test_the_runtime_layer_says_both_commands_scan_the_staged_changes_and_the_broker_does_not_repeat_it(
+        self,
+    ) -> None:
+        runtime = _section(_read("docs/secret-scanning.md"), "## The runtime layer")
+
+        (sentence,) = _sentences_with(runtime, "staged changes before each commit")
+        clause = sentence.split("staged changes before each commit", 1)[1].split("and the title and body", 1)[0]
+        for needle in (self.GIT_OPS, self.FINALIZE, "in process", "broker"):
+            assert needle in clause, needle
+
+    @pytest.mark.parametrize("relative", SCAN_DOCS)
+    def test_no_doc_limits_a_scan_layer_to_git_ops(self, relative: str) -> None:
+        flat = " ".join(_read(relative).split())
+
+        assert self.LIMITING_CLAIM.findall(flat) == [], relative
+
+    @pytest.mark.parametrize("relative", ["docs/secret-scanning.md", "docs/git-ops-modes.md"])
+    def test_every_early_feedback_sentence_that_names_git_ops_names_git_ops_finalize(self, relative: str) -> None:
+        sentences = [
+            sentence for sentence in _sentences_with(_read(relative), "early feedback") if self.GIT_OPS in sentence
+        ]
+
+        assert sentences, relative
+        for sentence in sentences:
+            assert self.FINALIZE in sentence, sentence
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            "the staged changes before each commit (`git-ops` only)",
+            "the staged changes before each commit (only `git-ops`)",
+            "the staged changes before each commit (`git-ops` alone)",
+            "scanned only by `git-ops` before the push",
+        ],
+    )
+    def test_the_limiting_pattern_catches_each_spelling_of_the_claim(self, claim: str) -> None:
+        assert self.LIMITING_CLAIM.search(claim)
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            "the staged changes before each commit (`git-ops` and `git-ops-finalize`)",
+            "only `git-ops-finalize` pushes the shared branch",
+        ],
+    )
+    def test_the_limiting_pattern_leaves_claims_that_name_both_commands(self, claim: str) -> None:
+        assert self.LIMITING_CLAIM.search(claim) is None
+
+
+def _flat(relative: str) -> str:
+    """The text of *relative* with every run of whitespace collapsed to one space."""
+    return " ".join(_read(relative).split())
+
+
+def _flat_section_text(section: str) -> str:
+    return " ".join(section.split())
+
+
+@pytest.mark.unit
+class TestDocsDescribeTheTagMessageScanAndTheScannedObject:
+    """An annotated tag's message, and that of every tag it points to, is scanned even when the commit at the end is
+    published, and the broker pushes the object id it scanned (spec 2 FR-9, FR-15)."""
+
+    def test_the_broker_table_row_names_the_tag_messages_and_the_scanned_object_id(self) -> None:
+        (row,) = [line for line in _architecture_broker_section().splitlines() if line.startswith("| `push(repo")]
+
+        assert "the message of the annotated tag and of every tag it points to" in row
+        assert "even when the commit at the end is already published" in row
+        assert "the broker pushes the object id it scanned" in row
+
+    def test_git_ops_modes_says_the_same_in_the_tag_row_and_the_who_can_push_list(self) -> None:
+        text = _read("docs/git-ops-modes.md")
+
+        (row,) = [line for line in text.splitlines() if line.startswith("| An annotated tag |")]
+        assert "message of every tag it points to" in row
+        assert "a tag that ends at a tree or a blob is refused" in row
+        who_can_push = _flat_section_text(_git_ops_modes_who_can_push())
+        assert "pushes the object id it scanned, not a ref name" in who_can_push
+        assert "the message of every tag it points to" in who_can_push
+
+    def test_the_runtime_layer_says_the_broker_scans_the_messages_of_a_tag_on_a_published_commit(self) -> None:
+        runtime = _flat_section_text(_section(_read("docs/secret-scanning.md"), "## The runtime layer"))
+
+        assert "message of every tag it points to" in runtime
+        assert "even when the tag points at a commit the server already holds" in runtime
+
+
+@pytest.mark.unit
+class TestMakeStartInteractiveIsSaidToHostNoBroker:
+    @pytest.mark.parametrize(
+        "relative",
+        ["docs/architecture.md", "docs/cli-reference.md", "docs/git-ops-modes.md", "docs/zero-to-ready.md"],
+    )
+    def test_every_page_that_lists_where_the_broker_runs_says_start_interactive_hosts_none(self, relative: str) -> None:
+        assert re.search(r"`make start-interactive`,? (which )?hosts no broker", _flat(relative)), relative
+
+    def test_zero_to_ready_says_interactive_commands_read_the_same_token_when_they_push(self) -> None:
+        assert "`make start-interactive` hosts no broker; its commands read the same token when they push." in _flat(
+            "docs/zero-to-ready.md"
+        )
+
+
+@pytest.mark.unit
+class TestThePushBrokerIsListedWhereTheModesAndCommandsAre:
+    def test_execution_modes_has_a_push_broker_row_and_a_diagram_line(self) -> None:
+        text = _read("docs/execution-modes.md")
+
+        assert len([line for line in text.splitlines() if line.startswith("| Push broker |")]) == 1
+        assert "hosts the push broker" in text
+
+    def test_the_diagram_draws_the_broker_beside_the_sdk_node_under_start_not_inside_it(self) -> None:
+        lines = _section(_read("docs/execution-modes.md"), "### Automated mode (`make start`)").splitlines()
+        (broker,) = [index for index, line in enumerate(lines) if "hosts the push broker" in line]
+        (sdk,) = [index for index, line in enumerate(lines) if "Agent SDK query()" in line]
+
+        def text_column(line: str) -> int:
+            return len(line) - len(line.lstrip(" \u2502\u251c\u2514\u2500"))
+
+        assert lines.index("uv run devbench start") < broker < sdk
+        assert text_column(lines[broker]) == text_column(lines[sdk])
+        assert lines[broker].lstrip().startswith("\u251c\u2500\u2500 ")
+        assert lines[sdk].lstrip().startswith("\u2514\u2500\u2500 ")
+
+    def test_plugin_architecture_has_a_push_broker_row_and_the_two_broker_commands(self) -> None:
+        lines = _read("docs/plugin-architecture.md").splitlines()
+
+        for prefix in (
+            "| Push broker |",
+            "| `devbench merge-batch-pr <repo>` |",
+            "| `devbench pr-reply <id> <thread-id>",
+        ):
+            assert len([line for line in lines if line.startswith(prefix)]) == 1, prefix
+
+    def test_the_readme_command_table_lists_the_two_broker_commands(self) -> None:
+        (row,) = [line for line in _read("README.md").splitlines() if line.startswith("| **Orchestrator helpers**")]
+
+        assert "`merge-batch-pr`" in row
+        assert "`pr-reply`" in row
+
+    def test_the_architecture_gaps_and_glossary_name_the_agent_credential_and_the_broker(self) -> None:
+        text = _read("docs/architecture.md")
+
+        assert "- **The agent credential is not yet isolated**" in text
+        assert "- **Push broker** --" in text
+
+
+@pytest.mark.unit
+class TestTheBrokerTableNamesItsCallersAndTheModuleNamesItsClients:
+    def test_the_operation_table_has_a_called_by_column_and_no_replaces_column(self) -> None:
+        section = _architecture_broker_section()
+
+        assert "| Operation | Called by | Content check |" in section
+        assert "Replaces" not in section
+
+    def test_no_client_list_credits_a_sigterm_handler_with_calling_the_broker(self) -> None:
+        for text in (_read("docs/architecture.md"), inspect.getsource(push_broker)):
+            assert "SIGTERM handler" not in text
+
+    def test_architecture_says_local_git_runs_in_the_checkout_and_remote_work_in_staging(self) -> None:
+        flat = _flat("docs/architecture.md")
+
+        assert "Local git operations execute with `cwd` set to that path" in flat
+        assert "Remote operations run in the push broker's staging repository" in flat
+
+
+@pytest.mark.unit
+class TestTheCheckEntryNamesTheTokenSource:
+    def test_check_says_where_the_token_comes_from_and_that_a_keyring_login_alone_fails(self) -> None:
+        entry = _flat_section_text(_cli_reference_command("check"))
+
+        assert "the token comes from the token file or `GH_TOKEN`, see [GitHub token](#github-token)" in entry
+        assert "a `gh auth login` keyring login alone fails with `<repo>: GitHub token not found`" in entry
+
+    def test_the_one_full_statement_of_the_token_rules_is_the_canonical_section(self) -> None:
+        canonical = _flat_section_text(_cli_reference_section("GitHub token"))
+
+        for needle in ("token file", "`GH_TOKEN`", "keyring", "exits 1"):
+            assert needle in canonical, needle
+
+
+@pytest.mark.unit
+class TestWhoCanPushStatesWhatAKeyHolderCanDoAndTheSameUserLimits:
+    def test_a_holder_of_the_key_can_request_any_typed_operation(self) -> None:
+        text = _flat_section_text(_git_ops_modes_who_can_push())
+
+        assert "they can ask for only the fixed operations" in text
+        assert "The broker checks the shape and the repository, not the intent" in text
+        assert "a `lease` push of any branch" in text
+        assert "the merge of any pull request with any of the three strategies" in text
+
+    def test_there_are_three_merge_strategies(self) -> None:
+        assert len(config.MergeStrategy) == 3
+
+    @pytest.mark.parametrize(
+        "limit",
+        [
+            "`git`, `gh` and the credential helper's `sh` are found through `PATH`.",
+            "The broker pins the scanner's path and version, not its bytes.",
+            "The token is in the environment of the running `git` and `gh` children",
+            "Stopping the broker does not cancel a request that is already running.",
+            "The [staging root](cli-reference.md#broker-state-directory) is created mode 0700"
+            " and the run directory mode 0755 (narrowed by the umask)",
+        ],
+    )
+    def test_each_same_user_limit_is_one_sentence_of_the_who_can_push_list(self, limit: str) -> None:
+        text = _flat_section_text(_git_ops_modes_who_can_push())
+
+        assert f"- {limit}" in text
+
+    def test_the_directory_modes_the_docs_state_are_the_constants(self) -> None:
+        assert f"{constants.BROKER_STAGING_DIR_MODE:04o}" == "0700"
+        assert f"{constants.BROKER_RUN_DIR_MODE:04o}" == "0755"
+
+
+@pytest.mark.unit
+class TestCheckMergeNamesTheQueryTheBrokerRuns:
+    def test_the_documented_command_is_the_argv_of_the_broker_operation(self) -> None:
+        operation = push_broker.GH_OPERATIONS["list_prs_for_head"]
+        placeholder = "branch-name"
+        argv = operation.argv("list_prs_for_head", "example-org/example-repo", {"branch": placeholder})
+        command = "gh " + " ".join(argv[: argv.index("--repo")]).replace(placeholder, "<branch>")
+
+        assert f"`{command}`" in _flat_section_text(_cli_reference_command("check-merge"))
+
+
+@pytest.mark.unit
+class TestBrokerStateDirectoryDocumentsTheHashTheCleanupAndTheModes:
+    def test_the_workspace_hash_is_defined_by_its_length_and_input(self) -> None:
+        section = _flat_section_text(_cli_reference_section("Broker state directory"))
+
+        assert f"the first {constants.BROKER_WORKSPACE_HASH_LENGTH} hex characters of the SHA-256" in section
+        assert "of the resolved workspace root" in section
+
+    def test_the_stale_socket_and_the_staging_cleanup_are_stated(self) -> None:
+        section = _flat_section_text(_cli_reference_section("Broker state directory"))
+
+        assert "A stale socket file is cleared at the next start" in section
+        assert "staging repositories are never pruned" in section
+
+    def test_the_run_and_staging_directory_modes_are_stated(self) -> None:
+        section = _flat_section_text(_cli_reference_section("Broker state directory"))
+
+        assert (
+            "The staging root, `push-staging/<workspace-hash>` under that directory, is created mode"
+            f" {constants.BROKER_STAGING_DIR_MODE:04o}, private to your user"
+            " (the directories above it take the default)"
+        ) in section
+        assert f"the run directory is created mode {constants.BROKER_RUN_DIR_MODE:04o}" in section
+        assert "a directory that already exists is left as found" in section
+
+    @pytest.mark.parametrize("relative", ["docs/architecture.md", "docs/git-ops-modes.md"])
+    def test_the_other_pages_use_the_staging_root_only_as_a_link_to_its_definition(self, relative: str) -> None:
+        text = _flat(relative)
+        used = re.findall(r"staging root", text, flags=re.IGNORECASE)
+        linked = re.findall(r"\[staging root\]\(cli-reference\.md#broker-state-directory\)", text, flags=re.IGNORECASE)
+
+        assert len(used) == len(linked) >= 1
+
+
+@pytest.mark.unit
+class TestTheGhTimeoutCeilingIsDocumentedWhereTheTimeoutIsSet:
+    def test_the_ceiling_value_the_docs_state_is_the_constants_value(self) -> None:
+        assert constants.BROKER_GH_TIMEOUT_MAX_SECONDS == 86400
+
+    def test_github_check_and_the_check_variable_state_the_ceiling_and_gh_api_does_not(self) -> None:
+        timeouts = json.loads(_read("src/devbench/config-schema.json"))["properties"]["timeouts"]["properties"]
+        reference = _flat("docs/devbench-yaml-reference.md")
+
+        github_check = timeouts["github_check"]["description"]
+        assert "at most 86400, the longest gh timeout the push broker accepts" in github_check
+        assert "86400" not in timeouts["gh_api"]["description"]
+        assert (
+            "**`github_check`** (integer, seconds) is at most 86400, the longest `gh` timeout the push broker accepts."
+            in reference
+        )
+        after_gh_api = reference.split("**`gh_api`**")[1]
+        assert after_gh_api.startswith(" (integer, seconds) is the default for a `gh` call that names no timeout")
+        assert "86400" not in after_gh_api.split("**`github_check`**")[0]
+        assert (
+            "`DEVBENCH_CHECK_GH_API_TIMEOUT` (seconds, default `30`, at most 86400, the longest `gh` timeout the push "
+            "broker accepts)"
+        ) in _flat_section_text(_cli_reference_command("check"))
+
+
+@pytest.mark.unit
+class TestTheBrokerLifecycleAndLocalOnlyClaimsAreAnchored:
+    def test_start_logs_started_and_stopped_and_stopped_covers_every_exit_path(self) -> None:
+        start = _flat_section_text(_cli_reference_command("start"))
+
+        assert "`[BROKER_STARTED] <socket path>` is logged at start" in start
+        assert "`[BROKER_STOPPED]` on every exit path (a normal end, an exception, SIGTERM)" in start
+
+    def test_a_named_session_socket_is_named_by_the_first_digits_of_a_hash_of_its_name(self) -> None:
+        start = _flat_section_text(_cli_reference_command("start"))
+        path = push_broker.socket_path(Path("/state"), Path("/work"), "alpha")
+
+        assert f"`broker-<{constants.BROKER_SESSION_HASH_LENGTH} hex digits>.sock`" in start
+        assert re.fullmatch(rf"broker-[0-9a-f]{{{constants.BROKER_SESSION_HASH_LENGTH}}}\.sock", path.name)
+
+    def test_a_stalled_client_is_dropped_after_the_read_timeout_and_only_a_stalled_body_is_logged(self) -> None:
+        section = _flat_section_text(_cli_reference_section("Git operations"))
+
+        assert (
+            f"A client that connects and stops sending is dropped after {constants.BROKER_HANDLER_READ_TIMEOUT_SECONDS}"
+            " seconds; one that stops during the request body is also logged as"
+            " `[BROKER_REFUSED] <op>: the request was not received in time`"
+        ) in section
+        assert "and logged the same way" not in section
+
+    @pytest.mark.parametrize(
+        "relative",
+        ["docs/architecture.md", "docs/cli-reference.md", "docs/devbench-yaml-reference.md"],
+    )
+    def test_under_local_only_no_broker_starts_or_runs(self, relative: str) -> None:
+        assert re.search(r"Under `git_ops\.local_only: true`[^.]*no broker (starts|runs)", _flat(relative))
+
+    def test_the_local_only_mode_says_no_broker_is_hosted_and_no_token_is_needed(self) -> None:
+        assert (
+            "No broker is hosted and no token is needed: `devbench start` neither starts a push broker"
+            " nor reads a GitHub token."
+        ) in _flat("docs/git-ops-modes.md")
+
+    def test_free_text_goes_through_gitleaks_stdin_before_a_gh_call_or_a_reply(self) -> None:
+        section = _architecture_broker_section()
+
+        (gh_row,) = [line for line in section.splitlines() if line.startswith("| `gh(op, params)`")]
+        (reply_row,) = [line for line in section.splitlines() if line.startswith("| `reply_review_thread(")]
+        assert "`gitleaks stdin`" in gh_row
+        assert "`gitleaks stdin`" in reply_row
+
+
+@pytest.mark.unit
+class TestEveryWalkthroughOfTheTokenLinksTheCanonicalSection:
+    LINK = f"cli-reference.md#{GITHUB_TOKEN_ANCHOR}"
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            "README.md",
+            "docs/onboarding.md",
+            "docs/zero-to-ready.md",
+            "docs/skills/bootstrap-environment.md",
+            "plugin-authoring/devbench-authoring/skills/bootstrap-environment/SKILL.md",
+            "plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md",
+        ],
+    )
+    def test_the_page_links_the_github_token_section(self, relative: str) -> None:
+        assert self.LINK in _read(relative)
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            "plugin-authoring/devbench-authoring/skills/bootstrap-environment/SKILL.md",
+            "plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md",
+        ],
+    )
+    def test_an_authoring_skill_names_the_section_as_text_and_never_as_a_relative_link(self, relative: str) -> None:
+        text = _read(relative)
+
+        assert f"`docs/{self.LINK}`" in text
+        assert re.search(r"\]\((\.\./)+docs/", text) is None
+
+
+@pytest.mark.unit
+class TestTheBrokerWordingNamesWhoHoldsWhatAndWhereItRuns:
+    def test_the_architecture_says_the_start_process_holds_the_credential_and_the_verified_scanner(self) -> None:
+        assert "holds the credential and the verified scanner in the `devbench start` process" in _flat(
+            "docs/architecture.md"
+        )
+
+    def test_the_in_process_list_names_make_start_interactive_in_the_module_and_the_client_docstring(self) -> None:
+        for docstring in (push_broker.__doc__, push_broker.client.__doc__):
+            assert docstring is not None
+            assert "``make start-interactive``, which hosts no broker" in " ".join(docstring.split())
+
+    def test_the_secret_scan_summary_names_a_tags_message_and_the_token_sentence_is_two_clauses(self) -> None:
+        text = _flat("docs/cli-reference.md")
+
+        assert (
+            "the commits the server lacks and their messages, and a tag's message, before a branch push or a tag"
+            in text
+        )
+        assert "The push broker reads one GitHub token, and every remote `git` operation" in text
+
+
+@pytest.mark.unit
+class TestTheBrokerIsCalledAComponentAndItsRemoteWorkARequestToIt:
+    """Spec 2 D-4: the broker is a component, not a process of its own; every remote call is a request to it."""
+
+    HOLDER = "the component that holds the GitHub token"
+
+    def test_the_architecture_names_the_broker_a_component_where_it_introduces_it_and_in_the_module_map(self) -> None:
+        flat = _flat("docs/architecture.md")
+
+        assert f"request to the push broker module, {self.HOLDER} (hosted by `devbench start`;" in flat
+        assert "| Push broker | `src/devbench/push_broker.py` | The component that holds the GitHub token" in flat
+        assert "one process that holds" not in flat.lower()
+
+    def test_the_module_and_the_two_cli_docstrings_say_component(self) -> None:
+        assert push_broker.__doc__ is not None
+        assert push_broker.__doc__.startswith("The push broker: the component that holds the GitHub credential")
+        for function in (cli._start_broker, cli.cmd_start):
+            assert "the component that holds the GitHub token" in " ".join((function.__doc__ or "").split())
+
+    def test_the_architecture_and_git_ops_modes_say_it_runs_in_the_start_process(self) -> None:
+        for relative in ("docs/architecture.md", "docs/git-ops-modes.md"):
+            assert "a Python component that runs in the `start` process" in _flat(relative), relative
+
+    def test_the_orchestrate_skill_has_no_need_to_run_gh_and_names_the_merge_step(self) -> None:
+        critical = next(line for line in SKILL_TEXT.splitlines() if line.startswith("**CRITICAL (never touch git"))
+
+        assert "`uv run --locked devbench merge-batch-pr <repo>` (step 11c-f)" in critical
+        assert "the orchestrator has no need to run `gh` itself" in _skill_auto_merge_step()
+
+
+@pytest.mark.unit
+class TestTheDocsStateWhoReadsTheTokenAndWhichRemoteCallsUseIt:
+    def test_the_lease_refresh_wording_is_in_the_architecture_and_the_constants(self) -> None:
+        assert "so the scan's refresh never moves what a lease expects" in _flat("docs/architecture.md")
+        assert "the scan's refresh never moves it" in " ".join(inspect.getsource(constants).replace("#", " ").split())
+
+    def test_the_server_advertisement_is_said_to_be_read_by_the_broker(self) -> None:
+        runtime = _flat_section_text(_section(_read("docs/secret-scanning.md"), "## The runtime layer"))
+
+        assert "live `git ls-remote` advertisement, run by the push broker" in runtime
+
+    def test_the_token_section_says_every_remote_git_operation_and_every_gh_call_uses_the_token(self) -> None:
+        section = _flat_section_text(_cli_reference_section("GitHub token"))
+
+        assert "every remote `git` operation and every `gh` call devbench makes uses it" in section
+
+    def test_the_example_and_the_walkthroughs_name_the_token_where_they_launch(self) -> None:
+        example = _flat("examples/backlogs/brownfield/multi-repo_single-pr_no-merge/README.md")
+
+        assert "has three required environment variables" in example
+        assert "same variables" not in example
+        assert "with the token file or `GH_TOKEN` in place" in _flat("README.md")
+        assert "the token file or `GH_TOKEN` in place" in _flat("docs/zero-to-ready.md")

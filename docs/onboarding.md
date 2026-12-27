@@ -52,6 +52,10 @@ Before running any skill in the chain, verify the following are in place:
    cd ~/my-workspace && git init
    ```
 
+5. **GitHub token** -- from the token file or `GH_TOKEN`, unless `git_ops.local_only` is set
+   ([GitHub token](cli-reference.md#github-token) has the scopes and the lookup order); a `gh auth login`
+   keyring login alone does not count.
+
 ---
 
 ## Step 1: create-spec -- author a rigorous engineering spec
@@ -201,7 +205,8 @@ claude run devbench:bootstrap-environment
    operation. On first failure the skill logs `[RETRY_*]` and retries once. On a second
    failure it escalates with a clear diagnostic and asks whether to skip this repo.
 4. Verifies the secret scanner once every repo is processed, by running
-   `uv run --locked devbench check` and reading its scanner and git lines. When gitleaks at
+   `uv run --locked devbench check` and reading its scanner and git lines (`check` also needs the
+   [GitHub token](cli-reference.md#github-token): a `GitHub token not found` line means the token source is missing). When gitleaks at
    the pinned version is missing or git is older than 2.44, the skill reports `[SCANNER_MISSING]`
    with the fix, `make install-gitleaks` in the devbench checkout, and re-runs the check once after
    you install. Under `git_ops.local_only: true` the check skips the scanner.
@@ -218,7 +223,8 @@ problem.
 ## Step 5: make start -- launch the orchestrator
 
 Once the backlog is generated, config is written, repos are bootstrapped, and draft
-tasks are promoted to `in-queue`, launch DevBench:
+tasks are promoted to `in-queue`, make sure a [GitHub token](cli-reference.md#github-token)
+is in place, unless `git_ops.local_only` is set (`devbench start` exits 1 without one). Then launch DevBench:
 
 ```bash
 DEVBENCH_WORKSPACE_ROOT=~/my-workspace \

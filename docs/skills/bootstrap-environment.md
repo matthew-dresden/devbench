@@ -84,7 +84,8 @@ run devbench:bootstrap-environment
    A scanner or git line is reported as `[SCANNER_MISSING]` with the fix: run
    `make install-gitleaks` in the devbench checkout, put the directory it names on `PATH`, then
    re-run the check. Under `git_ops.local_only: true` the check does not look for the scanner,
-   because nothing is pushed.
+   because nothing is pushed. A `GitHub token not found` line in the output means the token source
+   is missing, not the scanner; see [GitHub token](../cli-reference.md#github-token).
 
 4. **Final summary table** -- printed after the scanner check:
 

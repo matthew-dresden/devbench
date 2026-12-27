@@ -377,11 +377,6 @@ class MergeStrategy(StrEnum):
     SQUASH = "squash"
     REBASE = "rebase"
 
-    @property
-    def flag(self) -> str:
-        """Return the ``gh pr merge`` flag for this strategy."""
-        return f"--{self.value}"
-
 
 # Merge strategy for PRs. Defaults to squash.
 _merge_strategy = _read_env("DEVBENCH_MERGE_STRATEGY") or "squash"

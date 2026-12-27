@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import urllib.parse
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -573,31 +574,32 @@ class TestSendTestNotification:
 class TestNotificationsConfigParser:
     """Pin the schema -> dataclass mapping + value-level fail-fast checks."""
 
-    def _load(self, yaml_text: str) -> Any:
+    def _load(self, tmp_path: Path, yaml_text: str) -> Any:
         import textwrap
-        from pathlib import Path
 
         from devbench.config_loader import load_runtime_config
 
-        tmp = Path("/tmp") / "notif-test.yaml"
-        tmp.write_text(textwrap.dedent(yaml_text), encoding="utf-8")
-        return load_runtime_config(tmp, {})
+        config_file = tmp_path / "notif-test.yaml"
+        config_file.write_text(textwrap.dedent(yaml_text), encoding="utf-8")
+        return load_runtime_config(config_file, {})
 
-    def test_absent_block_yields_defaults(self) -> None:
+    def test_absent_block_yields_defaults(self, tmp_path: Path) -> None:
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
-            """
+            """,
         )
         assert rt.notifications.enabled is False
         assert rt.notifications.slack.enabled is False
         assert rt.notifications.slack.webhook_url is None
         assert rt.notifications.events.work_unit_done is False
 
-    def test_full_block_parses_every_field(self) -> None:
+    def test_full_block_parses_every_field(self, tmp_path: Path) -> None:
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -610,7 +612,7 @@ class TestNotificationsConfigParser:
               slack:
                 enabled: true
                 webhook_url: "https://hooks.slack.com/services/T/B/X"
-            """
+            """,
         )
         n = rt.notifications
         assert n.enabled is True
@@ -620,18 +622,19 @@ class TestNotificationsConfigParser:
         assert n.events.work_unit_done is True
         assert n.events.work_unit_blocked_operator is False  # default
 
-    def test_per_class_blocked_event_toggles_default_false_and_parse(self) -> None:
+    def test_per_class_blocked_event_toggles_default_false_and_parse(self, tmp_path: Path) -> None:
         """The 6 new per-class blocked-event toggles (#209) default to false and
         accept independent boolean settings from yaml."""
         # Defaults when absent.
         rt_default = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
             notifications:
               enabled: true
-            """
+            """,
         )
         assert rt_default.notifications.events.work_unit_blocked_runtime_degradation is False
         assert rt_default.notifications.events.work_unit_blocked_held is False
@@ -642,6 +645,7 @@ class TestNotificationsConfigParser:
 
         # Explicit yaml values flip each independently.
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -655,7 +659,7 @@ class TestNotificationsConfigParser:
                 work_unit_blocked_auto_clearing: true
                 work_unit_blocked_awaiting_dependency: true
                 work_unit_blocked_amendment_recovery: true
-            """
+            """,
         )
         assert rt.notifications.events.work_unit_blocked_runtime_degradation is True
         assert rt.notifications.events.work_unit_blocked_held is True
@@ -664,25 +668,27 @@ class TestNotificationsConfigParser:
         assert rt.notifications.events.work_unit_blocked_awaiting_dependency is True
         assert rt.notifications.events.work_unit_blocked_amendment_recovery is True
 
-    def test_ci_pass_event_toggle_default_false_and_parse(self) -> None:
+    def test_ci_pass_event_toggle_default_false_and_parse(self, tmp_path: Path) -> None:
         """Issue #219 Bundle C: the new ``ci_pass`` event toggle defaults
         to False and accepts a boolean override from yaml.  Defaulting
         false on upgrade keeps existing workspaces silent until they opt
         in."""
         # Default false when absent from yaml.
         rt_default = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
             notifications:
               enabled: true
-            """
+            """,
         )
         assert rt_default.notifications.events.ci_pass is False
 
         # Explicit override flips it.
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -691,13 +697,14 @@ class TestNotificationsConfigParser:
               enabled: true
               events:
                 ci_pass: true
-            """
+            """,
         )
         assert rt.notifications.events.ci_pass is True
 
-    def test_non_https_webhook_url_rejected(self) -> None:
+    def test_non_https_webhook_url_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="must start with 'https://'"):
             self._load(
+                tmp_path,
                 """\
                 repos:
                   org/repo:
@@ -706,7 +713,7 @@ class TestNotificationsConfigParser:
                   enabled: true
                   slack:
                     webhook_url: "http://hooks.slack.com/services/T/B/X"
-                """
+                """,
             )
 
 

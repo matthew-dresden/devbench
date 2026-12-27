@@ -56,7 +56,7 @@ Pick the doc closest to your role.
 | You are... | Start here |
 |------------|-----------|
 | **An operator** running devbench against a backlog | [CLI Reference](#cli-reference), [FAQ](docs/faq.md), [Interactive Mode](#interactive-mode), [Troubleshooting](#troubleshooting), live dashboards in [docs/watch-activity.md](docs/watch-activity.md) and [docs/hook-activity.md](docs/hook-activity.md) |
-| **A developer** extending or modifying devbench | [docs/architecture.md](docs/architecture.md) for the end-to-end model, [docs/plugin-architecture.md](docs/plugin-architecture.md) for agents/hooks/skill, the ADRs under [docs/adr/](docs/adr/) for rationale, [open GitHub issues](https://github.com/matthew-dresden/devbench/issues) for in-queue work and technical debt, [docs/spec-operator-attention-alerts.md](docs/spec-operator-attention-alerts.md) for the attention-alerts future-work design sketch |
+| **A developer** extending or modifying devbench | [docs/architecture.md](docs/architecture.md) for the end-to-end model, [docs/plugin-architecture.md](docs/plugin-architecture.md) for agents/hooks/skill, the ADRs under [docs/adr/](docs/adr/) for rationale, [docs/testing.md](docs/testing.md) for running the tests (workers, shards, the time budget), [open GitHub issues](https://github.com/matthew-dresden/devbench/issues) for in-queue work and technical debt, [docs/spec-operator-attention-alerts.md](docs/spec-operator-attention-alerts.md) for the attention-alerts future-work design sketch |
 | **Authoring a new backlog** for devbench to execute | [docs/creating-specs-and-backlogs.md](docs/creating-specs-and-backlogs.md), [docs/backlog-contract.md](docs/backlog-contract.md), [docs/example-work-unit-template.md](docs/example-work-unit-template.md), [docs/authoring-manifests.md](docs/authoring-manifests.md) |
 | **A decision-maker** assessing fit | [docs/architecture.md §2 Capabilities](docs/architecture.md#2-capabilities), then skim the ADR list under [docs/adr/](docs/adr/) |
 | **Merging to main or cutting a release** | [docs/releasing.md](docs/releasing.md) |
@@ -184,11 +184,13 @@ make plugin-install       # !! DEFAULT: DO NOT RUN. Only required for `make star
                           # operator workflow of editing work units in a separate Claude session.
                           # If you must install (for interactive mode), plan to uninstall after.
 make start-interactive    # Launch interactive Claude session with devbench plugin (observation only)
-make validate             # Full validation: lint, format check, type check, tests + coverage, workflow lint, release tools tests
+make validate             # Full validation, its checks started together: lint, format check, type check, tests + coverage, workflow lint, release tools tests
 make lint                 # ruff + bandit + no-duplicates guard
 make format               # Auto-format with ruff
 make typecheck            # mypy type checking
-make test                 # All tests (unit + functional)
+make test                 # All tests (unit + functional), in parallel; see docs/testing.md
+make test-coverage-combine
+                          # Combine the coverage files of SHARD runs and enforce the 98% floor
 make check-title          # Validate a PR title (TITLE="feat: subject")
 make lint-workflows       # actionlint (.github/workflows) + yamllint (.github), pinned
 make release-dry-run      # Show the release python-semantic-release would make next; changes nothing

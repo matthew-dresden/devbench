@@ -22,7 +22,7 @@ The helper lives on the test `pythonpath`, so a test imports it as `git_identity
 | `user.name` | `Test` |
 | `user.email` | `test@example.invalid` |
 
-The `tmp_repo_dir` fixture in [`tests/conftest.py`](../tests/conftest.py) shows the change. Before, the fixture chose an identity itself:
+The repository template that `tmp_repo_dir` copies (`_build_repository_template` in [`tests/conftest.py`](../tests/conftest.py)) shows the change. Before, the fixture chose an identity itself:
 
 ```python
 subprocess.run(["git", "init"], cwd=repo_dir, capture_output=True, check=True)

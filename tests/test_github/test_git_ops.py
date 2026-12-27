@@ -26,9 +26,11 @@ from test_integration.conftest import (
 from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
 from devbench import push_broker, secret_scan
+from devbench.constants import DEFAULT_COMMAND_TIMEOUT
 from devbench.github import git_ops as git_ops_module
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
 from devbench.secret_scan import Finding, SecretFindings, SecretScanError
+from devbench.utils import process as process_module
 
 REMOTE_OPERATIONS_REPO = "example-org/git-repo"
 
@@ -3447,6 +3449,27 @@ def _write_hook(clone: Path, name: str, body: str) -> None:
     hook.chmod(0o755)
 
 
+@pytest.fixture
+def wide_command_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the service the production default command timeout in place of the test configuration's 30 s.
+
+    A fold runs ``git rebase`` over commits that each pay every installed commit hook, and while a full set of xdist
+    workers is busy that outlasts 30 s. The margin is the only thing this widens: the commands, their order and the
+    assertions are untouched.
+    """
+    monkeypatch.setattr(process_module, "COMMAND_TIMEOUT", DEFAULT_COMMAND_TIMEOUT)
+
+
+@pytest.mark.unit
+class TestWideCommandTimeout:
+    def test_a_command_with_no_timeout_of_its_own_gets_the_production_default(self, wide_command_timeout: None) -> None:
+        with patch.object(process_module.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            process_module.run_command(["git", "--version"])
+
+        assert run.call_args.kwargs["timeout"] == DEFAULT_COMMAND_TIMEOUT
+
+
 @pytest.mark.unit
 class TestUnpushedRange:
     """``unpushed_range`` exposes the commits a push would upload and the boundary below them (FR-11 input)."""
@@ -3478,6 +3501,7 @@ class TestUnpushedRange:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("wide_command_timeout")
 class TestFoldFixIntoUnpushed:
     """AC-46: the staged fix is folded into the flagged unpushed commit with ``commit --fixup`` and a plain rebase."""
 
@@ -3567,6 +3591,7 @@ class TestFoldFixIntoUnpushed:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("wide_command_timeout")
 class TestFoldRefusals:
     """AC-47: every precondition that fails refuses before any rebase and leaves HEAD and the index alone."""
 

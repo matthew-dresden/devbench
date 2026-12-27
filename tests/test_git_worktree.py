@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import suite_support
 from git_identity import ensure_identity
 
 from devbench.git_worktree import (
@@ -26,10 +27,8 @@ from devbench.git_worktree import (
 )
 
 
-def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
-    """Create a git repo with *files* committed as the baseline."""
-    repo = tmp_path / "checkout"
-    repo.mkdir()
+def _build_repo(repo: Path, files: dict[str, str]) -> None:
+    """Make a git repo in *repo* with *files* committed as the baseline: the one commit a template costs."""
     subprocess.run(["git", "init", "--initial-branch=main"], cwd=repo, check=True, capture_output=True)
     ensure_identity(repo)
     for rel, content in files.items():
@@ -38,7 +37,14 @@ def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
         target.write_text(content, encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
-    return repo
+
+
+def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    """Create a git repo with *files* committed as the baseline: a plain copy of a template built once per worker."""
+    template = suite_support.TEMPLATES.get(
+        f"git-worktree-{sorted(files.items())!r}", lambda directory: _build_repo(directory, files)
+    )
+    return suite_support.copy_repository_template(template, tmp_path / "checkout")
 
 
 def _branches(repo: Path) -> list[str]:

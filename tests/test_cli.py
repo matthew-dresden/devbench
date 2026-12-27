@@ -19,6 +19,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
+import suite_support
 from git_identity import ensure_identity
 from test_integration.conftest import ScriptedBroker, install_scripted_broker, isolated_state_home
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
@@ -1241,10 +1242,9 @@ class TestCmdClaimQuarantinesForeignWork:
 
     _REPO = "example-org/git-repo"
 
-    def _git_repo(self, tmp_path: Path) -> Path:
-        """Create a real git repo with one committed baseline and a clean tree."""
-        repo = tmp_path / "checkout"
-        repo.mkdir()
+    @staticmethod
+    def _build_git_repo(repo: Path) -> None:
+        """Make a real git repo in *repo* with one committed baseline: the one commit a template costs."""
         subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
         ensure_identity(repo)
         (repo / "src").mkdir()
@@ -1252,7 +1252,11 @@ class TestCmdClaimQuarantinesForeignWork:
         (repo / "src/sibling.py").write_text("baseline\n")
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
-        return repo
+
+    def _git_repo(self, tmp_path: Path) -> Path:
+        """Create a real git repo with one committed baseline and a clean tree: a copy of a template."""
+        template = suite_support.TEMPLATES.get("cli-claim-quarantine", self._build_git_repo)
+        return suite_support.copy_repository_template(template, tmp_path / "checkout")
 
     def _wu_file(self, backlog_dir: Path) -> Path:
         """Write a claimable work-unit file whose Manifest declares src/own.py."""
@@ -10257,6 +10261,15 @@ class TestCmdRequestAmendment:
 
         monkeypatch.setattr("sys.stdin", io.StringIO(text))
 
+    @staticmethod
+    def _build_target_repo(repo: Path) -> None:
+        """Make a git repo in *repo* with one committed baseline: the one commit a template costs."""
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
+        (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+
     def _accepting_workspace(self, tmp_path: Path) -> AbstractContextManager[None]:
         """Build a backlog + real repo so the Layer 1 pre-filter can pass.
 
@@ -10282,13 +10295,8 @@ class TestCmdRequestAmendment:
             encoding="utf-8",
         )
 
-        repo = tmp_path / "target-repo"
-        repo.mkdir(exist_ok=True)
-        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-        ensure_identity(repo)
-        (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
-        subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+        template = suite_support.TEMPLATES.get("cli-amendment-baseline", self._build_target_repo)
+        repo = suite_support.copy_repository_template(template, tmp_path / "target-repo")
         staged = repo / "src/example/parser.py"
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_text("content\n", encoding="utf-8")

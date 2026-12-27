@@ -14,6 +14,7 @@ import io
 import json
 import threading
 import time
+from collections.abc import Callable, Iterator
 from datetime import UTC
 from pathlib import Path
 from typing import Any, cast
@@ -482,9 +483,63 @@ class TestFollowNoFollow:
 # ---------------------------------------------------------------------------
 
 
+FOLLOW_THREAD_PREFIX = "hook-tail-follow"
+FOLLOW_STOP_BOUND_SECONDS = 10.0
+FOLLOW_STOP_POLL_SECONDS = 0.05
+
+
+class _StoppableOutput(io.StringIO):
+    """A buffer whose ``write`` raises ``KeyboardInterrupt`` once ``stop`` is set, which ends ``follow`` with 0."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stop = threading.Event()
+
+    def write(self, text: str, /) -> int:
+        if self.stop.is_set():
+            raise KeyboardInterrupt
+        return super().write(text)
+
+
+@pytest.fixture
+def start_follow(request: pytest.FixtureRequest) -> Iterator[Callable[[Path, FollowOptions], _StoppableOutput]]:
+    """Start ``follow`` on a named thread; when the test is over, stop it and wait until the thread has ended.
+
+    Stopping is a write that raises, which only a line in the log can cause, so the fixture appends lines until
+    the thread has ended. A follower that is still running would call the ``time.sleep`` that a later test patched.
+    """
+    started: list[tuple[threading.Thread, Path, _StoppableOutput]] = []
+
+    def start(log: Path, options: FollowOptions) -> _StoppableOutput:
+        output = _StoppableOutput()
+        name = f"{FOLLOW_THREAD_PREFIX}-{request.node.name}"
+        thread = threading.Thread(target=follow, args=(log, options, output), name=name, daemon=True)
+        thread.start()
+        started.append((thread, log, output))
+        return output
+
+    yield start
+
+    for thread, log, output in started:
+        output.stop.set()
+        deadline = time.monotonic() + FOLLOW_STOP_BOUND_SECONDS
+        while thread.is_alive() and time.monotonic() < deadline:
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(_entry()) + "\n")
+            thread.join(FOLLOW_STOP_POLL_SECONDS)
+        assert not thread.is_alive(), f"{thread.name} did not stop"
+
+
 @pytest.mark.unit
 class TestFollowLiveTail:
-    def test_tail_follow_reads_lines_as_they_appear(self, tmp_path: Path) -> None:
+    @pytest.fixture(autouse=True)
+    def _no_follow_thread_survives_the_test(self) -> Iterator[None]:
+        yield
+        assert [thread.name for thread in threading.enumerate() if "follow" in thread.name] == []
+
+    def test_tail_follow_reads_lines_as_they_appear(
+        self, tmp_path: Path, start_follow: Callable[[Path, FollowOptions], _StoppableOutput]
+    ) -> None:
         """Spawn follow() on a thread with an empty file, then append entries
         and verify they are formatted within a bounded time.
 
@@ -494,7 +549,6 @@ class TestFollowLiveTail:
         log = tmp_path / "hook.jsonl"
         log.write_text("", encoding="utf-8")
 
-        buf = io.StringIO()
         options = FollowOptions(
             tz=ZoneInfo("UTC"),
             no_follow=False,
@@ -502,8 +556,7 @@ class TestFollowLiveTail:
             color=False,
             poll_seconds=0.01,
         )
-        thread = threading.Thread(target=follow, args=(log, options, buf), daemon=True)
-        thread.start()
+        buf = start_follow(log, options)
 
         # Give the follower a moment to open and seek-to-EOF.
         time.sleep(0.05)
@@ -520,9 +573,10 @@ class TestFollowLiveTail:
             time.sleep(0.02)
 
         assert "01:00:00" in buf.getvalue()
-        # Thread is daemon=True so it dies with the test process; no join needed.
 
-    def test_tail_follow_reopens_on_inode_rotation(self, tmp_path: Path) -> None:
+    def test_tail_follow_reopens_on_inode_rotation(
+        self, tmp_path: Path, start_follow: Callable[[Path, FollowOptions], _StoppableOutput]
+    ) -> None:
         """Write entries, replace the file (different inode), write more.
 
         The follower must pick up the new file's contents. This exercises the
@@ -531,7 +585,6 @@ class TestFollowLiveTail:
         log = tmp_path / "hook.jsonl"
         _write_jsonl(log, [_entry(timestamp="2026-04-19T02:00:00Z")])
 
-        buf = io.StringIO()
         options = FollowOptions(
             tz=ZoneInfo("UTC"),
             no_follow=False,
@@ -539,8 +592,7 @@ class TestFollowLiveTail:
             color=False,
             poll_seconds=0.01,
         )
-        thread = threading.Thread(target=follow, args=(log, options, buf), daemon=True)
-        thread.start()
+        buf = start_follow(log, options)
 
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -562,12 +614,13 @@ class TestFollowLiveTail:
             time.sleep(0.02)
         assert "03:00:00" in buf.getvalue()
 
-    def test_follow_mode_waits_for_file_to_appear(self, tmp_path: Path) -> None:
+    def test_follow_mode_waits_for_file_to_appear(
+        self, tmp_path: Path, start_follow: Callable[[Path, FollowOptions], _StoppableOutput]
+    ) -> None:
         """When the file does not exist at startup and ``no_follow=False``,
         the follower polls until it appears, then reads normally."""
         log = tmp_path / "will-appear-later.jsonl"
 
-        buf = io.StringIO()
         options = FollowOptions(
             tz=ZoneInfo("UTC"),
             no_follow=False,
@@ -575,8 +628,7 @@ class TestFollowLiveTail:
             color=False,
             poll_seconds=0.01,
         )
-        thread = threading.Thread(target=follow, args=(log, options, buf), daemon=True)
-        thread.start()
+        buf = start_follow(log, options)
 
         time.sleep(0.05)
         _write_jsonl(log, [_entry(timestamp="2026-04-19T04:00:00Z")])

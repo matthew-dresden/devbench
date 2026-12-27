@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import suite_support
 from git_identity import ensure_identity
 
 from devbench import push_broker, secret_scan
@@ -85,30 +86,48 @@ class BareOrigin:
     base: str
 
 
+def _build_empty_origin_template(directory: Path) -> None:
+    """Make the empty ``origin.git`` and its ``clone`` on ``main`` that every pair is a copy of."""
+    bare = directory / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    clone = directory / "clone"
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    ensure_identity(clone)
+    git(clone, "config", "commit.gpgsign", "false")
+    git(clone, "checkout", "-q", "-b", "main")
+
+
+def _build_baseline_origin_template(directory: Path) -> None:
+    """Make the pair of :func:`_build_empty_origin_template` with a baseline commit on ``main``, pushed."""
+    _build_empty_origin_template(directory)
+    clone = directory / "clone"
+    (directory / "base").write_text(commit_file(clone, "base.txt", "baseline\n", "baseline"), encoding="utf-8")
+    git(clone, "push", "-q", "origin", "main")
+
+
+def _copy_origin_pair(template: Path, tmp_path: Path, origin_name: str, clone_name: str) -> tuple[Path, Path]:
+    bare = suite_support.copy_repository_template(template / "origin.git", tmp_path / origin_name)
+    clone = suite_support.copy_repository_template(template / "clone", tmp_path / clone_name, origin=bare)
+    return bare, clone
+
+
 def empty_origin_clone(
     tmp_path: Path, *, origin_name: str = "origin.git", clone_name: str = "clone"
 ) -> tuple[Path, Path]:
     """An empty bare ``origin`` and a clone of it on ``main``: nothing committed, nothing pushed.
 
-    The clone lets git choose the identity (the shared helper) and signs nothing, so a host's signing
-    setup never blocks a commit.
+    A plain copy of a template that each worker builds once (``docs/testing.md``). The clone lets git choose the
+    identity (the shared helper) and signs nothing, so a host's signing setup never blocks a commit.
     """
-    bare = tmp_path / origin_name
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    clone = tmp_path / clone_name
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
-    ensure_identity(clone)
-    git(clone, "config", "commit.gpgsign", "false")
-    git(clone, "checkout", "-q", "-b", "main")
-    return bare, clone
+    template = suite_support.TEMPLATES.get("empty-origin", _build_empty_origin_template)
+    return _copy_origin_pair(template, tmp_path, origin_name, clone_name)
 
 
 def make_bare_origin(tmp_path: Path, *, origin_name: str = "origin.git", clone_name: str = "clone") -> BareOrigin:
-    """``git init --bare``, a clone, a baseline commit on ``main``, pushed (Section 10.2 rule 5)."""
-    bare, clone = empty_origin_clone(tmp_path, origin_name=origin_name, clone_name=clone_name)
-    base = commit_file(clone, "base.txt", "baseline\n", "baseline")
-    git(clone, "push", "-q", "origin", "main")
-    return BareOrigin(bare=bare, clone=clone, base=base)
+    """A bare origin, a clone, a baseline commit on ``main``, pushed (Section 10.2 rule 5), from a copied template."""
+    template = suite_support.TEMPLATES.get("baseline-origin", _build_baseline_origin_template)
+    bare, clone = _copy_origin_pair(template, tmp_path, origin_name, clone_name)
+    return BareOrigin(bare=bare, clone=clone, base=(template / "base").read_text(encoding="utf-8"))
 
 
 @pytest.fixture

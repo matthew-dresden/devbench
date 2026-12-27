@@ -2272,6 +2272,113 @@ def test_make_test_release_tools_enforces_full_line_and_branch_coverage() -> Non
 
 
 # ===========================================================================
+# #33: the sharded test gate (pytest-xdist, worker flags, one coverage file per target)
+# ===========================================================================
+
+
+def test_the_dev_group_holds_pytest_xdist() -> None:
+    assert "pytest-xdist>=3.8.0" in _pyproject()["dependency-groups"]["dev"]
+
+
+def test_the_pytest_ini_section_has_no_addopts_so_a_bare_pytest_stays_serial() -> None:
+    assert "addopts" not in _pyproject()["tool"]["pytest"]["ini_options"]
+
+
+# The recipes `make validate` runs concurrently and `test-unit` must not each rewrite a stale uv.lock.
+LOCKED_RECIPE_TARGETS = (*VALIDATE_PREREQUISITES, "test-unit")
+
+
+@pytest.mark.parametrize("target", LOCKED_RECIPE_TARGETS)
+def test_every_uv_run_of_the_gate_recipes_and_of_test_unit_is_locked(target: str) -> None:
+    runs = _commands(_recipe(_makefile_text(), target), r"(?<![\w-])uv\s+run\b")
+    offenders = [cmd for cmd in runs if "--locked" not in cmd.split()]
+    assert not offenders, f"make {target}: uv run must carry --locked: {offenders}"
+
+
+def test_the_locked_recipe_list_is_read_from_the_validate_line() -> None:
+    assert LOCKED_RECIPE_TARGETS[:-1] == tuple(_prerequisites(_makefile_text(), "validate"))
+
+
+def test_make_test_coverage_combine_is_declared_and_described() -> None:
+    assert "test-coverage-combine" in _phony_targets(_makefile_text())
+    assert _help_lines(_makefile_text()).get("test-coverage-combine") == (
+        "Combine the coverage files of the SHARD runs of test-coverage and enforce the 98% floor"
+    )
+
+
+def test_make_test_coverage_combine_combines_the_shard_files_and_enforces_the_floor() -> None:
+    recipe = [_strip_recipe_prefix(line) for line in _recipe(_makefile_text(), "test-coverage-combine")]
+    assert recipe == [
+        "uv run --locked coverage combine --data-file=.coverage.main .coverage.shard.*",
+        "uv run --locked coverage report --data-file=.coverage.main --fail-under=98 --precision=2",
+    ]
+
+
+# The recipes must read on GNU make 3.81 (macOS) and 4.3 (CI) as well as on GNU make 4.4.
+# Neither older make can run here, so the constructs they lack are pinned out of the file.
+BANNED_MAKE_CONSTRUCTS = {
+    ".ONESHELL": r"^\.ONESHELL\b",
+    ".WAIT": r"\.WAIT\b",
+    "a grouped target (&:)": r"&:",
+    "$(file": r"\$\(file\b",
+    "$(let": r"\$\(let\b",
+    "$(intcmp": r"\$\(intcmp\b",
+    "::=": r"::=",
+    "a != assignment": r"^(?:override\s+|export\s+)?[A-Za-z_][\w.-]*\s*!=",
+}
+OUTPUT_SYNC_GUARD = "ifneq ($(filter output-sync,$(.FEATURES)),)"
+OUTPUT_SYNC_USE = re.compile(r"--output-sync|(?<![\w-])-O(?![\w-])")
+
+
+@pytest.mark.parametrize("construct", list(BANNED_MAKE_CONSTRUCTS))
+def test_the_makefile_uses_no_construct_that_make_3_81_or_4_3_lacks(construct: str) -> None:
+    pattern = re.compile(BANNED_MAKE_CONSTRUCTS[construct])
+    offenders = [line for line in _makefile_text().splitlines() if pattern.search(line)]
+    assert not offenders, f"the Makefile uses {construct}: {offenders}"
+
+
+def test_the_makefile_has_exactly_one_shellflags_line() -> None:
+    lines = [line for line in _makefile_text().splitlines() if line.startswith(".SHELLFLAGS")]
+    assert lines == [".SHELLFLAGS := -euo pipefail -c"]
+
+
+def test_output_sync_is_used_only_inside_the_features_guard() -> None:
+    guarded: list[bool] = []
+    unguarded: list[str] = []
+    for line in _makefile_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("ifdef", "ifndef", "ifeq", "ifneq")):
+            guarded.append(stripped == OUTPUT_SYNC_GUARD)
+        elif stripped == "endif":
+            guarded.pop()
+        elif OUTPUT_SYNC_USE.search(line) and not any(guarded):
+            unguarded.append(line)
+    assert not unguarded, f"output sync outside the .FEATURES guard: {unguarded}"
+    assert any(OUTPUT_SYNC_USE.search(line) for line in _makefile_text().splitlines()), "no guarded output sync"
+
+
+def test_output_sync_groups_the_output_by_target() -> None:
+    assert "MAKEFLAGS += --output-sync=target" in _makefile_text().splitlines()
+
+
+# Real git and real hooks stay on. The tokens are built from fragments so no file holds one.
+_GIT = "GIT" + "_"
+HOOK_BYPASS_TOKENS = (
+    "--no" + "-verify",
+    "core." + "hooksPath",
+    _GIT + "CONFIG_",
+    _GIT + "AUTHOR",
+    _GIT + "COMMITTER",
+)
+
+
+@pytest.mark.parametrize("token", HOOK_BYPASS_TOKENS)
+def test_the_makefile_never_switches_a_git_hook_off_or_chooses_an_identity(token: str) -> None:
+    offenders = [line for line in _makefile_text().splitlines() if token in line]
+    assert not offenders, f"the Makefile holds {token}: {offenders}"
+
+
+# ===========================================================================
 # AC-71: the supported Python versions are declared once, in pyproject.toml
 # ===========================================================================
 

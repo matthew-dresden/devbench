@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -61,6 +62,10 @@ from git_identity import ensure_identity
 from devbench import secret_scan
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 
+# The suite plugin: --shard, --shuffle-seed, --time-budget and --record-durations (tests/suite_support.py).
+# This module does not import it: pytest has to be first to import a plugin, or it cannot rewrite its asserts.
+pytest_plugins = ["suite_support"]
+
 _WORKSPACE_ROOT = os.environ.get("DEVBENCH_WORKSPACE_ROOT", "/tmp/test-workspace")
 
 # Push-broker isolation (see ``_isolate_push_broker``). The dummy matches the placeholder the integration
@@ -70,6 +75,15 @@ _BROKER_ENV_PREFIX = "DEVBENCH_BROKER_"
 _PUSH_BROKER_STATE_ROOT = "/tmp"
 _PUSH_BROKER_STATE_PREFIX = "dvb-"
 _ABSENT_TOKEN_FILE_NAME = "absent-gh-token"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _discard_template_repositories() -> Iterator[None]:
+    """Remove the template repositories this process built, when its session ends."""
+    import suite_support
+
+    yield
+    suite_support.TEMPLATES.discard()
 
 
 @pytest.fixture(autouse=True)
@@ -187,14 +201,8 @@ def tmp_work_unit_file(tmp_path: Path) -> Path:
     return file_path
 
 
-@pytest.fixture
-def tmp_repo_dir(tmp_path: Path) -> Path:
-    """Create a temporary directory with an initialised git repository."""
-    import subprocess
-
-    repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
-
+def _build_repository_template(repo_dir: Path) -> None:
+    """Make the repository that every ``tmp_repo_dir`` is a copy of: the one place its commit is made."""
     subprocess.run(
         ["git", "init"],
         cwd=repo_dir,
@@ -240,7 +248,21 @@ def tmp_repo_dir(tmp_path: Path) -> Path:
     )
     head_ref = repo_dir / ".git" / "refs" / "remotes" / "origin" / "HEAD"
     head_ref.write_text("ref: refs/remotes/origin/main\n")
-    return repo_dir
+
+
+@pytest.fixture
+def tmp_repo_dir(tmp_path: Path) -> Path:
+    """Create a temporary directory with an initialised git repository.
+
+    A plain copy of a template that each xdist worker builds once, with ``origin`` pointed at the copy and the
+    identity probed. A copy runs no init, add, commit, fetch, branch, tag or push, and no commit hook is switched
+    off: the template's one commit runs them all (docs/testing.md).
+    """
+    import suite_support
+
+    repo_dir = tmp_path / "repo"
+    template = suite_support.TEMPLATES.get("repository", _build_repository_template)
+    return suite_support.copy_repository_template(template, repo_dir, origin=repo_dir)
 
 
 @pytest.fixture

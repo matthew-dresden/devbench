@@ -28,6 +28,7 @@ re-run that class in a child pytest to prove the override and the cleanup.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
+from suite_support import scrubbed_child_env
 
 from devbench import config
 
@@ -78,7 +80,7 @@ def _run_isolation_class_in_child(
     The child runs a sibling class, never the class that launched it, so it cannot recurse. A synthetic
     probe file would be collected without conftest, which is why the target is a class in this module.
     """
-    env = dict(os.environ)
+    env = scrubbed_child_env(os.environ)
     env.update(env_overrides)
     env["DEVBENCH_ISOLATION_CHILD"] = "1"
     repo_root = Path(__file__).resolve().parents[1]
@@ -260,3 +262,64 @@ class TestPushBrokerStateDirectoryLifecycle:
         assert len(set(recorded)) == len(recorded), f"a state directory was reused across tests: {recorded}"
         survivors = [path for path in recorded if Path(path).exists()]
         assert survivors == [], f"state directories survived teardown: {survivors}"
+
+
+# A child-pytest plugin that records the value of each probed environment variable once every fixture is
+# set up, so the parent can check which parts of its own environment reached the child.
+_ENVIRONMENT_RECORDER = """\
+import json
+import os
+from pathlib import Path
+
+
+def pytest_runtest_call(item):
+    values = {{name: os.environ.get(name) for name in {probes!r}}}
+    Path({record!r}).write_text(json.dumps(values), encoding="utf-8")
+"""
+
+_XDIST_AND_COVERAGE_STATE = {
+    "PYTEST_XDIST_WORKER": "gw9",
+    "PYTEST_XDIST_WORKER_COUNT": "10",
+    "PYTEST_XDIST_TESTRUNUID": "decoy-run",
+    "COVERAGE_FILE": "decoy-coverage-file",
+    "COV_CORE_SOURCE": "decoy-source",
+    "PYTEST_ADDOPTS": "-p no:cacheprovider",
+}
+_UNRELATED_NAME = "SUITE_SUPPORT_UNRELATED_PROBE"
+_UNRELATED_VALUE = "kept"
+
+
+@pytest.mark.unit
+class TestTheChildPytestDoesNotInheritXdistOrCoverageState:
+    """A parent run under xdist and coverage must not make its child pytest a worker or make it measure coverage."""
+
+    @pytest.fixture(scope="class")
+    def child_environment(self, tmp_path_factory: pytest.TempPathFactory) -> dict[str, str | None]:
+        work = tmp_path_factory.mktemp("child-environment")
+        record = work / "environment.json"
+        (work / "environment_recorder.py").write_text(
+            _ENVIRONMENT_RECORDER.format(probes=[*_XDIST_AND_COVERAGE_STATE, _UNRELATED_NAME], record=str(record)),
+            encoding="utf-8",
+        )
+        python_path = os.pathsep.join(filter(None, [str(work), os.environ.get("PYTHONPATH")]))
+        with pytest.MonkeyPatch.context() as patched:
+            for name, value in _XDIST_AND_COVERAGE_STATE.items():
+                patched.setenv(name, value)
+            patched.setenv(_UNRELATED_NAME, _UNRELATED_VALUE)
+            result = _run_isolation_class_in_child(
+                "TestConftestForcesAnIsolatedWorkspace",
+                {"PYTHONPATH": python_path},
+                extra_args=("-p", "environment_recorder"),
+            )
+        assert result.returncode == 0, "the isolation class failed in the child run:\n" + result.stdout + result.stderr
+        recorded: dict[str, str | None] = json.loads(record.read_text(encoding="utf-8"))
+        return recorded
+
+    @pytest.mark.parametrize("name", _XDIST_AND_COVERAGE_STATE)
+    def test_the_child_does_not_see_the_parents_state(
+        self, child_environment: dict[str, str | None], name: str
+    ) -> None:
+        assert child_environment[name] is None, f"{name} reached the child pytest"
+
+    def test_the_child_still_sees_an_unrelated_variable(self, child_environment: dict[str, str | None]) -> None:
+        assert child_environment[_UNRELATED_NAME] == _UNRELATED_VALUE

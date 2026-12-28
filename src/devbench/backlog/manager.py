@@ -86,6 +86,8 @@ from devbench.constants import (
     VALID_EXPECTED_OUTPUTS,
     VALID_STATUSES,
     VALID_TASK_TYPES,
+    VERIFICATION_MARKER_TAG,
+    VERIFICATION_MARKER_TEMPLATE,
 )
 from devbench.session import flock_backlog
 from devbench.utils.io import atomic_write_text
@@ -2193,6 +2195,45 @@ class BacklogManager:
             content = content.rstrip("\n") + "\n\n" + comments_header + "\n\n" + entry
 
         atomic_write_text(work_unit_path, content)
+
+    def append_verification_run(
+        self,
+        work_unit_path: Path,
+        *,
+        key: str,
+        tier: str,
+        result: str,
+        duration_seconds: float,
+        cached: bool,
+        waited_seconds: float,
+    ) -> None:
+        """Append the ``[VERIFICATION_RUN]`` marker of one ``run-verification`` result to the unit's comments.
+
+        The marker is the only per-unit provenance of a record, because a record's key does not include the unit.
+        It holds no log text and no counts; the record is the evidence and the marker only points at it.
+
+        Args:
+            work_unit_path: Path to the work-unit ``.md`` file.
+            key: The key of the record, shortened for display.
+            tier: The tier that was verified.
+            result: ``pass``, ``fail`` or ``aborted``.
+            duration_seconds: How long the run that made the record took.
+            cached: Whether the record was served without running or waiting.
+            waited_seconds: How long this caller waited for the lock.
+        """
+        self._append_agent_comment(
+            work_unit_path,
+            "orchestrator",
+            VERIFICATION_MARKER_TEMPLATE.format(
+                tag=VERIFICATION_MARKER_TAG,
+                key=key,
+                tier=tier,
+                result=result,
+                duration=duration_seconds,
+                cached=str(cached).lower(),
+                waited=waited_seconds,
+            ),
+        )
 
     def _append_agent_comment(self, work_unit_path: Path, agent_name: str, message: str) -> None:
         """Append an agent comment using COMMENT_AGENT_TEMPLATE format.

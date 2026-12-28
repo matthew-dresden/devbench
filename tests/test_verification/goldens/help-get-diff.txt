@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Return combined git diff for work unit's repo: get-diff <id>
+
+--- stderr ---
+

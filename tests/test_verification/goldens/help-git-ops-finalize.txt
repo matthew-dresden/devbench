@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Push single branch and create PR: git-ops-finalize <repo>
+
+--- stderr ---
+

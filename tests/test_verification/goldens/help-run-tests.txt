@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Run test suite for work unit's repo: run-tests <id>
+
+--- stderr ---
+

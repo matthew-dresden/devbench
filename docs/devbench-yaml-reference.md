@@ -590,6 +590,49 @@ absent.
 
 ---
 
+## `verification:` -- run each gate once per code state
+
+```yaml
+verification:
+  enabled: true                    # default false; with false (or the section absent) nothing changes
+  tiers:
+    fast:                          # optional
+      commands:
+        - make lint
+      timeout_seconds: 300         # default: timeouts.test
+    full:                          # required wherever verification is enabled
+      commands:
+        - make lint
+        - make test
+      timeout_seconds: 1800
+  key_files:
+    - uv.lock
+  exclude:
+    - "generated/**"
+  repos:
+    org/repo:
+      tiers:
+        full:
+          commands:
+            - make validate
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Turn verification on. When `true`, the `full` tier must be declared here or in the override of every configured repo that has verification enabled. |
+| `tiers.<fast\|full>.commands` | list of strings | none | Commands run in order in the repository checkout; the first non-zero exit ends the tier. Each is split by shell quoting rules and run without a shell: declare a pipeline as `sh -c '...'`. At least one, none empty. |
+| `tiers.<fast\|full>.timeout_seconds` | integer >= 1 | `timeouts.test` | Seconds the whole tier may run before it is stopped and recorded as aborted. |
+| `key_files` | list of strings | `[]` | Files, relative to the repository root, whose contents join the code-state key. A tracked file is already in the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no `..`, no glob. |
+| `exclude` | list of strings | `[]` | Git pathspec globs, relative to the repository root. Untracked files and unstaged changes under these globs are left out of the key; see [`verification.md`](verification.md#code-state-and-key). devbench's own state files are always left out. |
+| `repos.<org/repo>` | mapping | none | Per-repo override with the keys `enabled`, `tiers`, `key_files` and `exclude`. |
+
+A per-repo list (`key_files`, `exclude` or a tier's `commands`) replaces the project list, a per-repo tier replaces that
+whole tier, a tier the repo does not name is inherited, and a per-repo `enabled` overrides the project value. Unknown
+keys are rejected at every level. How the key is made, what a record holds and what a result means:
+[`verification.md`](verification.md). The command: [`run-verification`](cli-reference.md#run-verification).
+
+---
+
 ## See also
 
 - `sample-config.yaml` -- annotated copy of every field at its default value; copy and edit as a

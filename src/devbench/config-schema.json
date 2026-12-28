@@ -882,6 +882,107 @@
           "description": "Emit structured log events on quota transitions. Default: true."
         }
       }
+    },
+    "verification": {
+      "type": "object",
+      "description": "Run each declared verification tier once per code state and keep the result as a record (devbench run-verification <unit-id> --tier fast|full). Off by default: with enabled false or the section absent nothing changes. A record is audit evidence, not tamper-proof: see docs/verification.md. Commands run without a shell, each split by shell quoting rules; declare a pipeline as sh -c '...'.",
+      "additionalProperties": false,
+      "definitions": {
+        "tiers": {
+          "type": "object",
+          "description": "The tiers devbench can run. full is required wherever verification is enabled; fast is optional.",
+          "additionalProperties": false,
+          "properties": {
+            "fast": {
+              "$ref": "#/properties/verification/definitions/tier"
+            },
+            "full": {
+              "$ref": "#/properties/verification/definitions/tier"
+            }
+          }
+        },
+        "tier": {
+          "type": "object",
+          "description": "One verification tier.",
+          "additionalProperties": false,
+          "required": [
+            "commands"
+          ],
+          "properties": {
+            "commands": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Commands run in order, each in the repository checkout. The first non-zero exit ends the tier. A command is split by shell quoting rules and run without a shell."
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Seconds the whole tier may run before it is stopped and recorded as aborted. Default: the timeouts.test setting."
+            }
+          }
+        },
+        "key_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Files, relative to the repository root, whose contents join the code-state key. A tracked file is already part of the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no '..', no glob."
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Untracked files and unstaged changes under these globs are left out of the key; see docs/verification.md. devbench's own state files are always left out."
+        }
+      },
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Turn verification on. Default: false. When true, tiers.full must be declared here or for each repo."
+        },
+        "tiers": {
+          "$ref": "#/properties/verification/definitions/tiers"
+        },
+        "key_files": {
+          "$ref": "#/properties/verification/definitions/key_files"
+        },
+        "exclude": {
+          "$ref": "#/properties/verification/definitions/exclude"
+        },
+        "repos": {
+          "type": "object",
+          "description": "Per-repository overrides, keyed org/repo. A list given here (key_files, exclude or a tier's commands) replaces the project list, a tier given here replaces that whole tier, a tier not given is inherited, and enabled overrides the project value.",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[^/]+/[^/]+$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Overrides the project value of enabled for this repo."
+                },
+                "tiers": {
+                  "$ref": "#/properties/verification/definitions/tiers"
+                },
+                "key_files": {
+                  "$ref": "#/properties/verification/definitions/key_files"
+                },
+                "exclude": {
+                  "$ref": "#/properties/verification/definitions/exclude"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

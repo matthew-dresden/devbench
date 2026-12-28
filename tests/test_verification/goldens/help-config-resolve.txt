@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Print resolved config values as JSON: config-resolve <field> [<field>...]
+
+--- stderr ---
+

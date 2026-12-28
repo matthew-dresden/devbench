@@ -1,0 +1,75 @@
+exit: 0
+--- stdout ---
+Usage: devbench <command> [args]
+       devbench <command> --help    (per-command usage)
+       devbench --help              (this message)
+
+Commands:
+  add-dep              Wire a cross-task BLOCKED_PENDING_PROPOSAL marker: add-dep <blocked-id> <blocker-id> [--reason <msg>]
+  apply-amendment      Apply an approved amendment with Layer 3 post-check: apply-amendment <id>
+  archive-session      Issue #162 Phase 7: archive a session's JSONL log to logs/legacy/<session>.parquet (requires `pip install devbench[archive]`)
+  check                Pre-flight: verify symlinks, origin remotes, default_branch parity, and no conflicting open PRs across all target repos in devbench.yaml
+  check-manifest-scope Print out-of-Manifest staged paths and exit non-zero on mismatch (read-only, deterministic; spec 4.C): check-manifest-scope <id>
+  check-merge          Reconcile a pause-before-merge work unit's PR state (issue #101). Promotes to done on merged, blocks on closed-without-merge, no-ops on still-open: check-merge <id>
+  claim                Claim a work unit: claim <id>
+  cleanup-tracked-orphans Untrack build/state artifacts (terraform state, pycache, coverage, etc.) and write managed .gitignore: cleanup-tracked-orphans <org/repo|path> [--dry-run]
+  config-resolve       Print resolved config values as JSON: config-resolve <field> [<field>...]
+  cost-calibrate       Calibrate per-model correction factors against an actual Anthropic invoice (issue #223): cost-calibrate <actual-usd> [--window <ISO-8601>]
+  decline              Mark a work unit Declined (won't ever be done) with a reason: decline <id> --reason <message> [--citation <commit-hash-or-task-id>] (--citation required when reason names already-satisfied)
+  drain                Graceful orchestrator stop request (spec 4.3.2, issue #188): drain [--reason '<text>'] | drain --cancel | drain --status
+  ensure-branch        Create or switch to work unit branch: ensure-branch <id>
+  get-diff             Return combined git diff for work unit's repo: get-diff <id>
+  git-ops              Run git operations for a work unit: git-ops <id>
+  git-ops-finalize     Push single branch and create PR: git-ops-finalize <repo>
+  green-green-check    Run the refactor green-green check, named tests pass before and after the change: green-green-check <id> <test_node_id> [<test_node_id> ...]
+  hold                 Mark a work unit Hold (deferred / under debate) with a reason: hold <id> --reason <message>. Orchestrator skips held units.
+  hook-tail            Pretty-tail $WORKSPACE_ROOT/hook-logs.jsonl: hook-tail [<path>] [--tz <zone>] [--no-follow] [--from-start]
+  instances            List every live devbench orchestrator on this host (#209). Flag: --json
+  list-proposals       List every pending task-factory proposal: list-proposals
+  log                  Log a message: log <message>
+  log-comment          Log agent comment: log-comment <agent> <id> <message> (message: single-line, no control chars, no bracketed phase tags)
+  log-rejection-feedback Persist review-judge rejection JSON: log-rejection-feedback <judge> <id> --json '<payload>'
+  log-tdd              Log TDD phase: log-tdd <id> <RED|GREEN|REFACTOR> <message> (RED_OBSERVED is orchestrator-only; rejected here; message: single-line, no control chars, no bracketed phase tags)
+  log-verdict          Log judge verdict: log-verdict <judge> <id> <pass|fail> [feedback] (feedback: single-line, no control chars, no bracketed phase tags)
+  mark-done            Mark done: mark-done <id>
+  materialise-proposal Materialise a pending proposal into draft files: materialise-proposal <source-task-id>
+  merge-batch-pr       Merge the open single-branch batch PR through the broker: merge-batch-pr <repo>
+  new-task             Scaffold a new work-unit .md file from the canonical template: new-task --id <ID> --title "<TITLE>" --target <PATH> [--repo <ORG/REPO>] [--description <TEXT>] [--source-file <PATH>] [--test-file <PATH>] [--ac-func <TEXT>]. Template kind is derived from the ID's last segment (T/S/F/E).
+  next                 Print next actionable work unit
+  notify-test          Send one sample Slack notification for an event (smoke-test setup): notify-test --event <name>
+  pr-reply             Reply to a PR review thread through the broker: pr-reply <id> <thread-id> --message <text>
+  prepare-plugin-shadow Materialise the per-agent shadow plugin (ADR-25) and print its path; use for interactive launchers (claude --plugin-dir "$(devbench prepare-plugin-shadow)")
+  promote              Promote draft work unit(s) to in-queue: promote <id>  OR  promote --epic|--feature|--story <scope-id>  (bulk, atomic transaction)
+  promote-proposal     Promote a proposed task to in-queue: promote-proposal [--no-dep-on-source] <id> | --all-from <src>
+  quota-watcher        Print the current quota-pause checkpoint, if any: quota-watcher (spec FR-2.11, Section 14; no flags)
+  read-unit            Work unit content + repo path as JSON: read-unit [--strip-comments] <id>
+  rebuild-window-stats Issue #162 Phase 2: rebuild every .devbench/window-stats/<task>.json aggregate from the orchestrator log (idempotent)
+  reconcile-cascade    Walk every blocked task; flip eligible ones (markers all terminal AND regular deps satisfied) to in-queue with a [CASCADE_RECONCILED] audit. Also repairs already-stranded Story/Feature/Epic containers (#332 FR-2), promoting any whose children are all terminal and cascading upward. Returns JSON envelope of flips + skips + rolled_up.
+  reject-amendment     Reject amendment and block the task: reject-amendment <id> <reason>
+  reject-proposal      Archive a proposed task's draft: reject-proposal <id> --reason <message>
+  remove               Remove a work unit through the managed path: remove <id> --reason <message> (deletes the WU file + BACKLOG.md index row under flock, re-rolls the Status Summary, and audits [WU_REMOVED]; db-303)
+  remove-dep           Remove a cross-task dependency edge: remove-dep <blocked-id> <blocker-id> [--reason <msg>]
+  report               Progress report; streams on TTY by default: report [--once|--no-stream] [--since <ISO-8601>] [--watch N]
+  request-amendment    Register an amendment request (JSON on stdin): request-amendment <id>
+  restart              Restart an orchestrator instance (stop + start in same mode) by id (#209): restart <id>
+  run-tests            Run test suite for work unit's repo: run-tests <id>
+  scope                Persistent scope management: scope set --include '<tokens>' [--exclude '<tokens>']  |  scope clear  |  scope show
+  sessions             List active sessions or remove stale ones (spec 4.4.5, issue #192): sessions  |  sessions --cleanup
+  set-status           Set status: set-status <id> <status>  OR  set-status --include '<tokens>' [--exclude '<tokens>'] [--dry-run] [--yes] <status> (bulk update via printer-pages scope selectors, spec 4.7.1; --dry-run prints affected WUs without writing; --yes skips prompt when matched count > bulk_update_confirm_threshold)
+  start                Run orchestrate skill via Agent SDK (non-interactive).
+  status               Show backlog summary
+  stop                 Send SIGTERM to a named session (spec 4.4.5, issue #192): stop --session <name>
+  stop-instance        Stop an orchestrator instance by id or PID (SIGTERM, then SIGKILL if --force) (#209): stop-instance <id> [--timeout N] [--force]
+  sweep-proposals      Best-effort materialise every pending proposal JSON (fires at orchestrate loop start)
+  sync-blocked         Reconcile every task's status against current dep satisfaction: in-queue with unsatisfied deps -> blocked; blocked with all deps now terminal -> in-queue (skipping units with open [BLOCKED_PENDING_PROPOSAL] markers, which the ADR-07 cascade owns).
+  tail                 Tail an orchestrator instance's log by id (#209): tail <id> [--follow|-f] [--lines|-n N]
+  tdd-gate             Run the machine-observed RED gate for a gated task and record RED_OBSERVED on success: tdd-gate <id>
+  unhold               Return a held work unit to in-queue with a reason: unhold <id> --reason <message>. Refuses units not currently on hold.
+  validate-backlog     Validate backlog integrity [--fix: auto-correct rule-10/11] [--strict: also flag draft/hold Manifest conflicts]
+  watch                Dashboard view of the currently-active orchestration: watch [--watch N]
+  watchdog             Detect stuck orchestrate loops and write a restart marker: watchdog [--idle-minutes N] [--flag-file PATH] [--log-file PATH] [--print-if-stuck]
+  write-proposal       Persist a blocker-resolver proposal JSON (stdin): write-proposal <source-task-id>
+  write-snapshot       Issue #162 Phase 6: render the report once and persist it to .devbench/report-snapshot.json
+
+--- stderr ---
+

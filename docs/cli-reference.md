@@ -37,7 +37,7 @@ The push broker keeps its Unix socket and its staging repositories under `$XDG_S
 - **1** -- application-level error (invalid state, refused guard, missing work unit, bad args after parse).
 - **2** -- argument-parsing error (unknown flag, missing required positional).
 
-Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above.
+Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above. A command may add exit codes of its own, documented in its entry (`git-ops` and [`run-verification`](#run-verification) do).
 
 ## Contents
 
@@ -1229,6 +1229,24 @@ uv run devbench run-tests <id>
 ```
 
 Run the test suite in the work unit's target repo. Uses the repo's `make test` target when present; falls back to bare `pytest`. Used by `test_review`. Returns the test runner's exit code.
+
+### `run-verification`
+
+```
+uv run devbench run-verification <id> --tier fast|full [--no-cache]
+```
+
+Run a verification tier once per code state of the work unit's repo, or read the record of a run that already happened. Off unless `verification.enabled` is true for the repo ([`verification:`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)); how the key, the records and the results work is in [`verification.md`](verification.md). `--tier` is required and names a tier the repo declares. `--no-cache` runs the tier again even when a `pass` or `fail` record of this code state exists; a run already in flight is shared, not repeated. No other flag exists: a result, key, duration or marker text cannot be supplied.
+
+Output: `verification: pass|fail|aborted|running`, `tier`, `key` (the first 12 hex digits), `cached`, `duration_seconds`, `log` (workspace-relative), then `abort_reason` and one `drift` line per changed path when present, a `hint` where one helps, and the last 50 lines of the log under `--- log tail ---`. When the wait ended with another caller's run still going (exit 4), only five lines are printed: `verification: running`, `tier`, `key`, `cached` and the `hint`, and no marker is appended. Otherwise a result is also appended to the unit's comments as a `[VERIFICATION_RUN]` marker ([format](verification.md#the-command-and-its-marker)).
+
+Exit codes:
+
+- **0** -- the tier passed.
+- **1** -- the tier failed, or the command refused: verification is not enabled for the repo (`ERROR: verification is not enabled for <repo>`, with nothing run and nothing written), the tier is not declared, the unit or repo is unknown, the index has unmerged paths, a key file is not a regular file, a record or a `running.json` is corrupt ([the remedy](verification.md#records)), or the marker could not be appended (the record exists). With no argument at all the shared argument count check answers with exit 1 before this command runs.
+- **2** -- bad arguments: no `--tier`, a tier other than `fast` or `full`, an unknown flag, or not exactly one unit id when at least one other argument is given.
+- **3** -- the result is `aborted`, for any of the reasons of the [`abort_reason` field](verification.md#records): this caller's run ended that way (a crash of this caller's own run is raised again instead), or another caller's did and its record was served to this caller.
+- **4** -- another caller's run of the same state had not finished when the wait ended (the tier's time bound plus 60 seconds); call again to wait for it.
 
 ### `log`
 

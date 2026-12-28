@@ -67,9 +67,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import yaml
@@ -86,6 +88,8 @@ from devbench.constants import (
     DEFAULT_STOP_HOOK_WINDOW_SECONDS,
     STATUS_DRAFT,
     STATUS_IN_QUEUE,
+    VERIFICATION_KEY_FILE_GLOB_CHARACTERS,
+    VERIFICATION_TIER_FULL,
     ModelRates,
 )
 
@@ -731,6 +735,58 @@ class QuotaHandlingConfig:
     log_structured_events: bool = True
 
 
+@dataclass(frozen=True)
+class VerificationTierConfig:
+    """One declared verification tier.
+
+    Attributes:
+        commands: Commands run in order, each split by shell quoting rules and run without a shell.
+        timeout_seconds: Seconds the whole tier may run. ``None`` means the ``timeouts.test`` setting.
+    """
+
+    commands: tuple[str, ...]
+    timeout_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class VerificationRepoConfig:
+    """Per-repo override of the ``verification`` section; ``None`` and an absent tier mean "inherit"."""
+
+    enabled: bool | None = None
+    tiers: dict[str, VerificationTierConfig] = field(default_factory=dict)
+    key_files: tuple[str, ...] | None = None
+    exclude: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    """Loaded from the ``verification:`` YAML section: run each declared tier once per code state.
+
+    Attributes:
+        enabled: Master switch. ``False`` (the default) leaves every behaviour as it was.
+        tiers: The declared tiers by name (``fast``, ``full``).
+        key_files: Repo-relative files whose contents join the code-state key.
+        exclude: Git pathspec globs; untracked files and unstaged changes under them are left out of the code-state key.
+        repos: Per-repo overrides keyed ``org/repo``.
+    """
+
+    enabled: bool = False
+    tiers: dict[str, VerificationTierConfig] = field(default_factory=dict)
+    key_files: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    repos: dict[str, VerificationRepoConfig] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EffectiveVerification:
+    """The verification settings of one repo after its override is applied to the project section."""
+
+    enabled: bool
+    tiers: dict[str, VerificationTierConfig]
+    key_files: tuple[str, ...]
+    exclude: tuple[str, ...]
+
+
 def _parse_model_rates(model_id: str, raw: object, source: str) -> ModelRates:
     """Parse one ``report.models.<id>`` entry into a ``ModelRates``.
 
@@ -1189,6 +1245,96 @@ def _parse_notifications_config(raw: dict) -> NotificationsConfig:
     )
 
 
+def _parse_verification_commands(path: Path, label: str, commands: list[str]) -> tuple[str, ...]:
+    """Check that every command of ``label`` is a parseable command line; return them as a tuple.
+
+    Raises:
+        ValueError: A command is not valid by shell quoting rules, or holds no command.
+    """
+    for index, command in enumerate(commands):
+        try:
+            tokens = shlex.split(command)
+        except ValueError as exc:
+            raise ValueError(
+                f"Config file '{path}': {label}.commands[{index}] is not a valid command line: {exc}."
+            ) from exc
+        if not tokens:
+            raise ValueError(f"Config file '{path}': {label}.commands[{index}] holds no command.")
+    return tuple(commands)
+
+
+def _parse_verification_tiers(
+    path: Path, label: str, raw: Mapping[str, Mapping[str, Any]]
+) -> dict[str, VerificationTierConfig]:
+    """Parse the ``tiers`` mapping at ``label`` (schema-validated) into tier configs."""
+    tiers: dict[str, VerificationTierConfig] = {}
+    for name, tier_raw in raw.items():
+        timeout = tier_raw.get("timeout_seconds")
+        tiers[name] = VerificationTierConfig(
+            commands=_parse_verification_commands(path, f"{label}.{name}", tier_raw["commands"]),
+            timeout_seconds=int(timeout) if timeout is not None else None,
+        )
+    return tiers
+
+
+def _parse_verification_key_files(path: Path, label: str, entries: list[str]) -> tuple[str, ...]:
+    """Check that every ``key_files`` entry names one file inside the repository; return them as a tuple.
+
+    Raises:
+        ValueError: An entry is absolute, climbs out with ``..`` or holds a glob character.
+    """
+    for entry in entries:
+        if (
+            Path(entry).is_absolute()
+            or ".." in Path(entry).parts
+            or any(char in entry for char in VERIFICATION_KEY_FILE_GLOB_CHARACTERS)
+        ):
+            raise ValueError(
+                f"Config file '{path}': {label}.key_files entry '{entry}' must be a file path relative to the "
+                "repository root, with no '..' and no glob characters."
+            )
+    return tuple(entries)
+
+
+def _parse_verification_repo(path: Path, repo: str, raw: Mapping[str, Any]) -> VerificationRepoConfig:
+    label = f"verification.repos.{repo}"
+    return VerificationRepoConfig(
+        enabled=raw.get("enabled"),
+        tiers=_parse_verification_tiers(path, f"{label}.tiers", raw.get("tiers") or {}),
+        key_files=_parse_verification_key_files(path, label, raw["key_files"]) if "key_files" in raw else None,
+        exclude=tuple(raw["exclude"]) if "exclude" in raw else None,
+    )
+
+
+def _parse_verification_config(
+    path: Path, raw: Mapping[str, Any], repos: Mapping[str, RepoConfig]
+) -> VerificationConfig:
+    """Build the ``verification`` section (already schema-validated) and check it against the configured repos.
+
+    Raises:
+        ValueError: A command or ``key_files`` entry is invalid, or a repo for which verification is effectively
+            enabled has no ``full`` tier.
+    """
+    config = VerificationConfig(
+        enabled=bool(raw.get("enabled", False)),
+        tiers=_parse_verification_tiers(path, "verification.tiers", raw.get("tiers") or {}),
+        key_files=_parse_verification_key_files(path, "verification", raw.get("key_files") or []),
+        exclude=tuple(raw.get("exclude") or []),
+        repos={
+            repo: _parse_verification_repo(path, repo, repo_raw) for repo, repo_raw in (raw.get("repos") or {}).items()
+        },
+    )
+    for repo in repos:
+        effective = _resolve_effective_verification(repo, config)
+        if effective.enabled and VERIFICATION_TIER_FULL not in effective.tiers:
+            raise ValueError(
+                f"Config file '{path}': verification is enabled for '{repo}' but "
+                f"verification.tiers.{VERIFICATION_TIER_FULL} is not declared for it "
+                "(at the project level or under verification.repos)."
+            )
+    return config
+
+
 @dataclass
 class RepoConfig:
     """Per-repository configuration.
@@ -1425,6 +1571,8 @@ class RuntimeConfig:
         backlog: Backlog lifecycle settings (default status for new WUs).
         quota_handling: Quota wait-and-resume configuration (issue #236,
             spec S5.2). Absent YAML block yields the full default set.
+        verification: Run-each-tier-once-per-code-state settings. Off by default;
+            an absent YAML block yields the disabled default.
         allowed_orgs: List of permitted GitHub organisations.
         use_bedrock: Whether to route LLM calls through AWS Bedrock.
         bedrock_region: AWS region for Bedrock API calls.
@@ -1469,6 +1617,7 @@ class RuntimeConfig:
     validate: ValidateConfig = field(default_factory=ValidateConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    verification: VerificationConfig = field(default_factory=VerificationConfig)
     allowed_orgs: list[str] = field(default_factory=list)
     use_bedrock: bool = False
     bedrock_region: str | None = None
@@ -2093,6 +2242,10 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     notifications_raw = raw.get("notifications") or {}
     notifications = _parse_notifications_config(notifications_raw)
 
+    # Populate VerificationConfig from the YAML verification block. The schema validates shape; the parser
+    # checks every command line and key file, and that each repo with verification enabled has a full tier.
+    verification = _parse_verification_config(path, raw.get("verification") or {}, repos)
+
     return RuntimeConfig(
         repos=repos,
         timeouts=timeouts,
@@ -2111,6 +2264,7 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         validate=validate_cfg,
         debug=debug,
         notifications=notifications,
+        verification=verification,
         allowed_orgs=allowed_orgs,
         use_bedrock=bool(raw.get("use_bedrock", False)),
         bedrock_region=raw.get("bedrock_region") or None,
@@ -2213,6 +2367,35 @@ def get_effective_branch_prefix(repo: str, runtime_config: RuntimeConfig) -> str
     if runtime_config.git_ops.branch_prefix:
         return runtime_config.git_ops.branch_prefix
     return None
+
+
+def _resolve_effective_verification(repo: str, config: VerificationConfig) -> EffectiveVerification:
+    """Apply ``repo``'s override to the project section: a list or a tier given there replaces the project's."""
+    override = config.repos.get(repo, VerificationRepoConfig())
+    return EffectiveVerification(
+        enabled=config.enabled if override.enabled is None else override.enabled,
+        tiers={**config.tiers, **override.tiers},
+        key_files=config.key_files if override.key_files is None else override.key_files,
+        exclude=config.exclude if override.exclude is None else override.exclude,
+    )
+
+
+def get_effective_verification(repo: str, runtime_config: RuntimeConfig) -> EffectiveVerification:
+    """Return the verification settings in force for ``repo``.
+
+    Resolution: a per-repo ``verification.repos.<org/repo>`` ``enabled`` overrides the project value; a per-repo
+    ``key_files``, ``exclude`` or tier ``commands`` list replaces the project list; a per-repo tier replaces that whole
+    tier; a tier the repo does not name is inherited. Pure function -- no env reads, no I/O, and the result shares no
+    container with ``runtime_config``.
+
+    Args:
+        repo: Fully-qualified repository name (e.g. ``'org/repo'``).
+        runtime_config: Loaded runtime configuration.
+
+    Returns:
+        The effective settings; ``enabled`` is ``False`` for a workspace that does not configure verification.
+    """
+    return _resolve_effective_verification(repo, runtime_config.verification)
 
 
 def format_branch_name(unit_id: str, branch_prefix: str | None = None) -> str:

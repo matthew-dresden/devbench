@@ -42,6 +42,8 @@ Plugin agent bridge commands (used by devbench plugin agents)::
     check-manifest-scope <id>               Print out-of-Manifest staged paths; exit non-zero
                                              on mismatch (read-only, no LLM judgement)
     run-tests <id>                          Run test suite for the work unit's repo
+    run-verification <id> --tier T [--no-cache]
+                                            Run a verification tier once per code state; print its record
     tdd-gate <id>                           Run the machine-observed RED gate for a gated task;
                                              on a genuine RED, records the orchestrator-only
                                              RED_OBSERVED entry (FR-4.2, exits 1 on any rejection)
@@ -81,6 +83,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -205,6 +208,7 @@ from devbench.config import (
     ORCHESTRATE_MAX_THINKING_TOKENS,
     REPO_LOCAL_PATHS,
     RUNTIME_CONFIG,
+    TEST_TIMEOUT,
     TRANSPORT_RESTART_BACKOFF_BASE_SECONDS,
     TRANSPORT_RESTART_BACKOFF_MAX_SECONDS,
     UPDATE_SUBMODULE,
@@ -223,6 +227,7 @@ from devbench.config_loader import (
     format_single_branch_name,
     get_configured_default_branch,
     get_effective_branch_prefix,
+    get_effective_verification,
 )
 from devbench.constants import (
     AGENT_WRITABLE_TDD_PHASES,
@@ -296,6 +301,25 @@ from devbench.constants import (
     TDD_PHASE_ORCHESTRATOR_ONLY_MESSAGE_TEMPLATE,
     TDD_PHASE_RED_OBSERVED,
     VALID_TDD_PHASES,
+    VERIFICATION_AUDIT_CLAUSE,
+    VERIFICATION_DRIFT_HINT,
+    VERIFICATION_EXIT_ABORTED,
+    VERIFICATION_EXIT_FAIL,
+    VERIFICATION_EXIT_PASS,
+    VERIFICATION_EXIT_RUNNING,
+    VERIFICATION_EXIT_USAGE,
+    VERIFICATION_KEY_DISPLAY_LENGTH,
+    VERIFICATION_LOG_TAIL_HEADER,
+    VERIFICATION_LOG_TAIL_LINES,
+    VERIFICATION_MARKER_TAG,
+    VERIFICATION_RECORDS_DIR_NAME,
+    VERIFICATION_REFETCH_HINT_TEMPLATE,
+    VERIFICATION_RESULT_ABORTED,
+    VERIFICATION_RESULT_FAIL,
+    VERIFICATION_RESULT_PASS,
+    VERIFICATION_RUNNING_HINT,
+    VERIFICATION_STATUS_RUNNING,
+    VERIFICATION_TIERS,
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
@@ -341,6 +365,10 @@ from devbench.scope import (
 from devbench.session import ClaimRaceError, Session, SessionRegistry, detect_scope_overlap, flock_backlog
 from devbench.utils.io import atomic_write_text
 from devbench.utils.process import run_command
+from devbench.verification.runner import raise_on_termination
+from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
+from devbench.verification.state import CodeStateError, devbench_owned_paths, resolve_toplevel
+from devbench.verification.store import RecordStore, VerificationStoreError
 
 __all__ = ["_format_duration", "green_green_observed_satisfied", "red_gate_satisfied"]
 
@@ -4717,6 +4745,186 @@ def cmd_run_tests(unit_id: str) -> int:
     return rc
 
 
+_RUN_VERIFICATION_USAGE = f"usage: run-verification <unit-id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]"
+_VERIFICATION_EXIT_CODES = {
+    VERIFICATION_RESULT_PASS: VERIFICATION_EXIT_PASS,
+    VERIFICATION_RESULT_FAIL: VERIFICATION_EXIT_FAIL,
+    VERIFICATION_RESULT_ABORTED: VERIFICATION_EXIT_ABORTED,
+    VERIFICATION_STATUS_RUNNING: VERIFICATION_EXIT_RUNNING,
+}
+
+
+@dataclass(frozen=True)
+class _RunVerificationArgs:
+    unit_id: str
+    tier: str
+    no_cache: bool
+
+
+def _parse_run_verification_argv(argv: tuple[str, ...]) -> _RunVerificationArgs:
+    """Read ``run-verification`` arguments.
+
+    Raises:
+        ValueError: An argument is missing, unknown or invalid; the message says which.
+    """
+    positional: list[str] = []
+    tier: str | None = None
+    no_cache = False
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--tier":
+            if not args:
+                raise ValueError("--tier requires a value")
+            tier = args.pop(0)
+        elif arg == "--no-cache":
+            no_cache = True
+        elif arg.startswith("-") and arg != "-":
+            raise ValueError(f"unknown flag for 'run-verification': {arg!r}")
+        else:
+            positional.append(arg)
+    if len(positional) != 1:
+        raise ValueError("run-verification needs exactly one <unit-id>")
+    if tier is None:
+        raise ValueError("--tier is required")
+    if tier not in VERIFICATION_TIERS:
+        raise ValueError(f"--tier must be one of {list(VERIFICATION_TIERS)}, got {tier!r}")
+    return _RunVerificationArgs(unit_id=positional[0], tier=tier, no_cache=no_cache)
+
+
+def _log_tail(log_path: Path) -> list[str]:
+    """The last ``VERIFICATION_LOG_TAIL_LINES`` lines of a log, which is read as a stream."""
+    with log_path.open(encoding="utf-8", errors="replace") as handle:
+        return [line.rstrip("\n") for line in deque(handle, maxlen=VERIFICATION_LOG_TAIL_LINES)]
+
+
+def _print_verification_block(outcome: VerificationOutcome, unit_id: str, tier: str, store: RecordStore) -> None:
+    """Print what ``run-verification`` found: ``key: value`` lines, then the tail of the log.
+
+    The tier is the one that was asked for, and the log is the one the store holds for the record's sequence: nothing
+    in the record's own text is printed as a field or opened as a path.
+    """
+    key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
+    if outcome.stored is None:
+        print(f"verification: {VERIFICATION_STATUS_RUNNING}\ntier: {tier}\nkey: {key}\ncached: false")
+        print(f"hint: {VERIFICATION_RUNNING_HINT}")
+        return
+    record = outcome.stored.record
+    log_path = store.log_path(outcome.key, outcome.stored.sequence)
+    print(f"verification: {record.result}")
+    print(f"tier: {tier}")
+    print(f"key: {key}")
+    print(f"cached: {str(outcome.cached).lower()}")
+    print(f"duration_seconds: {record.duration_seconds:.1f}")
+    print(f"log: {log_path.relative_to(WORKSPACE_ROOT).as_posix()}")
+    if record.abort_reason is not None:
+        print(f"abort_reason: {record.abort_reason}")
+    for path in record.drift_paths:
+        print(f"drift: {path}")
+    if record.drift_paths:
+        print(f"hint: {VERIFICATION_DRIFT_HINT}")
+    if outcome.cached and record.result == VERIFICATION_RESULT_FAIL:
+        print(f"hint: {VERIFICATION_REFETCH_HINT_TEMPLATE.format(unit_id=unit_id, tier=tier)}")
+    print(VERIFICATION_LOG_TAIL_HEADER)
+    print("\n".join(_log_tail(log_path)))
+
+
+def _prepare_verification(args: _RunVerificationArgs) -> tuple[WorkUnit, VerificationRequest] | None:
+    """The unit and the request for ``args``, or ``None`` after printing why verification cannot run."""
+    resolved = _resolve_unit_repo_and_path(args.unit_id)
+    if resolved is None:
+        return None
+    unit, canonical_repo, repo_path = resolved
+    settings = get_effective_verification(canonical_repo, RUNTIME_CONFIG)
+    if not settings.enabled:
+        print(f"ERROR: verification is not enabled for {canonical_repo}", file=sys.stderr)
+        return None
+    tier = settings.tiers.get(args.tier)
+    if tier is None:
+        print(f"ERROR: verification tier '{args.tier}' is not declared for {canonical_repo}", file=sys.stderr)
+        return None
+    try:
+        toplevel = resolve_toplevel(repo_path)
+    except CodeStateError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+    owned = devbench_owned_paths(toplevel, WORKSPACE_ROOT, BACKLOG_ROOT, BACKLOG_INDEX, _resolve_log_file_path())
+    request = VerificationRequest(
+        repo=canonical_repo,
+        tier=args.tier,
+        unit_id=unit.id,
+        checkout_path=repo_path,
+        toplevel=toplevel,
+        owned_paths=tuple(owned),
+        commands=tier.commands,
+        key_files=settings.key_files,
+        exclude=settings.exclude,
+        timeout_seconds=TEST_TIMEOUT if tier.timeout_seconds is None else tier.timeout_seconds,
+        no_cache=args.no_cache,
+    )
+    return unit, request
+
+
+def cmd_run_verification(*argv: str) -> int:
+    """Run a verification tier once per code state: ``run-verification <unit-id> --tier fast|full [--no-cache]``.
+
+    The tier's declared commands run in the unit's repo, unless a record of this exact code state already exists:
+    a pass or a fail is served without a run, an aborted record never is, and callers that arrive together share
+    one run. The block that is printed ends with the tail of the record's log. A line is appended to the unit's
+    comments for every result (``[VERIFICATION_RUN]``). See ``docs/verification.md``.
+
+    Returns 0 on pass; 1 on fail, when refused (verification is not enabled for the repo, a tier of ``fast`` or
+    ``full`` that the repo does not declare, the unit or repo is unknown, the index has unmerged paths, a key file is
+    not a regular file, a record or a running marker is corrupt, the marker could not be appended), or when no
+    argument at all was given (the shared argument count check answers before this command runs); 2 when the
+    arguments given are wrong (no ``--tier``, or one other than ``fast`` or ``full``, an unknown flag, not exactly one
+    unit id when at least one other argument is given); 3 when the result is ``aborted``, whether this caller's run
+    was or another caller's, which this caller was served; 4 when another caller's run had not finished when the wait
+    ended, and only five lines are printed.
+    """
+    try:
+        args = _parse_run_verification_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_RUN_VERIFICATION_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    prepared = _prepare_verification(args)
+    if prepared is None:
+        return VERIFICATION_EXIT_FAIL
+    unit, request = prepared
+    store = RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME)
+    try:
+        with raise_on_termination():
+            outcome = ensure_record(request, store)
+    except (CodeStateError, VerificationStoreError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    _print_verification_block(outcome, unit.id, args.tier, store)
+    if outcome.stored is None:
+        return VERIFICATION_EXIT_RUNNING
+    record = outcome.stored.record
+    key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
+    try:
+        with flock_backlog(WORKSPACE_ROOT):
+            BacklogManager().append_verification_run(
+                _resolve_work_unit_file(unit),
+                key=key,
+                tier=args.tier,
+                result=record.result,
+                duration_seconds=record.duration_seconds,
+                cached=outcome.cached,
+                waited_seconds=outcome.waited_seconds,
+            )
+    except OSError as exc:
+        log = store.relative_log(outcome.key, outcome.stored.sequence)
+        print(
+            f"ERROR: the verification record exists (key {key}, log {log}) "
+            f"but its marker could not be appended to {unit.id}: {exc}",
+            file=sys.stderr,
+        )
+        return VERIFICATION_EXIT_FAIL
+    return _VERIFICATION_EXIT_CODES[record.result]
+
+
 def _reject_em_dash(field_name: str, text: str) -> int | None:
     """Reject any agent-supplied text containing U+2014 before it reaches the backlog.
 
@@ -4765,9 +4973,11 @@ def _reject_control_characters(field_name: str, text: str) -> int | None:
 
 # Matches a bracketed TDD phase tag anywhere in a string -- used to stop an
 # agent from embedding a structural-looking ``[RED_OBSERVED]``/``[RED]``/etc.
-# tag inside a message body (HIGH finding, E4-F3-S1-T1 security review).
+# tag inside a message body (HIGH finding, E4-F3-S1-T1 security review). The
+# ``[VERIFICATION_RUN]`` marker that ``run-verification`` writes is guarded the
+# same way, so a comment cannot pose as one.
 _BRACKETED_TDD_PHASE_TAG_RE = re.compile(
-    r"\[(?:" + "|".join(re.escape(phase) for phase in sorted(VALID_TDD_PHASES)) + r")\]"
+    r"\[(?:" + "|".join(re.escape(tag) for tag in sorted({*VALID_TDD_PHASES, VERIFICATION_MARKER_TAG})) + r")\]"
 )
 
 
@@ -4787,7 +4997,8 @@ def _reject_bracketed_phase_tag(field_name: str, text: str) -> int | None:
     if _BRACKETED_TDD_PHASE_TAG_RE.search(text):
         print(
             f"ERROR: {field_name} contains a bracketed phase tag (e.g. '[RED_OBSERVED]'); "
-            "agent-supplied text cannot embed TDD phase markers.",
+            "agent-supplied text cannot embed TDD phase markers. "
+            f"The verification marker '[{VERIFICATION_MARKER_TAG}]' is rejected the same way.",
             file=sys.stderr,
         )
         return 1
@@ -14274,6 +14485,18 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         "deterministic; spec 4.C): check-manifest-scope <id>",
     ),
     "run-tests": (cmd_run_tests, 1, "Run test suite for work unit's repo: run-tests <id>"),
+    "run-verification": (
+        cmd_run_verification,
+        1,
+        "Run a verification tier once per code state: "
+        f"run-verification <id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]\n"
+        "  --tier T      the tier to run; it must be declared for the unit's repo (required)\n"
+        "  --no-cache    run again even when a pass or fail record of this code state exists\n"
+        "Prints verification, tier, key, cached and duration_seconds, then the tail of the log.\n"
+        "Exit 0 pass; 1 fail, refused, or no argument at all; 2 bad arguments; 3 aborted; "
+        "4 another run was still going.\n"
+        f"{VERIFICATION_AUDIT_CLAUSE}",
+    ),
     "tdd-gate": (
         cmd_tdd_gate,
         1,
@@ -14436,6 +14659,8 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         "sessions",
         # Issue #192 E4-F5-S1-T2: stop --session <name> flag
         "stop",
+        # Spec 2: --tier <tier> and --no-cache are flags, not positionals.
+        "run-verification",
     }
 )
 

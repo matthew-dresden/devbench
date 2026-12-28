@@ -1,0 +1,204 @@
+"""With the feature off or unconfigured, nothing a workspace sees changes.
+
+Each golden in ``goldens/`` is a surface rendered at the commit before the feature (``surfaces.py``). A surface that
+the feature does not touch must render exactly as its golden. The command listings may differ by the new command's
+lines and by nothing else.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from unittest import mock
+
+import pytest
+from test_verification import surfaces
+from test_verification.conftest import FIRST_UNIT, VerificationWorkspace
+
+from devbench.config_loader import RuntimeConfig, VerificationConfig, load_runtime_config
+
+NEW_COMMANDS = ("run-verification",)
+LISTING_GOLDENS = ("usage.txt", "help.txt")
+UNKNOWN_COMMAND_GOLDEN = "unknown-command.txt"
+AVAILABLE_PREFIX = "Available: "
+CONFIG_GOLDENS = ("runtime-config.json", "sample-config.json")
+EXACT_GOLDENS = tuple(
+    name for name in surfaces.RENDERERS if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS)
+)
+NEW_CONFIG_FIELDS = ("verification",)
+PLUGIN_ROOT = surfaces.tree_root() / "plugin" / "devbench-orchestrate"
+PINNED_PROMPTS = (PLUGIN_ROOT / "agents", PLUGIN_ROOT / "skills" / "orchestrate" / "SKILL.md")
+FEATURE_STRINGS = ("run-verification", "verification-records", "VERIFICATION_RUN")
+
+
+def test_every_golden_file_has_a_renderer_and_the_reverse() -> None:
+    on_disk = {path.name for path in surfaces.GOLDENS_DIR.iterdir()}
+    assert on_disk == set(surfaces.RENDERERS)
+
+
+@pytest.mark.parametrize("name", EXACT_GOLDENS)
+def test_a_surface_renders_exactly_as_it_did_before_the_feature(name: str, golden: Callable[[str], str]) -> None:
+    assert surfaces.RENDERERS[name]() == golden(name)
+
+
+@pytest.mark.parametrize("name", LISTING_GOLDENS)
+def test_the_command_listing_differs_only_by_the_new_command_lines(name: str, golden: Callable[[str], str]) -> None:
+    before = set(golden(name).splitlines())
+    now = set(surfaces.RENDERERS[name]().splitlines())
+    assert before - now == set()
+    assert all(line.startswith(tuple(f"  {command} " for command in NEW_COMMANDS)) for line in now - before)
+
+
+def test_the_unknown_command_output_differs_only_by_the_new_command_names(golden: Callable[[str], str]) -> None:
+    def split(text: str) -> tuple[list[str], set[str]]:
+        lines = text.splitlines()
+        (available,) = (line for line in lines if line.startswith(AVAILABLE_PREFIX))
+        others = [line for line in lines if line != available]
+        return others, set(available.removeprefix(AVAILABLE_PREFIX).split(", "))
+
+    others_before, names_before = split(golden(UNKNOWN_COMMAND_GOLDEN))
+    others_now, names_now = split(surfaces.RENDERERS[UNKNOWN_COMMAND_GOLDEN]())
+    assert others_now == others_before
+    assert names_before - names_now == set()
+    assert names_now - names_before <= set(NEW_COMMANDS)
+
+
+def test_the_new_command_is_listed() -> None:
+    listed = surfaces.RENDERERS["usage.txt"]().splitlines()
+
+    assert [line for line in listed if line.startswith("  run-verification ")] != []
+
+
+@pytest.mark.parametrize(
+    ("name", "render"),
+    [
+        ("runtime-config.json", surfaces.render_default_runtime_config),
+        ("sample-config.json", surfaces.render_sample_runtime_config),
+    ],
+)
+def test_the_config_snapshots_equal_the_baseline_apart_from_the_new_field(
+    name: str, render: Callable[..., str], golden: Callable[[str], str]
+) -> None:
+    assert render(ignore=NEW_CONFIG_FIELDS) == golden(name)
+
+
+def test_the_sample_config_leaves_verification_off() -> None:
+    sample = load_runtime_config(surfaces.tree_root() / "sample-config.yaml", {})
+
+    assert sample.verification == VerificationConfig() == RuntimeConfig().verification
+    assert sample.verification.enabled is False
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    """Every file under ``root`` by relative path, with a digest of its bytes."""
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])
+def test_a_disabled_run_verification_spawns_nothing_and_creates_nothing(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    tmp_path: Path,
+    configured: str,
+) -> None:
+    prepared = make_workspace(section=configured == "disabled-with-tiers", enabled=False, fast=["true"])
+    before = snapshot(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a child process was started")
+
+    with (
+        mock.patch("subprocess.Popen", refuse),
+        mock.patch("devbench.cli.run_command", refuse),
+        mock.patch("devbench.verification.state.run_command", refuse),
+    ):
+        result = run_cli(prepared, "run-verification", FIRST_UNIT, "--tier", "full")
+
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
+    assert snapshot(tmp_path) == before
+    assert not (prepared.workspace.root / ".devbench").exists()
+
+
+@pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])
+def test_with_the_feature_off_the_marker_tag_is_refused_beside_the_old_sentence(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    configured: str,
+) -> None:
+    prepared = make_workspace(section=configured == "disabled-with-tiers", enabled=False, fast=["true"])
+    before = prepared.comments
+
+    result = run_cli(prepared, "log-comment", "executor", FIRST_UNIT, "see [VERIFICATION_RUN] for the result")
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert (
+        "contains a bracketed phase tag (e.g. '[RED_OBSERVED]'); agent-supplied text cannot embed TDD phase markers."
+        in result.stderr
+    )
+    assert result.stderr.endswith(" The verification marker '[VERIFICATION_RUN]' is rejected the same way.\n")
+    assert prepared.comments == before
+
+
+@pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])
+def test_with_the_feature_off_config_resolve_lists_and_accepts_the_new_field(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    golden: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str,
+) -> None:
+    prepared = make_workspace(section=configured == "disabled-with-tiers", enabled=False, fast=["true"])
+    workspace = prepared.workspace
+    monkeypatch.setattr("devbench.config.RUNTIME_CONFIG", load_runtime_config(workspace.config_file, workspace.env))
+    valid = ", ".join(sorted([*json.loads(golden("runtime-config.json")), *NEW_CONFIG_FIELDS]))
+
+    listed = run_cli(prepared, "config-resolve", "")
+    unknown = run_cli(prepared, "config-resolve", "no_such_field")
+    resolved = run_cli(prepared, "config-resolve", *NEW_CONFIG_FIELDS)
+
+    assert (listed.exit_code, listed.stdout) == (1, "")
+    assert listed.stderr == f"ERROR: config-resolve requires at least one field name. Valid fields: {valid}\n"
+    assert (unknown.exit_code, unknown.stdout) == (1, "")
+    assert unknown.stderr == f"ERROR: unknown config field(s): no_such_field. Valid fields: {valid}\n"
+    assert resolved.exit_code == 0
+    assert json.loads(resolved.stdout)["verification"]["enabled"] is False
+
+
+def prompts_mentioning_the_feature(paths: tuple[Path, ...]) -> list[str]:
+    """``<file>: <string>`` for every feature string that a prompt file (or a file under a prompt directory) holds."""
+    files = [file for path in paths for file in ([path] if path.is_file() else sorted(path.rglob("*.md")))]
+    return [
+        f"{file.name}: {text}" for file in files for text in FEATURE_STRINGS if text in file.read_text(encoding="utf-8")
+    ]
+
+
+def test_the_agent_prompts_and_the_orchestrate_skill_do_not_mention_the_feature() -> None:
+    assert all(path.exists() for path in PINNED_PROMPTS)
+
+    assert prompts_mentioning_the_feature(PINNED_PROMPTS) == []
+
+
+@pytest.mark.parametrize("text", FEATURE_STRINGS)
+def test_the_pin_finds_each_feature_string_in_a_copy_of_the_prompts(text: str, tmp_path: Path) -> None:
+    agents = tmp_path / "agents"
+    shutil.copytree(PINNED_PROMPTS[0], agents)
+    skill = tmp_path / "SKILL.md"
+    shutil.copyfile(PINNED_PROMPTS[1], skill)
+    assert prompts_mentioning_the_feature((agents, skill)) == []
+
+    with (agents / "review_team" / "test-reviewer.md").open("a", encoding="utf-8") as handle:
+        handle.write(f"\nRun {text} first.\n")
+
+    assert prompts_mentioning_the_feature((agents, skill)) == [f"test-reviewer.md: {text}"]
+    with skill.open("a", encoding="utf-8") as handle:
+        handle.write(f"\nRun {text} first.\n")
+    assert prompts_mentioning_the_feature((agents, skill)) == [f"test-reviewer.md: {text}", f"SKILL.md: {text}"]

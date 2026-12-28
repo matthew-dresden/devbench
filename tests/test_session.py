@@ -510,7 +510,7 @@ class TestFlockBacklog:
     def test_unexpected_os_error_propagates(self, workspace: Path) -> None:
         """OSError from fcntl.flock that is not BlockingIOError propagates."""
         with patch(
-            "devbench.session.fcntl.flock",
+            "devbench.utils.locking.fcntl.flock",
             side_effect=OSError(errno.EBADF, "Bad file descriptor"),
         ):
             with pytest.raises(OSError, match="Bad file descriptor"):

@@ -1488,3 +1488,131 @@ BROKER_SCAN_REFS_NAMESPACE: str = "refs/devbench/scan"
 
 # The remote the broker pushes to, built from the canonical `org/repo` name and never read from a checkout.
 GITHUB_REMOTE_URL_TEMPLATE: str = "https://github.com/{repo}.git"
+
+# ---------------------------------------------------------------------------
+# Verification: run each declared tier once per code state, and keep the result as a record.
+# ---------------------------------------------------------------------------
+
+# The tiers a workspace can declare. `full` is required wherever verification is enabled.
+VERIFICATION_TIER_FAST: str = "fast"
+VERIFICATION_TIER_FULL: str = "full"
+VERIFICATION_TIERS: tuple[str, ...] = (VERIFICATION_TIER_FAST, VERIFICATION_TIER_FULL)
+
+# A `verification.key_files` entry names one file, so it holds none of these glob characters.
+VERIFICATION_KEY_FILE_GLOB_CHARACTERS: str = "*?["
+
+# The directory the workspace keeps its own state in, and the file the plugin hooks log to, beside it. Neither is
+# part of a repository's code, so a code state leaves both out wherever they sit inside the repository.
+WORKSPACE_STATE_DIR_NAME: str = ".devbench"
+HOOK_LOG_FILENAME: str = "hook-logs.jsonl"
+
+# Seconds each git command that computes a code state may run.
+VERIFICATION_GIT_TIMEOUT_SECONDS: int = 120
+
+# The variable git reads its index file from. It is set only in the environment of the git commands that compute a
+# code state, which point it at a private copy of the real index; the process environment is never changed.
+VERIFICATION_INDEX_ENV_VAR: str = "GIT_INDEX_FILE"
+
+# A git pathspec that keeps one path out of `git add -A`: a literal one for a path devbench owns, a glob for a
+# declared `verification.exclude` entry.
+VERIFICATION_EXCLUDE_LITERAL_TEMPLATE: str = ":(exclude,literal){path}"
+VERIFICATION_EXCLUDE_GLOB_TEMPLATE: str = ":(exclude,glob){pattern}"
+
+# Version of the composition of a verification key. Any change to what the key hashes raises it, so a record made
+# under another composition never matches silently.
+VERIFICATION_KEY_VERSION: int = 1
+
+# Version of the layout and fields of a verification record. A reader refuses a record of any other version.
+VERIFICATION_RECORD_VERSION: int = 1
+
+# Workspace-relative directory that holds one subdirectory per key. Each holds the key's `lock` file, its
+# `running.json` marker while a run is live, and for every attempt `NNNN.json` (the record) and `NNNN.log`.
+VERIFICATION_RECORDS_DIR_NAME: str = ".devbench/verification-records"
+VERIFICATION_LOCK_FILE_NAME: str = "lock"
+VERIFICATION_RUNNING_FILE_NAME: str = "running.json"
+VERIFICATION_RECORD_SUFFIX: str = ".json"
+VERIFICATION_LOG_SUFFIX: str = ".log"
+VERIFICATION_SEQUENCE_WIDTH: int = 4
+
+# Mode of a record file: written once and never rewritten, so no write bit is left on it.
+VERIFICATION_RECORD_FILE_MODE: int = 0o444
+# Modes of what only the user who ran the tier needs: a key directory and a log, which holds the commands' output.
+VERIFICATION_DIRECTORY_MODE: int = 0o700
+VERIFICATION_LOG_FILE_MODE: int = 0o600
+# The largest process group id or attempt number that a running marker may name: a C int, what `killpg` accepts.
+VERIFICATION_ID_MAX: int = 2**31 - 1
+
+# What a run ended as. `aborted` means it proved nothing, so it never satisfies a consumer.
+VERIFICATION_RESULT_PASS: str = "pass"
+VERIFICATION_RESULT_FAIL: str = "fail"
+VERIFICATION_RESULT_ABORTED: str = "aborted"
+VERIFICATION_RESULTS: tuple[str, ...] = (
+    VERIFICATION_RESULT_PASS,
+    VERIFICATION_RESULT_FAIL,
+    VERIFICATION_RESULT_ABORTED,
+)
+
+# Why a run was aborted.
+VERIFICATION_ABORT_TIMEOUT: str = "timeout"
+VERIFICATION_ABORT_STATE_CHANGED: str = "state_changed"
+VERIFICATION_ABORT_RUNNER_DIED: str = "runner_died"
+VERIFICATION_ABORT_INTERRUPTED: str = "interrupted"
+VERIFICATION_ABORT_CRASHED: str = "crashed"
+VERIFICATION_ABORT_REASONS: tuple[str, ...] = (
+    VERIFICATION_ABORT_TIMEOUT,
+    VERIFICATION_ABORT_STATE_CHANGED,
+    VERIFICATION_ABORT_RUNNER_DIED,
+    VERIFICATION_ABORT_INTERRUPTED,
+    VERIFICATION_ABORT_CRASHED,
+)
+
+# Seconds between two looks at what a run waits for: a process group told to stop, or a lock another run holds.
+VERIFICATION_POLL_SECONDS: float = 0.05
+# Seconds a process group gets to stop after SIGTERM before it is sent SIGKILL.
+VERIFICATION_KILL_GRACE_SECONDS: int = 10
+
+# Most paths a record lists as the cause when a run changed the code state it ran against.
+VERIFICATION_DRIFT_PATHS_MAX: int = 20
+# Seconds a caller waits for the run of another caller beyond that run's own time bound, before it reports "running".
+VERIFICATION_WAIT_GRACE_SECONDS: int = 60
+
+# The distribution name of this package. A verification record names the version of it that made the record.
+PACKAGE_NAME: str = "devbench"
+
+# What `run-verification` exits with. 0 and 1 are the contract of every command (1 is a failed tier or a refusal);
+# 2 is bad arguments, as everywhere else; 3 and 4 are this command's own.
+VERIFICATION_EXIT_PASS: int = 0
+VERIFICATION_EXIT_FAIL: int = 1
+VERIFICATION_EXIT_USAGE: int = 2
+VERIFICATION_EXIT_ABORTED: int = 3
+VERIFICATION_EXIT_RUNNING: int = 4
+# What `run-verification` prints as the verification line when another caller's run was still going at the end of
+# the wait, so there is no result to print.
+VERIFICATION_STATUS_RUNNING: str = "running"
+
+# The last lines of a record's log that `run-verification` prints after the block, under the header line.
+VERIFICATION_LOG_TAIL_LINES: int = 50
+VERIFICATION_LOG_TAIL_HEADER: str = "--- log tail ---"
+# How much of a key `run-verification` prints and the marker carries; the record directory has the whole key.
+VERIFICATION_KEY_DISPLAY_LENGTH: int = 12
+
+# The line `run-verification` appends to the unit's comments for every result it returns (ran, cached or shared). It is
+# a convenience for readers; the record is the evidence. `log-tdd`, `log-comment` and `log-verdict` refuse agent text
+# that contains the tag.
+VERIFICATION_MARKER_TAG: str = "VERIFICATION_RUN"
+VERIFICATION_MARKER_TEMPLATE: str = (
+    "[{tag}] key={key} tier={tier} result={result} duration={duration:.1f}s cached={cached} waited={waited:.1f}s"
+)
+
+# Text that `run-verification` prints for a result that needs one.
+VERIFICATION_DRIFT_HINT: str = (
+    "a command rewrote tracked files or created unignored files: ignore them or declare verification.exclude"
+)
+VERIFICATION_RUNNING_HINT: str = (
+    "another caller's run of this code state had not finished when the wait ended; call again to wait for it"
+)
+VERIFICATION_REFETCH_HINT_TEMPLATE: str = "run-verification {unit_id} --tier {tier} --no-cache runs it again"
+
+# One sentence, repeated where text is read at the point of use (the schema description of `verification` and the
+# `run-verification` help); docs/verification.md says the rest, once.
+VERIFICATION_AUDIT_CLAUSE: str = "A record is audit evidence, not tamper-proof: see docs/verification.md."

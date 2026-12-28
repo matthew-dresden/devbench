@@ -22,6 +22,7 @@ as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, whi
 - [Changes made while a tier runs](#changes-made-while-a-tier-runs)
 - [The command and its marker](#the-command-and-its-marker)
 - [How judges read a record](#how-judges-read-a-record)
+- [Before every commit](#before-every-commit)
 - [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
 - [Limits](#limits)
 
@@ -253,6 +254,81 @@ name split by quotes or a backslash, a shell variable, or a command that does no
 (`rm -r .devbench`, `mv .devbench ...`) is not recognised, and the `NotebookEdit` tool is not hooked. The guard stops a
 slip, and what it leaves open is part of [what a record is not](#audit-evidence-not-tamper-proof).
 
+## Before every commit
+
+With verification enabled for a repository, `git-ops` and `git-ops-finalize` check the tree they are about to commit.
+The check runs in the two commit methods of `GitOpsService`, `commit_and_push` and `commit_local`, after the files are
+staged and before the staged secret scan, the commit and any push. It ensures a record and then decides:
+
+1. The staged tree must equal the worktree tree, computed as [the key computes it](#code-state-and-key). A difference
+   means that some paths are modified but not staged, or are untracked and not ignored, so a record of the worktree tree
+   would not describe the commit. The check refuses, names the first 20 paths that differ and runs nothing.
+2. The `full` tier must have a passing record for that tree. A decisive `pass` is used as it is, which is the record a
+   judge's `run-tests` of the same tree wrote. A decisive `fail` refuses without a run. With nothing decisive the tier
+   runs once, shared with any caller that is already running it, and the outcome decides
+   ([how long a caller waits](cli-reference.md#run-verification)).
+
+At `git-ops-finalize` the check also runs when nothing is left to commit, on the head that the push would upload. It is
+a record hit when every unit was checked at its commit, and otherwise one run of the tier before the push.
+
+The check trusts the record store as every reader of a record does: a record forged well-formed is accepted
+([Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)).
+
+With the feature off for the repository, the check returns before any git command, and nothing changes.
+
+A refusal ends the command with exit 1 and nothing is committed or pushed. The command logs the refusal, prints it to
+standard error and appends it to the unit's comments as one audit line, which the orchestrator reads as a hard failure of
+the step (exit 1 of `git-ops`, see [`cli-reference.md`](cli-reference.md#git-ops)), so a refusal blocks the unit for an
+operator. `git-ops-finalize` has no unit, so its line goes to the most recent unit that is in review or done. The line
+is the tag `[VERIFICATION_REFUSED]`, the phrase of the reason, the facts that apply and, where there is one, a hint:
+
+```
+[VERIFICATION_REFUSED] <phrase>: key=<12 hex> result=<result> abort_reason=<reason> log=<log> paths=[<json list>]. hint: <hint>
+```
+
+The phrases and the text of the hint are fixed. A path is written as JSON, and nothing a record or another error
+quotes is copied into the line; the log of the orchestrator, which the command also writes to standard error, holds the
+exception text of a `request`, `state` or `record` refusal, as one escaped line. The eight reasons:
+
+| Reason | Phrase | When |
+|--------|--------|------|
+| `request` | verification could not be set up for this repository | The request could not be made: the `full` tier is not declared, or the checkout could not be resolved. |
+| `state` | the code state could not be computed | git failed, the index has unmerged paths, or a key file is not a regular file or cannot be read. |
+| `record` | a record of this code state could not be read | The records directory holds a record, a marker or a log that devbench cannot read ([details](#records)). |
+| `unstaged` | the staged tree is not the tree that was verified: these paths differ | The staged tree is not the worktree tree: a unit commit stages only the paths of its Changes Manifest, so the paths are outside it. The hint is to remove the paths, ignore them in a local exclude file or declare `verification.exclude`. |
+| `moved` | the code state changed while the record was being made | The key of the outcome is not the key of the tree that was checked. |
+| `failed` | the full tier failed for this tree | The decisive record is a `fail`. The hint says how to run it again. |
+| `aborted` | the run of the full tier for this tree was aborted | The attempt ended `aborted`, for one of the reasons in [the records table](#records). |
+| `running` | another run of the full tier for this tree had not finished when the wait ended | Another caller's run of the key was still going when the wait ended; call again to wait for it. |
+
+A `failed` or `aborted` refusal names the key, the result and the log of the record, and its hint is the command that
+runs the tier again: `run-verification <unit-id> --tier full --no-cache`. An `aborted` record of `state_changed` gets
+the hint to ignore the files or declare `verification.exclude`, because a command of the tier wrote into the repository.
+A run artifact that the tier leaves in the checkout is drift of that kind, and the remedy is to ignore it or exclude
+it. A SIGTERM or SIGINT that reaches the command while the tier runs for it stops the whole process group and is
+recorded `aborted` with `interrupted`, so the command refuses with the `aborted` reason; it does not end with a
+traceback. A log is unredacted, as [the limits](#limits) say. How a refusal is read and cleared is in
+[the FAQ](faq.md#my-task-blocked-at-git-ops-with-verification_refused----what-do-i-do).
+
+The key is the key that `run-tests` uses for the `full` tier, so a commit costs no run when the staged tree is the tree
+a judge read and `commands`, `key_files` and `exclude` have not changed since. It costs one run when they did, or when
+the tree differs. A fix round after the judges makes a new tree, and each of these makes a new key: an executor retry,
+the inline orphan cleanup, a tool that rewrites files, and a raise of `key_version`. Because [the key](#code-state-and-key)
+keeps the staged version of a tracked path under an `exclude` glob, staging an edit of a tracked path under an `exclude`
+glob changes the key, so the commit costs one fresh run. An untracked file or an unstaged edit under a glob is left out
+of both trees, so it is no difference, and no record proves anything about it.
+
+Every request of the check carries the unit label `git-ops`, for both commands, so the `unit_id` of the record and the unit of
+its `running.json` is `git-ops`, not the id of the unit that is committing. The check prints nothing and writes no
+`[VERIFICATION_RUN]` marker: the record, and the log of a run it started, are what it leaves, and a refusal is the one
+line above. It installs a handler for SIGINT and SIGTERM around the record step only, and only in the main thread.
+
+The two methods are not the only places that commit. Three commits do not go through them: the orphan cleanup chore
+commit, the fixup commit and the autosquash of the secret fold, and the commit of the parent submodule pointer. In
+deferred mode the check of the branch head at `git-ops-finalize` covers them; in standard mode the next
+`commit_and_push` of the unit checks the tree that results. What each mode does around the check is in
+[`git-ops-modes.md`](git-ops-modes.md#verification-before-every-commit).
+
 ## Audit evidence, not tamper-proof
 
 <!-- canonical-sentences:start -->
@@ -296,3 +372,17 @@ Other places carry only the first sentence, shortened to a clause, where the tex
 - **Platform.** POSIX hosts only (file locks and process groups). Exercised on Linux only; the lowest git version that
   works is not established.
 - **Unbounded growth.** Records and logs are never pruned by devbench.
+- **Shared checkout.** The worktree tree holds every unit's edits in a checkout that more than one unit uses. While
+  another unit's edits are modified but not staged, this unit's commit is refused with the `unstaged` reason and the
+  paths, because the tree that would be committed is not the tree that was verified. The remedies are to wait for that
+  unit, or to declare `verification.exclude` for output that is not code.
+- **Order of the checks.** The check runs before the staged secret scan, so the full tier runs on staged content that
+  the scan has not seen. A secret finding there makes a new tree, a new key and one more run, after the executor
+  removes the secret.
+- **A hook that changes the index.** A `pre-commit` hook that restages or rewrites files changes the tree after the check
+  has verified it, and the commit is then a tree that no record covers. The check does not run hooks and cannot see them.
+- **A command of the tier that changes the index.** The check compares the staged tree with the worktree tree once,
+  before the record is ensured, and the key holds the worktree tree, not the staged tree. A command of the tier that
+  unstages a path afterwards (for example `git rm --cached` of a file that stays on disk) changes neither the worktree
+  tree nor the key, so the record stays a `pass` and the commit that follows can hold a staged tree that no record
+  covers. The check does not take the staged tree again.

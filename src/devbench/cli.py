@@ -303,6 +303,7 @@ from devbench.constants import (
     TDD_PHASE_ORCHESTRATOR_ONLY_MESSAGE_TEMPLATE,
     TDD_PHASE_RED_OBSERVED,
     VALID_TDD_PHASES,
+    VERIFICATION_ABORT_STATE_CHANGED,
     VERIFICATION_AUDIT_CLAUSE,
     VERIFICATION_DRIFT_HINT,
     VERIFICATION_ERROR_CODE_STATE,
@@ -317,6 +318,12 @@ from devbench.constants import (
     VERIFICATION_MARKER_TAG,
     VERIFICATION_RECORDS_DIR_NAME,
     VERIFICATION_REFETCH_HINT_TEMPLATE,
+    VERIFICATION_REFUSAL_ABORTED,
+    VERIFICATION_REFUSAL_FAILED,
+    VERIFICATION_REFUSAL_PHRASES,
+    VERIFICATION_REFUSAL_RUNNING,
+    VERIFICATION_REFUSAL_UNSTAGED,
+    VERIFICATION_REFUSED_TAG,
     VERIFICATION_RESULT_ABORTED,
     VERIFICATION_RESULT_FAIL,
     VERIFICATION_RESULT_PASS,
@@ -324,6 +331,8 @@ from devbench.constants import (
     VERIFICATION_STATUS_RUNNING,
     VERIFICATION_TIER_FULL,
     VERIFICATION_TIERS,
+    VERIFICATION_UNIT_ID_PLACEHOLDER,
+    VERIFICATION_UNSTAGED_HINT,
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
@@ -369,10 +378,12 @@ from devbench.scope import (
 from devbench.session import ClaimRaceError, Session, SessionRegistry, detect_scope_overlap, flock_backlog
 from devbench.utils.io import atomic_write_text
 from devbench.utils.process import run_command
+from devbench.verification.commit_check import VerificationRefusal
 from devbench.verification.lookup import look_up, unavailable
+from devbench.verification.request import build_request
 from devbench.verification.runner import raise_on_termination
 from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
-from devbench.verification.state import CodeStateError, devbench_owned_paths, resolve_toplevel
+from devbench.verification.state import CodeStateError
 from devbench.verification.store import RecordStore, VerificationStoreError
 
 __all__ = ["_format_duration", "green_green_observed_satisfied", "red_gate_satisfied"]
@@ -4872,29 +4883,18 @@ def _build_verification_request(
 
     Nothing is printed: the caller decides what the refusal means.
     """
-    settings = get_effective_verification(canonical_repo, RUNTIME_CONFIG)
-    if not settings.enabled:
-        return f"verification is not enabled for {canonical_repo}"
-    declared = settings.tiers.get(tier)
-    if declared is None:
-        return f"verification tier '{tier}' is not declared for {canonical_repo}"
-    try:
-        toplevel = resolve_toplevel(repo_path)
-    except CodeStateError as exc:
-        return str(exc)
-    owned = devbench_owned_paths(toplevel, WORKSPACE_ROOT, BACKLOG_ROOT, BACKLOG_INDEX, _resolve_log_file_path())
-    return VerificationRequest(
-        repo=canonical_repo,
+    return build_request(
+        unit.id,
+        canonical_repo,
+        repo_path,
         tier=tier,
-        unit_id=unit.id,
-        checkout_path=repo_path,
-        toplevel=toplevel,
-        owned_paths=tuple(owned),
-        commands=declared.commands,
-        key_files=settings.key_files,
-        exclude=settings.exclude,
-        timeout_seconds=TEST_TIMEOUT if declared.timeout_seconds is None else declared.timeout_seconds,
         no_cache=no_cache,
+        runtime_config=RUNTIME_CONFIG,
+        workspace_root=WORKSPACE_ROOT,
+        backlog_root=BACKLOG_ROOT,
+        backlog_index=BACKLOG_INDEX,
+        log_file=_resolve_log_file_path,
+        default_timeout_seconds=TEST_TIMEOUT,
     )
 
 
@@ -6979,6 +6979,10 @@ def cmd_git_ops(unit_id: str) -> int:
     request text exits 1 with ``[SECRET_SCAN_BLOCKED]`` (the executor cannot fix backlog text), and a scanner that
     is missing or cannot be trusted exits 1 with ``[SECRET_SCAN_ERROR]``. Nothing is pushed in any of these cases.
 
+    With verification enabled for the repo, the staged tree must also have a passing full-tier record before anything
+    is committed; a tree without one exits 1 with ``[VERIFICATION_REFUSED]`` and nothing is committed or pushed
+    (docs/verification.md, "Before every commit").
+
     Used by the orchestrate skill after all review judges have passed.
     """
     unit, canonical_repo, repo_path = _resolve_git_ops_context(unit_id)
@@ -6988,6 +6992,8 @@ def cmd_git_ops(unit_id: str) -> int:
         return _route_secret_findings(unit_id, _resolve_unit_file(unit), exc)
     except secret_scan.SecretScanProblem as exc:
         return _report_secret_scan_outcome(exc, _resolve_unit_file(unit))
+    except VerificationRefusal as exc:
+        return _report_verification_refusal(exc, _resolve_unit_file(unit), unit_id)
 
 
 #: One audit comment: ``[<time>] [<agent or judge>/<name>] <message>``; the message is the ``message`` group.
@@ -7088,6 +7094,60 @@ def _report_secret_scan_outcome(
         message = f"{SECRET_SCAN_BLOCKED_TAG} source={exc.source}: {secret_scan.format_findings(exc.findings)}"
         return _record_git_ops_refusal(wu_file, message)
     return _record_git_ops_refusal(wu_file, f"[SECRET_SCAN_ERROR] {exc}", level=logging.ERROR)
+
+
+def _verification_refusal_hint(exc: VerificationRefusal, unit_id: str | None) -> str | None:
+    """What to do about a refusal, in the words ``run-verification`` uses; ``None`` when there is nothing to add.
+
+    A record is keyed by repository, tier and tree, so ``run-verification`` for any unit of the repository reaches the
+    same key; the hint names the unit when there is one.
+    """
+    if exc.reason == VERIFICATION_REFUSAL_UNSTAGED:
+        return VERIFICATION_UNSTAGED_HINT
+    if exc.reason == VERIFICATION_REFUSAL_RUNNING:
+        return VERIFICATION_RUNNING_HINT
+    if exc.abort_reason == VERIFICATION_ABORT_STATE_CHANGED:
+        return VERIFICATION_DRIFT_HINT
+    if exc.reason in (VERIFICATION_REFUSAL_FAILED, VERIFICATION_REFUSAL_ABORTED):
+        return VERIFICATION_REFETCH_HINT_TEMPLATE.format(
+            command="run-verification", unit_id=unit_id or VERIFICATION_UNIT_ID_PLACEHOLDER, tier=VERIFICATION_TIER_FULL
+        )
+    return None
+
+
+def _verification_refusal_message(exc: VerificationRefusal, unit_id: str | None) -> str:
+    """The text of a refusal: the tag, the fixed phrase of its reason, the facts it holds and a hint.
+
+    It is built from the phrases and the fields of the refusal only, never from the text of an exception or of a
+    record, so nothing a record or a path quotes can reach the audit comment. A path is written as JSON, which keeps a
+    line break or a dash in a file name out of the one-line comment.
+    """
+    facts = [
+        f"{name}={value}"
+        for name, value in (
+            ("key", exc.key),
+            ("result", exc.result),
+            ("abort_reason", exc.abort_reason),
+            ("log", exc.log),
+        )
+        if value is not None
+    ]
+    if exc.paths:
+        facts.append(f"paths={json.dumps(list(exc.paths))}")
+    message = f"{VERIFICATION_REFUSED_TAG} {VERIFICATION_REFUSAL_PHRASES[exc.reason]}"
+    if facts:
+        message = f"{message}: {' '.join(facts)}"
+    hint = _verification_refusal_hint(exc, unit_id)
+    return message if hint is None else f"{message}. hint: {hint}"
+
+
+def _report_verification_refusal(exc: VerificationRefusal, wu_file: Path | None, unit_id: str | None) -> int:
+    """Record that the check before a commit refused the tree, and return exit code 1.
+
+    Logged, printed to stderr and appended to *wu_file* as an audit comment when there is a unit to attach it to, as
+    every ``git-ops`` refusal is. ``unit_id`` is the unit for the hint, ``None`` for ``git-ops-finalize``.
+    """
+    return _record_git_ops_refusal(wu_file, _verification_refusal_message(exc, unit_id))
 
 
 def _route_secret_findings(unit_id: str, wu_file: Path | None, exc: secret_scan.SecretFindings) -> int:
@@ -7921,6 +7981,10 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     exits 1 with ``[SECRET_SCAN_BLOCKED]`` or ``[SECRET_SCAN_ERROR]``: finalize has no unit to send
     a finding back to, so a human acts on it. The audit comment goes on the most recent active unit.
 
+    With verification enabled for the repo, the branch head must have a passing full-tier record before it is pushed;
+    without one the command exits 1 with ``[VERIFICATION_REFUSED]`` on the most recent active unit and nothing is
+    pushed (docs/verification.md, "Before every commit").
+
     Arguments:
         repo_name: Repository name (short or fully-qualified).
     """
@@ -7928,6 +7992,8 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
         return _run_git_ops_finalize(repo_name)
     except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
         return _report_secret_scan_outcome(exc, _most_recent_active_unit_file())
+    except VerificationRefusal as exc:
+        return _report_verification_refusal(exc, _most_recent_active_unit_file(), None)
 
 
 def _most_recent_active_unit_file() -> Path | None:

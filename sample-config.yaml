@@ -667,6 +667,7 @@ skills:
 # as `sh -c '...'`. The full tier is required wherever verification is enabled.
 # A record is audit evidence, not tamper-proof: see docs/verification.md.
 #   enabled: turn verification on (default false).
+#     It also requires a passing full tier record before each commit: see docs/verification.md.
 #   tiers.<fast|full>.commands: commands run in order; the first non-zero
 #     exit ends the tier.
 #   tiers.<fast|full>.timeout_seconds: seconds the whole tier may run before it

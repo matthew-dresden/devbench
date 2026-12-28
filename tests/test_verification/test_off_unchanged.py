@@ -6,11 +6,15 @@ command listings may differ by the new command's lines and by nothing else, and 
 as long as its old text stays its head. The other visible changes with the feature off are pinned where they are
 described: the marker refusal, ``config-resolve`` and the new command below; the arguments after the unit id of
 ``run-tests`` in ``test_run_tests_reader.py``; the guard in ``tests/unit/test_guard_verification_evidence.py``.
+
+The check that ``git-ops`` and ``git-ops-finalize`` make before a commit adds no visible change with the feature off.
+The calls of the two commit methods are goldens too (``git-ops-*.txt``): every ``git`` call and every command they
+run, in order, with the repository they leave. They are rendered under each way of being off, which must give the same
+text, and a child process, a lock, a record or a changed byte under the checkout or the workspace is a failure.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 from collections.abc import Callable
@@ -19,9 +23,16 @@ from unittest import mock
 
 import pytest
 from test_verification import surfaces
-from test_verification.conftest import FIRST_UNIT, VerificationWorkspace
+from test_verification.conftest import (
+    FIRST_UNIT,
+    OFF_CONFIGURATIONS,
+    VerificationWorkspace,
+    commit_check_config,
+    snapshot,
+)
 
 from devbench.config_loader import RuntimeConfig, VerificationConfig, load_runtime_config
+from devbench.github import git_ops
 
 NEW_COMMANDS = ("run-verification",)
 LISTING_GOLDENS = ("usage.txt", "help.txt")
@@ -35,6 +46,16 @@ EXACT_GOLDENS = tuple(
     if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS, *HEAD_GOLDENS)
 )
 NEW_CONFIG_FIELDS = ("verification",)
+COMMIT_GOLDENS = (
+    "git-ops-commit-local-staged.txt",
+    "git-ops-commit-local-clean.txt",
+    "git-ops-commit-and-push-staged.txt",
+    "git-ops-commit-and-push-finalize.txt",
+    "git-ops-commit-and-push-origin-absent.txt",
+    "git-ops-commit-and-push-origin-behind.txt",
+    "git-ops-commit-and-push-origin-current.txt",
+)
+DEFERRED_GOLDEN = "git-ops-deferred.txt"
 PLUGIN_ROOT = surfaces.tree_root() / "plugin" / "devbench-orchestrate"
 PINNED_PROMPTS = (PLUGIN_ROOT / "agents", PLUGIN_ROOT / "skills" / "orchestrate" / "SKILL.md")
 FEATURE_STRINGS = ("run-verification", "verification-records", "VERIFICATION_RUN")
@@ -48,6 +69,22 @@ def test_every_golden_file_has_a_renderer_and_the_reverse() -> None:
 @pytest.mark.parametrize("name", EXACT_GOLDENS)
 def test_a_surface_renders_exactly_as_it_did_before_the_feature(name: str, golden: Callable[[str], str]) -> None:
     assert surfaces.RENDERERS[name]() == golden(name)
+
+
+def test_the_calls_of_the_commit_methods_and_of_deferred_git_ops_are_exact_goldens() -> None:
+    assert {*COMMIT_GOLDENS, DEFERRED_GOLDEN} == {name for name in surfaces.RENDERERS if name.startswith("git-ops-")}
+    assert {*COMMIT_GOLDENS, DEFERRED_GOLDEN} <= set(EXACT_GOLDENS)
+
+
+@pytest.mark.parametrize("configured", OFF_CONFIGURATIONS)
+@pytest.mark.parametrize("name", COMMIT_GOLDENS)
+def test_the_commit_methods_make_the_same_calls_in_every_way_of_being_off(
+    name: str, configured: str, golden: Callable[[str], str]
+) -> None:
+    with mock.patch.object(
+        git_ops, "RUNTIME_CONFIG", commit_check_config(commands=("false",), **OFF_CONFIGURATIONS[configured])
+    ):
+        assert surfaces.RENDERERS[name]() == golden(name)
 
 
 def sections_of(rendering: str) -> tuple[str, str, str]:
@@ -114,15 +151,6 @@ def test_the_sample_config_leaves_verification_off() -> None:
     assert sample.verification.enabled is False
 
 
-def snapshot(root: Path) -> dict[str, str]:
-    """Every file under ``root`` by relative path, with a digest of its bytes."""
-    return {
-        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
-
-
 @pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])
 def test_a_disabled_run_verification_spawns_nothing_and_creates_nothing(
     make_workspace: Callable[..., VerificationWorkspace],
@@ -147,6 +175,32 @@ def test_a_disabled_run_verification_spawns_nothing_and_creates_nothing(
     assert result.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
     assert snapshot(tmp_path) == before
     assert not (prepared.workspace.root / ".devbench").exists()
+
+
+@pytest.mark.parametrize("configured", OFF_CONFIGURATIONS)
+def test_with_the_feature_off_the_check_before_a_commit_spawns_nothing_and_creates_nothing(
+    tmp_repo_dir: Path, tmp_path: Path, configured: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = commit_check_config(commands=("false",), **OFF_CONFIGURATIONS[configured])
+    before = snapshot(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a child process was started")
+
+    with (
+        mock.patch.object(git_ops, "RUNTIME_CONFIG", config),
+        mock.patch.object(git_ops, "WORKSPACE_ROOT", workspace),
+        mock.patch("subprocess.Popen", refuse),
+        mock.patch("devbench.verification.state.run_command", refuse),
+        mock.patch("devbench.verification.service.run_commands", refuse),
+        mock.patch("devbench.verification.commit_check.raise_on_termination", refuse),
+    ):
+        git_ops.GitOpsService()._require_verified_tree(surfaces.REPO, tmp_repo_dir)
+
+    assert snapshot(tmp_path) == before
+    assert not (workspace / ".devbench").exists()
 
 
 @pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])

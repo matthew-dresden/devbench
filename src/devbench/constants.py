@@ -1623,3 +1623,33 @@ VERIFICATION_REFETCH_HINT_TEMPLATE: str = "{command} {unit_id} --tier {tier} --n
 # One sentence, repeated where text is read at the point of use (the schema description of `verification` and the
 # `run-verification` help); docs/verification.md says the rest, once.
 VERIFICATION_AUDIT_CLAUSE: str = "A record is audit evidence, not tamper-proof: see docs/verification.md."
+
+# The check that git operations run before every commit (docs/verification.md, "Before every commit"). Every request it
+# makes carries one label as its unit, because the commit methods have no unit; the tag begins the audit comment of a
+# refusal. A refusal has one of eight reasons, and each has one fixed phrase: no phrase holds text of a record, a path
+# or an exception.
+VERIFICATION_COMMIT_CHECK_UNIT_ID: str = "git-ops"
+VERIFICATION_REFUSED_TAG: str = "[VERIFICATION_REFUSED]"
+VERIFICATION_REFUSAL_REQUEST: str = "request"
+VERIFICATION_REFUSAL_STATE: str = "state"
+VERIFICATION_REFUSAL_RECORD: str = "record"
+VERIFICATION_REFUSAL_UNSTAGED: str = "unstaged"
+VERIFICATION_REFUSAL_MOVED: str = "moved"
+VERIFICATION_REFUSAL_FAILED: str = "failed"
+VERIFICATION_REFUSAL_ABORTED: str = "aborted"
+VERIFICATION_REFUSAL_RUNNING: str = "running"
+VERIFICATION_REFUSAL_PHRASES: dict[str, str] = {
+    VERIFICATION_REFUSAL_REQUEST: "verification could not be set up for this repository",
+    VERIFICATION_REFUSAL_STATE: VERIFICATION_ERROR_CODE_STATE,
+    VERIFICATION_REFUSAL_RECORD: VERIFICATION_ERROR_RECORD,
+    VERIFICATION_REFUSAL_UNSTAGED: "the staged tree is not the tree that was verified: these paths differ",
+    VERIFICATION_REFUSAL_MOVED: "the code state changed while the record was being made",
+    VERIFICATION_REFUSAL_FAILED: "the full tier failed for this tree",
+    VERIFICATION_REFUSAL_ABORTED: "the run of the full tier for this tree was aborted",
+    VERIFICATION_REFUSAL_RUNNING: "another run of the full tier for this tree had not finished when the wait ended",
+}
+VERIFICATION_UNSTAGED_HINT: str = (
+    "remove the paths, ignore them in a local exclude file or declare verification.exclude"
+)
+# What `git-ops` tells a caller to run to get a fresh run, for a unit it cannot name.
+VERIFICATION_UNIT_ID_PLACEHOLDER: str = "<unit-id>"

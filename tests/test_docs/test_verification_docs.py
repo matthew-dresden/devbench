@@ -32,6 +32,8 @@ CLI_REFERENCE = (DOCS / "cli-reference.md").read_text(encoding="utf-8")
 ARCHITECTURE = (DOCS / "architecture.md").read_text(encoding="utf-8")
 PLUGIN_ARCHITECTURE = (DOCS / "plugin-architecture.md").read_text(encoding="utf-8")
 SAMPLE_CONFIG = (REPO_ROOT / "sample-config.yaml").read_text(encoding="utf-8")
+MODES = (DOCS / "git-ops-modes.md").read_text(encoding="utf-8")
+FAQ = (DOCS / "faq.md").read_text(encoding="utf-8")
 SCHEMA = json.loads((REPO_ROOT / "src" / "devbench" / "config-schema.json").read_text(encoding="utf-8"))
 VERIFICATION_SCHEMA = SCHEMA["properties"]["verification"]
 YAML_HEADING = "## `verification:` -- run each gate once per code state"
@@ -39,6 +41,11 @@ CLI_HEADING = "### `run-verification`"
 RUN_TESTS_HEADING = "### `run-tests`"
 READ_UNIT_HEADING = "### `read-unit`"
 READER_HEADING = "## How judges read a record"
+COMMIT_HEADING = "## Before every commit"
+COMMIT_ANCHOR = "verification.md#before-every-commit"
+MODES_HEADING = "## Verification before every commit"
+MODES_NEXT_HEADING = "## Secret scan before every push"
+FAQ_HEADING = '### My task blocked at git-ops with "[VERIFICATION_REFUSED]" -- what do I do?'
 PLUGIN_ROOT = REPO_ROOT / "plugin" / "devbench-orchestrate"
 GUARD_SCRIPT = PLUGIN_ROOT / "scripts" / "guard-verification-evidence.sh"
 HOOKS_JSON = PLUGIN_ROOT / "hooks" / "hooks.json"
@@ -811,3 +818,186 @@ def test_the_tool_table_of_the_plugin_architecture_page_has_the_flags_of_read_un
     assert not [
         line for line in lines if line.startswith(("| `devbench read-unit <id>` |", "| `devbench run-tests <id>` |"))
     ]
+
+
+def commit_section() -> str:
+    return section(PAGE, COMMIT_HEADING)
+
+
+def test_the_page_has_a_section_before_every_commit_that_the_contents_list_links() -> None:
+    assert COMMIT_HEADING in PAGE.splitlines()
+    assert slug(COMMIT_HEADING) == "before-every-commit"
+    assert "- [Before every commit](#before-every-commit)" in PAGE
+    contents = PAGE.splitlines()
+    assert contents.index("- [How judges read a record](#how-judges-read-a-record)") + 1 == contents.index(
+        "- [Before every commit](#before-every-commit)"
+    )
+
+
+def test_the_tag_and_the_eight_phrases_the_page_gives_are_the_constants() -> None:
+    text = commit_section()
+
+    assert f"`{constants.VERIFICATION_REFUSED_TAG}`" in text
+    rows = table_rows(text)
+    assert list(rows) == list(constants.VERIFICATION_REFUSAL_PHRASES)
+    assert {reason: cells[1] for reason, cells in rows.items()} == constants.VERIFICATION_REFUSAL_PHRASES
+
+
+def test_the_page_names_the_three_commits_made_outside_the_two_commit_methods() -> None:
+    text = one_line(commit_section())
+
+    assert (
+        "Three commits do not go through them: the orphan cleanup chore commit, the fixup commit and the autosquash "
+        "of the secret fold, and the commit of the parent submodule pointer."
+    ) in text
+    assert "In deferred mode the check of the branch head at `git-ops-finalize` covers them" in text
+    assert "in standard mode the next `commit_and_push` of the unit checks the tree that results" in text
+
+
+def test_the_page_states_the_unit_label_and_that_no_marker_is_written_and_that_a_staged_edit_moves_the_key() -> None:
+    text = one_line(commit_section())
+
+    assert f"Every request of the check carries the unit label `{constants.VERIFICATION_COMMIT_CHECK_UNIT_ID}`" in text
+    assert f"The check prints nothing and writes no `[{constants.VERIFICATION_MARKER_TAG}]` marker" in text
+    assert (
+        "staging an edit of a tracked path under an `exclude` glob changes the key, so the commit costs one fresh run"
+        in text
+    )
+
+
+def test_the_limits_name_the_shared_checkout_refusal_and_the_order_of_the_check_and_the_staged_scan() -> None:
+    limits = one_line(section(PAGE, "## Limits"))
+
+    assert "**Shared checkout.**" in limits
+    assert "While another unit's edits are modified but not staged, this unit's commit is refused" in limits
+    assert "**Order of the checks.**" in limits
+    assert (
+        "The check runs before the staged secret scan, "
+        "so the full tier runs on staged content that the scan has not seen"
+    ) in limits
+    assert "A secret finding there makes a new tree, a new key and one more run" in limits
+    assert "**A hook that changes the index.**" in limits
+
+
+def test_the_git_ops_entries_of_the_cli_reference_and_the_modes_page_link_the_section() -> None:
+    for heading in ("### `git-ops`", "### `git-ops-finalize`"):
+        assert f"({COMMIT_ANCHOR})" in section(CLI_REFERENCE, heading)
+    modes = section(MODES, MODES_HEADING)
+    assert f"({COMMIT_ANCHOR})" in modes
+    lines = MODES.splitlines()
+    assert lines.index(MODES_HEADING) < lines.index(MODES_NEXT_HEADING)
+    assert [
+        line for line in lines[lines.index(MODES_HEADING) : lines.index(MODES_NEXT_HEADING)] if line.startswith("## ")
+    ] == [MODES_HEADING]
+    assert f"({COMMIT_ANCHOR})" in ARCHITECTURE
+
+
+def test_the_faq_entry_names_the_tag_and_the_remedies() -> None:
+    entry = one_line(section(FAQ, FAQ_HEADING))
+
+    assert constants.VERIFICATION_REFUSED_TAG in entry
+    assert f"({COMMIT_ANCHOR})" in entry
+    for remedy in (
+        "Remove the paths, ignore them in the repository's local exclude file",
+        "staging one by hand does not help",
+        "run-verification <unit-id> --tier full --no-cache",
+        "the unit is blocked for an operator",
+        "`devbench set-status <id> in-queue`",
+    ):
+        assert remedy in entry
+
+
+def test_the_faq_entry_says_what_a_refusal_carries_and_that_a_unit_commit_stages_only_its_manifest() -> None:
+    entry = one_line(section(FAQ, FAQ_HEADING))
+
+    assert (
+        "carries the facts that apply to it: the key, the result and log of a failed or aborted record, "
+        "or the paths that differ"
+    ) in entry
+    assert "names the key, the result and the log" not in entry
+    assert "A unit commit stages only the paths of its Changes Manifest" in entry
+    assert "an edit of `.gitignore` is itself an unstaged path" in entry
+    assert "An aborted record is never served again, so the next call runs the tier" in entry
+    assert entry.endswith(
+        "When the cause is fixed, run `devbench set-status <id> in-queue` to re-queue the unit; "
+        "the orchestrator runs it again."
+    )
+
+
+def test_the_enabled_row_and_the_sample_config_say_that_the_commit_is_checked_and_link_the_section() -> None:
+    row = table_rows(section(YAML_REFERENCE, YAML_HEADING))["enabled"][3]
+
+    assert "git-ops` and `git-ops-finalize` also require a passing `full` tier record for the tree they commit" in row
+    assert f"({COMMIT_ANCHOR})" in row
+    assert "#   enabled: turn verification on (default false)." in SAMPLE_CONFIG
+    assert "also requires a passing full tier record before each commit: see docs/verification.md." in SAMPLE_CONFIG
+
+
+def test_the_links_to_the_new_section_and_between_the_pages_it_touches_resolve() -> None:
+    headings = {slug(line) for line in PAGE.splitlines() if line.startswith("#")}
+    modes_headings = {slug(line) for line in MODES.splitlines() if line.startswith("#")}
+    faq_headings = {slug(line) for line in FAQ.splitlines() if line.startswith("#")}
+
+    assert (
+        set(re.findall(r"verification\.md#([\w-]+)", MODES + FAQ + CLI_REFERENCE + ARCHITECTURE + YAML_REFERENCE))
+        <= headings
+    )
+    assert set(re.findall(r"git-ops-modes\.md#([\w-]+)", PAGE + FAQ)) <= modes_headings
+    assert set(re.findall(r"faq\.md#([\w-]+)", PAGE + MODES)) <= faq_headings
+    assert set(re.findall(r"\]\(#([\w-]+)\)", commit_section())) <= headings
+
+
+def test_the_opening_of_the_page_still_lists_six_differences_and_the_check_is_not_one_of_them() -> None:
+    opening = PAGE.split("- [Configuration](#configuration)")[0]
+
+    assert "six things differ" in opening
+    assert "commit" not in opening
+    assert "check" not in opening
+
+
+def test_the_rows_for_state_unstaged_and_aborted_say_what_the_code_does() -> None:
+    rows = table_rows(commit_section())
+
+    assert rows["state"][2] == (
+        "git failed, the index has unmerged paths, or a key file is not a regular file or cannot be read."
+    )
+    assert rows["unstaged"][2].startswith(
+        "The staged tree is not the worktree tree: a unit commit stages only the paths of its Changes Manifest"
+    )
+    assert rows["aborted"][2] == "The attempt ended `aborted`, for one of the reasons in [the records table](#records)."
+
+
+def test_the_page_says_what_the_check_does_at_finalize_what_it_trusts_and_where_its_handler_lives() -> None:
+    text = one_line(commit_section())
+
+    assert (
+        "At `git-ops-finalize` the check also runs when nothing is left to commit, on the head that the push would "
+        "upload."
+    ) in text
+    assert (
+        "a record forged well-formed is accepted ([Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof))"
+    ) in text
+    assert (
+        "It installs a handler for SIGINT and SIGTERM around the record step only, and only in the main thread." in text
+    )
+    assert (
+        "the log of the orchestrator, which the command also writes to standard error, holds the exception text of a "
+        "`request`, `state` or `record` refusal, as one escaped line"
+    ) in text
+
+
+def test_the_limits_name_a_command_of_the_tier_that_changes_the_index() -> None:
+    limits = one_line(section(PAGE, "## Limits"))
+
+    assert "**A command of the tier that changes the index.**" in limits
+    assert "The check does not take the staged tree again." in limits
+    assert limits.index("**A hook that changes the index.**") < limits.index(
+        "**A command of the tier that changes the index.**"
+    )
+
+
+def test_the_cli_reference_does_not_say_that_every_refusal_names_a_key_a_result_and_a_log() -> None:
+    entry = one_line(section(CLI_REFERENCE, "### `git-ops`"))
+
+    assert "naming the key, the result and the log" not in entry
+    assert "and nothing is committed or pushed" in entry

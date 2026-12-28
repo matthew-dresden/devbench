@@ -1,0 +1,14 @@
+_git ['rev-parse', '--abbrev-ref', 'HEAD'] cwd=<clone>
+run_command[git_ops] ['git', 'rev-parse', '--abbrev-ref', 'HEAD'] cwd=<clone>
+_git ['add', '-A'] cwd=<clone>
+run_command[git_ops] ['git', 'add', '-A'] cwd=<clone>
+_git ['status', '--porcelain'] cwd=<clone>
+run_command[git_ops] ['git', 'status', '--porcelain'] cwd=<clone>
+_refuse_staged_secrets cwd=<clone>
+_git ['commit', '-m', 'commit the unit'] cwd=<clone>
+run_command[git_ops] ['git', 'commit', '-m', 'commit the unit'] cwd=<clone>
+push_branch org/repo-a feat/combined
+git log -1 --format=%s:
+commit the unit
+git status --porcelain:
+

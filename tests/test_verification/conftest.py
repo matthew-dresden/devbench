@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -19,12 +21,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_integration.conftest import git
 from test_verification import surfaces
 from test_verification.surfaces import CliResult
 
-from devbench.config_loader import load_runtime_config
+from devbench.config_loader import (
+    RuntimeConfig,
+    VerificationConfig,
+    VerificationRepoConfig,
+    VerificationTierConfig,
+    load_runtime_config,
+)
+from devbench.constants import VERIFICATION_RECORDS_DIR_NAME
 from devbench.verification.service import VerificationRequest
-from devbench.verification.store import RecordStore
+from devbench.verification.store import RecordStore, StoredRecord
 
 WAIT_SECONDS = 30
 WAIT_LOOPS = 1500
@@ -398,3 +408,127 @@ def run_cli(bind_cli: Callable[[VerificationWorkspace], None]) -> Callable[..., 
         return surfaces.cli_in_process(args)
 
     return run
+
+
+def snapshot(root: Path, *, skip: str | None = None) -> dict[str, str]:
+    """Every file under ``root`` by relative path, with a digest of its bytes, but none under the directory ``skip``."""
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and (skip is None or skip not in path.relative_to(root).parts)
+    }
+
+
+COMMIT_CHECK_TIMEOUT_SECONDS = 30
+# The three ways verification is off for the sample repository, as arguments of ``commit_check_config``: no section,
+# a section that is disabled although it declares tiers, and a project that is enabled with the repository switched off.
+OFF_CONFIGURATIONS: dict[str, dict[str, Any]] = {
+    "no-section": {"section": False},
+    "disabled-with-tiers": {"enabled": False},
+    "repo-override-off": {"repo_override": VerificationRepoConfig(enabled=False)},
+}
+
+
+def commit_check_config(
+    *,
+    commands: Sequence[str] | None = ("true",),
+    enabled: bool = True,
+    timeout: int | None = COMMIT_CHECK_TIMEOUT_SECONDS,
+    key_files: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    repo_override: VerificationRepoConfig | None = None,
+    repos: Mapping[str, VerificationRepoConfig] | None = None,
+    section: bool = True,
+) -> RuntimeConfig:
+    """A runtime configuration whose ``full`` tier runs ``commands``.
+
+    ``None`` declares no tier and ``section=False`` no section.
+
+    ``repo_override`` is the entry of the sample repository ``surfaces.REPO``; ``repos`` holds entries by name.
+    """
+    tiers = {} if commands is None else {"full": VerificationTierConfig(tuple(commands), timeout)}
+    overrides = {**({} if repo_override is None else {surfaces.REPO: repo_override}), **(repos or {})}
+    verification = VerificationConfig(
+        enabled=enabled,
+        tiers=tiers,
+        key_files=tuple(key_files),
+        exclude=tuple(exclude),
+        repos=overrides,
+    )
+    return dataclasses.replace(RuntimeConfig(), verification=verification if section else VerificationConfig())
+
+
+@dataclass(frozen=True)
+class CommitCheck:
+    """A repository to commit in, a workspace beside it that holds the records, and the configuration of the check."""
+
+    repo: Path
+    workspace: Path
+    config: RuntimeConfig
+    name: str = surfaces.REPO
+
+    def settings(self, **changes: Any) -> CommitCheck:
+        """The same repository and workspace under another configuration (see :func:`commit_check_config`)."""
+        return dataclasses.replace(self, config=commit_check_config(**changes))
+
+    def call(self) -> None:
+        """Run the check as ``GitOpsService`` runs it, with this configuration and workspace."""
+        from devbench.verification.commit_check import require_verified_tree
+
+        require_verified_tree(self.name, self.repo, **self.names())
+
+    def names(self) -> dict[str, Any]:
+        return {
+            "runtime_config": self.config,
+            "workspace_root": self.workspace,
+            "backlog_root": self.workspace / "backlog",
+            "backlog_index": self.workspace / "BACKLOG.md",
+            "log_file": lambda: self.workspace / "orchestrator.log",
+            "default_timeout_seconds": COMMIT_CHECK_TIMEOUT_SECONDS,
+        }
+
+    def request(self, unit_id: str = FIRST_UNIT) -> VerificationRequest:
+        """The request a consumer of unit ``unit_id`` makes for this repository's ``full`` tier."""
+        from devbench.verification.request import build_request
+
+        request = build_request(unit_id, self.name, self.repo, tier="full", no_cache=False, **self.names())
+        assert isinstance(request, VerificationRequest)
+        return request
+
+    def store(self) -> RecordStore:
+        return RecordStore(self.workspace / VERIFICATION_RECORDS_DIR_NAME)
+
+    def record_as_another_consumer(self, unit_id: str = FIRST_UNIT) -> StoredRecord:
+        """Make the record of the current state the way ``run-tests`` of another unit does."""
+        from devbench.verification.service import ensure_record
+
+        outcome = ensure_record(self.request(unit_id), self.store())
+        assert outcome.stored is not None
+        return outcome.stored
+
+    def key_directories(self) -> list[Path]:
+        records = self.workspace / VERIFICATION_RECORDS_DIR_NAME
+        return sorted(records.iterdir()) if records.is_dir() else []
+
+    def results(self) -> list[str]:
+        """The result of every record of every key, in key and attempt order."""
+        store = self.store()
+        return [stored.record.result for key in self.key_directories() for stored in store.read_all(key.name)]
+
+
+@pytest.fixture
+def make_check(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., CommitCheck]:
+    """Build a :class:`CommitCheck` around the test repository; the keyword arguments are those of the configuration."""
+
+    def make(**config: Any) -> CommitCheck:
+        return CommitCheck(tmp_repo_dir, tmp_path / "workspace", commit_check_config(**config))
+
+    return make
+
+
+def stage(repo: Path, relpath: str, text: str) -> None:
+    """Write ``relpath`` in ``repo`` and stage it."""
+    path = repo / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    git(repo, "add", relpath)

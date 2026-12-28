@@ -26,6 +26,8 @@ from typing import Any
 
 from devbench import push_broker, secret_scan
 from devbench.config import (
+    BACKLOG_INDEX,
+    BACKLOG_ROOT,
     CHECK_QUORUM_POLL_INTERVAL_SECONDS,
     CHECK_QUORUM_STABLE_POLLS,
     CHECK_REGISTRATION_DELAY_SECONDS,
@@ -33,6 +35,7 @@ from devbench.config import (
     GITHUB_CHECK_TIMEOUT_SECONDS,
     REPO_LOCAL_PATHS,
     RUNTIME_CONFIG,
+    TEST_TIMEOUT,
     WORKSPACE_ROOT,
     resolve_merge_strategy,
     validate_repo,
@@ -46,7 +49,9 @@ from devbench.constants import (
     SECRET_SUPPRESSION_MARKER,
 )
 from devbench.git_quarantine import CHECKPOINT_REF_PREFIX
+from devbench.log_setup import _resolve_log_file
 from devbench.utils.process import run_command
+from devbench.verification.commit_check import require_verified_tree
 
 # ---------------------------------------------------------------------------
 # CIResult: structured return type for wait_for_checks_and_classify
@@ -482,6 +487,26 @@ class GitOpsService:
         staged_deletions = {line for line in deletions_out.splitlines() if line}
         return [f for f in concrete if not (f in staged_deletions and not (repo_path / f).exists())]
 
+    def _require_verified_tree(self, repo: str, repo_path: Path) -> None:
+        """Refuse to go on unless the staged tree has a passing full-tier record, when verification is on for *repo*.
+
+        Called with the files staged and before anything is committed or pushed. With verification not enabled for
+        *repo* it returns before any git command. See :func:`devbench.verification.commit_check.require_verified_tree`.
+
+        Raises:
+            VerificationRefusal: Verification is enabled for *repo* and the staged tree has no passing record.
+        """
+        require_verified_tree(
+            repo,
+            repo_path,
+            runtime_config=RUNTIME_CONFIG,
+            workspace_root=WORKSPACE_ROOT,
+            backlog_root=BACKLOG_ROOT,
+            backlog_index=BACKLOG_INDEX,
+            log_file=_resolve_log_file,
+            default_timeout_seconds=TEST_TIMEOUT,
+        )
+
     def commit_and_push(
         self,
         repo: str,
@@ -505,6 +530,7 @@ class GitOpsService:
         2. Validate *branch* format against ``push_broker.BRANCH_NAME_RE`` (allowlist pattern that
            rejects consecutive special characters per git ref naming rules).
         3. Stage the unit's Manifest paths (or the whole tree when ``stage_all``).
+        3a. With verification enabled for *repo*, require a passing full-tier record for the staged tree.
         4. ``git status --porcelain`` -- check whether anything was staged.
 
            - If the output is **non-empty**: proceed to commit and push (steps 5-6).
@@ -545,6 +571,7 @@ class GitOpsService:
                 is true (use :meth:`commit_local` for local-only repos).
             SecretFindings: If the staged changes or the commits to push hold a secret.
             SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
+            VerificationRefusal: If verification is on for *repo* and the staged tree has no passing record.
         """
         self._refuse_if_local_only("commit_and_push")
         validate_repo(repo)
@@ -556,6 +583,7 @@ class GitOpsService:
         # instead of the configured single_branch.
         self.assert_on_branch(repo_path, branch)
         self._stage_for_commit(repo_path, manifest_files, stage_all)
+        self._require_verified_tree(repo, repo_path)
 
         _, status_out, _ = self._git(["status", "--porcelain"], repo_path)
         if not status_out.strip():
@@ -624,6 +652,7 @@ class GitOpsService:
             RuntimeError: If any git command fails.
             SecretFindings: If the staged changes hold a secret (nothing is committed).
             SecretScanProblem: If the scanner is unavailable or its result cannot be trusted.
+            VerificationRefusal: If verification is on for *repo* and the staged tree has no passing record.
         """
         validate_repo(repo)
         _require_valid_branch_name(branch)
@@ -632,6 +661,7 @@ class GitOpsService:
         # commit when HEAD has drifted off the expected branch.
         self.assert_on_branch(repo_path, branch)
         self._stage_for_commit(repo_path, manifest_files, stage_all)
+        self._require_verified_tree(repo, repo_path)
 
         _, status_out, _ = self._git(["status", "--porcelain"], repo_path)
         if not status_out.strip():

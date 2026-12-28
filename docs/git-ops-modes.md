@@ -305,6 +305,16 @@ There is no environment-variable override for `local_only`; the flag
 declares an intent about the workspace's target repo, not a per-run
 behavior.
 
+## Verification before every commit
+
+With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for a
+repository, the tree that `git-ops` and `git-ops-finalize` are about to commit must have a passing `full` tier record
+before anything is committed or pushed, in every mode. In deferred mode each unit's `git-ops` commit checks the tree of
+that commit and `git-ops-finalize` checks the batch commit; under `git_ops.local_only: true` the check still runs,
+because the commit is made. The check runs after the files are staged and before the staged secret scan below, and a
+refusal exits 1 with an audit comment that starts with `[VERIFICATION_REFUSED]`. With the feature off, nothing changes.
+See [Before every commit](verification.md#before-every-commit).
+
 ## Secret scan before every push
 
 Nothing devbench pushes leaves the machine without a local scan of exactly the content it would upload.

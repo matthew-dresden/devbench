@@ -1,0 +1,16 @@
+_git ['rev-parse', '--abbrev-ref', 'HEAD'] cwd=<clone>
+run_command[git_ops] ['git', 'rev-parse', '--abbrev-ref', 'HEAD'] cwd=<clone>
+_git ['diff', '--cached', '--name-only', '--diff-filter=D'] cwd=<clone>
+run_command[git_ops] ['git', 'diff', '--cached', '--name-only', '--diff-filter=D'] cwd=<clone>
+_git ['add', '--', 'src/app.py'] cwd=<clone>
+run_command[git_ops] ['git', 'add', '--', 'src/app.py'] cwd=<clone>
+_git ['status', '--porcelain'] cwd=<clone>
+run_command[git_ops] ['git', 'status', '--porcelain'] cwd=<clone>
+_refuse_staged_secrets cwd=<clone>
+_git ['commit', '-m', 'commit the unit'] cwd=<clone>
+run_command[git_ops] ['git', 'commit', '-m', 'commit the unit'] cwd=<clone>
+push_branch org/repo-a backlog/ex-f1-s1-t1
+git log -1 --format=%s:
+commit the unit
+git status --porcelain:
+

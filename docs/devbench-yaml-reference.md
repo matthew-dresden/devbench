@@ -619,7 +619,7 @@ verification:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Turn verification on. When `true`, the `full` tier must be declared here or in the override of every configured repo that has verification enabled. |
+| `enabled` | boolean | `false` | Turn verification on. When `true`, the `full` tier must be declared here or in the override of every configured repo that has verification enabled. `git-ops` and `git-ops-finalize` also require a passing `full` tier record for the tree they commit ([details](verification.md#before-every-commit)). |
 | `tiers.<fast\|full>.commands` | list of strings | none | Commands run in order in the repository checkout; the first non-zero exit ends the tier. Each is split by shell quoting rules and run without a shell: declare a pipeline as `sh -c '...'`. At least one, none empty. |
 | `tiers.<fast\|full>.timeout_seconds` | integer >= 1 | `timeouts.test` | Seconds the whole tier may run before it is stopped and recorded as aborted. |
 | `key_files` | list of strings | `[]` | Files, relative to the repository root, whose contents join the code-state key. A tracked file is already in the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no `..`, no glob. |

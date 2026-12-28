@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import git_identity
 import pytest
 import suite_support
 from git_identity import ensure_identity
@@ -1252,17 +1253,21 @@ class TestCopyRepositoryTemplate:
 
 
 # A git directory is a work tree's ``.git`` or a bare repository.
-LOCK_LAYOUTS = pytest.mark.parametrize("objects", [".git/objects", "objects"], ids=["work-tree", "bare"])
+WORK_TREE_OBJECTS = ".git/objects"
+BARE_OBJECTS = "objects"
+LOCK_LAYOUTS = pytest.mark.parametrize("objects", [WORK_TREE_OBJECTS, BARE_OBJECTS], ids=["work-tree", "bare"])
 
 
 def _template_with_a_lock(root: Path, objects: str) -> tuple[Path, Path]:
-    """A template whose object directory holds the lock, as git leaves it while maintenance runs: (template, lock)."""
+    """A repository git made, whose object directory holds the lock git leaves during maintenance: (template, lock).
+
+    Git made it so that git accepts it: a copy of a work tree runs git in it, which a hand-built ``.git`` fails.
+    """
     template = root / "template"
+    bare = ["--bare"] if objects == BARE_OBJECTS else []
+    subprocess.run(["git", "init", "-q", "-b", "main", *bare, str(template)], check=True)
     lock = template / objects / "maintenance.lock"
-    lock.parent.mkdir(parents=True)
     lock.write_text("", encoding="utf-8")
-    (lock.parent.parent / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-    (lock.parent / "pack").mkdir()
     return template, lock
 
 
@@ -1285,6 +1290,17 @@ def _file_vanishes_after_its_directory_is_listed(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(os, "scandir", scandir)
 
 
+@pytest.fixture
+def no_identity_resolves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Git resolves no identity, as on a CI runner, so a copy of a work tree writes the fallback into its own config."""
+
+    def unresolved(repo: Path, key: str, env: Mapping[str, str] | None) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(git_identity, "_git_config_get", unresolved)
+
+
+@pytest.mark.usefixtures("no_identity_resolves")
 class TestACopyLeavesOutTheLockOfGitsMaintenance:
     """A lock belongs to the process that holds it: it is no part of the repository, and it can vanish at any moment."""
 
@@ -1312,6 +1328,15 @@ class TestACopyLeavesOutTheLockOfGitsMaintenance:
         assert not (copy / objects / "maintenance.lock").exists()
         assert (copy / objects / "pack").is_dir()
 
+    def test_a_copy_of_a_work_tree_is_given_the_fallback_identity_when_git_resolves_none(self, tmp_path: Path) -> None:
+        template, _ = _template_with_a_lock(tmp_path, WORK_TREE_OBJECTS)
+
+        copy = suite_support.copy_repository_template(template, tmp_path / "copy")
+
+        fallbacks = (git_identity.FALLBACK_NAME, git_identity.FALLBACK_EMAIL)
+        written = {key: git(copy, "config", "--local", "--get", key) for key in git_identity.IDENTITY_KEYS}
+        assert written == dict(zip(git_identity.IDENTITY_KEYS, fallbacks, strict=True))
+
     def test_a_real_repository_with_the_lock_is_copied_whole_but_for_it(
         self, committed_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1329,7 +1354,7 @@ class TestACopyLeavesOutTheLockOfGitsMaintenance:
     def test_any_other_file_that_vanishes_during_the_copy_still_fails_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        template, _ = _template_with_a_lock(tmp_path, "objects")
+        template, _ = _template_with_a_lock(tmp_path, BARE_OBJECTS)
         other = template / "objects" / "other.lock"
         other.write_text("other\n", encoding="utf-8")
         _file_vanishes_after_its_directory_is_listed(monkeypatch, other)
@@ -1338,13 +1363,16 @@ class TestACopyLeavesOutTheLockOfGitsMaintenance:
             suite_support.copy_repository_template(template, tmp_path / "copy")
 
     def test_only_that_lock_in_a_git_object_directory_is_left_out(self, tmp_path: Path) -> None:
-        template, _ = _template_with_a_lock(tmp_path, "objects")
+        template, _ = _template_with_a_lock(tmp_path, BARE_OBJECTS)
         (template / "objects" / "other.lock").write_text("other\n", encoding="utf-8")
         (template / "uv.lock").write_text("tracked\n", encoding="utf-8")
-        (template / "refs").mkdir()
         (template / "refs" / "maintenance.lock").write_text("a ref\n", encoding="utf-8")
         (template / "src" / "objects").mkdir(parents=True)
         (template / "src" / "objects" / "maintenance.lock").write_text("tracked\n", encoding="utf-8")
+        # Only ``HEAD`` marks a git directory: every other file of the template root also sits in ``src``.
+        for entry in template.iterdir():
+            if entry.is_file() and entry.name != "HEAD":
+                (template / "src" / entry.name).write_text("tracked\n", encoding="utf-8")
 
         copy = suite_support.copy_repository_template(template, tmp_path / "copy")
 

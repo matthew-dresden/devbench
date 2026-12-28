@@ -95,6 +95,44 @@ class VerificationOutcome:
     waited_seconds: float
 
 
+@dataclass(frozen=True)
+class KeyedState:
+    """The code state that a request is about, and the key of it.
+
+    Attributes:
+        pathspecs: The pathspecs that kept devbench's own paths and the declared globs out of the state.
+        state: The staged tree and the worktree tree of the repository.
+        key: The key of the request for that state.
+    """
+
+    pathspecs: list[str]
+    state: CodeState
+    key: VerificationKey
+
+
+def keyed_state(request: VerificationRequest) -> KeyedState:
+    """Compute the code state of ``request``'s repository and the key of the request for it.
+
+    The one place the state and the key are computed, so that a run and a read-only lookup agree on the key.
+
+    Raises:
+        CodeStateError: The code state could not be computed (not a repository, unmerged paths, git failed), or a key
+            file is not a regular file.
+    """
+    pathspecs = build_exclude_pathspecs(request.owned_paths, request.exclude)
+    state = compute_code_state(request.toplevel, pathspecs)
+    key = compute_key(
+        repo=request.repo,
+        tier=request.tier,
+        state=state,
+        toplevel=request.toplevel,
+        commands=request.commands,
+        key_files=request.key_files,
+        exclude=request.exclude,
+    )
+    return KeyedState(pathspecs=pathspecs, state=state, key=key)
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -263,18 +301,8 @@ def ensure_record(
         VerificationStoreError: A record or marker in the store is corrupt.
         Exception: Whatever went wrong while the commands ran, after the attempt was recorded as ``aborted/crashed``.
     """
-    pathspecs = build_exclude_pathspecs(request.owned_paths, request.exclude)
-    state = compute_code_state(request.toplevel, pathspecs)
-    key = compute_key(
-        repo=request.repo,
-        tier=request.tier,
-        state=state,
-        toplevel=request.toplevel,
-        commands=request.commands,
-        key_files=request.key_files,
-        exclude=request.exclude,
-    )
-    digest = key.digest
+    keyed = keyed_state(request)
+    digest = keyed.key.digest
     arrival = time.monotonic()
     seen = store.read_all(digest)
     if not request.no_cache and (decisive := decisive_record(seen)) is not None:
@@ -297,8 +325,8 @@ def ensure_record(
         written = store.read_all(digest)
         marker = store.read_running(digest)
         if marker is not None:
-            _reap_dead_run(request, key, store, marker, written)
+            _reap_dead_run(request, keyed.key, store, marker, written)
         if written and written[-1].sequence > seen_sequence:
             return VerificationOutcome(digest, written[-1], cached=False, waited_seconds=waited)
-        stored = _run_tier(request, key, state, pathspecs, store, kill_grace_seconds)
+        stored = _run_tier(request, keyed.key, keyed.state, keyed.pathspecs, store, kill_grace_seconds)
         return VerificationOutcome(digest, stored, cached=False, waited_seconds=waited)

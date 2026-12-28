@@ -37,7 +37,7 @@ The push broker keeps its Unix socket and its staging repositories under `$XDG_S
 - **1** -- application-level error (invalid state, refused guard, missing work unit, bad args after parse).
 - **2** -- argument-parsing error (unknown flag, missing required positional).
 
-Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above. A command may add exit codes of its own, documented in its entry (`git-ops` and [`run-verification`](#run-verification) do).
+Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above. A command may add exit codes of its own, documented in its entry (`git-ops`, [`run-tests`](#run-tests) and [`run-verification`](#run-verification) do).
 
 ## Contents
 
@@ -395,7 +395,7 @@ Under `git_ops.local_only: true`, the origin check inverts: the local clone MUST
 uv run devbench read-unit [--strip-comments] <id>
 ```
 
-Print the work-unit content (the `.md` file body) plus the resolved repo path as JSON. Used by agents to fetch work-unit context for their prompts. `--strip-comments` omits the `## Comments` audit history, useful for first-round review agents that do not need prior feedback context.
+Print the work-unit content (the `.md` file body) plus the resolved repo path as JSON. Used by agents to fetch work-unit context for their prompts. `--strip-comments` omits the `## Comments` audit history, useful for first-round review agents that do not need prior feedback context. With verification enabled for the repo, `--strip-comments` also adds a last key, `verification`, a read-only report of the record of this code state, for every caller of the flag ([its keys](verification.md#how-judges-read-a-record)).
 
 ---
 
@@ -1225,10 +1225,16 @@ Exists because `get-diff` is now Manifest-scoped (above): a staged-but-unmanifes
 ### `run-tests`
 
 ```
-uv run devbench run-tests <id>
+uv run devbench run-tests <id> [--tier fast|full] [--no-cache]
 ```
 
-Run the test suite in the work unit's target repo. Uses the repo's `make test` target when present; falls back to bare `pytest`. Used by `test_review`. Returns the test runner's exit code.
+Give the test evidence for the work unit's target repo. Used by `test_review`.
+
+With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for the repo, `run-tests` is the reader of a verification record: it prints the record of this exact code state for the tier and starts the one shared run only when there is none, and it never runs `make test` or bare `pytest`. `--tier` defaults to `full`. `--no-cache` runs the tier again, shared with a run already in flight. It waits for the tier to end or for the wait bound that [`run-verification`](#run-verification) states, prints the block that `run-verification` prints (its hint names `run-tests`), appends the marker `run-verification` appends, and exits with the codes of `run-verification`. What the record means, how a judge reads it, and the guard on the records directory are in [`verification.md`](verification.md#how-judges-read-a-record).
+
+With the feature off, or off for the repo, `--tier` and `--no-cache` are accepted and ignored, and the command is unchanged: it uses the repo's `make test` target when present, else bare `pytest`, and returns the test runner's exit code.
+
+In both modes the arguments are read first. A missing or repeated unit id, an unknown flag, or a tier other than `fast` or `full` prints one `ERROR` line that ends with the usage, to standard error, and exits 2 before the unit is looked up and before anything runs (with no argument at all the shared argument count check answers with exit 1 first).
 
 ### `run-verification`
 

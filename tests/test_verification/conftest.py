@@ -5,18 +5,25 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
-from collections.abc import Callable, Iterator, Sequence
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_verification import surfaces
+from test_verification.surfaces import CliResult
 
 from devbench.config_loader import load_runtime_config
+from devbench.verification.service import VerificationRequest
 from devbench.verification.store import RecordStore
 
 WAIT_SECONDS = 30
@@ -24,6 +31,12 @@ WAIT_LOOPS = 1500
 BLOCKED_SECONDS = 5
 FIRST_UNIT = surfaces.UNIT_ID
 SECOND_UNIT = "EX-F1-S1-T2"
+TAIL_HEADER = "--- log tail ---"
+MARKER = re.compile(
+    r"\[agent/orchestrator\] \[VERIFICATION_RUN\] key=(?P<key>[0-9a-f]{12}) tier=(?P<tier>\w+) result=(?P<result>\w+)"
+    r" duration=(?P<duration>\d+\.\d)s cached=(?P<cached>true|false) waited=(?P<waited>\d+\.\d)s"
+)
+ARRIVAL_ENVIRONMENT_VARIABLE = "VERIFICATION_TEST_ARRIVED"
 
 
 def sh(script: str) -> str:
@@ -152,6 +165,159 @@ class VerificationWorkspace:
         return sorted(self.records.iterdir()) if self.records.is_dir() else []
 
 
+# The real command line tool, except that it creates a file when it reaches the lock, so a test can tell that it waits.
+ANNOUNCE_THE_LOCK_THEN_RUN_THE_CLI = f"""
+import os, sys
+from pathlib import Path
+from devbench import cli
+from devbench.verification import service
+
+take_the_lock = service.acquire_flock
+
+def announce_then_take_the_lock(*args, **kwargs):
+    Path(os.environ["{ARRIVAL_ENVIRONMENT_VARIABLE}"]).touch()
+    return take_the_lock(*args, **kwargs)
+
+service.acquire_flock = announce_then_take_the_lock
+sys.argv = ["devbench", *sys.argv[1:]]
+sys.exit(cli.main())
+"""
+
+
+def start_cli(prepared: VerificationWorkspace, *args: str, arrived: Path | None = None) -> subprocess.Popen[str]:
+    """Start ``devbench <args>`` as a process; with ``arrived``, it creates that file when it reaches the lock."""
+    env = dict(prepared.workspace.env)
+    command = [sys.executable, "-m", "devbench", *args]
+    if arrived is not None:
+        env[ARRIVAL_ENVIRONMENT_VARIABLE] = str(arrived)
+        command = [sys.executable, "-c", ANNOUNCE_THE_LOCK_THEN_RUN_THE_CLI, *args]
+    return subprocess.Popen(
+        command,
+        env=env,
+        cwd=prepared.workspace.root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+@contextlib.contextmanager
+def running(*processes: subprocess.Popen[str]) -> Iterator[None]:
+    """Make sure that no process this test started outlives it."""
+    try:
+        yield
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+
+def wait_until_exists(path: Path) -> None:
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.02)
+
+
+def finish(process: subprocess.Popen[str]) -> tuple[int, str]:
+    stdout, stderr = process.communicate(timeout=WAIT_SECONDS * 2)
+    assert process.returncode is not None
+    return process.returncode, stdout + stderr
+
+
+def block_of(result: CliResult) -> dict[str, str]:
+    """The ``key: value`` lines of the block, up to the log tail header; ``drift`` lines are joined by a comma."""
+    fields: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        if line == TAIL_HEADER:
+            break
+        name, _, value = line.partition(": ")
+        fields[name] = f"{fields[name]},{value}" if name == "drift" and name in fields else value
+    return fields
+
+
+def tail_of(result: CliResult) -> list[str]:
+    lines = result.stdout.splitlines()
+    return lines[lines.index(TAIL_HEADER) + 1 :] if TAIL_HEADER in lines else []
+
+
+def markers(prepared: VerificationWorkspace) -> list[re.Match[str]]:
+    return [match for line in prepared.comments.splitlines() if (match := MARKER.search(line))]
+
+
+def make_request(repo: Path, commands: Sequence[str], **changes: Any) -> VerificationRequest:
+    fields: dict[str, Any] = {
+        "repo": "org/repo",
+        "tier": "full",
+        "unit_id": FIRST_UNIT,
+        "checkout_path": repo,
+        "toplevel": repo,
+        "owned_paths": (),
+        "commands": tuple(commands),
+        "key_files": (),
+        "exclude": (),
+        "timeout_seconds": WAIT_SECONDS,
+        "no_cache": False,
+    }
+    return VerificationRequest(**{**fields, **changes})
+
+
+class Arrivals:
+    """Releases a latch file once ``expected`` callers have reached the lock, so that they really overlap."""
+
+    def __init__(self, expected: int, release: Path) -> None:
+        self._expected = expected
+        self._release = release
+        self._guard = threading.Lock()
+        self._count = 0
+
+    def wrap(
+        self, real: Callable[..., contextlib.AbstractContextManager[None]]
+    ) -> Callable[..., contextlib.AbstractContextManager[None]]:
+        @contextlib.contextmanager
+        def arriving(*args: Any, **kwargs: Any) -> Iterator[None]:
+            with self._guard:
+                self._count += 1
+                if self._count == self._expected:
+                    self._release.touch()
+            with real(*args, **kwargs):
+                yield
+
+        return arriving
+
+
+def run_in_threads[T](count: int, call: Callable[[], T]) -> list[T]:
+    barrier = threading.Barrier(count)
+
+    def start() -> T:
+        barrier.wait(timeout=WAIT_SECONDS)
+        return call()
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        futures = [pool.submit(start) for _ in range(count)]
+        return [future.result(timeout=WAIT_SECONDS * 2) for future in futures]
+
+
+def unmerge_a_path(repo: Path) -> None:
+    """Leave ``conflicted.txt`` unmerged in the index of ``repo``, as a conflicted merge does."""
+    blobs = [
+        subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        for text in ("base\n", "ours\n", "theirs\n")
+    ]
+    entries = "".join(f"100644 {blob} {stage}\tconflicted.txt\n" for stage, blob in enumerate(blobs, start=1))
+    subprocess.run(["git", "-C", str(repo), "update-index", "--index-info"], input=entries, text=True, check=True)
+
+
 def verification_section(
     *,
     enabled: bool,
@@ -159,8 +325,9 @@ def verification_section(
     fast: Sequence[str] | None,
     timeout: int | None,
     key_files: Sequence[str] = (),
+    repo_override: Mapping[str, Any] | None = None,
 ) -> str:
-    """The ``verification`` section of a config file, in YAML flow style."""
+    """The ``verification`` section of a config file, in YAML flow style; ``repo_override`` is the repo's own entry."""
     tiers: dict[str, Any] = {}
     for name, commands in (("fast", fast), ("full", full)):
         if commands is not None:
@@ -168,6 +335,8 @@ def verification_section(
     section: dict[str, Any] = {"enabled": enabled, "tiers": tiers}
     if key_files:
         section["key_files"] = list(key_files)
+    if repo_override is not None:
+        section["repos"] = {surfaces.REPO: dict(repo_override)}
     return "verification: " + json.dumps(section) + "\n"
 
 
@@ -183,9 +352,17 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
         timeout: int | None = 30,
         section: bool = True,
         key_files: Sequence[str] = (),
+        repo_override: Mapping[str, Any] | None = None,
     ) -> VerificationWorkspace:
         extra = (
-            verification_section(enabled=enabled, full=full, fast=fast, timeout=timeout, key_files=key_files)
+            verification_section(
+                enabled=enabled,
+                full=full,
+                fast=fast,
+                timeout=timeout,
+                key_files=key_files,
+                repo_override=repo_override,
+            )
             if section
             else ""
         )
@@ -196,10 +373,10 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
 
 
 @pytest.fixture
-def run_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., surfaces.CliResult]:
-    """Run ``devbench <args>`` in this process against a workspace, as a subprocess would see it."""
+def bind_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[[VerificationWorkspace], None]:
+    """Point the command line tool of this process at a workspace, as a subprocess started in it would be."""
 
-    def run(prepared: VerificationWorkspace, *args: str) -> surfaces.CliResult:
+    def bind(prepared: VerificationWorkspace) -> None:
         workspace = prepared.workspace
         monkeypatch.setattr("devbench.cli.RUNTIME_CONFIG", load_runtime_config(workspace.config_file, workspace.env))
         monkeypatch.setattr("devbench.cli.REPO_LOCAL_PATHS", {surfaces.REPO: workspace.checkout})
@@ -208,6 +385,16 @@ def run_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., surfaces.CliResult
         monkeypatch.setattr("devbench.cli.BACKLOG_INDEX", workspace.root / "BACKLOG.md")
         monkeypatch.setattr("devbench.cli.resolve_repo", lambda name: name)
         monkeypatch.setattr("devbench.cli.validate_repo", lambda name: None)
+
+    return bind
+
+
+@pytest.fixture
+def run_cli(bind_cli: Callable[[VerificationWorkspace], None]) -> Callable[..., surfaces.CliResult]:
+    """Run ``devbench <args>`` in this process against a workspace, as a subprocess would see it."""
+
+    def run(prepared: VerificationWorkspace, *args: str) -> surfaces.CliResult:
+        bind_cli(prepared)
         return surfaces.cli_in_process(args)
 
     return run

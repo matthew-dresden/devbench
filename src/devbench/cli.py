@@ -37,11 +37,13 @@ Commands::
 
 Plugin agent bridge commands (used by devbench plugin agents)::
 
-    read-unit <id>                          Return work unit content and repo path as JSON
+    read-unit [--strip-comments] <id>       Return work unit content and repo path as JSON; with the flag and
+                                             verification enabled, a last key reports the record of the code state
     get-diff <id>                           Return combined git diff for the work unit's repo
     check-manifest-scope <id>               Print out-of-Manifest staged paths; exit non-zero
                                              on mismatch (read-only, no LLM judgement)
-    run-tests <id>                          Run test suite for the work unit's repo
+    run-tests <id> [--tier T] [--no-cache]  Test evidence for the work unit's repo: the record of its code state
+                                             when verification is enabled, else the repo's test suite
     run-verification <id> --tier T [--no-cache]
                                             Run a verification tier once per code state; print its record
     tdd-gate <id>                           Run the machine-observed RED gate for a gated task;
@@ -303,6 +305,7 @@ from devbench.constants import (
     VALID_TDD_PHASES,
     VERIFICATION_AUDIT_CLAUSE,
     VERIFICATION_DRIFT_HINT,
+    VERIFICATION_ERROR_CODE_STATE,
     VERIFICATION_EXIT_ABORTED,
     VERIFICATION_EXIT_FAIL,
     VERIFICATION_EXIT_PASS,
@@ -319,6 +322,7 @@ from devbench.constants import (
     VERIFICATION_RESULT_PASS,
     VERIFICATION_RUNNING_HINT,
     VERIFICATION_STATUS_RUNNING,
+    VERIFICATION_TIER_FULL,
     VERIFICATION_TIERS,
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
@@ -365,6 +369,7 @@ from devbench.scope import (
 from devbench.session import ClaimRaceError, Session, SessionRegistry, detect_scope_overlap, flock_backlog
 from devbench.utils.io import atomic_write_text
 from devbench.utils.process import run_command
+from devbench.verification.lookup import look_up, unavailable
 from devbench.verification.runner import raise_on_termination
 from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
 from devbench.verification.state import CodeStateError, devbench_owned_paths, resolve_toplevel
@@ -4387,12 +4392,21 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
           "work_unit_path": "/abs/path/to/unit.md",
           "repo_path": "/abs/path/to/repo",
           "repo": "org/repo",
-          "content": "<full work unit markdown>"
+          "content": "<full work unit markdown>",
+          "verification": {...}
         }
+
+    The ``verification`` key is an optional last key: see below.
 
     When ``--strip-comments`` is passed, the ``content`` field contains the
     work unit text up to (but not including) the ``\\n## Comments`` marker.
     This prevents reviewer agents from seeing prior verdict entries.
+
+    When ``--strip-comments`` is passed and verification is enabled for the
+    unit's repo, the optional last key ``"verification": {...}`` reports the
+    record of the unit's current code state, read only: no verification command
+    runs and no record, lock, marker or log is written. It is advisory text for
+    every caller of the flag. See ``docs/verification.md``.
 
     Used by plugin agents to get repo context without knowing devbench.yaml.
     """
@@ -4431,17 +4445,16 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
         if idx != -1:
             content = content[:idx]
 
-    print(
-        json.dumps(
-            {
-                "unit_id": unit.id,
-                "work_unit_path": str(wu_file),
-                "repo_path": str(repo_path),
-                "repo": canonical_repo,
-                "content": content,
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "unit_id": unit.id,
+        "work_unit_path": str(wu_file),
+        "repo_path": str(repo_path),
+        "repo": canonical_repo,
+        "content": content,
+    }
+    if strip_comments and (verification := _verification_field(unit, canonical_repo, repo_path)) is not None:
+        payload["verification"] = verification
+    print(json.dumps(payload))
     return 0
 
 
@@ -4712,29 +4725,44 @@ def cmd_check_manifest_scope(unit_id: str) -> int:
     return 0
 
 
-def cmd_run_tests(unit_id: str) -> int:
-    """Run the test suite for the work unit's target repo and return the output.
+def cmd_run_tests(unit_id: str, *flags: str) -> int:
+    """Give the test evidence for the work unit's target repo: ``run-tests <unit-id> [--tier fast|full] [--no-cache]``.
 
-    Uses ``make test`` when the repo has a Makefile with a ``test`` target,
-    otherwise falls back to ``pytest``.  Exits non-zero if the test run fails.
+    The arguments are read first, whether verification is enabled or not; anything but ``--tier fast|full`` (the last
+    one wins) and ``--no-cache`` after the unit id prints one ``ERROR`` line with the usage and exits 2, before the
+    unit is looked up and before anything runs.
+
+    With verification enabled for the unit's repo, this is the reader of the record of the exact code state: it
+    prints the block of ``run-verification`` for ``--tier`` (``full`` by default), the record of an earlier run when
+    there is one, else the result of the one run that all callers share, and it waits for that run to end or for the
+    wait bound, so a long suite is a long wait. ``--no-cache`` runs the tier again. It runs the commands the repo
+    declares, never ``make test`` or ``pytest``. Exit codes and the block are those of ``run-verification``.
+
+    With verification off for the repo (no section, ``enabled: false``, or off for this repo) the flags are accepted
+    and ignored, and the old behaviour is unchanged: ``make test`` when the repo has a Makefile with a ``test``
+    target, otherwise ``pytest``, whole output, exit non-zero if the run fails.
 
     Used by the test-reviewer agent to obtain test execution evidence.
     """
     from devbench.config import TEST_TIMEOUT
 
-    parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
-    units = parser.parse_index()
-    unit = _find_unit(units, unit_id)
-    if unit is None:
-        print(f"ERROR: Work unit '{unit_id}' not found in backlog", file=sys.stderr)
+    try:
+        args = _parse_verification_argv((unit_id, *flags), command="run-tests", default_tier=VERIFICATION_TIER_FULL)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_RUN_TESTS_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    resolved = _resolve_unit_repo_and_path(args.unit_id)
+    if resolved is None:
         return 1
+    unit, canonical_repo, repo_path = resolved
 
-    canonical_repo = resolve_repo(unit.repo)
-    validate_repo(canonical_repo)
-    repo_path = REPO_LOCAL_PATHS.get(canonical_repo)
-    if repo_path is None:
-        print(f"ERROR: No local path configured for repo '{canonical_repo}'", file=sys.stderr)
-        return 1
+    if get_effective_verification(canonical_repo, RUNTIME_CONFIG).enabled:
+        request = _build_verification_request(unit, canonical_repo, repo_path, tier=args.tier, no_cache=args.no_cache)
+        if isinstance(request, str):
+            print(f"ERROR: {request}", file=sys.stderr)
+            return VERIFICATION_EXIT_FAIL
+        with raise_on_termination():
+            return _serve_verification(unit, request, args, "run-tests")
 
     rc, stdout, _ = run_command(["make", "-n", "test"], cwd=repo_path)
     cmd = ["make", "test"] if rc == 0 else ["pytest", "--no-header", "-q", "-p", "no:cacheprovider"]
@@ -4746,6 +4774,7 @@ def cmd_run_tests(unit_id: str) -> int:
 
 
 _RUN_VERIFICATION_USAGE = f"usage: run-verification <unit-id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]"
+_RUN_TESTS_USAGE = f"usage: run-tests <unit-id> [--tier {'|'.join(VERIFICATION_TIERS)}] [--no-cache]"
 _VERIFICATION_EXIT_CODES = {
     VERIFICATION_RESULT_PASS: VERIFICATION_EXIT_PASS,
     VERIFICATION_RESULT_FAIL: VERIFICATION_EXIT_FAIL,
@@ -4761,14 +4790,19 @@ class _RunVerificationArgs:
     no_cache: bool
 
 
-def _parse_run_verification_argv(argv: tuple[str, ...]) -> _RunVerificationArgs:
-    """Read ``run-verification`` arguments.
+def _parse_verification_argv(argv: tuple[str, ...], *, command: str, default_tier: str | None) -> _RunVerificationArgs:
+    """Read the arguments of ``command``, which is ``run-verification`` or ``run-tests``.
+
+    Args:
+        argv: The arguments after the command word.
+        command: The command's name, for the messages.
+        default_tier: The tier when no ``--tier`` is given; ``None`` makes ``--tier`` required.
 
     Raises:
         ValueError: An argument is missing, unknown or invalid; the message says which.
     """
     positional: list[str] = []
-    tier: str | None = None
+    tier = default_tier
     no_cache = False
     args = list(argv)
     while args:
@@ -4780,11 +4814,11 @@ def _parse_run_verification_argv(argv: tuple[str, ...]) -> _RunVerificationArgs:
         elif arg == "--no-cache":
             no_cache = True
         elif arg.startswith("-") and arg != "-":
-            raise ValueError(f"unknown flag for 'run-verification': {arg!r}")
+            raise ValueError(f"unknown flag for '{command}': {arg!r}")
         else:
             positional.append(arg)
     if len(positional) != 1:
-        raise ValueError("run-verification needs exactly one <unit-id>")
+        raise ValueError(f"{command} needs exactly one <unit-id>")
     if tier is None:
         raise ValueError("--tier is required")
     if tier not in VERIFICATION_TIERS:
@@ -4798,8 +4832,10 @@ def _log_tail(log_path: Path) -> list[str]:
         return [line.rstrip("\n") for line in deque(handle, maxlen=VERIFICATION_LOG_TAIL_LINES)]
 
 
-def _print_verification_block(outcome: VerificationOutcome, unit_id: str, tier: str, store: RecordStore) -> None:
-    """Print what ``run-verification`` found: ``key: value`` lines, then the tail of the log.
+def _print_verification_block(
+    outcome: VerificationOutcome, unit_id: str, tier: str, store: RecordStore, command: str
+) -> None:
+    """Print what ``command`` (``run-verification`` or ``run-tests``) found: ``key: value`` lines, then the log tail.
 
     The tier is the one that was asked for, and the log is the one the store holds for the record's sequence: nothing
     in the record's own text is printed as a field or opened as a path.
@@ -4824,9 +4860,42 @@ def _print_verification_block(outcome: VerificationOutcome, unit_id: str, tier: 
     if record.drift_paths:
         print(f"hint: {VERIFICATION_DRIFT_HINT}")
     if outcome.cached and record.result == VERIFICATION_RESULT_FAIL:
-        print(f"hint: {VERIFICATION_REFETCH_HINT_TEMPLATE.format(unit_id=unit_id, tier=tier)}")
+        print(f"hint: {VERIFICATION_REFETCH_HINT_TEMPLATE.format(command=command, unit_id=unit_id, tier=tier)}")
     print(VERIFICATION_LOG_TAIL_HEADER)
     print("\n".join(_log_tail(log_path)))
+
+
+def _build_verification_request(
+    unit: WorkUnit, canonical_repo: str, repo_path: Path, *, tier: str, no_cache: bool
+) -> VerificationRequest | str:
+    """The request to verify ``tier`` of the unit's repo, or the one line of text that says why it cannot be made.
+
+    Nothing is printed: the caller decides what the refusal means.
+    """
+    settings = get_effective_verification(canonical_repo, RUNTIME_CONFIG)
+    if not settings.enabled:
+        return f"verification is not enabled for {canonical_repo}"
+    declared = settings.tiers.get(tier)
+    if declared is None:
+        return f"verification tier '{tier}' is not declared for {canonical_repo}"
+    try:
+        toplevel = resolve_toplevel(repo_path)
+    except CodeStateError as exc:
+        return str(exc)
+    owned = devbench_owned_paths(toplevel, WORKSPACE_ROOT, BACKLOG_ROOT, BACKLOG_INDEX, _resolve_log_file_path())
+    return VerificationRequest(
+        repo=canonical_repo,
+        tier=tier,
+        unit_id=unit.id,
+        checkout_path=repo_path,
+        toplevel=toplevel,
+        owned_paths=tuple(owned),
+        commands=declared.commands,
+        key_files=settings.key_files,
+        exclude=settings.exclude,
+        timeout_seconds=TEST_TIMEOUT if declared.timeout_seconds is None else declared.timeout_seconds,
+        no_cache=no_cache,
+    )
 
 
 def _prepare_verification(args: _RunVerificationArgs) -> tuple[WorkUnit, VerificationRequest] | None:
@@ -4835,70 +4904,26 @@ def _prepare_verification(args: _RunVerificationArgs) -> tuple[WorkUnit, Verific
     if resolved is None:
         return None
     unit, canonical_repo, repo_path = resolved
-    settings = get_effective_verification(canonical_repo, RUNTIME_CONFIG)
-    if not settings.enabled:
-        print(f"ERROR: verification is not enabled for {canonical_repo}", file=sys.stderr)
+    request = _build_verification_request(unit, canonical_repo, repo_path, tier=args.tier, no_cache=args.no_cache)
+    if isinstance(request, str):
+        print(f"ERROR: {request}", file=sys.stderr)
         return None
-    tier = settings.tiers.get(args.tier)
-    if tier is None:
-        print(f"ERROR: verification tier '{args.tier}' is not declared for {canonical_repo}", file=sys.stderr)
-        return None
-    try:
-        toplevel = resolve_toplevel(repo_path)
-    except CodeStateError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return None
-    owned = devbench_owned_paths(toplevel, WORKSPACE_ROOT, BACKLOG_ROOT, BACKLOG_INDEX, _resolve_log_file_path())
-    request = VerificationRequest(
-        repo=canonical_repo,
-        tier=args.tier,
-        unit_id=unit.id,
-        checkout_path=repo_path,
-        toplevel=toplevel,
-        owned_paths=tuple(owned),
-        commands=tier.commands,
-        key_files=settings.key_files,
-        exclude=settings.exclude,
-        timeout_seconds=TEST_TIMEOUT if tier.timeout_seconds is None else tier.timeout_seconds,
-        no_cache=args.no_cache,
-    )
     return unit, request
 
 
-def cmd_run_verification(*argv: str) -> int:
-    """Run a verification tier once per code state: ``run-verification <unit-id> --tier fast|full [--no-cache]``.
+def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _RunVerificationArgs, command: str) -> int:
+    """Get the record of ``request``, print it, mark the unit and return the exit code of ``command``.
 
-    The tier's declared commands run in the unit's repo, unless a record of this exact code state already exists:
-    a pass or a fail is served without a run, an aborted record never is, and callers that arrive together share
-    one run. The block that is printed ends with the tail of the record's log. A line is appended to the unit's
-    comments for every result (``[VERIFICATION_RUN]``). See ``docs/verification.md``.
-
-    Returns 0 on pass; 1 on fail, when refused (verification is not enabled for the repo, a tier of ``fast`` or
-    ``full`` that the repo does not declare, the unit or repo is unknown, the index has unmerged paths, a key file is
-    not a regular file, a record or a running marker is corrupt, the marker could not be appended), or when no
-    argument at all was given (the shared argument count check answers before this command runs); 2 when the
-    arguments given are wrong (no ``--tier``, or one other than ``fast`` or ``full``, an unknown flag, not exactly one
-    unit id when at least one other argument is given); 3 when the result is ``aborted``, whether this caller's run
-    was or another caller's, which this caller was served; 4 when another caller's run had not finished when the wait
-    ended, and only five lines are printed.
+    The end that ``run-verification`` and an enabled ``run-tests`` share. It installs no signal handler, so it can run
+    in a thread; the two commands enter ``raise_on_termination`` around it.
     """
-    try:
-        args = _parse_run_verification_argv(argv)
-    except ValueError as exc:
-        print(f"ERROR: {exc}; {_RUN_VERIFICATION_USAGE}", file=sys.stderr)
-        return VERIFICATION_EXIT_USAGE
-    prepared = _prepare_verification(args)
-    if prepared is None:
-        return VERIFICATION_EXIT_FAIL
-    unit, request = prepared
     store = RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME)
     try:
-        with raise_on_termination():
-            outcome = ensure_record(request, store)
+        outcome = ensure_record(request, store)
     except (CodeStateError, VerificationStoreError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return VERIFICATION_EXIT_FAIL
-    _print_verification_block(outcome, unit.id, args.tier, store)
+    _print_verification_block(outcome, unit.id, args.tier, store, command)
     if outcome.stored is None:
         return VERIFICATION_EXIT_RUNNING
     record = outcome.stored.record
@@ -4923,6 +4948,50 @@ def cmd_run_verification(*argv: str) -> int:
         )
         return VERIFICATION_EXIT_FAIL
     return _VERIFICATION_EXIT_CODES[record.result]
+
+
+def cmd_run_verification(*argv: str) -> int:
+    """Run a verification tier once per code state: ``run-verification <unit-id> --tier fast|full [--no-cache]``.
+
+    The tier's declared commands run in the unit's repo, unless a record of this exact code state already exists:
+    a pass or a fail is served without a run, an aborted record never is, and callers that arrive together share
+    one run. The block that is printed ends with the tail of the record's log. A line is appended to the unit's
+    comments for every result (``[VERIFICATION_RUN]``). See ``docs/verification.md``.
+
+    Returns 0 on pass; 1 on fail, when refused (verification is not enabled for the repo, a tier of ``fast`` or
+    ``full`` that the repo does not declare, the unit or repo is unknown, the index has unmerged paths, a key file is
+    not a regular file, a record or a running marker is corrupt, the marker could not be appended), or when no
+    argument at all was given (the shared argument count check answers before this command runs); 2 when the
+    arguments given are wrong (no ``--tier``, or one other than ``fast`` or ``full``, an unknown flag, not exactly one
+    unit id when at least one other argument is given); 3 when the result is ``aborted``, whether this caller's run
+    was or another caller's, which this caller was served; 4 when another caller's run had not finished when the wait
+    ended, and only five lines are printed.
+    """
+    try:
+        args = _parse_verification_argv(argv, command="run-verification", default_tier=None)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_RUN_VERIFICATION_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    prepared = _prepare_verification(args)
+    if prepared is None:
+        return VERIFICATION_EXIT_FAIL
+    unit, request = prepared
+    with raise_on_termination():
+        return _serve_verification(unit, request, args, "run-verification")
+
+
+def _verification_field(unit: WorkUnit, canonical_repo: str, repo_path: Path) -> dict[str, Any] | None:
+    """The ``verification`` object of ``read-unit`` for the unit's repo, or ``None`` when verification is off there.
+
+    One function for every caller of the object. It reads only: it runs no verification command and never fails
+    the caller.
+    """
+    if not get_effective_verification(canonical_repo, RUNTIME_CONFIG).enabled:
+        return None
+    request = _build_verification_request(unit, canonical_repo, repo_path, tier=VERIFICATION_TIER_FULL, no_cache=False)
+    if isinstance(request, str):
+        return unavailable(VERIFICATION_TIER_FULL, unit.id, VERIFICATION_ERROR_CODE_STATE)
+    return look_up(request, RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME), WORKSPACE_ROOT)
 
 
 def _reject_em_dash(field_name: str, text: str) -> int | None:
@@ -14484,7 +14553,15 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         "Print out-of-Manifest staged paths and exit non-zero on mismatch (read-only, "
         "deterministic; spec 4.C): check-manifest-scope <id>",
     ),
-    "run-tests": (cmd_run_tests, 1, "Run test suite for work unit's repo: run-tests <id>"),
+    "run-tests": (
+        cmd_run_tests,
+        1,
+        "Run test suite for work unit's repo: run-tests <id>\n"
+        f"usage: run-tests <id> [--tier {'|'.join(VERIFICATION_TIERS)}] [--no-cache]\n"
+        "With verification enabled for the repo it prints the record of the exact code state, running the tier "
+        "only when nobody has; --tier defaults to full and --no-cache runs it again.\n"
+        "With verification off, the flags are accepted and ignored and the repo's own test suite runs.",
+    ),
     "run-verification": (
         cmd_run_verification,
         1,
@@ -14661,6 +14738,7 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         "stop",
         # Spec 2: --tier <tier> and --no-cache are flags, not positionals.
         "run-verification",
+        "run-tests",
     }
 )
 

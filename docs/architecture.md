@@ -627,9 +627,9 @@ DevBench registers hooks for Claude Code events via `plugin/devbench-orchestrate
 
 | Hook event | Matcher | Script(s) | Purpose |
 | --- | --- | --- | --- |
-| `PreToolUse` | `Bash` | `hook-logger.sh`, `guard-bash.sh`, `guard-verdict-format.sh`, `guard-git-stage.sh` | Audit log + block destructive bash + validate verdict format + require git stage before commit |
-| `PreToolUse` | `Write` | `guard-work-unit-write.sh` | Block direct edits to work-unit markdown files (only orchestrate skill should modify them); also blocks raw edits to `BACKLOG.md` itself by default (db-303, see below) |
-| `PreToolUse` | `Edit` | `guard-work-unit-write.sh` | Same |
+| `PreToolUse` | `Bash` | `hook-logger.sh`, `guard-bash.sh`, `guard-verdict-format.sh`, `guard-comment-format.sh`, `guard-git-stage.sh`, `guard-destructive-git.sh`, `guard-review-supervisor-scope.sh`, `guard-verification-evidence.sh` | Audit log + block destructive bash + validate verdict and comment format + require git stage before commit + block destructive git + keep the review supervisor read-only + deny write-shaped commands that target the verification records |
+| `PreToolUse` | `Write` | `guard-work-unit-write.sh`, `guard-verification-evidence.sh` | Block direct edits to work-unit markdown files (only orchestrate skill should modify them); also blocks raw edits to `BACKLOG.md` itself by default (db-303, see below); deny writes to the verification records |
+| `PreToolUse` | `Edit` | `guard-work-unit-write.sh`, `guard-verification-evidence.sh` | Same |
 | `PreToolUse` | `.*` | `hook-logger.sh` | Catch-all audit log |
 | `PostToolUse` | `Bash` | `hook-logger.sh`, `assert-tests-pass.sh` | Audit log + fail loop if test command exited non-zero |
 | `PostToolUse` | `.*` | `hook-logger.sh` | Catch-all audit log |
@@ -670,6 +670,13 @@ to hand-repair.
 ```
 
 The operator override is `DEVBENCH_ALLOW_BACKLOG_EDIT=1` (modeled on `DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1`), for a one-off hand-repair; the hook accepts only the exact literal string `1` -- no truthy-string fallback (`true`, `yes`, `on` still block), matching the fail-fast no-silent-acceptance rule. The override is scoped to `BACKLOG.md` only -- it does not extend to the `DEVBENCH_AGENT_ROLE` block-or-allow gate that governs individual work-unit `.md` files under `backlog/`.
+
+### Verification records write-guard
+
+`guard-verification-evidence.sh` denies the `Write` and `Edit` tools, and write-shaped `Bash` commands, that target
+`.devbench/verification-records/`. It is registered whether the feature is on or off and has no override. What it denies,
+what it leaves open and why a record is still only audit evidence are in
+[`verification.md`](verification.md#how-judges-read-a-record).
 
 ### The Stop hook circuit breaker (the headline reliability feature)
 

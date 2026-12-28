@@ -18,12 +18,16 @@ import pytest
 from test_verification.conftest import (
     FIRST_UNIT,
     ODD_KEY_FILES,
+    TAIL_HEADER,
     WAIT_SECONDS,
     VerificationWorkspace,
+    block_of,
     bounded,
     count_to,
     executions,
+    markers,
     sh,
+    tail_of,
     verification_section,
 )
 from test_verification.surfaces import REPO, CliResult, build_workspace
@@ -36,34 +40,9 @@ from devbench.verification import service
 from devbench.verification.service import VerificationOutcome
 from devbench.verification.store import RecordStore
 
-TAIL_HEADER = "--- log tail ---"
 USAGE = "usage: run-verification <unit-id> --tier fast|full [--no-cache]"
-MARKER = re.compile(
-    r"\[agent/orchestrator\] \[VERIFICATION_RUN\] key=(?P<key>[0-9a-f]{12}) tier=(?P<tier>\w+) result=(?P<result>\w+)"
-    r" duration=(?P<duration>\d+\.\d)s cached=(?P<cached>true|false) waited=(?P<waited>\d+\.\d)s"
-)
 Prepared = Callable[..., VerificationWorkspace]
 RunCli = Callable[..., CliResult]
-
-
-def block_of(result: CliResult) -> dict[str, str]:
-    """The ``key: value`` lines of the block, up to the log tail header; ``drift`` lines are joined by a comma."""
-    fields: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        if line == TAIL_HEADER:
-            break
-        name, _, value = line.partition(": ")
-        fields[name] = f"{fields[name]},{value}" if name == "drift" and name in fields else value
-    return fields
-
-
-def tail_of(result: CliResult) -> list[str]:
-    lines = result.stdout.splitlines()
-    return lines[lines.index(TAIL_HEADER) + 1 :] if TAIL_HEADER in lines else []
-
-
-def markers(prepared: VerificationWorkspace) -> list[re.Match[str]]:
-    return [match for line in prepared.comments.splitlines() if (match := MARKER.search(line))]
 
 
 def test_a_passing_tier_exits_0_and_prints_the_block(make_workspace: Prepared, run_cli: RunCli) -> None:
@@ -115,7 +94,9 @@ def test_a_recorded_fail_is_served_and_says_how_to_force_a_rerun(
 
     assert (again.exit_code, block_of(again)["cached"]) == (1, "true")
     assert f"hint: run-verification {FIRST_UNIT} --tier {tier} --no-cache runs it again" in again.stdout
-    assert block_of(again)["hint"] == VERIFICATION_REFETCH_HINT_TEMPLATE.format(unit_id=FIRST_UNIT, tier=tier)
+    assert block_of(again)["hint"] == VERIFICATION_REFETCH_HINT_TEMPLATE.format(
+        command="run-verification", unit_id=FIRST_UNIT, tier=tier
+    )
     assert (forced.exit_code, block_of(forced)["cached"]) == (1, "false")
     assert "--no-cache" not in forced.stdout
     assert executions(counter) == 2
@@ -612,7 +593,7 @@ def test_other_text_is_still_accepted_by_log_comment(make_workspace: Prepared, r
 
 
 def test_the_accepted_flag_set_is_exactly_tier_and_no_cache() -> None:
-    source = inspect.getsource(cli._parse_run_verification_argv)
+    source = inspect.getsource(cli._parse_verification_argv)
 
     assert set(re.findall(r'"(--[a-z-]+)"', source)) == {"--tier", "--no-cache"}
 

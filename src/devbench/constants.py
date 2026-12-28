@@ -1589,6 +1589,13 @@ VERIFICATION_EXIT_RUNNING: int = 4
 # What `run-verification` prints as the verification line when another caller's run was still going at the end of
 # the wait, so there is no result to print.
 VERIFICATION_STATUS_RUNNING: str = "running"
+# What `read-unit --strip-comments` reports for a code state that no record and no run answers for.
+VERIFICATION_STATUS_NONE: str = "none"
+# What the `request` of that report says to run, with the canonical unit id; and the two phrases that `error` holds
+# when the report could not be completed. They are fixed text: what went wrong is told by `run-tests` itself.
+VERIFICATION_READ_REQUEST_TEMPLATE: str = "uv run devbench run-tests {unit_id}"
+VERIFICATION_ERROR_CODE_STATE: str = "the code state could not be computed"
+VERIFICATION_ERROR_RECORD: str = "a record of this code state could not be read"
 
 # The last lines of a record's log that `run-verification` prints after the block, under the header line.
 VERIFICATION_LOG_TAIL_LINES: int = 50
@@ -1611,7 +1618,7 @@ VERIFICATION_DRIFT_HINT: str = (
 VERIFICATION_RUNNING_HINT: str = (
     "another caller's run of this code state had not finished when the wait ended; call again to wait for it"
 )
-VERIFICATION_REFETCH_HINT_TEMPLATE: str = "run-verification {unit_id} --tier {tier} --no-cache runs it again"
+VERIFICATION_REFETCH_HINT_TEMPLATE: str = "{command} {unit_id} --tier {tier} --no-cache runs it again"
 
 # One sentence, repeated where text is read at the point of use (the schema description of `verification` and the
 # `run-verification` help); docs/verification.md says the rest, once.

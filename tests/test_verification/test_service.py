@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import importlib.metadata
 import os
@@ -10,7 +9,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -21,8 +20,11 @@ from test_verification.conftest import (
     FIRST_UNIT,
     SECOND_UNIT,
     WAIT_SECONDS,
+    Arrivals,
     count_to,
     executions,
+    make_request,
+    run_in_threads,
     sh,
     wait_for,
 )
@@ -35,29 +37,12 @@ from devbench.constants import (
 from devbench.utils.locking import acquire_flock
 from devbench.verification import service
 from devbench.verification.runner import RunOutcome
-from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
+from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record, keyed_state
 from devbench.verification.state import compute_code_state
 from devbench.verification.store import RecordStore, RunningMarker, StoredRecord
 
 LONG_ENOUGH_TO_MEASURE = "sleep 0.4"
 MEASURABLE_SECONDS = 0.3
-
-
-def make_request(repo: Path, commands: Sequence[str], **changes: Any) -> VerificationRequest:
-    fields: dict[str, Any] = {
-        "repo": "org/repo",
-        "tier": "full",
-        "unit_id": FIRST_UNIT,
-        "checkout_path": repo,
-        "toplevel": repo,
-        "owned_paths": (),
-        "commands": tuple(commands),
-        "key_files": (),
-        "exclude": (),
-        "timeout_seconds": WAIT_SECONDS,
-        "no_cache": False,
-    }
-    return VerificationRequest(**{**fields, **changes})
 
 
 def stored_of(outcome: VerificationOutcome) -> StoredRecord:
@@ -70,42 +55,6 @@ def wait_until(condition: Callable[[], bool], what: str) -> None:
     while not condition():
         assert time.monotonic() < deadline, f"{what} never happened"
         time.sleep(0.02)
-
-
-class Arrivals:
-    """Releases a latch file once ``expected`` callers have reached the lock, so that they really overlap."""
-
-    def __init__(self, expected: int, release: Path) -> None:
-        self._expected = expected
-        self._release = release
-        self._guard = threading.Lock()
-        self._count = 0
-
-    def wrap(
-        self, real: Callable[..., contextlib.AbstractContextManager[None]]
-    ) -> Callable[..., contextlib.AbstractContextManager[None]]:
-        @contextlib.contextmanager
-        def arriving(*args: Any, **kwargs: Any) -> Iterator[None]:
-            with self._guard:
-                self._count += 1
-                if self._count == self._expected:
-                    self._release.touch()
-            with real(*args, **kwargs):
-                yield
-
-        return arriving
-
-
-def run_in_threads(count: int, call: Callable[[], VerificationOutcome]) -> list[VerificationOutcome]:
-    barrier = threading.Barrier(count)
-
-    def start() -> VerificationOutcome:
-        barrier.wait(timeout=WAIT_SECONDS)
-        return call()
-
-    with ThreadPoolExecutor(max_workers=count) as pool:
-        futures = [pool.submit(start) for _ in range(count)]
-        return [future.result(timeout=WAIT_SECONDS * 2) for future in futures]
 
 
 def test_a_pass_is_a_hit_and_runs_nothing(tmp_repo_dir: Path, record_store: RecordStore, tmp_path: Path) -> None:
@@ -590,3 +539,31 @@ def test_a_caller_that_waits_past_the_bound_gets_no_record(
     assert (outcome.key, outcome.stored, outcome.cached) == (key, None, False)
     assert outcome.waited_seconds >= 1
     assert executions(counter) == 1
+
+
+def test_the_state_and_key_a_read_computes_are_the_ones_a_run_writes(
+    tmp_repo_dir: Path, record_store: RecordStore
+) -> None:
+    (tmp_repo_dir / "owned").mkdir()
+    (tmp_repo_dir / "owned" / "written.txt").write_text("devbench wrote this\n", encoding="utf-8")
+    (tmp_repo_dir / "scratch.tmp").write_text("declared as excluded\n", encoding="utf-8")
+    request = make_request(tmp_repo_dir, [sh("true")], owned_paths=("owned",), exclude=("*.tmp",))
+    keyed = keyed_state(request)
+
+    outcome = ensure_record(request, record_store)
+
+    assert keyed.key.digest == outcome.key
+    assert keyed.state == compute_code_state(tmp_repo_dir, keyed.pathspecs)
+    assert keyed.pathspecs == [":(exclude,literal)owned", ":(exclude,glob)*.tmp"]
+    (tmp_repo_dir / "scratch.tmp").write_text("changed, still excluded\n", encoding="utf-8")
+    assert keyed_state(request).key.digest == outcome.key
+    (tmp_repo_dir / "README.md").write_text("# Edited\n", encoding="utf-8")
+    assert keyed_state(request).key.digest != outcome.key
+
+
+def test_requests_that_differ_only_in_their_exclude_globs_get_different_keys(tmp_repo_dir: Path) -> None:
+    plain = keyed_state(make_request(tmp_repo_dir, [sh("true")]))
+    excluding = keyed_state(make_request(tmp_repo_dir, [sh("true")], exclude=("*.tmp",)))
+
+    assert plain.state == excluding.state
+    assert plain.key.digest != excluding.key.digest

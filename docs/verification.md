@@ -5,9 +5,14 @@ code state of a unit's repository and keeps the outcome as a record. Asked again
 another, it reads the record instead of running the commands. Callers that ask at the same moment share one run.
 
 The feature is off by default. With the `verification:` section absent, or `enabled: false`, no command runs and no file
-is written. With the feature off, three things differ: `run-verification` is listed; `log-tdd`, `log-comment` and
-`log-verdict` refuse text that contains `[VERIFICATION_RUN]`; and `config-resolve` accepts `verification` and lists it
-among the valid fields. Everything else is unchanged.
+is written. With the feature off, six things differ: `run-verification` is listed; `log-tdd`, `log-comment` and
+`log-verdict` refuse text that contains `[VERIFICATION_RUN]`; `config-resolve` accepts `verification` and lists it among
+the valid fields; `run-tests` with more than one argument, which used to end in an uncaught error, now runs the tests
+(`--tier` and `--no-cache` are accepted and ignored) or exits 2 with a usage line, and `run-tests` with a single flag
+(an argument that starts with `-` and is longer than one character, such as `-x` or `--no-cache`), which used to exit 1
+as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, which print the help (the next item);
+`run-tests --help` lists those flags; and the hook `guard-verification-evidence.sh` is registered and refuses writes to
+`.devbench/verification-records/`, because a script cannot read the configuration. Everything else is unchanged.
 
 - [Configuration](#configuration)
 - [Code state and key](#code-state-and-key)
@@ -16,6 +21,7 @@ among the valid fields. Everything else is unchanged.
 - [One run per key, and recovery](#one-run-per-key-and-recovery)
 - [Changes made while a tier runs](#changes-made-while-a-tier-runs)
 - [The command and its marker](#the-command-and-its-marker)
+- [How judges read a record](#how-judges-read-a-record)
 - [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
 - [Limits](#limits)
 
@@ -72,7 +78,8 @@ A record is written once: to a temporary name, then linked to its final name, wh
 read-only (mode `0444`). A reader sees no record or a whole one. devbench never rewrites or deletes a record or a log.
 A reader checks every field of a record for its kind, that `key` equals the directory name and that `log` names the log
 of the record's own attempt, and raises naming the file and the field for anything else; it ignores only a file whose
-name is not that of a record. A `running.json` is checked the same way. To clear such a refusal, fix or remove the named file:
+name is not that of a record. A `running.json` is checked the same way. To clear such a refusal, the named file is fixed
+or removed by the operator in a terminal outside the agent session; [the guard](#the-write-guard) refuses it inside one.
 devbench never deletes a record.
 
 `record_version` is 1. The fields of a record:
@@ -163,15 +170,98 @@ take free text do not check for it yet. The marker is a convenience for a reader
 evidence. No flag takes a result, a key, a duration or marker text; the only flags are `--tier` and `--no-cache`. When the
 append fails the command exits 1 and says that the record exists.
 
+## How judges read a record
+
+A judge does not run the suite itself. With the feature on for the unit's repository,
+[`run-tests`](cli-reference.md#run-tests) is the reader: it serves the `full` tier record of the exact code state, and
+starts the one shared run when there is none. It never runs `make test` or bare `pytest` in that case. With the feature
+off, or for a repository that is not enabled, `run-tests` runs the tests as before and accepts `--tier` and `--no-cache`
+only to ignore them.
+
+- **What a call prints.** The block, the log tail and the exit codes are those of
+  [`run-verification`](cli-reference.md#run-verification); only the hint names `run-tests`. `--tier` defaults to `full`.
+- **The wait.** `run-tests` waits for the tier to end or for the wait bound that `run-verification` states, and then
+  reports that the run is still going. A suite that takes 30 minutes holds the agent's call for up to 30 minutes, so
+  the cost of a slow suite falls on the agent that reads it.
+- **A fresh run.** `--no-cache` runs the tier again, shared with a run that is already in flight; without it a `pass` or
+  a `fail` of this code state is served as it is.
+- **The marker.** Every result a call returns appends one [marker](#the-command-and-its-marker) (not an exit 4 and not
+  a refusal); the executor sees it on its next `read-unit <id>`, so two judges that read one record leave two markers
+  with the same key.
+
+### The `verification` object of `read-unit`
+
+With the feature on for the unit's repository, `read-unit --strip-comments <id>` adds a last key, `verification`, so a
+reader sees at once whether a record exists and what a plain `run-tests` would do. The plain `read-unit <id>` has no
+such key. The object is advisory text for every caller of the flag, not only for judges. It is one lookup of the key
+that a `run-tests <id>` would use for the `full` tier. It starts no verification command, writes no record, lock,
+marker or log, and writes nothing to standard error. Computing the code state writes git objects, as a run does
+([details](#code-state-and-key)), and every caller of the flag pays for that. `read-unit` exits 0 whatever it finds: a
+lookup that cannot finish says so in the object.
+
+| Key | Meaning |
+| --- | --- |
+| `tier` | `full`. |
+| `status` | `pass` or `fail` when a record decided (the newest one); else `running` when a run holds the lock of the key; else `aborted` when only aborted records exist; else `none`. |
+| `key` | The first 12 hex digits of the key, or null when the state could not be computed. |
+| `cached` | true when a plain `run-tests` would serve the record (`pass` or `fail`), false when it would run or wait, null for `none`. |
+| `duration_seconds` | The duration of the record, to one decimal; null for `running` and `none`. |
+| `log` | The log of the record, relative to the workspace; null for `running` and `none`. |
+| `request` | The command that serves it: `uv run devbench run-tests <unit-id>` with the unit's id. |
+| `error` | Present only when the lookup could not finish, with `status` `none`: `the code state could not be computed` (and `key` is null) or `a record of this code state could not be read` (and `key` is set). Both are fixed phrases, never the text of a failure, which can quote what a record holds. |
+
+A `running` status is read by trying the key's lock for sharing, without waiting and without creating it, and is not a
+promise: the run can end a moment later.
+
+### The write guard
+
+The hook `guard-verification-evidence.sh` denies two kinds of tool call that target `.devbench/verification-records/`:
+
+- the `Write` and `Edit` tools, when the path, once `..` segments are resolved, lies in that directory (compared
+  without regard to case);
+- the `Bash` tool, when the command is write-shaped: a `>`, `>>` or `>|` redirect to it, or one of these verbs with an
+  argument that names it: `tee`, `rm`, `mv`, `cp`, `ln`, `install`, `touch`, `chmod`, `truncate`, `dd of=`, `sed -i`,
+  `perl -i`. A backslash at the end of a line is removed with the line break, as the shell does, before the command is
+  read.
+
+A command that runs inside the directory is denied for any of those verbs, with any arguments, and for any redirect
+except one to `/dev/null` and a duplication of a descriptor such as `2>&1`. It runs inside the directory when the
+working directory the hook is given lies in it, or when the command has a `cd` or a `pushd` whose arguments name it, at
+the start of the command or after `;`, `&`, a bar, a backtick or `(`. A later `cd` to another directory in the same
+command does not undo that: the hook reads the text of the command, not the order its parts run in, so a command that
+enters the directory and later writes elsewhere is denied. The operator works in a terminal outside the agent session.
+
+A command longer than 65 536 characters that names the directory, or runs inside it, is denied unread, because the cost
+of matching grows with the length of the command. A command that neither names the directory nor runs inside it is never
+measured.
+
+Reading stays allowed: `cat`, `tail`, `head`, `ls`, `grep` and `wc` on a log or a record are not write-shaped, so a
+judge can open what it is told to. There is no override: no role and no variable lifts it. The hook is registered
+whether the feature is on or off, because a script cannot read the configuration.
+
+The guard reads the text of a command, not its intent, so it also denies a few commands that only read or only mention
+the directory: `cp` with a file of the directory as its source, a commit message or a here-document with a line that
+starts with one of the verbs and names the directory, a `>` or an arrow (`->`) in text before the directory name, and
+`sed -i` on a file whose name contains the directory name. A file that only mentions the directory is changed with the
+Edit or Write tool on that file, not with a command that names the directory. A corrupt record is repaired by the
+operator in a terminal outside the agent session.
+
+A command that writes through a wrapper or keyword before the verb (`sudo`, `env`, `command`, `exec`, `time`, `nice`,
+`nohup`, a `NAME=value` assignment, `!`, `{`, `then`, `do`), a quoted or escaped verb, a string given to a shell
+(`sh -c`, `eval`), `find -exec`, `find -delete`, `xargs`, an interpreter (`python -c`, `node -e`), `rsync`, a glob, a
+name split by quotes or a backslash, a shell variable, or a command that does not contain the directory name
+(`rm -r .devbench`, `mv .devbench ...`) is not recognised, and the `NotebookEdit` tool is not hooked. The guard stops a
+slip, and what it leaves open is part of [what a record is not](#audit-evidence-not-tamper-proof).
+
 ## Audit evidence, not tamper-proof
 
 <!-- canonical-sentences:start -->
 A record is audit evidence, not tamper-proof. Agents run as the same operating-system user as devbench, and the SDK
 session runs under `bypassPermissions`, so a record is a file that an agent could write. A hook can cover the Write and
-Edit tools by name and the Bash tool by pattern, and nothing else; guards fail open and have operator overrides. The
-declared command list lives in `backlog/config/`, which `guard-work-unit-write.sh` allows agents to write, so an agent can
-edit the list, change its hash and obtain a fresh pass record. A `pass` record proves that the command list of that
-moment exited 0 on the code state its key names. The configuration is a file an agent can edit. `commands`,
+Edit tools by name and the Bash tool by pattern, and nothing else; guards fail open, and some have operator overrides.
+The declared command list lives in `backlog/config/`, which `guard-work-unit-write.sh` allows agents to write, so an
+agent can edit the list, change its hash and obtain a fresh pass record. A `pass` record proves that the command list of
+that moment exited 0 on the code state its key names. The configuration is a file an agent can edit. `commands`,
 `key_files` and `exclude` are in the key, so an edit makes a new key and needs a fresh run; the record that run writes
 can then serve later states it did not test: `exclude: ['**']` leaves every untracked file and every unstaged edit out
 of the key, and a shorter `commands` list proves less. A `pass` record also does not prove that the suite is meaningful,
@@ -200,8 +290,9 @@ Other places carry only the first sentence, shortened to a clause, where the tex
   a log with mode `0600`.
 - **Files in a records directory.** devbench opens the records, the marker and the logs of a key as the user that runs
   it, and does not check what kind of file each name is. A link or a pipe put in the place of a log or a record makes a
-  call print the end of another file, or wait, and a log that is gone makes it fail with a traceback. None of these can
-  produce a pass, and they are files an agent could write, like the records themselves.
+  call print the end of another file, or wait (`read-unit --strip-comments` can wait, because it reads the records), and
+  a log that is gone makes it fail with a traceback. None of these can produce a pass, and they are files an agent could
+  write, like the records themselves.
 - **Platform.** POSIX hosts only (file locks and process groups). Exercised on Linux only; the lowest git version that
   works is not established.
 - **Unbounded growth.** Records and logs are never pruned by devbench.

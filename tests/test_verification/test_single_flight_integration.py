@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import re
 import signal
 import subprocess
-import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 from test_verification.conftest import (
@@ -18,84 +15,17 @@ from test_verification.conftest import (
     WAIT_SECONDS,
     VerificationWorkspace,
     executions,
+    finish,
+    markers,
+    running,
     sh,
+    start_cli,
     stop_the_group_if_it_is_ours,
     wait_for,
+    wait_until_exists,
 )
 
 Prepared = Callable[..., VerificationWorkspace]
-
-ARRIVAL_ENVIRONMENT_VARIABLE = "VERIFICATION_TEST_ARRIVED"
-MARKER = re.compile(
-    r"\[VERIFICATION_RUN\] key=(?P<key>[0-9a-f]{12}) tier=(?P<tier>\w+) result=(?P<result>\w+)"
-    r" duration=(?P<duration>[\d.]+)s cached=(?P<cached>true|false) waited=(?P<waited>[\d.]+)s"
-)
-# The real command line tool, except that it creates a file when it reaches the lock, so a test can tell that it waits.
-ANNOUNCE_THE_LOCK_THEN_RUN_THE_CLI = f"""
-import os, sys
-from pathlib import Path
-from devbench import cli
-from devbench.verification import service
-
-take_the_lock = service.acquire_flock
-
-def announce_then_take_the_lock(*args, **kwargs):
-    Path(os.environ["{ARRIVAL_ENVIRONMENT_VARIABLE}"]).touch()
-    return take_the_lock(*args, **kwargs)
-
-service.acquire_flock = announce_then_take_the_lock
-sys.argv = ["devbench", *sys.argv[1:]]
-sys.exit(cli.main())
-"""
-
-
-def start_cli(prepared: VerificationWorkspace, *args: str, arrived: Path | None = None) -> subprocess.Popen[str]:
-    """Start ``devbench <args>`` as a process; with ``arrived``, it creates that file when it reaches the lock."""
-    env = dict(prepared.workspace.env)
-    command = [sys.executable, "-m", "devbench", *args]
-    if arrived is not None:
-        env[ARRIVAL_ENVIRONMENT_VARIABLE] = str(arrived)
-        command = [sys.executable, "-c", ANNOUNCE_THE_LOCK_THEN_RUN_THE_CLI, *args]
-    return subprocess.Popen(
-        command,
-        env=env,
-        cwd=prepared.workspace.root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-@contextlib.contextmanager
-def running(*processes: subprocess.Popen[str]) -> Iterator[None]:
-    """Make sure that no process this test started outlives it."""
-    try:
-        yield
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
-
-
-def wait_until_exists(path: Path) -> None:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while not path.exists():
-        assert time.monotonic() < deadline, f"{path} never appeared"
-        time.sleep(0.02)
-
-
-def finish(process: subprocess.Popen[str]) -> tuple[int, str]:
-    stdout, stderr = process.communicate(timeout=WAIT_SECONDS * 2)
-    assert process.returncode is not None
-    return process.returncode, stdout + stderr
-
-
-def markers(prepared: VerificationWorkspace) -> list[re.Match[str]]:
-    return [match for line in prepared.comments.splitlines() if (match := MARKER.search(line))]
 
 
 def test_two_processes_on_one_key_execute_the_command_once(make_workspace: Prepared, tmp_path: Path) -> None:

@@ -20,7 +20,7 @@ import yaml
 
 from devbench import cli, constants
 from devbench.config_loader import VerificationConfig, load_runtime_config
-from devbench.verification import state
+from devbench.verification import lookup, state
 from devbench.verification.key import KeyComponents
 from devbench.verification.store import VerificationRecord
 
@@ -29,11 +29,20 @@ DOCS = REPO_ROOT / "docs"
 PAGE = (DOCS / "verification.md").read_text(encoding="utf-8")
 YAML_REFERENCE = (DOCS / "devbench-yaml-reference.md").read_text(encoding="utf-8")
 CLI_REFERENCE = (DOCS / "cli-reference.md").read_text(encoding="utf-8")
+ARCHITECTURE = (DOCS / "architecture.md").read_text(encoding="utf-8")
+PLUGIN_ARCHITECTURE = (DOCS / "plugin-architecture.md").read_text(encoding="utf-8")
 SAMPLE_CONFIG = (REPO_ROOT / "sample-config.yaml").read_text(encoding="utf-8")
 SCHEMA = json.loads((REPO_ROOT / "src" / "devbench" / "config-schema.json").read_text(encoding="utf-8"))
 VERIFICATION_SCHEMA = SCHEMA["properties"]["verification"]
 YAML_HEADING = "## `verification:` -- run each gate once per code state"
 CLI_HEADING = "### `run-verification`"
+RUN_TESTS_HEADING = "### `run-tests`"
+READ_UNIT_HEADING = "### `read-unit`"
+READER_HEADING = "## How judges read a record"
+PLUGIN_ROOT = REPO_ROOT / "plugin" / "devbench-orchestrate"
+GUARD_SCRIPT = PLUGIN_ROOT / "scripts" / "guard-verification-evidence.sh"
+HOOKS_JSON = PLUGIN_ROOT / "hooks" / "hooks.json"
+FLAG = r"(?<![\w#-])--[a-z]+(?:-[a-z]+)*"
 CANONICAL_START = "<!-- canonical-sentences:start -->"
 CANONICAL_END = "<!-- canonical-sentences:end -->"
 CONFIGURED_REPO = "org/repo"
@@ -43,6 +52,8 @@ SOURCE_ROOTS = (
     REPO_ROOT / "src" / "devbench" / "verification",
     REPO_ROOT / "src" / "devbench" / "utils" / "locking.py",
     REPO_ROOT / "tests" / "test_verification",
+    GUARD_SCRIPT,
+    REPO_ROOT / "tests" / "unit" / "test_guard_verification_evidence.py",
 )
 
 
@@ -230,7 +241,7 @@ def test_the_exit_codes_in_the_cli_reference_are_the_constants() -> None:
 def test_the_flags_in_the_cli_reference_are_the_flags_of_the_parser() -> None:
     entry = section(CLI_REFERENCE, CLI_HEADING)
     documented = set(re.findall(r"(?<![\w#-])--[a-z]+(?:-[a-z]+)*", entry))
-    parsed = set(re.findall(r'"(--[a-z-]+)"', inspect.getsource(cli._parse_run_verification_argv)))
+    parsed = set(re.findall(r'"(--[a-z-]+)"', inspect.getsource(cli._parse_verification_argv)))
 
     assert documented == parsed == {"--tier", "--no-cache"}
 
@@ -273,7 +284,7 @@ def test_the_audit_sentences_are_one_block_that_says_what_a_record_is_not() -> N
         "Agents run as the same operating-system user as devbench",
         "`bypassPermissions`",
         "A hook can cover the Write and Edit tools by name and the Bash tool by pattern",
-        "guards fail open and have operator overrides",
+        "guards fail open, and some have operator overrides",
         "`guard-work-unit-write.sh` allows agents to write",
         "obtain a fresh pass record",
         "A `pass` record proves that the command list of that moment exited 0 on the code state its key names",
@@ -304,6 +315,7 @@ def test_the_audit_sentences_are_stated_once_and_the_short_clause_is_where_text_
 def test_the_issue_words_for_the_guarantee_are_not_repository_text(word: str) -> None:
     texts = [PAGE, section(YAML_REFERENCE, YAML_HEADING), section(CLI_REFERENCE, CLI_HEADING), SAMPLE_CONFIG]
     texts += [json.dumps(VERIFICATION_SCHEMA), cli._COMMANDS["run-verification"][2]]
+    texts += [section(CLI_REFERENCE, RUN_TESTS_HEADING), cli._COMMANDS["run-tests"][2]]
 
     assert all(word not in text.lower() for text in texts)
 
@@ -324,6 +336,7 @@ def test_the_scan_covers_the_files_where_the_words_were_found() -> None:
     names = {file.name for file in source_files()}
 
     assert {"store.py", "state.py", "locking.py", "test_store.py", "conftest.py"} <= names
+    assert {"lookup.py", "guard-verification-evidence.sh", "test_guard_verification_evidence.py"} <= names
 
 
 def test_the_page_says_what_an_agent_can_and_cannot_do_with_the_marker_tag() -> None:
@@ -337,12 +350,21 @@ def test_the_page_says_what_an_agent_can_and_cannot_do_with_the_marker_tag() -> 
     assert "cannot write the tag" not in page
 
 
-def test_the_page_says_with_the_feature_off_three_things_differ() -> None:
+def test_the_page_says_with_the_feature_off_six_things_differ() -> None:
     assert (
-        "With the feature off, three things differ: `run-verification` is listed; `log-tdd`, `log-comment` and "
-        f"`log-verdict` refuse text that contains `[{constants.VERIFICATION_MARKER_TAG}]`; and `config-resolve` "
-        "accepts `verification` and lists it among the valid fields. Everything else is unchanged."
+        "With the feature off, six things differ: `run-verification` is listed; `log-tdd`, `log-comment` and "
+        f"`log-verdict` refuse text that contains `[{constants.VERIFICATION_MARKER_TAG}]`; `config-resolve` "
+        "accepts `verification` and lists it among the valid fields; `run-tests` with more than one argument, which "
+        "used to end in an uncaught error, now runs the tests (`--tier` and `--no-cache` are accepted and ignored) or "
+        "exits 2 with a usage line, and `run-tests` with a single flag (an argument that starts with `-` and is "
+        "longer than one character, such as `-x` or `--no-cache`), which used to exit 1 as an unknown unit, now exits "
+        "2 with a usage line, except `-h` and `--help`, which print the help (the next item); "
+        "`run-tests --help` lists those flags; and the hook "
+        "`guard-verification-evidence.sh` is registered and refuses writes to "
+        f"`{constants.VERIFICATION_RECORDS_DIR_NAME}/`, because a script cannot read the configuration. "
+        "Everything else is unchanged."
     ) in one_line(PAGE)
+    assert "three things differ" not in PAGE
     assert "two things differ" not in PAGE
 
 
@@ -441,10 +463,351 @@ def test_every_link_to_the_verification_page_and_to_the_new_entries_resolves() -
     headings = {slug(line) for line in PAGE.splitlines() if line.startswith("#")}
     yaml_headings = {slug(line) for line in YAML_REFERENCE.splitlines() if line.startswith("#")}
     cli_headings = {slug(line) for line in CLI_REFERENCE.splitlines() if line.startswith("#")}
-    linked = re.findall(r"verification\.md#([\w-]+)", YAML_REFERENCE + CLI_REFERENCE)
+    linked = re.findall(
+        r"verification\.md#([\w-]+)", YAML_REFERENCE + CLI_REFERENCE + ARCHITECTURE + PLUGIN_ARCHITECTURE
+    )
 
     assert linked
     assert set(linked) <= headings
     assert set(re.findall(r"devbench-yaml-reference\.md#([\w-]+)", PAGE + CLI_REFERENCE)) <= yaml_headings
     assert set(re.findall(r"cli-reference\.md#([\w-]+)", PAGE + YAML_REFERENCE)) <= cli_headings
     assert set(re.findall(r"\]\(#([\w-]+)\)", PAGE)) <= headings
+
+
+def reader_section() -> str:
+    return section(PAGE, READER_HEADING)
+
+
+def test_the_page_has_a_section_on_how_judges_read_a_record_that_the_contents_list_links() -> None:
+    assert READER_HEADING in PAGE.splitlines()
+    assert slug(READER_HEADING) == "how-judges-read-a-record"
+    assert "- [How judges read a record](#how-judges-read-a-record)" in PAGE
+    assert "(verification.md#how-judges-read-a-record)" in CLI_REFERENCE
+
+
+def test_the_keys_the_page_gives_the_verification_object_are_the_keys_the_lookup_emits_in_order() -> None:
+    emitted = lookup.unavailable(constants.VERIFICATION_TIER_FULL, "EX-1", constants.VERIFICATION_ERROR_RECORD)
+
+    assert list(table_rows(reader_section())) == list(emitted)
+
+
+def test_the_statuses_the_page_gives_are_the_results_and_the_two_the_lookup_adds() -> None:
+    cell = table_rows(reader_section())["status"][1]
+
+    assert set(re.findall(r"`(\w+)`", cell)) == {
+        *constants.VERIFICATION_RESULTS,
+        constants.VERIFICATION_STATUS_RUNNING,
+        constants.VERIFICATION_STATUS_NONE,
+    }
+    assert re.findall(r"`(\w+)`", cell) == ["pass", "fail", "running", "aborted", "none"]
+
+
+def test_the_page_gives_the_tier_the_request_and_the_two_error_phrases_of_the_object() -> None:
+    rows = table_rows(reader_section())
+    page = one_line(reader_section())
+    request = constants.VERIFICATION_READ_REQUEST_TEMPLATE.format(unit_id="<unit-id>")
+
+    assert rows["tier"][1] == f"`{constants.VERIFICATION_TIER_FULL}`."
+    assert f"`{request}`" in rows["request"][1]
+    assert f"`{constants.VERIFICATION_ERROR_CODE_STATE}`" in page
+    assert f"`{constants.VERIFICATION_ERROR_RECORD}`" in page
+
+
+def test_the_page_says_that_the_object_reaches_every_caller_of_the_flag_and_only_reads() -> None:
+    page = one_line(reader_section())
+
+    assert "advisory text for every caller of the flag" in page
+    assert "The plain `read-unit <id>` has no such key." in page
+    assert (
+        "starts no verification command, writes no record, lock, marker or log, and writes nothing to standard error"
+    ) in page
+    assert "`read-unit` exits 0 whatever it finds" in page
+
+
+def test_the_page_says_that_run_tests_waits_and_adds_a_marker_to_the_unit() -> None:
+    page = one_line(reader_section())
+
+    assert "`run-tests` waits for the tier to end or for the wait bound" in page
+    assert "30 minute" in page
+    assert "`--no-cache` runs the tier again" in page
+    assert "one [marker](#the-command-and-its-marker)" in page
+    assert (
+        "Every result a call returns appends one [marker](#the-command-and-its-marker) (not an exit 4 and not a "
+        "refusal); the executor sees it on its next `read-unit <id>`"
+    ) in page
+    assert "Every call appends one marker" not in page
+    assert f"{constants.VERIFICATION_WAIT_GRACE_SECONDS} seconds" not in PAGE
+
+
+def script_verbs() -> list[str]:
+    """The write-shaped verbs the guard script names: its loop, then the three verbs with a flag of their own."""
+    script = GUARD_SCRIPT.read_text(encoding="utf-8")
+    (words,) = re.findall(r"^\s*for WRITER in (.+); do$", script, re.MULTILINE)
+    flagged = [
+        label
+        for label, shape in (("dd of=", "dd[[:space:]]"), ("sed -i", "sed[[:space:]]"), ("perl -i", "perl[[:space:]]"))
+        if f"${{COMMAND_START}}{shape}" in script
+    ]
+    return [*words.split(), *flagged]
+
+
+def bullet(text: str, start: str) -> str:
+    """The one bullet of ``text`` that begins with ``start``, its continuation lines joined into one line."""
+    lines = text.splitlines()
+    (first,) = [index for index, line in enumerate(lines) if line.startswith(start)]
+    last = next((index for index in range(first + 1, len(lines)) if not lines[index].startswith("  ")), len(lines))
+    return one_line("\n".join(lines[first:last]))
+
+
+def test_the_verbs_the_page_says_the_guard_denies_are_the_verbs_of_the_script() -> None:
+    line = bullet(reader_section(), "- the `Bash` tool")
+
+    named = re.findall(r"`([^`]+)`", line.split("these verbs with an argument that names it:")[1])
+
+    assert named == script_verbs()
+    assert GUARD_SCRIPT.name in reader_section()
+    assert f"`{constants.VERIFICATION_RECORDS_DIR_NAME}/`" in reader_section()
+
+
+def test_the_page_says_how_the_guard_ends_what_it_does_not_cover_and_that_there_is_no_override() -> None:
+    page = one_line(reader_section())
+
+    assert "There is no override: no role and no variable lifts it." in page
+    assert "registered whether the feature is on or off" in page
+    assert "A corrupt record is repaired by the operator in a terminal outside the agent session" in page
+    assert "only mentions the directory is changed with the Edit or Write tool on that file" in page
+    assert "`NotebookEdit`" in page
+    assert constants.VERIFICATION_AUDIT_CLAUSE not in PAGE
+
+
+# What the guard does not recognise, as the page words it. Each class was run once against the script and exited 0.
+NOT_RECOGNISED_CLASSES = [
+    "`sudo`",
+    "`env`",
+    "`command`",
+    "`exec`",
+    "`time`",
+    "`nice`",
+    "`nohup`",
+    "a `NAME=value` assignment",
+    "`!`",
+    "`{`",
+    "`then`",
+    "`do`",
+    "a quoted or escaped verb",
+    "`sh -c`",
+    "`eval`",
+    "`find -exec`",
+    "`find -delete`",
+    "`xargs`",
+    "`python -c`",
+    "`node -e`",
+    "`rsync`",
+    "a glob",
+    "a name split by quotes or a backslash",
+    "a shell variable",
+    "`rm -r .devbench`",
+    "`mv .devbench ...`",
+    "the `NotebookEdit` tool is not hooked",
+]
+
+
+def not_recognised_sentence() -> str:
+    """The sentence of the guard section that lists what the guard does not recognise."""
+    (sentence,) = re.findall(r"(A command that writes through a wrapper.*?is not hooked\.)", one_line(reader_section()))
+    return sentence
+
+
+def test_the_page_lists_the_classes_of_command_the_guard_does_not_recognise_as_one_sentence() -> None:
+    sentence = not_recognised_sentence()
+
+    assert sentence.startswith("A command that writes through a wrapper or keyword before the verb (")
+    assert "is not recognised, and the `NotebookEdit` tool is not hooked." in sentence
+    assert (
+        "or a command that does not contain the directory name (`rm -r .devbench`, `mv .devbench ...`) is not "
+        "recognised"
+    ) in sentence
+
+
+@pytest.mark.parametrize("name", NOT_RECOGNISED_CLASSES)
+def test_the_page_names_each_class_of_command_the_guard_does_not_recognise(name: str) -> None:
+    assert name in not_recognised_sentence()
+
+
+# What the guard denies although the command does not write a record. The corpus of the guard has a denied row for each.
+ACCEPTED_FALSE_POSITIVES = {
+    "a-cp-of-a-record": "`cp` with a file of the directory as its source",
+    "a-verb-at-the-start-of-a-line-of-a-message": (
+        "a commit message or a here-document with a line that starts with one of the verbs and names the directory"
+    ),
+    "an-arrow-or-a-greater-than-sign-in-text": "a `>` or an arrow (`->`) in text before the directory name",
+    "a-sed-i-on-a-document-that-names-the-directory": ("`sed -i` on a file whose name contains the directory name"),
+}
+
+
+@pytest.mark.parametrize("sentence", ACCEPTED_FALSE_POSITIVES.values(), ids=list(ACCEPTED_FALSE_POSITIVES))
+def test_the_page_names_each_command_the_guard_denies_although_it_writes_no_record(sentence: str) -> None:
+    assert sentence in one_line(reader_section())
+
+
+def test_the_page_says_the_write_and_edit_paths_are_compared_without_regard_to_case() -> None:
+    assert "(compared without regard to case)" in one_line(reader_section())
+
+
+def test_the_page_says_when_a_command_runs_inside_the_directory_and_what_it_may_do_there() -> None:
+    page = one_line(reader_section())
+
+    assert (
+        "A command that runs inside the directory is denied for any of those verbs, with any arguments, and for any "
+        "redirect except one to `/dev/null` and a duplication of a descriptor such as `2>&1`."
+    ) in page
+    assert (
+        "It runs inside the directory when the working directory the hook is given lies in it, or when the command "
+        "has a `cd` or a `pushd` whose arguments name it, at the start of the command or after `;`, `&`, a bar, a "
+        "backtick or `(`."
+    ) in page
+    assert (
+        "A later `cd` to another directory in the same command does not undo that: the hook reads the text of the "
+        "command, not the order its parts run in, so a command that enters the directory and later writes elsewhere "
+        "is denied."
+    ) in page
+
+
+def test_the_page_says_that_a_redirect_with_a_bar_and_a_line_continuation_are_read() -> None:
+    page = one_line(reader_section())
+
+    assert "a `>`, `>>` or `>|` redirect to it" in page
+    assert "A backslash at the end of a line is removed with the line break, as the shell does" in page
+
+
+def test_the_page_gives_the_length_bound_that_the_script_holds() -> None:
+    (bound,) = re.findall(r"^MAX_COMMAND_LENGTH=(\d+)$", GUARD_SCRIPT.read_text(encoding="utf-8"), re.MULTILINE)
+    spaced = f"{int(bound):,}".replace(",", " ")
+
+    assert (
+        f"A command longer than {spaced} characters that names the directory, or runs inside it, is denied unread"
+    ) in one_line(reader_section())
+    assert "A command that neither names the directory nor runs inside it is never measured." in one_line(
+        reader_section()
+    )
+
+
+def test_the_page_says_how_a_running_status_is_read() -> None:
+    assert (
+        "A `running` status is read by trying the key's lock for sharing, without waiting and without creating it, "
+        "and is not a promise: the run can end a moment later."
+    ) in one_line(reader_section())
+    assert "A `running` status is read without taking the lock" not in PAGE
+
+
+def test_the_page_says_who_clears_a_corrupt_record_and_that_the_guard_refuses_it_inside_a_session() -> None:
+    records = one_line(section(PAGE, "## Records"))
+
+    assert (
+        "by the operator in a terminal outside the agent session; [the guard](#the-write-guard) refuses it inside one"
+    ) in records
+    assert "devbench never deletes a record" in records
+
+
+def test_the_read_unit_docstring_shows_the_verification_object_as_an_optional_last_key() -> None:
+    docstring = inspect.getdoc(cli.cmd_read_unit) or ""
+
+    assert '      "content": "<full work unit markdown>",\n      "verification": {...}\n    }' in docstring
+    assert 'the optional last key ``"verification": {...}`` reports the record' in one_line(docstring)
+
+
+def test_the_limits_name_read_unit_among_the_calls_that_can_wait_for_a_file() -> None:
+    limits = one_line(section(PAGE, "## Limits"))
+
+    assert "`read-unit --strip-comments`" in limits.split("**Files in a records directory.**")[1].split("- **")[0]
+
+
+def test_the_run_tests_entry_has_the_usage_the_flags_of_the_parser_and_links_the_block_and_the_exits() -> None:
+    entry = section(CLI_REFERENCE, RUN_TESTS_HEADING)
+    parsed = set(re.findall(r'"(--[a-z-]+)"', inspect.getsource(cli._parse_verification_argv)))
+    tiers = "|".join(constants.VERIFICATION_TIERS)
+
+    assert f"uv run devbench run-tests <id> [--tier {tiers}] [--no-cache]" in entry
+    assert set(re.findall(FLAG, entry)) == set(re.findall(FLAG, cli._COMMANDS["run-tests"][2])) == parsed
+    assert f"[--tier {tiers}] [--no-cache]" in cli._COMMANDS["run-tests"][2]
+    assert "(#run-verification)" in entry
+    assert "(verification.md#how-judges-read-a-record)" in entry
+    assert "waits for the tier to end or for the wait bound" in one_line(entry)
+    assert "- **" not in entry
+
+
+def test_the_run_tests_entry_says_what_it_runs_when_verification_is_on_and_when_it_is_off() -> None:
+    entry = one_line(section(CLI_REFERENCE, RUN_TESTS_HEADING))
+
+    assert "never runs `make test` or bare `pytest`" in entry
+    assert "appends the marker `run-verification` appends" in entry
+    assert "appends one marker to the unit" not in entry
+    assert ("(with no argument at all the shared argument count check answers with exit 1 first)") in entry
+    assert "`--tier` defaults to `full`" in entry
+    assert "accepted and ignored" in entry
+    assert "`make test` target when present, else bare `pytest`" in entry
+
+
+def test_the_read_unit_entry_says_which_flag_adds_the_object_and_where_its_keys_are() -> None:
+    entry = one_line(section(CLI_REFERENCE, READ_UNIT_HEADING))
+
+    assert "a last key, `verification`," in entry
+    assert "read-only report" in entry
+    assert "every caller of the flag" in entry
+    assert "(verification.md#how-judges-read-a-record)" in entry
+    assert not any(key in entry for key in ("duration_seconds", "cached"))
+
+
+def test_the_exit_code_sentence_names_the_commands_that_add_exit_codes_of_their_own() -> None:
+    assert (
+        "A command may add exit codes of its own, documented in its entry (`git-ops`, [`run-tests`](#run-tests) and "
+        "[`run-verification`](#run-verification) do)."
+    ) in one_line(CLI_REFERENCE)
+
+
+def registered_scripts(matcher: str) -> list[str]:
+    hooks = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    (block,) = [block for block in hooks if block["matcher"] == matcher]
+    return [Path(hook["command"].split()[-1]).name for hook in block["hooks"]]
+
+
+@pytest.mark.parametrize("matcher", ["Bash", "Write", "Edit"])
+def test_the_hooks_table_of_the_architecture_page_lists_the_scripts_hooks_json_registers_in_order(matcher: str) -> None:
+    (row,) = [line for line in ARCHITECTURE.splitlines() if line.startswith(f"| `PreToolUse` | `{matcher}` |")]
+    scripts_cell = [cell.strip() for cell in row.split("|")][3]
+
+    assert re.findall(r"`([\w-]+\.sh)`", scripts_cell) == registered_scripts(matcher)
+
+
+def test_the_architecture_page_has_one_short_subsection_on_the_guard_that_links_the_page() -> None:
+    subsection = section(ARCHITECTURE, "### Verification records write-guard")
+
+    assert GUARD_SCRIPT.name in subsection
+    assert "(verification.md#how-judges-read-a-record)" in subsection
+    assert len(subsection.splitlines()) <= 6
+    assert constants.VERIFICATION_AUDIT_CLAUSE not in ARCHITECTURE
+
+
+def test_the_plugin_architecture_page_shows_the_script_in_its_tree_and_the_hooks_it_registers() -> None:
+    excerpt = re.search(r"```json\n(\{\n  \"hooks\".*?)```", PLUGIN_ARCHITECTURE, re.DOTALL)
+    assert excerpt is not None
+    shown = json.loads(excerpt[1])["hooks"]["PreToolUse"]
+
+    assert GUARD_SCRIPT.name in PLUGIN_ARCHITECTURE.split("## Agent Definition Pattern")[0]
+    for matcher in ("Bash", "Write", "Edit"):
+        (block,) = [block for block in shown if block["matcher"] == matcher]
+        assert [Path(hook["command"].split()[-1]).name for hook in block["hooks"]] == registered_scripts(matcher)
+
+
+def test_the_tool_table_of_the_plugin_architecture_page_has_the_flags_of_read_unit_and_run_tests() -> None:
+    lines = PLUGIN_ARCHITECTURE.splitlines()
+    tiers = "\\|".join(constants.VERIFICATION_TIERS)
+
+    assert len([line for line in lines if line.startswith("| `devbench read-unit [--strip-comments] <id>` |")]) == 1
+    assert (
+        len([line for line in lines if line.startswith(f"| `devbench run-tests <id> [--tier {tiers}] [--no-cache]` |")])
+        == 1
+    )
+    assert not [
+        line for line in lines if line.startswith(("| `devbench read-unit <id>` |", "| `devbench run-tests <id>` |"))
+    ]

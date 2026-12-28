@@ -11,6 +11,7 @@ understand.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -281,6 +282,29 @@ class RecordStore:
 
     def lock_path(self, key: str) -> Path:
         return self.key_dir(key) / VERIFICATION_LOCK_FILE_NAME
+
+    def lock_is_held(self, key: str) -> bool:
+        """Whether a run holds the lock of ``key`` now, found by reading and creating nothing.
+
+        The lock file is opened for reading when it exists, a shared lock is tried without waiting, and the file is
+        closed at once, which drops the lock. A run holds the lock exclusively, so the try fails exactly while a run
+        is in flight; other readers do not fail it. A caller that is waiting for the lock may fail one attempt while
+        this holds it, and takes it at its next poll. No lock file means that no run holds it.
+
+        Raises:
+            OSError: The lock file exists but cannot be opened or locked.
+        """
+        try:
+            descriptor = os.open(self.lock_path(key), os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(descriptor)
+        return False
 
     def log_path(self, key: str, sequence: int) -> Path:
         return self.key_dir(key) / f"{sequence:0{VERIFICATION_SEQUENCE_WIDTH}d}{VERIFICATION_LOG_SUFFIX}"

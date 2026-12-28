@@ -203,10 +203,12 @@ def render_sample_runtime_config(*, ignore: Sequence[str] = ()) -> str:
     return render_config(load_runtime_config(tree_root() / "sample-config.yaml", {}), ignore=ignore)
 
 
-def _render_in_workspace(argv: Sequence[str], *, makefile: str | None = None, pytest_exit: int | None = None) -> str:
+def render_in_workspace(
+    argv: Sequence[str], *, makefile: str | None = None, pytest_exit: int | None = None, extra_config: str = ""
+) -> str:
     """Render ``devbench <argv>`` run in a fresh workspace, its checkout holding ``makefile`` and a fake pytest."""
     with tempfile.TemporaryDirectory() as raw:
-        workspace = build_workspace(Path(raw).resolve())
+        workspace = build_workspace(Path(raw).resolve(), extra_config=extra_config)
         if makefile is not None:
             (workspace.checkout / "Makefile").write_text(makefile, encoding="utf-8")
         fake_bin = workspace.root / "bin"
@@ -230,14 +232,15 @@ RENDERERS: dict[str, Callable[[], str]] = {
     **{f"help-{name}.txt": functools.partial(_render_static, [name, "--help"]) for name in COMMANDS_WITH_HELP},
     "runtime-config.json": render_default_runtime_config,
     "sample-config.json": render_sample_runtime_config,
-    "read-unit.txt": lambda: _render_in_workspace(["read-unit", UNIT_ID]),
-    "run-tests-make.txt": lambda: _render_in_workspace(
+    "read-unit.txt": lambda: render_in_workspace(["read-unit", UNIT_ID]),
+    "read-unit-strip-comments.txt": lambda: render_in_workspace(["read-unit", "--strip-comments", UNIT_ID]),
+    "run-tests-make.txt": lambda: render_in_workspace(
         ["run-tests", UNIT_ID], makefile="test:\n\t@echo make test ran\n"
     ),
-    "run-tests-no-output.txt": lambda: _render_in_workspace(["run-tests", UNIT_ID], makefile="test:\n\t@true\n"),
-    "run-tests-pytest.txt": lambda: _render_in_workspace(["run-tests", UNIT_ID]),
-    "run-tests-failing.txt": lambda: _render_in_workspace(["run-tests", UNIT_ID], pytest_exit=3),
-    "run-tests-unit-not-found.txt": lambda: _render_in_workspace(["run-tests", "EX-NO-SUCH-UNIT"]),
+    "run-tests-no-output.txt": lambda: render_in_workspace(["run-tests", UNIT_ID], makefile="test:\n\t@true\n"),
+    "run-tests-pytest.txt": lambda: render_in_workspace(["run-tests", UNIT_ID]),
+    "run-tests-failing.txt": lambda: render_in_workspace(["run-tests", UNIT_ID], pytest_exit=3),
+    "run-tests-unit-not-found.txt": lambda: render_in_workspace(["run-tests", "EX-NO-SUCH-UNIT"]),
 }
 
 

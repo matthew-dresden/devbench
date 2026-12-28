@@ -1,8 +1,11 @@
 """With the feature off or unconfigured, nothing a workspace sees changes.
 
 Each golden in ``goldens/`` is a surface rendered at the commit before the feature (``surfaces.py``). A surface that
-the feature does not touch must render exactly as its golden. The command listings may differ by the new command's
-lines and by nothing else.
+the feature does not touch must render exactly as its golden, the ``read-unit --strip-comments`` read included. The
+command listings may differ by the new command's lines and by nothing else, and the help text of ``run-tests`` may grow
+as long as its old text stays its head. The other visible changes with the feature off are pinned where they are
+described: the marker refusal, ``config-resolve`` and the new command below; the arguments after the unit id of
+``run-tests`` in ``test_run_tests_reader.py``; the guard in ``tests/unit/test_guard_verification_evidence.py``.
 """
 
 from __future__ import annotations
@@ -25,8 +28,11 @@ LISTING_GOLDENS = ("usage.txt", "help.txt")
 UNKNOWN_COMMAND_GOLDEN = "unknown-command.txt"
 AVAILABLE_PREFIX = "Available: "
 CONFIG_GOLDENS = ("runtime-config.json", "sample-config.json")
+HEAD_GOLDENS = ("help-run-tests.txt",)
 EXACT_GOLDENS = tuple(
-    name for name in surfaces.RENDERERS if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS)
+    name
+    for name in surfaces.RENDERERS
+    if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS, *HEAD_GOLDENS)
 )
 NEW_CONFIG_FIELDS = ("verification",)
 PLUGIN_ROOT = surfaces.tree_root() / "plugin" / "devbench-orchestrate"
@@ -42,6 +48,22 @@ def test_every_golden_file_has_a_renderer_and_the_reverse() -> None:
 @pytest.mark.parametrize("name", EXACT_GOLDENS)
 def test_a_surface_renders_exactly_as_it_did_before_the_feature(name: str, golden: Callable[[str], str]) -> None:
     assert surfaces.RENDERERS[name]() == golden(name)
+
+
+def sections_of(rendering: str) -> tuple[str, str, str]:
+    """The exit line, the standard output and the standard error of a ``CliResult.render`` text."""
+    exit_line, _, rest = rendering.partition("\n--- stdout ---\n")
+    stdout, _, stderr = rest.partition("\n--- stderr ---\n")
+    return exit_line, stdout, stderr
+
+
+@pytest.mark.parametrize("name", HEAD_GOLDENS)
+def test_a_help_text_that_grew_keeps_the_old_text_as_its_head(name: str, golden: Callable[[str], str]) -> None:
+    old_exit, old_stdout, old_stderr = sections_of(golden(name))
+    exit_line, stdout, stderr = sections_of(surfaces.RENDERERS[name]())
+
+    assert (exit_line, stderr) == (old_exit, old_stderr)
+    assert stdout.startswith(old_stdout)
 
 
 @pytest.mark.parametrize("name", LISTING_GOLDENS)

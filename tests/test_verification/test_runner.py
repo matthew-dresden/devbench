@@ -230,7 +230,7 @@ def test_a_termination_signal_records_interrupted_and_kills_the_group(
     tmp_path: Path, sent: signal.Signals, process_is_running: Callable[[int], bool]
 ) -> None:
     def deliver_once_the_command_runs() -> None:
-        wait_for_file(tmp_path / "leader.pid")
+        read_pid(tmp_path / "leader.pid")
         os.kill(os.getpid(), sent)
 
     sender = threading.Thread(target=deliver_once_the_command_runs)
@@ -265,7 +265,7 @@ def test_any_other_exception_kills_the_group_and_propagates(
     tmp_path: Path, process_is_running: Callable[[int], bool]
 ) -> None:
     def fail_after_the_command_started(group: int) -> None:
-        wait_for_file(tmp_path / "child.pid")
+        wait_until_the_child_exists(tmp_path)(group)
         raise RuntimeError("the bookkeeping failed")
 
     started = time.monotonic()

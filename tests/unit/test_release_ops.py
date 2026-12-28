@@ -43,6 +43,7 @@ import conventional_title as ct
 import pytest
 import python_versions as pv
 import release_ops as ro
+import suite_support
 from git_identity import ensure_identity
 
 pytestmark = pytest.mark.unit
@@ -2408,7 +2409,9 @@ class ReleaseRepo:
             self._build()
         else:
             # A copy of a built fixture is far cheaper than building one: only the remote's address changes.
-            shutil.copytree(template, root, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(
+                template, root, symlinks=True, dirs_exist_ok=True, ignore=suite_support.without_the_maintenance_lock
+            )
             self.git("remote", "set-url", "origin", str(self.origin))
         self.before = self.head()
 
@@ -2512,6 +2515,24 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, built_repo: Path) -> R
     fixture = ReleaseRepo(tmp_path, template=built_repo)
     monkeypatch.chdir(fixture.work)
     return fixture
+
+
+class TestACopyOfTheBuiltFixture:
+    def test_it_leaves_out_the_lock_of_git_maintenance_in_both_repositories_and_is_usable(
+        self, built_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in GIT_ENVIRONMENT:
+            monkeypatch.delenv(name, raising=False)
+        template = suite_support.copy_repository_template(built_repo, tmp_path / "template")
+        locks = (Path("origin.git", "objects", "maintenance.lock"), Path("work", ".git", "objects", "maintenance.lock"))
+        for lock in locks:
+            (template / lock).write_text("", encoding="utf-8")
+
+        fixture = ReleaseRepo(tmp_path / "copy", template=template)
+
+        assert [lock for lock in locks if (fixture.root / lock).exists()] == []
+        assert fixture.git("cat-file", "-t", fixture.before) == "commit"
+        assert fixture.origin_refs()
 
 
 def new_release_routes(tag: str = NEXT) -> dict[Key, list[Reply]]:

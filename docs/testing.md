@@ -75,7 +75,7 @@ Run `uv sync --locked` once before it. Every `uv run` of the gate is `--locked`,
 
 A test that makes a commit pays for every commit hook installed on the machine, and nothing here switches a hook off. [Test git identity](test-git-identity.md) explains why a test lets git choose the identity. The cost goes down in two other ways. The repositories that many tests need are built once per worker, as a template, and each test gets a plain directory copy of it with its `origin` pointed at the copy and its identity probed; a copy runs no init, add, commit, fetch, branch, tag or push. The `tmp_repo_dir` fixture and the bare origins of `tests/test_integration/conftest.py` work this way. And the workers run in parallel.
 
-A copy is not a fresh commit: it starts from the template's index. A test that depends on how git sees a clean tree builds its repository instead, as `tests/test_git_quarantine.py` does.
+A copy is not a fresh commit: it starts from the template's index. A test that depends on how git sees a clean tree builds its repository instead, as `tests/test_git_quarantine.py` does. A copy also leaves out one file, `objects/maintenance.lock` of a git directory. Git 2.55 and later hold that lock while the background maintenance that a commit, a fetch or the receiving end of a push starts keeps running, which can be after the command has returned, so a copy made right after a build could list the lock and find it gone.
 
 ## Measuring the gate
 

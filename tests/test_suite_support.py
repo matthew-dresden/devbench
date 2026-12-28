@@ -7,9 +7,11 @@ any option must collect the same ids in the same order as a run without the plug
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -1247,6 +1249,110 @@ class TestCopyRepositoryTemplate:
 
         assert git_calls == []
         assert (tmp_path / "copy.git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+
+
+# A git directory is a work tree's ``.git`` or a bare repository.
+LOCK_LAYOUTS = pytest.mark.parametrize("objects", [".git/objects", "objects"], ids=["work-tree", "bare"])
+
+
+def _template_with_a_lock(root: Path, objects: str) -> tuple[Path, Path]:
+    """A template whose object directory holds the lock, as git leaves it while maintenance runs: (template, lock)."""
+    template = root / "template"
+    lock = template / objects / "maintenance.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("", encoding="utf-8")
+    (lock.parent.parent / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (lock.parent / "pack").mkdir()
+    return template, lock
+
+
+def _file_vanishes_after_its_directory_is_listed(monkeypatch: pytest.MonkeyPatch, file: Path) -> None:
+    """Remove ``file`` between the moment a copy lists its directory and the moment it reaches the file.
+
+    It relies on ``shutil.copytree`` listing a directory with ``os.scandir`` (Python 3.12, 3.13 and 3.14 do).
+    """
+    real_scandir = os.scandir
+
+    def scandir(path: Any) -> Any:
+        listing = real_scandir(path)
+        if not isinstance(path, str | os.PathLike) or Path(path) != file.parent:
+            return listing
+        with listing:
+            entries = list(listing)
+        file.unlink(missing_ok=True)
+        return contextlib.nullcontext(iter(entries))
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+class TestACopyLeavesOutTheLockOfGitsMaintenance:
+    """A lock belongs to the process that holds it: it is no part of the repository, and it can vanish at any moment."""
+
+    @LOCK_LAYOUTS
+    def test_a_lock_that_is_gone_once_the_copy_has_listed_it_does_not_fail_the_copy(
+        self, objects: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        template, lock = _template_with_a_lock(tmp_path, objects)
+        _file_vanishes_after_its_directory_is_listed(monkeypatch, lock)
+
+        copy = suite_support.copy_repository_template(template, tmp_path / "copy")
+
+        assert not lock.exists(), (
+            "the lock was never removed: shutil.copytree no longer lists a directory with os.scandir"
+        )
+        assert (copy / objects / "pack").is_dir()
+
+    @LOCK_LAYOUTS
+    def test_a_lock_that_stays_is_not_copied(self, objects: str, tmp_path: Path) -> None:
+        template, lock = _template_with_a_lock(tmp_path, objects)
+
+        copy = suite_support.copy_repository_template(template, tmp_path / "copy")
+
+        assert lock.exists()
+        assert not (copy / objects / "maintenance.lock").exists()
+        assert (copy / objects / "pack").is_dir()
+
+    def test_a_real_repository_with_the_lock_is_copied_whole_but_for_it(
+        self, committed_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        template = suite_support.copy_repository_template(committed_template, tmp_path / "template")
+        lock = template / ".git" / "objects" / "maintenance.lock"
+        lock.write_text("", encoding="utf-8")
+        _file_vanishes_after_its_directory_is_listed(monkeypatch, lock)
+
+        copy = suite_support.copy_repository_template(template, tmp_path / "copy")
+
+        assert not (copy / ".git" / "objects" / "maintenance.lock").exists()
+        assert git(copy, "rev-parse", "HEAD") == git(committed_template, "rev-parse", "HEAD")
+        assert git(copy, "fsck", "--no-progress") == ""
+
+    def test_any_other_file_that_vanishes_during_the_copy_still_fails_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        template, _ = _template_with_a_lock(tmp_path, "objects")
+        other = template / "objects" / "other.lock"
+        other.write_text("other\n", encoding="utf-8")
+        _file_vanishes_after_its_directory_is_listed(monkeypatch, other)
+
+        with pytest.raises(shutil.Error, match=re.escape("other.lock")):
+            suite_support.copy_repository_template(template, tmp_path / "copy")
+
+    def test_only_that_lock_in_a_git_object_directory_is_left_out(self, tmp_path: Path) -> None:
+        template, _ = _template_with_a_lock(tmp_path, "objects")
+        (template / "objects" / "other.lock").write_text("other\n", encoding="utf-8")
+        (template / "uv.lock").write_text("tracked\n", encoding="utf-8")
+        (template / "refs").mkdir()
+        (template / "refs" / "maintenance.lock").write_text("a ref\n", encoding="utf-8")
+        (template / "src" / "objects").mkdir(parents=True)
+        (template / "src" / "objects" / "maintenance.lock").write_text("tracked\n", encoding="utf-8")
+
+        copy = suite_support.copy_repository_template(template, tmp_path / "copy")
+
+        assert (copy / "objects" / "other.lock").read_text(encoding="utf-8") == "other\n"
+        assert (copy / "uv.lock").read_text(encoding="utf-8") == "tracked\n"
+        assert (copy / "refs" / "maintenance.lock").read_text(encoding="utf-8") == "a ref\n"
+        assert (copy / "src" / "objects" / "maintenance.lock").read_text(encoding="utf-8") == "tracked\n"
+        assert not (copy / "objects" / "maintenance.lock").exists()
 
 
 class TestTemplateStore:

@@ -195,14 +195,30 @@ def shuffled(node_ids: Iterable[str], seed: int) -> list[str]:
     return ordered
 
 
+_GIT_DIRECTORY_MARKER = "HEAD"
+_OBJECT_DIRECTORY = "objects"
+_MAINTENANCE_LOCK = "maintenance.lock"
+
+
+def without_the_maintenance_lock(directory: str, _names: list[str]) -> set[str]:
+    """The names a copy leaves out of ``directory``: ``maintenance.lock`` in the object directory of a git directory.
+
+    ``docs/testing.md`` says why.
+    """
+    path = Path(directory)
+    holds_the_lock = path.name == _OBJECT_DIRECTORY and (path.parent / _GIT_DIRECTORY_MARKER).is_file()
+    return {_MAINTENANCE_LOCK} if holds_the_lock else set()
+
+
 def copy_repository_template(template: Path, destination: Path, *, origin: Path | None = None) -> Path:
     """Copy a template repository to ``destination`` with a plain directory copy, and return ``destination``.
 
+    The copy leaves out one file, ``maintenance.lock`` of a git directory (``docs/testing.md`` says why).
     The only git a copy runs is ``remote set-url``, to point ``origin`` at ``origin`` when it is given, and the
     identity probes of ``ensure_identity`` for a work tree. It runs no init, add, commit, fetch, branch, tag or
     push: those are what the template saves, and the template's own build still runs every commit hook.
     """
-    shutil.copytree(template, destination, symlinks=True)
+    shutil.copytree(template, destination, symlinks=True, ignore=without_the_maintenance_lock)
     if origin is not None:
         subprocess.run(
             ["git", "-C", str(destination), "remote", "set-url", "origin", str(origin)], check=True, capture_output=True

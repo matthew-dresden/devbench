@@ -270,6 +270,21 @@ The output starts with `### Code Standards` and ends after the `#### Error Handl
 
 This MUST match devbench's own `format_branch_name` resolution (`src/devbench/config_loader.py`) exactly, because every work group numbers its own backlog independently starting at `E1-F1-S1-T1` while multiple work groups typically push to the SAME downstream repo. Hardcoding the unprefixed form here silently reintroduces cross-workspace branch-name collisions (two unrelated tasks in different work groups landing on the identical `backlog/<id>` branch) even when the operator has correctly set `branch_prefix` in their config.
 
+**Verification wording (only when the workspace has declared verification)**: here `verification` means the `verification:` section of `backlog/config/devbench.yaml`, which runs the workspace's declared checks once per code state; it is not the `<verification-only>` Manifest sentinel and not a task that verifies something outside the workspace. Before writing each task file, ask whether it is on for the task's own repository, using the `org/repo` of its `## Target Repository` block:
+
+```bash
+uv run python -c "import os; from pathlib import Path; from devbench.config_loader import get_effective_verification, load_runtime_config; print(get_effective_verification('<org/repo>', load_runtime_config(Path('backlog/config/devbench.yaml'), os.environ)).enabled)"
+```
+
+- The command prints `False`, or `backlog/config/devbench.yaml` does not exist: write the task exactly as the rest of this step says. Nothing else in this paragraph applies.
+- The command prints `True`: wherever the task would name the command that runs the repository's whole suite or gate, write that the workspace's declared full verification tier passes instead. That is the last `### Approach` step, one `## Definition of Done` item, and the `### Approach` of a task whose whole job is to run that suite or gate. Use these two forms, so that every generated task reads the same:
+  - Approach step: `**Verify:** the workspace's declared full verification tier passes.`
+  - Definition of Done item: `- [ ] The workspace's declared full verification tier passes`
+
+  Keep every other Approach step as it is, with the specific files and test commands of this task, and do not remove or reword an AC-FINAL line: `validate-backlog` checks them.
+- Say nothing about a fast tier, a selector, key files, timeouts or a per-unit override: the executor learns what it needs from `devbench read-unit`, and the configuration is the operator's.
+- The command fails for any other reason: stop and tell the operator to run the `configure-devbench` skill, which validates the file. See `docs/verification.md`.
+
 ### 5b -- Self-critique at per-Task granularity
 
 Score each item PASS or FAIL:
@@ -286,6 +301,7 @@ Score each item PASS or FAIL:
 10. **Approach-specificity check**: the Approach section names concrete files, line numbers (where applicable), and pytest commands for this task. FAIL if the Approach reads as a generic template substitutable across tasks.
 11. **Discovery-artifact coverage at task granularity** (issue #221 A1): when Step 2 supplied a `discovery_artifacts_dir`, if this task is the covering task for any artefact row (from the mapping established at Step 4b item 7), the AC or Approach explicitly cites the artefact row -- either by quoting the row text or by naming the artefact filename + the row identifier (line number, file path, claim ID, etc., depending on the artefact's row shape). FAIL if a discovery-artefact row mapped to this task has no citation in either AC or Approach. Skipped when `discovery_artifacts_dir` is absent or no rows map to this task.
 12. **AC-FINAL tier-suffix on non-Python tasks** (issue #228): when this task's Changes Manifest contains zero `.py` paths, the Python-tooling AC-FINAL lines (`AC-FINAL-002` ruff format, `AC-FINAL-003` ruff check, `AC-FINAL-004` mypy, `AC-FINAL-005` pytest tier, `AC-FINAL-006` pytest other tier, `AC-FINAL-008` bandit, `AC-FINAL-014` coverage) MUST carry the explicit suffix `-- N/A for <Tier> Tasks (no Python source authored)`. Tier is derived from the dominant Manifest file extension: `.yml` / `.yaml` -> `YAML`, `.md` -> `Markdown`, `.toml` -> `TOML`, `.tf` / `.hcl` / `.tfvars` -> `HCL`, `.json` -> `JSON`, `.xml` -> `XML`; manifests with multiple non-Python extensions report `Mixed`. FAIL if a non-Python task lacks the suffix on any of those AC-FINAL lines. The `suffix_na_on_non_python_tasks` post-processor pass (Step 5d) deterministically adds the suffix when missing. See `docs/acceptance-criteria-canonical.md`.
+13. **Verification wording** (Step 5a): the Step 5a command printed `True` for this task's repository and the last `### Approach` step and one `## Definition of Done` item use the two forms of Step 5a exactly, or it printed `False` (or the config file is absent) and neither form appears; and no Approach or Definition of Done text names a fast tier, a selector or a per-unit override. FAIL if either holds the other way.
 
 ### 5c -- Revise
 
@@ -376,7 +392,7 @@ uv run devbench validate-backlog
 **Exit conditions** (ALL three must hold simultaneously before the skill exits successfully):
 
 1. `uv run devbench validate-backlog` returns rc=0 with zero errors.
-2. Every leaf task passes the per-task rubric (all 10 items scored PASS in Step 5b).
+2. Every leaf task passes the per-task rubric (every item of Step 5b scored PASS).
 3. BACKLOG.md Status Summary total equals the Full Work Unit Index row count.
 
 If any condition fails, return to the relevant step (Step 5 for per-task issues, Step 6 for BACKLOG.md count mismatch, Step 5d for validate-backlog errors) and re-run Step 7. Repeat until all three conditions pass or `skills.max_iterations` is exhausted.

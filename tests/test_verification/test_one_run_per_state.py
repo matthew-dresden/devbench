@@ -14,16 +14,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_verification import surfaces
 from test_verification.conftest import (
     FIRST_UNIT,
     Arrivals,
     VerificationWorkspace,
+    block_of,
+    count_to,
     executions,
     finish,
     markers,
     run_in_threads,
     running,
     sh,
+    snapshot,
     start_cli,
     wait_for,
     wait_until_exists,
@@ -170,3 +174,34 @@ def test_a_judge_can_force_a_fresh_run_and_one_arriving_during_a_run_shares_it(
     assert (runner_code, joiner_code) == (0, 0), runner_output + joiner_output
     assert executions(counter) == 3
     assert sorted(path.name for path in key_directory.glob("0*.json")) == ["0001.json", "0002.json", "0003.json"]
+
+
+def test_turning_it_off_runs_nothing_and_writes_nothing_and_turning_it_on_again_serves_the_record(
+    make_workspace: Prepared, run_cli: Callable[..., CliResult], tmp_path: Path
+) -> None:
+    counter = tmp_path / "counter"
+    prepared = make_workspace(full=[count_to(counter)])
+    config = prepared.workspace.config_file
+    on = config.read_text(encoding="utf-8")
+    call = ("run-verification", FIRST_UNIT, "--tier", "full")
+
+    first = run_cli(prepared, *call)
+
+    assert (first.exit_code, executions(counter)) == (0, 1)
+    records, comments = snapshot(prepared.records), prepared.comments
+
+    config.write_text(on.replace('"enabled": true', '"enabled": false'), encoding="utf-8")
+    off = run_cli(prepared, *call)
+
+    assert (off.exit_code, off.stdout) == (1, "")
+    assert off.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
+    assert executions(counter) == 1
+    assert snapshot(prepared.records) == records
+    assert prepared.comments == comments
+
+    config.write_text(on, encoding="utf-8")
+    again = run_cli(prepared, *call)
+
+    assert again.exit_code == 0
+    assert block_of(again)["cached"] == "true"
+    assert executions(counter) == 1

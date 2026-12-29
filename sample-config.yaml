@@ -656,7 +656,8 @@ skills:
 # ---------------------------------------------------------------------------
 # Verification: run each declared tier once per code state (devbench run-verification).
 # ---------------------------------------------------------------------------
-# Off by default: with the section absent, or enabled: false, nothing changes.
+# Off by default: with the section absent, or enabled: false, no command runs and no file is written; the few
+# differences that remain are listed in docs/verification.md.
 # `devbench run-verification <unit-id> --tier fast|full [--no-cache]` runs the
 # tier's commands once for the exact code state of the unit's repository
 # (staged, unstaged and untracked non-ignored files, plus the command list and

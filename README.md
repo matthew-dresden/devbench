@@ -88,7 +88,7 @@ Orchestrator (devbench:orchestrate SKILL / interactive Claude session)
   |     |-- Optional: manifest-amender judges a `tdd_green_production_fix` or
   |     |   `doc_sync_review_fix` amendment when the executor needs to expand
   |     |   the Manifest mid-cycle
-  |-- Run repo's task runners (make test, make validate)
+  |-- Run repo's task runners (make test, make validate), or the declared verification tiers once per code state when enabled
   |-- Stage files, submit to judge review  [4 judges invoked directly, first-level (ADR-33)]
   |     |-- code-reviewer       -- SOLID, DRY, fail-fast, security, 12-factor
   |     |-- test-reviewer       -- TDD discipline, test quality, real assertions
@@ -127,12 +127,14 @@ First review: no history, the LLM's first feedback becomes the anchor. Subsequen
 
 ### Test execution
 
-The `test_review` judge runs the repo's own task runner:
+By default the `test_review` judge runs the repo's own task runner:
 
 1. If the target repo has a `Makefile` with a `test` target, it runs `make test`.
 2. Otherwise it falls back to bare `pytest`.
 
 This ensures the judge sees the same results the developer would, including env-var, exclusion, and flag settings from the Makefile.
+
+With `verification.enabled` on for the repo, which is off by default, the judge reads the verification record of the exact code state instead: `run-tests` serves it and starts the one shared run of the declared `full` tier only when there is none. See [docs/verification.md](docs/verification.md).
 
 ### Evidence truncation
 
@@ -157,7 +159,7 @@ Full per-command details, flags, and examples live in [docs/cli-reference.md](do
 |-------|----------|
 | **Backlog read** | `status`, `next`, `report`, `watch`, `hook-tail`, `list-proposals`, `validate-backlog`, `read-unit` |
 | **Backlog write** | `claim`, `set-status`, `mark-done`, `decline`, `start`, `promote` |
-| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `ensure-branch`, `git-ops`, `git-ops-finalize`, `merge-batch-pr`, `pr-reply` |
+| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `run-verification`, `verification-runs`, `ensure-branch`, `git-ops`, `git-ops-finalize`, `merge-batch-pr`, `pr-reply` |
 | **Amendment workflow** | `request-amendment`, `apply-amendment`, `reject-amendment` |
 | **Proposal workflow** | `write-proposal`, `materialise-proposal`, `sweep-proposals`, `promote-proposal`, `reject-proposal`, `add-dep` |
 
@@ -231,6 +233,7 @@ For the full annotated YAML, value-resolution precedence, and every config key, 
 - **Cost premium multipliers**: `report.data_residency_multiplier` (default 1.10) and `report.fast_mode_multiplier` (default 2.0) are applied per-call to the residency-flagged / fast-mode token subsets. Composes with cache + base-rate multipliers, applied before the per-model `report.models.<model-id>.correction_factor` (see [model-pricing.md](docs/model-pricing.md#discount--correction-factor-off-list-pricing)).
 - **Hook-tail column caps**: tune `hook_tail.agent_width`, `hook_tail.tool_width`, `hook_tail.description_max` (default 120), `hook_tail.stdout_preview_max` in `devbench.yaml`, or override via `DEVBENCH_HOOK_TAIL_*` env vars (issue #134).
 - **Slack notifications** (operator pings on work-unit done/blocked, PR opened/merged, orchestrator stop, etc.): each lifecycle event is a separate toggle under `notifications.events.*`. Webhook URL + Slack user id flow via env vars so secrets never touch the yaml. See [docs/slack-notifications.md](docs/slack-notifications.md) for the full setup walkthrough.
+- **Verification once per code state** (off by default; devbench runs each declared verification tier once per distinct code state, and judges and `git-ops` read the record instead of running the suite again): set `verification.enabled` and declare a `full` tier in `devbench.yaml`, or let the `configure-devbench` skill ask. See [docs/verification.md](docs/verification.md#migration) and the [yaml reference](docs/devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state).
 
 ## Workspace setup
 

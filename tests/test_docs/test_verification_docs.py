@@ -18,11 +18,15 @@ from typing import Any
 
 import pytest
 import yaml
+from test_verification.conftest import key_of, make_record
 
 from devbench import cli, constants
+from devbench.backlog.work_unit import WorkUnit
 from devbench.config_loader import VerificationConfig, VerificationTierConfig, load_runtime_config
 from devbench.verification import canary as canary_module
+from devbench.verification import key as key_module
 from devbench.verification import lookup, policy, state, stats
+from devbench.verification import store as store_module
 from devbench.verification.key import KeyComponents
 from devbench.verification.store import VerificationRecord
 
@@ -58,6 +62,20 @@ CANONICAL_END = "<!-- canonical-sentences:end -->"
 CONFIGURED_REPO = "org/repo"
 REPO_BLOCK = f"repos:\n  {CONFIGURED_REPO}:\n    checkout_directory: repo\n    default_branch: main\n"
 FORBIDDEN_WORDS = ("tamper-resistant", "immutable")
+AUTHORING_SKILLS = REPO_ROOT / "plugin-authoring" / "devbench-authoring" / "skills"
+CONFIGURE_SKILL = AUTHORING_SKILLS / "configure-devbench" / "SKILL.md"
+AUTHORING_SKILL = AUTHORING_SKILLS / "spec-to-backlog" / "SKILL.md"
+EDITED_TEXTS = (
+    REPO_ROOT / "README.md",
+    DOCS / "glossary.md",
+    DOCS / "architecture.md",
+    DOCS / "plugin-architecture.md",
+    DOCS / "onboarding.md",
+    DOCS / "skills" / "configure-devbench.md",
+    DOCS / "skills" / "spec-to-backlog.md",
+    CONFIGURE_SKILL,
+    AUTHORING_SKILL,
+)
 SOURCE_ROOTS = (
     REPO_ROOT / "src" / "devbench" / "verification",
     REPO_ROOT / "src" / "devbench" / "utils" / "locking.py",
@@ -320,9 +338,14 @@ def test_the_audit_sentences_are_one_block_that_says_what_a_record_is_not() -> N
 
 def test_the_audit_sentences_are_stated_once_and_the_short_clause_is_where_text_is_read() -> None:
     prefix = constants.VERIFICATION_AUDIT_CLAUSE.split(":")[0]
-    stating = [page.name for page in sorted(DOCS.glob("*.md")) if "fresh pass record" in page.read_text("utf-8")]
+    pages = [REPO_ROOT / "README.md", *DOCS.rglob("*.md"), CONFIGURE_SKILL, AUTHORING_SKILL]
+    stating = [
+        page.relative_to(REPO_ROOT).as_posix()
+        for page in sorted(pages)
+        if "fresh pass record" in page.read_text("utf-8")
+    ]
 
-    assert stating == ["verification.md"]
+    assert stating == ["docs/verification.md"]
     assert constants.VERIFICATION_AUDIT_CLAUSE in VERIFICATION_SCHEMA["description"]
     assert constants.VERIFICATION_AUDIT_CLAUSE in cli._COMMANDS["run-verification"][2]
     assert constants.VERIFICATION_AUDIT_CLAUSE in SAMPLE_CONFIG
@@ -335,6 +358,7 @@ def test_the_issue_words_for_the_guarantee_are_not_repository_text(word: str) ->
     texts = [PAGE, section(YAML_REFERENCE, YAML_HEADING), section(CLI_REFERENCE, CLI_HEADING), SAMPLE_CONFIG]
     texts += [json.dumps(VERIFICATION_SCHEMA), cli._COMMANDS["run-verification"][2]]
     texts += [section(CLI_REFERENCE, RUN_TESTS_HEADING), cli._COMMANDS["run-tests"][2]]
+    texts += [page.read_text(encoding="utf-8") for page in EDITED_TEXTS]
 
     assert all(word not in text.lower() for text in texts)
 
@@ -1501,3 +1525,617 @@ def test_the_six_differences_of_the_opening_hold_the_new_command_and_none_of_the
     assert "`run-verification` and `verification-runs` are listed" in opening
     for word in ("commit", "check", "select", "escalate", "guidance", "placeholder", "canary", "report"):
         assert word not in opening
+
+
+OFF_PHRASE = "no command runs and no file is written"
+OFF_DIFFERENCES = "the few differences that remain are listed in docs/verification.md"
+OFF_STALE = "nothing changes"
+OPENING_END = "- [Configuration](#configuration)"
+
+
+def sample_config_comment() -> str:
+    """The comment lines that end at ``# verification:`` without their ``# `` prefix, as one line."""
+    lines = SAMPLE_CONFIG.splitlines()
+    end = lines.index("# verification:")
+    start = end
+    while lines[start - 1].startswith("#"):
+        start -= 1
+    return one_line(" ".join(line.removeprefix("# ").removeprefix("#") for line in lines[start:end]))
+
+
+def yaml_reference_enabled_line() -> str:
+    lines = section(YAML_REFERENCE, YAML_HEADING).splitlines()
+    return next(line for line in lines if line.startswith("  enabled: true"))
+
+
+OFF_STATEMENTS = [
+    pytest.param(
+        VERIFICATION_SCHEMA["description"],
+        (OFF_PHRASE, OFF_DIFFERENCES, constants.VERIFICATION_AUDIT_CLAUSE),
+        True,
+        id="schema-description",
+    ),
+    pytest.param(sample_config_comment(), (OFF_PHRASE, OFF_DIFFERENCES), True, id="sample-config-header"),
+    pytest.param(yaml_reference_enabled_line(), (OFF_PHRASE,), True, id="yaml-reference-enabled-line"),
+    pytest.param(one_line(PAGE.split(OPENING_END)[0]), (OFF_PHRASE,), False, id="page-opening"),
+]
+
+
+@pytest.mark.parametrize(("text", "required", "forbids_stale"), OFF_STATEMENTS)
+def test_the_four_statements_of_the_off_state_say_that_no_command_runs_and_no_file_is_written(
+    text: str, required: tuple[str, ...], forbids_stale: bool
+) -> None:
+    for words in required:
+        assert words in text
+    if forbids_stale:
+        assert OFF_STALE not in text
+
+
+AUDIT_ITEM = "- [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)"
+AUDIT_HEADING = "## Audit evidence, not tamper-proof"
+SAFEGUARDS_HEADING = "## Safeguards"
+LIMITS_HEADING = "## Limits"
+MIGRATION_HEADING = "## Migration"
+SAFEGUARDS = [
+    "A failure is never a pass",
+    "Single flight",
+    "A disturbed run is not trusted",
+    "The full tier at every commit",
+    "No hidden flakiness",
+    "Judge independence",
+    "Environment variance",
+    "The canary",
+    "The write guard",
+]
+MIGRATION_EVENTS = [
+    "Turning it on",
+    "Units already in flight",
+    "A shared checkout",
+    "A release that changes the key",
+    "A release that changes the record layout",
+    "Turning it off again",
+    "Turning it on again",
+    "A release that does not know the section",
+]
+SAFEGUARDS_BULLETS = {
+    "no-time-based-reuse": (
+        "- **No time-based reuse.** A record has no expiry and the key holds no time, so a record is served for as "
+        "long as the code state, the commands, the key files and the `exclude` list stay the same, and never because "
+        "it is recent. A caller who doubts a record runs the tier again with `--no-cache`."
+    ),
+    "one-key-per-repository": (
+        "- **One key per repository.** The key holds the `org/repo` name and a unit has one target repository, so "
+        "every key of a unit carries the same `org/repo`, and units in different repositories never share a record."
+    ),
+    "one-switch": (
+        "- **One switch.** `enabled: false`, or no `verification:` section, turns the whole feature off. No key turns "
+        "reuse off alone, and `--no-cache` runs one call again without changing any setting."
+    ),
+}
+CLAUSE_WORDS_MAX = 25
+LINK_TARGET = r"\]\(([^)\s]+)\)"
+
+
+def contents_list() -> list[str]:
+    """The contents items of the page: the run of lines that starts at the item for the configuration section."""
+    lines = PAGE.splitlines()
+    start = lines.index("- [Configuration](#configuration)")
+    end = next(index for index in range(start, len(lines)) if not lines[index].startswith("- ["))
+    return lines[start:end]
+
+
+def table_body(table_section: str) -> list[list[str]]:
+    """The rows under the header and the rule of the first table of ``table_section``, each as its cells."""
+    lines = table_section.splitlines()
+    first = next(index for index, line in enumerate(lines) if line.startswith("|"))
+    body = []
+    for line in lines[first + 2 :]:
+        if not line.startswith("|"):
+            break
+        body.append([cell.strip() for cell in re.split(r"(?<!\\)\|", line)[1:-1]])
+    return body
+
+
+def unresolved_links(text: str) -> list[str]:
+    """The targets of the links in ``text`` that name no heading of the page or of the yaml reference and no file."""
+    headings = {slug(line) for line in PAGE.splitlines() if line.startswith("#")}
+    yaml_headings = {slug(line) for line in YAML_REFERENCE.splitlines() if line.startswith("#")}
+    unresolved = []
+    for target in re.findall(LINK_TARGET, text):
+        path, _, anchor = target.partition("#")
+        if not path:
+            found = anchor in headings
+        elif path == "devbench-yaml-reference.md":
+            found = anchor in yaml_headings
+        else:
+            found = not anchor and (DOCS / path).is_file()
+        if not found:
+            unresolved.append(target)
+    return unresolved
+
+
+def test_the_safeguards_and_the_migration_sections_are_linked_in_the_order_the_page_gives() -> None:
+    contents = contents_list()
+    headings = [line for line in PAGE.splitlines() if line.startswith("## ")]
+    audit = headings.index(AUDIT_HEADING)
+
+    assert PAGE.splitlines().count(SAFEGUARDS_HEADING) == PAGE.splitlines().count(MIGRATION_HEADING) == 1
+    assert (slug(SAFEGUARDS_HEADING), slug(MIGRATION_HEADING)) == ("safeguards", "migration")
+    assert headings[audit : audit + 4] == [AUDIT_HEADING, SAFEGUARDS_HEADING, LIMITS_HEADING, MIGRATION_HEADING]
+    assert contents.index("- [Safeguards](#safeguards)") == contents.index(AUDIT_ITEM) + 1
+    assert contents.index("- [Limits](#limits)") == contents.index("- [Safeguards](#safeguards)") + 1
+    assert contents[-2:] == ["- [Limits](#limits)", "- [Migration](#migration)"]
+
+
+@pytest.mark.parametrize("heading", [SAFEGUARDS_HEADING, MIGRATION_HEADING])
+def test_every_link_of_the_safeguards_and_the_migration_sections_resolves(heading: str) -> None:
+    text = section(PAGE, heading)
+
+    assert re.findall(LINK_TARGET, text)
+    assert unresolved_links(text) == []
+
+
+def test_the_safeguards_table_has_the_nine_rows_and_the_migration_table_the_eight_events_in_order() -> None:
+    safeguards = table_body(section(PAGE, SAFEGUARDS_HEADING))
+    migration = table_body(section(PAGE, MIGRATION_HEADING))
+
+    assert [row[0] for row in safeguards] == SAFEGUARDS
+    assert [row[0] for row in migration] == MIGRATION_EVENTS
+
+
+@pytest.mark.parametrize("heading", [SAFEGUARDS_HEADING, MIGRATION_HEADING])
+def test_no_row_of_the_two_new_tables_starts_with_a_backtick_because_other_tests_read_those_rows(heading: str) -> None:
+    text = section(PAGE, heading)
+
+    assert [line for line in text.splitlines() if line.startswith("| `")] == []
+    assert table_rows(text) == {}
+    assert first_column(text) == []
+
+
+@pytest.mark.parametrize("name", SAFEGUARDS)
+def test_each_safeguard_row_links_the_section_that_states_it_after_a_short_clause(name: str) -> None:
+    (row,) = [row for row in table_body(section(PAGE, SAFEGUARDS_HEADING)) if row[0] == name]
+    clause = re.split(r"\[[^\]]*\]\(", row[1], maxsplit=1)[0]
+
+    assert re.search(r"\]\(", row[1])
+    assert len(clause.split()) <= CLAUSE_WORDS_MAX
+
+
+# Row name: the phrase the cell holds, the phrase it must not hold, the heading of a section the row links, and a
+# phrase that section holds, so that the clause and its source cannot drift apart.
+SAFEGUARD_CLAUSE_FACTS = {
+    "A failure is never a pass": (
+        "a `fail` is served as evidence and refuses it",
+        "is reused",
+        "## What a result means",
+        "served as evidence without a run",
+    ),
+    "The full tier at every commit": (
+        "Every unit commit and the check at finalize",
+        "Every commit and the finalize check",
+        "## Before every commit",
+        "At `git-ops-finalize` the check also runs",
+    ),
+    "No hidden flakiness": (
+        "not re-run by every caller",
+        "retries by itself",
+        "## What a result means",
+        "a failing state is not re-run by every caller",
+    ),
+    "Environment variance": (
+        "nothing outside the repository is covered",
+        "Tool versions",
+        "## Limits",
+        "does not cover anything outside the repository",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "held", "not_held", "heading", "basis"),
+    [(name, *facts) for name, facts in SAFEGUARD_CLAUSE_FACTS.items()],
+    ids=list(SAFEGUARD_CLAUSE_FACTS),
+)
+def test_the_safeguard_clauses_that_were_wrong_or_unsupported_say_what_the_linked_section_says(
+    name: str, held: str, not_held: str, heading: str, basis: str
+) -> None:
+    (row,) = [row for row in table_body(section(PAGE, SAFEGUARDS_HEADING)) if row[0] == name]
+
+    assert held in row[1]
+    assert not_held not in row[1]
+    assert f"](#{slug(heading)})" in row[1]
+    assert basis in one_line(section(PAGE, heading))
+
+
+@pytest.mark.parametrize("bullet_text", SAFEGUARDS_BULLETS.values(), ids=list(SAFEGUARDS_BULLETS))
+def test_the_three_safeguards_no_section_states_are_in_the_page_once_each(bullet_text: str) -> None:
+    assert one_line(PAGE).count(bullet_text) == 1
+
+
+def test_the_page_names_time_based_reuse_once_and_holds_no_yaml_fence() -> None:
+    assert one_line(PAGE).count("time-based reuse") == 1
+    assert "```yaml" not in PAGE
+
+
+def test_the_migration_events_are_followed_by_the_enabling_steps_in_three_numbered_steps() -> None:
+    text = section(PAGE, MIGRATION_HEADING)
+    lead_in, steps = text.split("**Enabling it.**")
+    lines = steps.splitlines()
+
+    assert lead_in.rstrip().splitlines()[-1].startswith("| A release that does not know the section |")
+    assert [line[:3] for line in lines if re.match(r"^\d+\. ", line)] == ["1. ", "2. ", "3. "]
+
+
+def test_the_limits_bullet_on_a_change_that_ends_equal_names_devbench_not_a_phase() -> None:
+    limits = section(PAGE, LIMITS_HEADING)
+
+    assert "this phase" not in PAGE
+    assert "devbench does not enforce that" in bullet(limits, "- **A change that ends equal.**")
+
+
+KEY_PHRASES = {
+    "key_version": "`key_version`",
+    "repo": "`repo`",
+    "tier": "`tier`",
+    "state_tree": "the worktree tree",
+    "commands": "the commands that run",
+    "key_files": "`key_files`",
+    "exclude": "`exclude`",
+    "select": "`select`",
+    "selected": "`selected`",
+}
+TIME_WORDS = ("time", "date", "expir", "ttl", "age", "clock")
+REUSE_WORDS = ("cache", "reuse", "ttl")
+SELECTION = key_module.Selection(select_sha256="3" * 64, selected_sha256="4" * 64)
+
+
+def key_document(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    repo: str = CONFIGURED_REPO,
+    selection: key_module.Selection | None = None,
+) -> dict[str, Any]:
+    """The document that ``compute_key`` hashes for a synthetic code state, as the digest function receives it."""
+    recorded: list[object] = []
+    digest = key_module._sha256_of_json
+
+    def record(value: object) -> str:
+        recorded.append(value)
+        return digest(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(key_module, "_sha256_of_json", record)
+        key_module.compute_key(
+            repo=repo,
+            tier=constants.VERIFICATION_TIER_FULL,
+            state=state.CodeState(staged_tree="1" * 40, worktree_tree="2" * 40),
+            toplevel=tmp_path,
+            commands=["true"],
+            key_files=[],
+            exclude=[],
+            selection=selection,
+        )
+    (document,) = [value for value in recorded if isinstance(value, dict)]
+    return document
+
+
+def test_the_names_of_the_key_document_are_the_names_the_page_table_maps_to_a_phrase(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    full = key_document(monkeypatch, tmp_path)
+    selected = key_document(monkeypatch, tmp_path, selection=SELECTION)
+
+    assert set(selected) - set(full) == {"select", "selected"}
+    assert set(selected) == set(KEY_PHRASES)
+
+
+def key_list() -> str:
+    """The text of the key section from the sentence that opens the key list up to the line that ends it."""
+    text = section(PAGE, "## Code state and key")
+    return text[text.index("The key is the SHA-256") : text.index("Not in the key:")]
+
+
+@pytest.mark.parametrize("name", KEY_PHRASES)
+def test_each_name_of_the_key_document_has_its_phrase_in_the_key_section_of_the_page(name: str) -> None:
+    assert KEY_PHRASES[name] in key_list()
+
+
+def test_no_name_of_the_key_document_is_about_time_and_a_pass_record_of_the_year_2001_is_still_decisive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    names = set(key_document(monkeypatch, tmp_path)) | set(key_document(monkeypatch, tmp_path, selection=SELECTION))
+    old = store_module.StoredRecord(
+        1,
+        make_record(key=key_of("1"), started_at="2001-01-01T00:00:00+00:00", ended_at="2001-01-01T00:00:01+00:00"),
+    )
+
+    assert [name for name in sorted(names) if any(word in name for word in TIME_WORDS)] == []
+    assert old.record.result == constants.VERIFICATION_RESULT_PASS
+    assert store_module.decisive_record([old]) is old
+
+
+def test_a_decisive_fail_is_served_and_an_aborted_record_never_decides() -> None:
+    passing = store_module.StoredRecord(1, make_record(key=key_of("1")))
+    failing = store_module.StoredRecord(1, make_record(key=key_of("2"), result=constants.VERIFICATION_RESULT_FAIL))
+    aborted = store_module.StoredRecord(
+        2, make_record(key=key_of("1"), sequence=2, result=constants.VERIFICATION_RESULT_ABORTED)
+    )
+
+    assert store_module.decisive_record([failing]) is failing
+    assert store_module.decisive_record([passing, aborted]) is passing
+    assert store_module.decisive_record([aborted]) is None
+
+
+def test_one_key_belongs_to_one_repository_because_the_key_holds_the_repo_and_a_unit_has_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    one = key_module.compute_key(
+        repo="org/one",
+        tier=constants.VERIFICATION_TIER_FULL,
+        state=state.CodeState(staged_tree="1" * 40, worktree_tree="2" * 40),
+        toplevel=tmp_path,
+        commands=["true"],
+        key_files=[],
+        exclude=[],
+    )
+    two = key_module.compute_key(
+        repo="org/two",
+        tier=constants.VERIFICATION_TIER_FULL,
+        state=state.CodeState(staged_tree="1" * 40, worktree_tree="2" * 40),
+        toplevel=tmp_path,
+        commands=["true"],
+        key_files=[],
+        exclude=[],
+    )
+    unit_fields = {field.name for field in fields(WorkUnit)}
+
+    assert "repo" in key_document(monkeypatch, tmp_path)
+    assert "repo" in unit_fields
+    assert "repos" not in unit_fields
+    assert one.digest != two.digest
+
+
+def test_one_switch_turns_the_feature_off_and_no_key_of_the_schema_is_about_reuse() -> None:
+    parsed = set(re.findall(r'"(--[a-z-]+)"', inspect.getsource(cli._parse_verification_argv)))
+    names = set(schema_names(VERIFICATION_SCHEMA))
+
+    assert [name for name in sorted(names) if any(word in name for word in REUSE_WORDS)] == []
+    assert "enabled" in VERIFICATION_SCHEMA["properties"]
+    assert "--no-cache" in parsed
+
+
+LOADER_REFUSALS = {
+    "enabled-without-a-full-tier": ("verification:\n  enabled: true\n", "verification.tiers.full"),
+    "unknown-top-level-key": ("unknown_section: 1\n", "unknown_section"),
+    "unknown-key-of-the-section": ("verification:\n  enabled: false\n  unknown_key: 1\n", "unknown_key"),
+}
+
+
+@pytest.mark.parametrize(("text", "named"), LOADER_REFUSALS.values(), ids=list(LOADER_REFUSALS))
+def test_the_loader_refuses_what_the_migration_table_says_it_refuses_and_names_the_key(
+    tmp_path: Path, text: str, named: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(named)):
+        load(tmp_path, text)
+
+
+def test_the_schema_rejects_unknown_keys_at_the_top_level_and_in_the_section() -> None:
+    assert SCHEMA["additionalProperties"] is False
+    assert VERIFICATION_SCHEMA["additionalProperties"] is False
+
+
+def test_a_record_of_another_layout_version_is_refused_naming_the_file_and_the_field() -> None:
+    record = make_record(key=key_of("1"), record_version=constants.VERIFICATION_RECORD_VERSION + 1)
+
+    with pytest.raises(store_module.VerificationStoreError) as refused:
+        VerificationRecord.from_document(record.to_document(), source=Path("0001.json"), key=record.key, log=record.log)
+
+    assert "0001.json" in str(refused.value)
+    assert "record_version" in str(refused.value)
+
+
+HOMES = {
+    "configuration": "## Configuration",
+    "key-composition": "## Code state and key",
+    "evidence-format": "## Records",
+    "safeguards": "## Safeguards",
+    "migration": "## Migration",
+}
+
+
+@pytest.mark.parametrize(("position", "heading"), enumerate(HOMES.values()), ids=list(HOMES))
+def test_each_topic_of_the_issue_has_one_heading_a_contents_item_that_resolves_and_its_place_on_the_page(
+    position: int, heading: str
+) -> None:
+    lines = PAGE.splitlines()
+    item = f"- [{heading.removeprefix('## ')}](#{slug(heading)})"
+
+    assert lines.count(heading) == 1
+    assert item in contents_list()
+    assert unresolved_links(item) == []
+    assert [line for line in lines if line in HOMES.values()].index(heading) == position
+
+
+GLOSSARY = (DOCS / "glossary.md").read_text(encoding="utf-8")
+GLOSSARY_HEADING = "## Verification terms"
+GLOSSARY_TERMS = [
+    "verification",
+    "code state",
+    "key",
+    "record",
+    "marker",
+    "full tier",
+    "fast tier",
+    "selector",
+    "escalation",
+    "fallback",
+    "suite wait",
+    "listing",
+    "canary",
+    "disagreement",
+    "evidence guard",
+]
+
+
+def test_the_glossary_has_a_verification_terms_section_between_the_canonical_table_and_the_usage_notes() -> None:
+    lines = GLOSSARY.splitlines()
+
+    assert lines.count(GLOSSARY_HEADING) == 1
+    assert lines.index("## Canonical Terms (spec section 1.2)") < lines.index(GLOSSARY_HEADING)
+    assert lines.index(GLOSSARY_HEADING) < lines.index("## Usage notes")
+
+
+def test_the_glossary_table_has_the_fifteen_terms_in_order_each_in_backticks() -> None:
+    rows = table_body(section(GLOSSARY, GLOSSARY_HEADING))
+
+    assert [row[0] for row in rows] == [f"`{term}`" for term in GLOSSARY_TERMS]
+    assert all(len(row) == 3 for row in rows)
+
+
+@pytest.mark.parametrize("term", GLOSSARY_TERMS)
+def test_each_glossary_term_links_the_page_heading_that_owns_it(term: str) -> None:
+    headings = {slug(line) for line in PAGE.splitlines() if line.startswith("#")}
+    (row,) = [row for row in table_body(section(GLOSSARY, GLOSSARY_HEADING)) if row[0] == f"`{term}`"]
+    (link,) = re.findall(r"\]\(verification\.md(?:#([\w-]+))?\)", row[2])
+
+    assert link in headings | {""}
+
+
+def test_the_first_glossary_row_says_which_verification_is_meant() -> None:
+    (first, *_) = table_body(section(GLOSSARY, GLOSSARY_HEADING))
+
+    assert "<verification-only>" in first[1]
+
+
+# Term: the phrase its meaning holds, and the phrase it must not hold because the page does not say it.
+LOOSE_GLOSSARY_ROWS = {
+    "canary": ("looks at every Nth code state", "at every Nth code state that already has"),
+    "suite-wait": ("counted per caller", "waiting for the runs of a unit, summed"),
+}
+
+
+@pytest.mark.parametrize(
+    ("term", "held", "not_held"),
+    [(term.replace("-", " "), *words) for term, words in LOOSE_GLOSSARY_ROWS.items()],
+    ids=list(LOOSE_GLOSSARY_ROWS),
+)
+def test_the_glossary_rows_that_were_loose_say_what_the_page_says(term: str, held: str, not_held: str) -> None:
+    (row,) = [row for row in table_body(section(GLOSSARY, GLOSSARY_HEADING)) if row[0] == f"`{term}`"]
+
+    assert held in row[1]
+    assert not_held not in row[1]
+
+
+README = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+README_WORDS = {
+    "the-task-runner-line": "By default the `test_review` judge runs the repo's own task runner:",
+    "the-command": "`run-tests`",
+    "the-switch": "`verification.enabled`",
+    "the-link": "[docs/verification.md](docs/verification.md)",
+    "the-default-runner": "`make test`",
+}
+LOOP_LINE = "  |-- Run repo's task runners"
+HELPERS_ROW = "| **Orchestrator helpers** |"
+TUNING_BULLET = "- **Verification once per code state**"
+
+
+@pytest.mark.parametrize("words", README_WORDS.values(), ids=list(README_WORDS))
+def test_the_readme_test_execution_section_says_what_the_judge_reads_with_verification_on(words: str) -> None:
+    assert words in section(README, "### Test execution")
+
+
+def test_the_readme_loop_diagram_names_the_declared_tiers_and_the_helpers_row_names_the_two_commands() -> None:
+    (loop,) = [line for line in README.splitlines() if line.startswith(LOOP_LINE)]
+    (helpers,) = [line for line in README.splitlines() if line.startswith(HELPERS_ROW)]
+
+    assert "declared verification tiers" in loop
+    assert "`run-tests`, `run-verification`, `verification-runs`, " in helpers
+    assert "`merge-batch-pr`, `pr-reply`" in helpers
+
+
+def test_the_readme_has_a_last_tuning_bullet_for_verification_whose_two_links_resolve() -> None:
+    tuning = section(README, "### Common tuning")
+    bullets = [line for line in tuning.splitlines() if line.startswith("- ")]
+    (bullet_line,) = [line for line in bullets if line.startswith(TUNING_BULLET)]
+    links = re.findall(r"\]\(docs/([^)#\s]+)#([^)\s]+)\)", bullet_line)
+    headings = {
+        "verification.md": {slug(line) for line in PAGE.splitlines() if line.startswith("#")},
+        "devbench-yaml-reference.md": {slug(line) for line in YAML_REFERENCE.splitlines() if line.startswith("#")},
+    }
+
+    assert bullets[-1] == bullet_line
+    assert [name for name, _ in links] == ["verification.md", "devbench-yaml-reference.md"]
+    assert links[0][1] == slug(MIGRATION_HEADING)
+    assert all(anchor in headings[name] for name, anchor in links)
+
+
+def test_the_tool_table_of_the_plugin_architecture_page_has_one_run_verification_row_after_run_tests() -> None:
+    lines = PLUGIN_ARCHITECTURE.splitlines()
+    tiers = "\\|".join(constants.VERIFICATION_TIERS)
+    row = f"| `devbench run-verification <id> --tier {tiers} [--no-cache]` |"
+    run_tests = f"| `devbench run-tests <id> [--tier {tiers}] [--no-cache]` |"
+
+    (index,) = [index for index, line in enumerate(lines) if line.startswith(row)]
+    assert lines[index - 1].startswith(run_tests)
+
+
+def test_the_module_map_of_the_architecture_page_has_one_verification_row_after_reporting() -> None:
+    lines = ARCHITECTURE.splitlines()
+    (index,) = [index for index, line in enumerate(lines) if line.startswith("| Verification | ")]
+
+    assert lines[index - 1].startswith("| Reporting | ")
+    assert "`src/devbench/verification/`" in lines[index]
+    assert (REPO_ROOT / "src" / "devbench" / "verification").is_dir()
+    assert "[verification.md](verification.md)" in lines[index]
+    assert unresolved_links(lines[index]) == []
+
+
+def test_the_architecture_page_points_from_the_annotated_yaml_to_the_reference_and_from_its_glossary() -> None:
+    lines = ARCHITECTURE.splitlines()
+    (paragraph,) = [line for line in lines if line.startswith("The `verification:` section is not in this example")]
+    (bullet_line,) = [line for line in lines if line.startswith("- **Verification terms** -- ")]
+    glossary = section(ARCHITECTURE, "## 12. Glossary").splitlines()
+    glossary_headings = {slug(line) for line in GLOSSARY.splitlines() if line.startswith("#")}
+    (anchor,) = re.findall(r"\]\(glossary\.md#([^)\s]+)\)", bullet_line)
+
+    assert (
+        "[the yaml reference](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)"
+        in paragraph
+    )
+    assert unresolved_links(paragraph) == []
+    assert [line for line in glossary if line.startswith("- **")][-1] == bullet_line
+    assert anchor in glossary_headings
+
+
+QUICKSTART = (DOCS / "skills" / "configure-devbench.md").read_text(encoding="utf-8")
+ONBOARDING = (DOCS / "onboarding.md").read_text(encoding="utf-8")
+
+
+def configure_step() -> str:
+    """The text of the optional verification step of the configure skill, up to the next step."""
+    match = re.search(
+        r"^## Step \d+ -- verification section \(optional\)\n(.*?)(?=^## )",
+        CONFIGURE_SKILL.read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None
+    return match[1]
+
+
+@pytest.mark.parametrize("name", sorted(set(schema_names(VERIFICATION_SCHEMA))))
+def test_the_configure_step_names_every_key_of_the_schema(name: str) -> None:
+    assert re.search(rf"\b{name}\b", configure_step())
+
+
+def test_the_configure_quickstart_lists_the_verification_section_before_the_final_write_and_counts_nothing() -> None:
+    assert QUICKSTART.index("**verification section**") < QUICKSTART.index("**Final validation and write**")
+    assert "17 sections" not in QUICKSTART
+    assert "all 17" not in QUICKSTART
+
+
+def test_the_onboarding_page_lists_the_verification_section_and_counts_no_sections() -> None:
+    (sentence,) = re.findall(r"^2\. The skill walks through .*?(?=^3\. )", ONBOARDING, re.MULTILINE | re.DOTALL)
+
+    assert "`verification`" in one_line(sentence)
+    assert "walks through 16" not in ONBOARDING

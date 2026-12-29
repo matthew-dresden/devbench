@@ -27,7 +27,9 @@ as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, whi
 - [Figures and the listing](#figures-and-the-listing)
 - [The canary](#the-canary)
 - [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
+- [Safeguards](#safeguards)
 - [Limits](#limits)
+- [Migration](#migration)
 
 ## Configuration
 
@@ -615,6 +617,31 @@ hermetic or deterministic.
 
 Other places carry only the first sentence, shortened to a clause, where the text is read at the point of use.
 
+## Safeguards
+
+This section indexes the safeguards of the feature. Each is stated once, in the section that the table links; the three
+after the table are stated here because no other section says them.
+
+| Safeguard | What it guarantees, and where it is stated |
+|-----------|---------------------------------------------|
+| A failure is never a pass | Only a `pass` lets a commit through; a `fail` is served as evidence and refuses it, and an `aborted` run is never decisive. [What a result means](#what-a-result-means), [One run per key, and recovery](#one-run-per-key-and-recovery) |
+| Single flight | Callers for one key share one run; callers for different keys never wait for each other. [One run per key, and recovery](#one-run-per-key-and-recovery) |
+| A disturbed run is not trusted | A change to the code state while a tier runs makes the run `aborted`. [Changes made while a tier runs](#changes-made-while-a-tier-runs) |
+| The full tier at every commit | Every unit commit and the check at finalize need a passing `full` record for their tree. [Before every commit](#before-every-commit) |
+| No hidden flakiness | Every run writes a new record, the first failure stays in the trail, and a `fail` is served, not re-run by every caller. [What a result means](#what-a-result-means) |
+| Judge independence | A judge can force a fresh run with `--no-cache`. [How judges read a record](#how-judges-read-a-record) |
+| Environment variance | The key holds the code state, the commands and the key files; nothing outside the repository is covered. [Code state and key](#code-state-and-key), [Limits](#limits) |
+| The canary | Every Nth code state is verified again; a disagreement is a defect of the mechanism. [The canary](#the-canary) |
+| The write guard | A hook refuses agent writes to the records; a record is audit evidence, not tamper-proof. [The write guard](#the-write-guard), [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof) |
+
+- **No time-based reuse.** A record has no expiry and the key holds no time, so a record is served for as long as the
+  code state, the commands, the key files and the `exclude` list stay the same, and never because it is recent. A
+  caller who doubts a record runs the tier again with `--no-cache`.
+- **One key per repository.** The key holds the `org/repo` name and a unit has one target repository, so every key of
+  a unit carries the same `org/repo`, and units in different repositories never share a record.
+- **One switch.** `enabled: false`, or no `verification:` section, turns the whole feature off. No key turns reuse off
+  alone, and `--no-cache` runs one call again without changing any setting.
+
 ## Limits
 
 - **Non-hermetic suites.** The key covers the code state, the commands and the key files. It does not cover anything
@@ -625,7 +652,7 @@ Other places carry only the first sentence, shortened to a clause, where the tex
   submodule's commit.
 - **Ignored files.** An ignored file is not in the state. List one that matters in `key_files`.
 - **A change that ends equal.** A command that edits a file and puts it back, or a stash that is pushed and popped,
-  leaves the same tree and is not detected. A caller should not start a run before the RED gate of a unit; this phase
+  leaves the same tree and is not detected. A caller should not start a run before the RED gate of a unit; devbench
   does not enforce that.
 - **Loose objects.** Computing a state writes trees and the blobs of modified and untracked files to the repository's
   object store ([details](#code-state-and-key)), so a large untracked file that is not ignored costs its size again each
@@ -670,3 +697,25 @@ Other places carry only the first sentence, shortened to a clause, where the tex
   is refused, and a counter that cannot be read stops the canary, not a commit ([The canary](#the-canary)).
 - **A forced run inside a commit.** When the canary's turn comes, the check runs the full tier again inside the
   `git-ops` call, so that call lasts as long as the tier does, and the time bound of the tier applies. It is one in N.
+
+## Migration
+
+The feature is off by default and changes no backlog file format, so migrating is a matter of operating the switch.
+Each row is one event; the section it links states the facts.
+
+| Event | What happens | Stated in |
+|-------|--------------|-----------|
+| Turning it on | Set `enabled: true` and declare a `full` tier at the project level or in the override of each repository that has it on. A repository that has it on and no `full` tier makes the loader refuse the file and name `verification.tiers.full`. | [Configuration](#configuration) |
+| Units already in flight | No unit file needs an edit. The first call that needs the `full` tier of a code state runs it once, and every later call for that state is served the record. A unit reviewed before the switch has no record, so its `git-ops` runs the tier once, and `git-ops-finalize` runs it once when the head tree has no passing record. | [Before every commit](#before-every-commit) |
+| A shared checkout | While another unit's edits are modified but not staged, a commit is refused with the reason `unstaged`; declare `exclude` for output that is not code. | [Limits](#limits) |
+| A release that changes the key | A record made under an older `key_version` never matches and is not migrated. | [Code state and key](#code-state-and-key) |
+| A release that changes the record layout | A record whose `record_version` is not the one the reader expects is refused, naming the file and the field; the operator fixes or removes the file outside an agent session. | [Records](#records) |
+| Turning it off again | Set `enabled: false` or remove the section. No command runs and no file is written; the records, the logs and `canary.json` stay, `report` and `verification-runs` read nothing, and the guard hook stays registered. | [Before every commit](#before-every-commit), [Figures and the listing](#figures-and-the-listing), [The write guard](#the-write-guard) |
+| Turning it on again | A record of a code state that has not changed, with the same commands, key files and `exclude` list, is served again. | [Safeguards](#safeguards) |
+| A release that does not know the section | The schema rejects unknown keys at the top level, so a release without the section refuses a file that has it; remove the section before using such a release. | [Configuration](#configuration) |
+
+**Enabling it.** In order:
+
+1. Declare the `full` tier, and any `key_files` and `exclude`, as [the yaml reference](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) says, or let the `configure-devbench` skill ask ([the quickstart](skills/configure-devbench.md)).
+2. Run `devbench run-verification <unit-id> --tier full` for a unit of the repository. The first call runs the tier and writes a record; a second call for the same code state prints `cached: true` and runs nothing.
+3. From then on `run-tests` serves that record to judges and the check before a commit requires it ([how judges read a record](#how-judges-read-a-record), [before every commit](#before-every-commit)).

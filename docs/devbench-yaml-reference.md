@@ -594,7 +594,7 @@ absent.
 
 ```yaml
 verification:
-  enabled: true                    # default false; with false (or the section absent) nothing changes
+  enabled: true                    # default false; with false or the section absent no command runs and no file is written
   tiers:
     fast:                          # optional
       commands:

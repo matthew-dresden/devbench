@@ -192,6 +192,7 @@ The CLI is the single entry point that the runtime prompts (skill, agents, hooks
 | Push broker | `src/devbench/push_broker.py` | The component that holds the GitHub token and runs every remote git and `gh` operation; `devbench start` hosts it, commands inside a session call it, and commands outside a session run the same code in process (see [Push broker and agent isolation](#push-broker-and-agent-isolation)) |
 | Security | `src/devbench/github/security.py` | CodeQL / Dependabot / secret scanning queries |
 | Reporting | `src/devbench/reporting/report.py` | Velocity + token + cost report generator |
+| Verification | `src/devbench/verification/` | Runs each declared verification tier once per code state and keeps the result as a record: key, store, single flight, the check before a commit, figures and the canary; see [verification.md](verification.md) |
 | Logging | `src/devbench/log_setup.py` | Stdout + file logging |
 | Scope filter | `src/devbench/scope.py` | `ScopeFilter` dataclass + `InvalidScopeError`; allow/deny scope filter with `parse`/`allows`/`to_file`/`from_file`/`clear` API; persists to `scope.json` |
 | Plugin: skill | `plugin/devbench-orchestrate/skills/orchestrate/SKILL.md` | The autonomous orchestration loop |
@@ -620,6 +621,8 @@ limits:
 
 For the cost values under `report:`, see [model-pricing.md](model-pricing.md) for the right values per model.
 
+The `verification:` section is not in this example because it is off by default and needs a `full` tier; see [the yaml reference](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state).
+
 ---
 
 ## 9. Hooks layer
@@ -768,6 +771,7 @@ If you find a new issue, open a GitHub issue (or PR with the fix) rather than am
 - **Auto-rollup** -- When all children of a parent work unit are done, the parent is automatically marked done with an audit comment.
 - **Traceability matrix** -- Table of `Spec Ref | Test Ref | Verified At` rows maintained by `BacklogManager.log_to_traceability_matrix()`.
 - **Comments section** -- The `## Comments` block in each work-unit markdown file. All judge verdicts and agent comments are appended here as the audit trail.
+- **Verification terms** -- The terms of the verification feature (code state, key, record, full tier, canary and others) are in [the glossary](glossary.md#verification-terms).
 
 ---
 

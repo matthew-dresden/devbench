@@ -88,7 +88,7 @@ defaults for every question. Enter a blank line to accept the shown default.
 
 ## What the skill does (step by step)
 
-The skill walks through 17 sections, validating each before moving to the next:
+The skill walks through these sections, validating each before moving to the next:
 
 1. **Read existing config** -- pre-populates defaults if `devbench.yaml` exists.
 2. **repos section** -- target repositories. Required fields per entry:
@@ -120,7 +120,8 @@ The skill walks through 17 sections, validating each before moving to the next:
     `cache_write_1hr_multiplier`, `data_residency_multiplier`,
     `fast_mode_multiplier`, `recent_pace_tasks`). Every rate defaults to the
     cited value in `sample-config.yaml` (issue #260, spec FR-3.6).
-17. **Final validation and write** -- assembles the YAML (emitting every
+17. **verification section** (optional) -- asks first whether to run each declared verification tier once per code state; the default is no, and a no writes nothing. A yes collects the tiers, `key_files`, `exclude`, `escalate_paths`, the two project-level keys and any per-repo override ([the keys](../devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state), [the feature](../verification.md)).
+18. **Final validation and write** -- assembles the YAML (emitting every
     remaining `RuntimeConfig` section at its built-in default, see
     "Full-default emission" above), runs the full `RuntimeConfig` round-trip
     equivalence check, then writes `backlog/config/devbench.yaml`.
@@ -174,7 +175,7 @@ rejects absolute paths and `..` traversals immediately.
 
 | Artefact | Location | Condition |
 |----------|----------|-----------|
-| Config file | `backlog/config/devbench.yaml` | Written after all 17 sections validate |
+| Config file | `backlog/config/devbench.yaml` | Written after every section validates |
 | Summary message | stdout | `[CONFIGURE_DEVBENCH_DONE]` with a section summary |
 
 ## Cross-references

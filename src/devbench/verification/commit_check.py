@@ -107,6 +107,8 @@ def _decide(outcome: VerificationOutcome, key: str, store: RecordStore, workspac
     if outcome.stored is None:
         raise VerificationRefusal(VERIFICATION_REFUSAL_RUNNING, key=shown)
     record = outcome.stored.record
+    if record.tier != VERIFICATION_TIER_FULL:
+        raise VerificationRefusal(VERIFICATION_REFUSAL_RECORD, key=shown)
     if record.result == VERIFICATION_RESULT_PASS:
         return
     facts = {

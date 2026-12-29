@@ -404,6 +404,28 @@ def test_every_status_object_has_the_same_keys_in_the_same_order(
     assert seen == [OBJECT_KEYS] * 3
 
 
+def test_a_fast_pass_of_the_state_is_not_a_record_of_the_full_tier_and_the_lookup_of_the_full_tier_says_none(
+    tmp_repo_dir: Path, record_store: RecordStore, tmp_path: Path
+) -> None:
+    counter = tmp_path / "counter"
+    fast = make_request(tmp_repo_dir, [count_to(counter)], tier="fast")
+    full = make_request(tmp_repo_dir, [count_to(counter)])
+    ran = ensure_record(fast, record_store)
+    assert ran.stored is not None
+    assert (ran.stored.record.tier, ran.stored.record.result) == ("fast", "pass")
+    assert executions(counter) == 1
+    before = sorted(path.name for path in (tmp_path / "records").iterdir())
+
+    found = look_up(full, record_store, tmp_path)
+
+    assert (found["tier"], found["status"], found["key"]) == ("full", "none", digest_of(full)[:12])
+    assert digest_of(full) != ran.key
+    assert (found["cached"], found["duration_seconds"], found["log"]) == (None, None, None)
+    assert executions(counter) == 1
+    assert sorted(path.name for path in (tmp_path / "records").iterdir()) == before
+    assert not record_store.key_dir(digest_of(full)).exists()
+
+
 def test_the_request_is_built_from_the_unit_of_the_request_and_not_from_a_record(
     tmp_repo_dir: Path, record_store: RecordStore, tmp_path: Path
 ) -> None:

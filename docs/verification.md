@@ -22,6 +22,7 @@ as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, whi
 - [Changes made while a tier runs](#changes-made-while-a-tier-runs)
 - [The command and its marker](#the-command-and-its-marker)
 - [How judges read a record](#how-judges-read-a-record)
+- [The fast tier](#the-fast-tier)
 - [Before every commit](#before-every-commit)
 - [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
 - [Limits](#limits)
@@ -53,13 +54,18 @@ under a glob keeps its staged version in the key, so staging an edit changes the
 
 The key is the SHA-256 of a canonical JSON document (sorted keys, compact separators) of:
 
-- `key_version`, which is 1; any change to this list raises it, so an old record never matches silently;
+- `key_version`, which is 2; any change to this list raises it, so an old record never matches silently, and a record
+  made under version 1 no longer matches and is not migrated;
 - `repo`, the canonical `org/repo` name, and `tier`;
 - the worktree tree;
-- the commands, as the SHA-256 of the canonical JSON array of the declared strings; their order counts;
+- the commands that run, as the SHA-256 of the canonical JSON array of the command strings; their order counts. For a
+  fast request these are the commands after [the policy and the substitution](#the-fast-tier), not the declared ones;
 - `key_files`, each repository-relative path with the SHA-256 of its contents, or `null` when the file is absent, which
   differs from the digest of an empty file;
-- the declared `exclude` globs, as the SHA-256 of the sorted list.
+- the declared `exclude` globs, as the SHA-256 of the sorted list;
+- only for a fast request whose selector ran: `select`, the SHA-256 of the declared selector text, and `selected`, the
+  SHA-256 of the canonical JSON array of the lines it printed. Every other request has neither name, so the key of a
+  full request is made of the names above and nothing else.
 
 Not in the key: the unit, the branch, the HEAD commit, the host, the devbench version, the timeouts and the staged tree
 (which a record keeps). A record made for one unit therefore serves any other unit on the same code state.
@@ -92,8 +98,8 @@ devbench never deletes a record.
 | `key_version` | The key composition version. |
 | `repo` | The canonical `org/repo` name. |
 | `tier` | `fast` or `full`. |
-| `key_components` | `staged_tree`, `worktree_tree`, `commands_sha256`, `key_files` (path and digest) and `exclude_sha256`, so a reader can see why two runs did not share a key. |
-| `commands` | The commands that were declared. |
+| `key_components` | `staged_tree`, `worktree_tree`, `commands_sha256`, `key_files` (path and digest) and `exclude_sha256`, so a reader can see why two runs did not share a key; a selected fast run adds `select_sha256` and `selected_sha256`, which no other record has. |
+| `commands` | The commands as they ran: the declared ones; for a fast run, the ones the task-type policy kept, and for a selected fast run those with the selected lines in place of the placeholder. |
 | `result` | `pass`, `fail` or `aborted`. |
 | `abort_reason` | `null`, or `timeout`, `state_changed`, `runner_died`, `interrupted` or `crashed`. |
 | `exit_code` | The exit code of the command that ended the tier; `null` when the run was aborted by something other than a change of state. |
@@ -192,13 +198,15 @@ only to ignore them.
 
 ### The `verification` object of `read-unit`
 
-With the feature on for the unit's repository, `read-unit --strip-comments <id>` adds a last key, `verification`, so a
-reader sees at once whether a record exists and what a plain `run-tests` would do. The plain `read-unit <id>` has no
-such key. The object is advisory text for every caller of the flag, not only for judges. It is one lookup of the key
-that a `run-tests <id>` would use for the `full` tier. It starts no verification command, writes no record, lock,
-marker or log, and writes nothing to standard error. Computing the code state writes git objects, as a run does
-([details](#code-state-and-key)), and every caller of the flag pays for that. `read-unit` exits 0 whatever it finds: a
-lookup that cannot finish says so in the object.
+With the feature on for the unit's repository, `read-unit <id>` and `read-unit --strip-comments <id>` add a last key,
+`verification`, so a reader sees at once whether a record exists and what a plain `run-tests` would do. The object is
+advisory text for every caller of `read-unit`, not only for judges. It is one lookup of the key that a `run-tests <id>`
+would use for the `full` tier, so it never reports a record of the fast tier: finding one would mean running the
+selector, which a read does not do. It starts no verification command and no selector, writes no record, lock, marker
+or log, and writes nothing to standard error. Computing the code state writes git objects, as a run does
+([details](#code-state-and-key)), and every caller of `read-unit` pays for that. `read-unit` exits 0 whatever it finds:
+a lookup that cannot finish says so in the object. With a fast tier declared, the plain form adds one more key after
+this one ([`guidance`](#the-fast-tier)).
 
 | Key | Meaning |
 | --- | --- |
@@ -254,6 +262,121 @@ name split by quotes or a backslash, a shell variable, or a command that does no
 (`rm -r .devbench`, `mv .devbench ...`) is not recognised, and the `NotebookEdit` tool is not hooked. The guard stops a
 slip, and what it leaves open is part of [what a record is not](#audit-evidence-not-tamper-proof).
 
+## The fast tier
+
+A repository may declare a `fast` tier beside the `full` one, for the feedback an executor wants while it works. Its
+keys are described once, in [`verification:` of the yaml reference](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state);
+the commands that use it are [`run-verification`](cli-reference.md#run-verification) and
+[`run-tests`](cli-reference.md#run-tests), both with `--tier fast`. A fast pass is feedback only. It is a record of the
+`fast` tier under its own key, which the lookup of [`read-unit`](#the-verification-object-of-read-unit), `run-tests`
+without a tier, the check before a commit and `git-ops-finalize` never read as a record of the `full` tier, so the
+`full` tier still runs once per code state, for the judges and for the commit.
+
+With the feature off, or off for the repository, none of this applies: no selector starts, no changed path is listed and
+the unit file is not read for the policy.
+
+**What runs.** A request for the `fast` tier is resolved before anything runs, cheapest step first:
+
+1. The policy keeps some of the declared fast commands (the table below). When none is kept, the request falls back.
+2. A kept command that carries the placeholder `{selected}`, with no `select` declared to fill it, falls back.
+3. The code state is computed once, and only when a step below needs it. A changed path that matches `escalate_paths`
+   runs the `full` tier, and the selector does not start.
+4. When a kept command carries the placeholder, the changed paths go to the selector and the lines it prints replace the
+   placeholder.
+
+The request that results is keyed and run, or answered by its record, as any request is. With neither `escalate_paths`
+nor a kept command that carries the placeholder, no state is computed for the resolution, no path is listed and no
+selector starts.
+
+**Policy.** The unit's task type and the Changes Manifest of its file decide which fast commands may run. "Production
+rows" are the Manifest rows that are production source, as the TDD gate classifies them. A `docs` or `chore` unit with
+none has no use for a selection of tests, so the commands that take one are left out and the selector never runs. The
+file is read only for a fast request, after the checks that the tier is declared and verification is enabled. An
+unreadable file or Manifest counts as having production rows.
+
+| Task type | Production rows | Fast commands that run | Selector |
+|-----------|-----------------|------------------------|----------|
+| `docs` | none | those without the placeholder | not run |
+| `docs` | at least one | all | runs |
+| `chore` | none | those without the placeholder | not run |
+| `chore` | at least one | all | runs |
+| `test-only`, `refactor`, `behavior-fix`, `feature` | any | all | runs |
+| none declared, or not one of the six | any | as `behavior-fix` | runs |
+
+**The placeholder.** `{selected}` is the one token that devbench knows inside a command. After the command is split by
+shell quoting rules it must be a whole argument (a quoted `'{selected}'` is one), at most once in a command, and only in
+a `fast` command; any other use is an error when the configuration loads, which names the key, and so is a `select` when
+no `fast` command carries the placeholder. A command without it runs as declared. Each line the selector printed
+replaces the placeholder as an argument of its own and the command is put back together with shell quoting, so a line is
+never read as a shell command, a glob or a second argument. A line that starts with `-` is still an argument that the
+command may read as an option: write `--` before the placeholder when the tool needs it.
+
+**The selector.** `select` is one command, split by shell quoting rules and run without a shell, in the repository
+checkout, with the environment of the caller and as the leader of its own process group. It reads on standard input the
+changed paths, one per line, and prints one selector per line on standard output; standard error is discarded, so run
+the selector by hand to see its errors. The paths are data and are not trusted: a selector must not echo one as an
+option. Output is read as UTF-8, split on line feeds only; blank lines are dropped and every other line is kept as
+printed. The selector has `select_timeout_seconds` to finish, and at most 65536 bytes of its output are read. On a
+timeout, on output past that size and when the caller is interrupted, the whole process group is killed at once: a
+selector only reads. Whether a selection is wide enough is the workspace's to get right: a selector that leaves out a
+test the change affects is caught only by the `full` tier at the commit. For example, with a selector
+`scripts/select-checks`, a fast command `scripts/run-checks -- {selected}` and the changed paths `src/a.py` and
+`docs/b.md`, a selector that prints `checks/a` and `checks/b` makes the command
+`scripts/run-checks -- checks/a checks/b`.
+
+**The changed paths.** The paths that differ between `HEAD` and the worktree tree of the
+[code state](#code-state-and-key), root-relative as `exclude` and `key_files` are: modified, added, untracked and
+deleted paths, names with spaces included. `HEAD` is the base because the difference from it is cumulative: it covers
+everything changed since the last commit, however many rounds it took. A path under `exclude` and devbench's own files
+are not in the tree, so they are never listed and never escalate. A path that holds a line break cannot be sent one to a
+line, so the request falls back. An empty list is not special: the selector gets empty input and its answer decides.
+
+**Escalation.** `escalate_paths` are git pathspec globs relative to the repository root, with `**` as git reads it,
+matched by one git call on the changed paths and never by a pattern match of devbench's own. The match is on changed
+paths, not on the Changes Manifest. Any match runs the `full` tier for this request. It is not a failure, so it is not
+logged.
+
+**Falling back runs the full tier.** A fallback or an escalation does not run the fast commands. The request runs as the
+`full` tier: the full commands, timeout, key and record directory, on the state that was computed. A decisive `full`
+record of the same state answers it with no command, a run already in flight is shared, and `--no-cache` carries over.
+The direction is one way: a `full` record may answer a `fast` request that falls back or escalates, and a `fast` record
+never answers a `full` one. The cost is that a fast request that falls back or escalates waits as long as
+`run-tests --tier full`, with the same wait bound. Every failure goes toward more verification and none can end in a
+pass that no command earned.
+
+**What the caller sees.** The block that `run-verification` prints for a fast request has, after `tier:`, which names the
+tier that ran, `tier_requested: fast`, `reason: <reason>` and, for a fallback only, `fallback: <reason>`. A request for the
+`full` tier prints none of them. The marker and the hint name the tier that ran. A fallback also writes one `WARNING` to
+the orchestrator log, `[VERIFICATION_FALLBACK] unit=<unit-id> repo=<org/repo> reason=<reason>`, with those fields only and
+never the output of the selector or the text of an error; an orchestrator log line is not evidence, because
+`devbench log` can write any line. The reasons:
+
+| Reason | When | Ran |
+|--------|------|-----|
+| `selected` | The selector ran and its lines replaced the placeholder. | `fast` |
+| `unselected` | No kept command carries the placeholder, so the fast commands ran as declared. | `fast` |
+| `escalation` | A changed path matched `escalate_paths`. | `full` |
+| `selector_not_declared` | A kept command carries the placeholder and no `select` is declared. | `full` |
+| `selector_start_failed` | The selector could not be started: a missing or not executable program. | `full` |
+| `selector_failed` | The selector exited non-zero. | `full` |
+| `selector_timeout` | The selector did not finish in `select_timeout_seconds`. | `full` |
+| `selector_output_invalid` | The output is not UTF-8, is longer than 65536 bytes or holds a NUL character. | `full` |
+| `selector_empty` | Nothing was left of the output after the blank lines were dropped. | `full` |
+| `changed_paths_unavailable` | The changed paths could not be listed, or one holds a line break. | `full` |
+| `no_applicable_commands` | The policy kept no command. | `full` |
+
+**What the key holds.** The key of a fast request is made of the commands that run, so two task types that keep
+different commands, two selector texts or two selections never share a record ([the key](#code-state-and-key)).
+
+**What the executor is told.** The executor is told through the output of `read-unit`: no agent prompt, skill or hook file
+carries this. With verification on for the repository and a `fast` tier declared for it, `read-unit <id>` (not the form
+with `--strip-comments`) ends with a key `guidance`, a list of three fixed sentences. Only the canonical unit id is
+filled in, and a reader can follow them or not:
+
+1. `To iterate with fast feedback, run: uv run devbench run-verification <unit-id> --tier fast`
+2. `A fast pass is feedback only: the full tier runs once per code state for review and for the commit, and the commit is refused without a passing full-tier record for its tree.`
+3. `Do not run the declared full-tier commands directly: run-tests and run-verification run them once per code state and share the result. Single test runs that you record in the TDD log are not affected.`
+
 ## Before every commit
 
 With verification enabled for a repository, `git-ops` and `git-ops-finalize` check the tree they are about to commit.
@@ -294,7 +417,7 @@ exception text of a `request`, `state` or `record` refusal, as one escaped line.
 |--------|--------|------|
 | `request` | verification could not be set up for this repository | The request could not be made: the `full` tier is not declared, or the checkout could not be resolved. |
 | `state` | the code state could not be computed | git failed, the index has unmerged paths, or a key file is not a regular file or cannot be read. |
-| `record` | a record of this code state could not be read | The records directory holds a record, a marker or a log that devbench cannot read ([details](#records)). |
+| `record` | a record of this code state could not be read | The records directory holds a record, a marker or a log that devbench cannot read ([details](#records)), or the record of the key is labelled with a tier other than `full`, which a run of devbench never writes there. |
 | `unstaged` | the staged tree is not the tree that was verified: these paths differ | The staged tree is not the worktree tree: a unit commit stages only the paths of its Changes Manifest, so the paths are outside it. The hint is to remove the paths, ignore them in a local exclude file or declare `verification.exclude`. |
 | `moved` | the code state changed while the record was being made | The key of the outcome is not the key of the tree that was checked. |
 | `failed` | the full tier failed for this tree | The decisive record is a `fail`. The hint says how to run it again. |
@@ -312,11 +435,12 @@ traceback. A log is unredacted, as [the limits](#limits) say. How a refusal is r
 
 The key is the key that `run-tests` uses for the `full` tier, so a commit costs no run when the staged tree is the tree
 a judge read and `commands`, `key_files` and `exclude` have not changed since. It costs one run when they did, or when
-the tree differs. A fix round after the judges makes a new tree, and each of these makes a new key: an executor retry,
-the inline orphan cleanup, a tool that rewrites files, and a raise of `key_version`. Because [the key](#code-state-and-key)
-keeps the staged version of a tracked path under an `exclude` glob, staging an edit of a tracked path under an `exclude`
-glob changes the key, so the commit costs one fresh run. An untracked file or an unstaged edit under a glob is left out
-of both trees, so it is no difference, and no record proves anything about it.
+the tree differs. A pass of the `fast` tier for the same tree is under another key and does not count: the commit runs
+the `full` tier once and leaves the fast record alone. A fix round after the judges makes a new tree, and each of these
+makes a new key: an executor retry, the inline orphan cleanup, a tool that rewrites files, and a raise of `key_version`.
+Because [the key](#code-state-and-key) keeps the staged version of a tracked path under an `exclude` glob, staging an
+edit of a tracked path under an `exclude` glob changes the key, so the commit costs one fresh run. An untracked file or
+an unstaged edit under a glob is left out of both trees, so it is no difference, and no record proves anything about it.
 
 Every request of the check carries the unit label `git-ops`, for both commands, so the `unit_id` of the record and the unit of
 its `running.json` is `git-ops`, not the id of the unit that is committing. The check prints nothing and writes no
@@ -366,7 +490,7 @@ Other places carry only the first sentence, shortened to a clause, where the tex
   a log with mode `0600`.
 - **Files in a records directory.** devbench opens the records, the marker and the logs of a key as the user that runs
   it, and does not check what kind of file each name is. A link or a pipe put in the place of a log or a record makes a
-  call print the end of another file, or wait (`read-unit --strip-comments` can wait, because it reads the records), and
+  call print the end of another file, or wait (`read-unit` can wait, because it reads the records), and
   a log that is gone makes it fail with a traceback. None of these can produce a pass, and they are files an agent could
   write, like the records themselves.
 - **Platform.** POSIX hosts only (file locks and process groups). Exercised on Linux only; the lowest git version that

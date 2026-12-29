@@ -19,8 +19,8 @@ import pytest
 import yaml
 
 from devbench import cli, constants
-from devbench.config_loader import VerificationConfig, load_runtime_config
-from devbench.verification import lookup, state
+from devbench.config_loader import VerificationConfig, VerificationTierConfig, load_runtime_config
+from devbench.verification import lookup, policy, state
 from devbench.verification.key import KeyComponents
 from devbench.verification.store import VerificationRecord
 
@@ -41,6 +41,7 @@ CLI_HEADING = "### `run-verification`"
 RUN_TESTS_HEADING = "### `run-tests`"
 READ_UNIT_HEADING = "### `read-unit`"
 READER_HEADING = "## How judges read a record"
+FAST_HEADING = "## The fast tier"
 COMMIT_HEADING = "## Before every commit"
 COMMIT_ANCHOR = "verification.md#before-every-commit"
 MODES_HEADING = "## Verification before every commit"
@@ -146,8 +147,11 @@ def test_the_yaml_reference_names_every_key_of_the_schema_and_no_other() -> None
         "full",
         "commands",
         "timeout_seconds",
+        "select",
+        "select_timeout_seconds",
         "key_files",
         "exclude",
+        "escalate_paths",
         "repos",
     }
     assert used <= declared
@@ -185,9 +189,11 @@ def test_the_fields_of_a_record_are_the_fields_the_page_lists() -> None:
 
 def test_the_key_components_are_those_a_record_keeps() -> None:
     row = next(line for line in PAGE.splitlines() if line.startswith("| `key_components` |"))
-    kept = KeyComponents("", "", "", (), "").to_document()
+    always = KeyComponents("", "", "", (), "").to_document()
+    selected = KeyComponents("", "", "", (), "", select_sha256="a", selected_sha256="b").to_document()
 
-    assert set(re.findall(r"`([a-z_0-9]+)`", row)) - {"key_components"} == set(kept)
+    assert set(re.findall(r"`([a-z_0-9]+)`", row)) - {"key_components"} == set(selected)
+    assert set(selected) - set(always) == {"select_sha256", "selected_sha256"}
 
 
 def test_the_results_the_abort_reasons_and_the_versions_are_the_constants() -> None:
@@ -445,23 +451,50 @@ def test_the_yaml_reference_owns_each_key_and_the_page_only_links() -> None:
 def test_the_yaml_reference_table_has_a_row_for_every_key_of_the_schema_and_no_other() -> None:
     rows = table_rows(section(YAML_REFERENCE, YAML_HEADING))
     tiers = "|".join(constants.VERIFICATION_TIERS)
-    tier_keys = VERIFICATION_SCHEMA["definitions"]["tier"]["properties"]
+    definitions = VERIFICATION_SCHEMA["definitions"]
+    shared = set(definitions["full_tier"]["properties"])
+    fast_only = set(definitions["fast_tier"]["properties"]) - shared
     top_level = set(VERIFICATION_SCHEMA["properties"]) - {"tiers", "repos"}
 
-    assert set(rows) == top_level | {f"tiers.<{tiers}>.{name}" for name in tier_keys} | {"repos.<org/repo>"}
+    assert fast_only == {"select", "select_timeout_seconds"}
+    assert set(rows) == (
+        top_level
+        | {f"tiers.<{tiers}>.{name}" for name in shared}
+        | {f"tiers.{constants.VERIFICATION_TIER_FAST}.{name}" for name in fast_only}
+        | {"repos.<org/repo>"}
+    )
 
 
 def test_the_defaults_and_the_minimum_in_the_pages_are_those_of_the_code_and_the_schema() -> None:
     defaults = VerificationConfig()
     rows = table_rows(section(YAML_REFERENCE, YAML_HEADING))
     tiers = "|".join(constants.VERIFICATION_TIERS)
-    minimum = VERIFICATION_SCHEMA["definitions"]["tier"]["properties"]["timeout_seconds"]["minimum"]
+    definitions = VERIFICATION_SCHEMA["definitions"]
+    minimum = definitions["timeout_seconds"]["minimum"]
+    select_property = definitions["fast_tier"]["properties"]["select_timeout_seconds"]
+    select_minimum = select_property["minimum"]
+    select_maximum = select_property["maximum"]
+    select_row = rows[f"tiers.{constants.VERIFICATION_TIER_FAST}.select_timeout_seconds"]
     enabled = str(defaults.enabled).lower()
 
     assert rows["enabled"][2] == f"`{enabled}`"
     assert rows["key_files"][2] == f"`{list(defaults.key_files)}`".replace("'", "")
     assert rows["exclude"][2] == f"`{list(defaults.exclude)}`".replace("'", "")
+    assert rows["escalate_paths"][2] == f"`{list(defaults.escalate_paths)}`".replace("'", "")
     assert rows[f"tiers.<{tiers}>.timeout_seconds"][1] == f"integer >= {minimum}"
+    assert (select_row[1], select_row[2]) == (
+        f"integer {select_minimum} to {select_maximum}",
+        f"`{constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS}`",
+    )
+    assert f"Default: {constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS}." in select_property["description"]
+    assert (
+        VerificationTierConfig(("true",)).select_timeout_seconds
+        == constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
+    )
+    assert f"select_timeout_seconds: {constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS}" in section(
+        YAML_REFERENCE, YAML_HEADING
+    )
+    assert f"(default {constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS})" in SAMPLE_CONFIG
     assert f"enabled: true                    # default {enabled};" in section(YAML_REFERENCE, YAML_HEADING)
     assert f"enabled: turn verification on (default {enabled})." in SAMPLE_CONFIG
 
@@ -520,13 +553,16 @@ def test_the_page_gives_the_tier_the_request_and_the_two_error_phrases_of_the_ob
     assert f"`{constants.VERIFICATION_ERROR_RECORD}`" in page
 
 
-def test_the_page_says_that_the_object_reaches_every_caller_of_the_flag_and_only_reads() -> None:
+def test_the_page_says_that_the_object_reaches_every_caller_of_read_unit_and_only_reads() -> None:
     page = one_line(reader_section())
 
-    assert "advisory text for every caller of the flag" in page
-    assert "The plain `read-unit <id>` has no such key." in page
+    assert "`read-unit <id>` and `read-unit --strip-comments <id>` add a last key, `verification`" in page
+    assert "advisory text for every caller of `read-unit`" in page
+    assert "has no such key" not in page
+    assert "never reports a record of the fast tier" in page
     assert (
-        "starts no verification command, writes no record, lock, marker or log, and writes nothing to standard error"
+        "starts no verification command and no selector, writes no record, lock, marker or log, and writes nothing to "
+        "standard error"
     ) in page
     assert "`read-unit` exits 0 whatever it finds" in page
 
@@ -719,14 +755,21 @@ def test_the_page_says_who_clears_a_corrupt_record_and_that_the_guard_refuses_it
 def test_the_read_unit_docstring_shows_the_verification_object_as_an_optional_last_key() -> None:
     docstring = inspect.getdoc(cli.cmd_read_unit) or ""
 
-    assert '      "content": "<full work unit markdown>",\n      "verification": {...}\n    }' in docstring
-    assert 'the optional last key ``"verification": {...}`` reports the record' in one_line(docstring)
+    assert (
+        '      "content": "<full work unit markdown>",\n'
+        '      "verification": {...},\n'
+        '      "guidance": ["...", "...", "..."]\n'
+        "    }"
+    ) in docstring
+    assert "The ``verification`` and ``guidance`` keys are optional last keys" in one_line(docstring)
+    assert 'the optional key ``"verification": {...}`` reports the full-tier record' in one_line(docstring)
+    assert "Without ``--strip-comments``, and when a ``fast`` tier is declared" in one_line(docstring)
 
 
 def test_the_limits_name_read_unit_among_the_calls_that_can_wait_for_a_file() -> None:
     limits = one_line(section(PAGE, "## Limits"))
 
-    assert "`read-unit --strip-comments`" in limits.split("**Files in a records directory.**")[1].split("- **")[0]
+    assert "(`read-unit` can wait" in limits.split("**Files in a records directory.**")[1].split("- **")[0]
 
 
 def test_the_run_tests_entry_has_the_usage_the_flags_of_the_parser_and_links_the_block_and_the_exits() -> None:
@@ -755,13 +798,15 @@ def test_the_run_tests_entry_says_what_it_runs_when_verification_is_on_and_when_
     assert "`make test` target when present, else bare `pytest`" in entry
 
 
-def test_the_read_unit_entry_says_which_flag_adds_the_object_and_where_its_keys_are() -> None:
+def test_the_read_unit_entry_says_both_forms_add_the_object_and_the_plain_form_adds_the_guidance() -> None:
     entry = one_line(section(CLI_REFERENCE, READ_UNIT_HEADING))
 
-    assert "a last key, `verification`," in entry
+    assert "both forms also add a last key, `verification`," in entry
     assert "read-only report" in entry
-    assert "every caller of the flag" in entry
+    assert "for every caller" in entry
+    assert "The plain form adds one more key after it, `guidance`," in entry
     assert "(verification.md#how-judges-read-a-record)" in entry
+    assert "(verification.md#the-fast-tier)" in entry
     assert not any(key in entry for key in ("duration_seconds", "cached"))
 
 
@@ -829,7 +874,7 @@ def test_the_page_has_a_section_before_every_commit_that_the_contents_list_links
     assert slug(COMMIT_HEADING) == "before-every-commit"
     assert "- [Before every commit](#before-every-commit)" in PAGE
     contents = PAGE.splitlines()
-    assert contents.index("- [How judges read a record](#how-judges-read-a-record)") + 1 == contents.index(
+    assert contents.index("- [The fast tier](#the-fast-tier)") + 1 == contents.index(
         "- [Before every commit](#before-every-commit)"
     )
 
@@ -1001,3 +1046,148 @@ def test_the_cli_reference_does_not_say_that_every_refusal_names_a_key_a_result_
 
     assert "naming the key, the result and the log" not in entry
     assert "and nothing is committed or pushed" in entry
+
+
+def fast_section() -> str:
+    return section(PAGE, FAST_HEADING)
+
+
+def test_the_page_has_a_fast_tier_section_that_the_contents_list_links_after_the_reader() -> None:
+    lines = PAGE.splitlines()
+
+    assert FAST_HEADING in lines
+    assert slug(FAST_HEADING) == "the-fast-tier"
+    assert "- [The fast tier](#the-fast-tier)" in lines
+    assert lines.index(READER_HEADING) < lines.index(FAST_HEADING) < lines.index(COMMIT_HEADING)
+    assert lines.index("- [How judges read a record](#how-judges-read-a-record)") < lines.index(
+        "- [The fast tier](#the-fast-tier)"
+    )
+    assert lines.index("- [The fast tier](#the-fast-tier)") < lines.index(
+        "- [Before every commit](#before-every-commit)"
+    )
+    assert PAGE.count(FAST_HEADING) == 1
+
+
+def test_the_pages_that_describe_the_fast_tier_link_its_section() -> None:
+    link = "verification.md#the-fast-tier"
+    sections = {
+        "yaml": section(YAML_REFERENCE, YAML_HEADING),
+        "run-tests": section(CLI_REFERENCE, RUN_TESTS_HEADING),
+        "run-verification": section(CLI_REFERENCE, CLI_HEADING),
+        "read-unit": section(CLI_REFERENCE, READ_UNIT_HEADING),
+    }
+
+    assert {name: link in text for name, text in sections.items()} == dict.fromkeys(sections, True)
+    assert "(#the-fast-tier)" in section(PAGE, "### The `verification` object of `read-unit`")
+
+
+def test_the_reasons_the_page_gives_are_the_reasons_the_code_uses_in_order_with_the_tier_that_ran() -> None:
+    rows = table_rows(fast_section().split("The reasons:")[1])
+    not_failures = [
+        constants.VERIFICATION_REASON_SELECTED,
+        constants.VERIFICATION_REASON_UNSELECTED,
+        constants.VERIFICATION_REASON_ESCALATION,
+    ]
+
+    assert list(rows) == [*not_failures, *constants.VERIFICATION_FALLBACK_REASONS]
+    assert len(constants.VERIFICATION_FALLBACK_REASONS) == 8
+    fast, full = (f"`{tier}`" for tier in (constants.VERIFICATION_TIER_FAST, constants.VERIFICATION_TIER_FULL))
+    assert {reason: cells[2] for reason, cells in rows.items()} == {
+        reason: fast if reason in not_failures[:2] else full for reason in rows
+    }
+
+
+def test_the_log_line_the_block_lines_and_the_cap_in_the_page_are_the_constants() -> None:
+    text = one_line(fast_section())
+    line = constants.VERIFICATION_FALLBACK_LOG_FORMAT % (
+        constants.VERIFICATION_FALLBACK_TAG,
+        "<unit-id>",
+        "<org/repo>",
+        "<reason>",
+    )
+
+    assert f"`{line}`" in text
+    assert f"`{constants.VERIFICATION_SELECTED_PLACEHOLDER}` is the one token that devbench knows" in text
+    assert f"at most {constants.VERIFICATION_SELECT_OUTPUT_MAX_BYTES} bytes of its output are read" in text
+    assert f"is longer than {constants.VERIFICATION_SELECT_OUTPUT_MAX_BYTES} bytes" in text
+    assert "`tier_requested: fast`, `reason: <reason>` and, for a fallback only, `fallback: <reason>`" in text
+    assert "`select_timeout_seconds`" in text
+    assert str(constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS) not in text
+
+
+def test_the_three_guidance_sentences_in_the_page_are_the_constants() -> None:
+    items = re.findall(r"^\d\. `(.+)`$", fast_section().split("What the executor is told.")[1], re.MULTILINE)
+
+    assert items == [
+        constants.VERIFICATION_GUIDANCE_FAST_TEMPLATE.format(unit_id="<unit-id>"),
+        constants.VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+        constants.VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+    ]
+    text = one_line(fast_section())
+    assert "no agent prompt, skill or hook file carries this" in text
+    assert "not the form with `--strip-comments`" in text
+
+
+def test_the_key_names_the_page_gives_a_selected_request_are_the_names_the_key_adds() -> None:
+    key_list = section(PAGE, "## Code state and key").split("The key is the SHA-256")[1].split("Not in the key")[0]
+    added = one_line(key_list.split("only for a fast request whose selector ran:")[1])
+    row = next(line for line in PAGE.splitlines() if line.startswith("| `key_components` |"))
+
+    assert re.findall(r"`([a-z_]+)`, the SHA-256", added) == ["select", "selected"]
+    assert f"`key_version`, which is {constants.VERIFICATION_KEY_VERSION};" in key_list
+    assert "made under version 1 no longer matches" in one_line(key_list)
+    assert {"select_sha256", "selected_sha256"} <= set(re.findall(r"`([a-z_0-9]+)`", row))
+
+
+def policy_table_rows() -> list[tuple[list[str | None], list[bool], str, str]]:
+    """The policy table of the page as (task types, production-row cases, commands that run, selector)."""
+    rows = []
+    for line in fast_section().splitlines():
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line)[1:-1]] if line.startswith("| ") else []
+        if len(cells) != 4 or cells[0] in ("Task type", "Reason") or set(cells[0]) <= {"-"}:
+            continue
+        if cells[0].startswith("none declared"):
+            types: list[str | None] = [None, "not-a-task-type"]
+        else:
+            types = re.findall(r"`([a-z-]+)`", cells[0])
+        cases = {"none": [False], "at least one": [True], "any": [False, True]}[cells[1]]
+        rows.append((types, cases, cells[2], cells[3]))
+    return rows
+
+
+def test_the_policy_table_in_the_page_is_what_the_policy_decides_for_every_task_type_and_both_manifest_cases() -> None:
+    declared = [policy.FastCommand("plain", False), policy.FastCommand("selected {selected}", True)]
+    rows = policy_table_rows()
+
+    assert {task_type for types, *_ in rows for task_type in types if task_type in constants.VALID_TASK_TYPES} == set(
+        constants.VALID_TASK_TYPES
+    )
+    assert len(rows) == 6
+    for types, cases, runs, selector in rows:
+        for task_type in types:
+            for production_rows in cases:
+                decision = policy.decide(task_type, production_rows, declared)
+                if runs == "all":
+                    assert decision.commands == tuple(declared)
+                elif runs == "those without the placeholder":
+                    assert decision.commands == (declared[0],)
+                else:
+                    assert runs == f"as `{constants.DEFAULT_TASK_TYPE}`"
+                    assert decision == policy.decide(constants.DEFAULT_TASK_TYPE, production_rows, declared)
+                assert decision.selection is (selector == "runs")
+
+
+def test_the_six_differences_of_the_opening_stay_six_and_none_of_them_is_the_fast_tier() -> None:
+    opening = PAGE.split("- [Configuration](#configuration)")[0]
+
+    assert "six things differ" in opening
+    for word in ("select", "escalate", "guidance", "placeholder", constants.VERIFICATION_SELECTED_PLACEHOLDER):
+        assert word not in opening
+    assert "With the feature off, or off for the repository, none of this applies" in one_line(fast_section())
+
+
+def test_the_commit_section_says_a_fast_pass_does_not_count_and_the_record_row_names_the_tripwire() -> None:
+    commit = one_line(commit_section())
+
+    assert "A pass of the `fast` tier for the same tree is under another key and does not count" in commit
+    assert "is labelled with a tier other than `full`" in table_rows(commit_section())["record"][2]

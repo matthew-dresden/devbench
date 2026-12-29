@@ -120,6 +120,30 @@ class TestTheCheckOnThePushPath:
         assert git(check.repo, "log", "-1", "--format=%s") == FINALIZE_MESSAGE
         assert remote_refs(bare_origin.bare)[f"refs/heads/{BRANCH}"] == git(check.repo, "rev-parse", "HEAD")
 
+    def test_a_fast_pass_for_the_tree_at_finalize_is_not_the_full_tier_which_runs_once_before_the_push(
+        self,
+        on_the_branch: Callable[..., CommitCheck],
+        bind: Callable[[CommitCheck], GitOpsService],
+        bare_origin: BareOrigin,
+        tmp_path: Path,
+    ) -> None:
+        counter = tmp_path / "counter"
+        check = on_the_branch(("true",)).settings(commands=(count_to(counter),), fast=["true"])
+        service = bind(check)
+        write_manifest_file(check.repo, "first\n")
+        outcome = check.serve(check.resolve())
+        assert outcome.stored is not None
+        assert (outcome.stored.record.tier, executions(counter)) == ("fast", 0)
+        fast_record = check.store().read_all(outcome.key)
+
+        finalize(service, check)
+
+        assert executions(counter) == 1
+        assert remote_refs(bare_origin.bare)[f"refs/heads/{BRANCH}"] == git(check.repo, "rev-parse", "HEAD")
+        assert check.store().read_all(outcome.key) == fast_record
+        tiers = [stored.record.tier for key in check.key_directories() for stored in check.store().read_all(key.name)]
+        assert sorted(tiers) == ["fast", "full"]
+
     def test_a_failing_tier_at_finalize_refuses_and_the_remote_refs_are_unchanged(
         self,
         on_the_branch: Callable[..., CommitCheck],

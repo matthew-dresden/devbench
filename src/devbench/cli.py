@@ -37,15 +37,17 @@ Commands::
 
 Plugin agent bridge commands (used by devbench plugin agents)::
 
-    read-unit [--strip-comments] <id>       Return work unit content and repo path as JSON; with the flag and
-                                             verification enabled, a last key reports the record of the code state
+    read-unit [--strip-comments] <id>       Return work unit content and repo path as JSON; with verification
+                                             enabled, a last key reports the record of the code state, and a plain
+                                             read with a fast tier declared adds three sentences of guidance
     get-diff <id>                           Return combined git diff for the work unit's repo
     check-manifest-scope <id>               Print out-of-Manifest staged paths; exit non-zero
                                              on mismatch (read-only, no LLM judgement)
     run-tests <id> [--tier T] [--no-cache]  Test evidence for the work unit's repo: the record of its code state
                                              when verification is enabled, else the repo's test suite
     run-verification <id> --tier T [--no-cache]
-                                            Run a verification tier once per code state; print its record
+                                            Run a verification tier once per code state; print its record. A request
+                                             for the fast tier may run the full tier instead
     tdd-gate <id>                           Run the machine-observed RED gate for a gated task;
                                              on a genuine RED, records the orchestrator-only
                                              RED_OBSERVED entry (FR-4.2, exits 1 on any rejection)
@@ -312,6 +314,9 @@ from devbench.constants import (
     VERIFICATION_EXIT_PASS,
     VERIFICATION_EXIT_RUNNING,
     VERIFICATION_EXIT_USAGE,
+    VERIFICATION_GUIDANCE_FAST_TEMPLATE,
+    VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+    VERIFICATION_GUIDANCE_NO_RAW_RUNS,
     VERIFICATION_KEY_DISPLAY_LENGTH,
     VERIFICATION_LOG_TAIL_HEADER,
     VERIFICATION_LOG_TAIL_LINES,
@@ -329,6 +334,7 @@ from devbench.constants import (
     VERIFICATION_RESULT_PASS,
     VERIFICATION_RUNNING_HINT,
     VERIFICATION_STATUS_RUNNING,
+    VERIFICATION_TIER_FAST,
     VERIFICATION_TIER_FULL,
     VERIFICATION_TIERS,
     VERIFICATION_UNIT_ID_PLACEHOLDER,
@@ -380,7 +386,7 @@ from devbench.utils.io import atomic_write_text
 from devbench.utils.process import run_command
 from devbench.verification.commit_check import VerificationRefusal
 from devbench.verification.lookup import look_up, unavailable
-from devbench.verification.request import build_request
+from devbench.verification.request import FastResolution, build_request, resolve_fast_request
 from devbench.verification.runner import raise_on_termination
 from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
 from devbench.verification.state import CodeStateError
@@ -4404,20 +4410,25 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
           "repo_path": "/abs/path/to/repo",
           "repo": "org/repo",
           "content": "<full work unit markdown>",
-          "verification": {...}
+          "verification": {...},
+          "guidance": ["...", "...", "..."]
         }
 
-    The ``verification`` key is an optional last key: see below.
+    The ``verification`` and ``guidance`` keys are optional last keys: see below.
 
     When ``--strip-comments`` is passed, the ``content`` field contains the
     work unit text up to (but not including) the ``\\n## Comments`` marker.
     This prevents reviewer agents from seeing prior verdict entries.
 
-    When ``--strip-comments`` is passed and verification is enabled for the
-    unit's repo, the optional last key ``"verification": {...}`` reports the
-    record of the unit's current code state, read only: no verification command
-    runs and no record, lock, marker or log is written. It is advisory text for
-    every caller of the flag. See ``docs/verification.md``.
+    When verification is enabled for the unit's repo, the optional key
+    ``"verification": {...}`` reports the full-tier record of the unit's
+    current code state, read only: no verification command runs, no selector
+    starts and no record, lock, marker or log is written. It is advisory text
+    for every caller. Without ``--strip-comments``, and when a ``fast`` tier is
+    declared for the repo, a key after it, ``"guidance"``, holds three
+    sentences that tell the executor how to use the fast tier and that the full
+    tier stays mandatory. With verification off nothing is added. See
+    ``docs/verification.md``.
 
     Used by plugin agents to get repo context without knowing devbench.yaml.
     """
@@ -4463,10 +4474,24 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
         "repo": canonical_repo,
         "content": content,
     }
-    if strip_comments and (verification := _verification_field(unit, canonical_repo, repo_path)) is not None:
+    if (verification := _verification_field(unit, canonical_repo, repo_path)) is not None:
         payload["verification"] = verification
+        if (
+            not strip_comments
+            and VERIFICATION_TIER_FAST in get_effective_verification(canonical_repo, RUNTIME_CONFIG).tiers
+        ):
+            payload["guidance"] = _fast_tier_guidance(unit.id)
     print(json.dumps(payload))
     return 0
+
+
+def _fast_tier_guidance(unit_id: str) -> list[str]:
+    """The three sentences a plain ``read-unit`` adds when a fast tier is declared: how to use it, and its limit."""
+    return [
+        VERIFICATION_GUIDANCE_FAST_TEMPLATE.format(unit_id=unit_id),
+        VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+        VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+    ]
 
 
 def _resolve_default_branch(canonical_repo: str, repo_path: Path) -> str | None:
@@ -4747,7 +4772,9 @@ def cmd_run_tests(unit_id: str, *flags: str) -> int:
     prints the block of ``run-verification`` for ``--tier`` (``full`` by default), the record of an earlier run when
     there is one, else the result of the one run that all callers share, and it waits for that run to end or for the
     wait bound, so a long suite is a long wait. ``--no-cache`` runs the tier again. It runs the commands the repo
-    declares, never ``make test`` or ``pytest``. Exit codes and the block are those of ``run-verification``.
+    declares, never ``make test`` or ``pytest``. Exit codes and the block are those of ``run-verification``, and so is
+    the resolution of ``--tier fast``: the policy, the selector and escalation may make it run the full tier, and
+    the block then says what was asked for and why.
 
     With verification off for the repo (no section, ``enabled: false``, or off for this repo) the flags are accepted
     and ignored, and the old behaviour is unchanged: ``make test`` when the repo has a Makefile with a ``test``
@@ -4843,23 +4870,45 @@ def _log_tail(log_path: Path) -> list[str]:
         return [line.rstrip("\n") for line in deque(handle, maxlen=VERIFICATION_LOG_TAIL_LINES)]
 
 
+def _print_fast_request(resolution: FastResolution | None) -> None:
+    """Print what a request for the fast tier was answered with: after ``tier:``, which names the tier that ran.
+
+    A request for the full tier has no resolution and prints nothing here.
+    """
+    if resolution is None:
+        return
+    print(f"tier_requested: {VERIFICATION_TIER_FAST}")
+    print(f"reason: {resolution.reason}")
+    if resolution.fallback:
+        print(f"fallback: {resolution.reason}")
+
+
 def _print_verification_block(
-    outcome: VerificationOutcome, unit_id: str, tier: str, store: RecordStore, command: str
+    outcome: VerificationOutcome,
+    unit_id: str,
+    tier: str,
+    store: RecordStore,
+    command: str,
+    resolution: FastResolution | None = None,
 ) -> None:
     """Print what ``command`` (``run-verification`` or ``run-tests``) found: ``key: value`` lines, then the log tail.
 
-    The tier is the one that was asked for, and the log is the one the store holds for the record's sequence: nothing
-    in the record's own text is printed as a field or opened as a path.
+    The tier is the one that ran, which is the one that was asked for unless a request for the fast tier ran as the
+    full tier (``resolution`` then adds the lines that say what was asked for and why), and the log is the one the store
+    holds for the record's sequence: nothing in the record's own text is printed as a field or opened as a path.
     """
     key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
     if outcome.stored is None:
-        print(f"verification: {VERIFICATION_STATUS_RUNNING}\ntier: {tier}\nkey: {key}\ncached: false")
+        print(f"verification: {VERIFICATION_STATUS_RUNNING}\ntier: {tier}")
+        _print_fast_request(resolution)
+        print(f"key: {key}\ncached: false")
         print(f"hint: {VERIFICATION_RUNNING_HINT}")
         return
     record = outcome.stored.record
     log_path = store.log_path(outcome.key, outcome.stored.sequence)
     print(f"verification: {record.result}")
     print(f"tier: {tier}")
+    _print_fast_request(resolution)
     print(f"key: {key}")
     print(f"cached: {str(outcome.cached).lower()}")
     print(f"duration_seconds: {record.duration_seconds:.1f}")
@@ -4911,19 +4960,65 @@ def _prepare_verification(args: _RunVerificationArgs) -> tuple[WorkUnit, Verific
     return unit, request
 
 
+def _policy_inputs(unit: WorkUnit) -> tuple[str | None, bool]:
+    """The task type of ``unit`` and whether its Changes Manifest holds a production-source row, for the fast policy.
+
+    Read-only. A unit file that cannot be read, or a Manifest that cannot be parsed, counts as holding production rows,
+    which is the stricter reading: every fast command stays. The type is ``None`` when the unit declares none.
+    """
+    from devbench.backlog.manifest import ManifestParseError, parse_manifest
+    from devbench.tdd_gate import classify_production_paths
+
+    try:
+        content = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None, True
+    task_type = BacklogManager._extract_task_type(content)
+    try:
+        rows = parse_manifest(content)
+    except ManifestParseError:
+        return task_type, True
+    return task_type, bool(classify_production_paths([row.file for row in rows]))
+
+
+def _resolve_fast_request(unit: WorkUnit, request: VerificationRequest) -> FastResolution | str:
+    """What a request for the fast tier of ``unit`` is answered with, or the text that says it cannot be made."""
+    task_type, production_rows = _policy_inputs(unit)
+    return resolve_fast_request(
+        request,
+        settings=get_effective_verification(request.repo, RUNTIME_CONFIG),
+        task_type=task_type,
+        production_rows=production_rows,
+        build_full=lambda: _build_verification_request(
+            unit, request.repo, request.checkout_path, tier=VERIFICATION_TIER_FULL, no_cache=request.no_cache
+        ),
+    )
+
+
 def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _RunVerificationArgs, command: str) -> int:
     """Get the record of ``request``, print it, mark the unit and return the exit code of ``command``.
 
     The end that ``run-verification`` and an enabled ``run-tests`` share. It installs no signal handler, so it can run
-    in a thread; the two commands enter ``raise_on_termination`` around it.
+    in a thread; the two commands enter ``raise_on_termination`` around it. A request for the fast tier is resolved
+    first and may run as the full tier; what is printed and marked is the tier that ran.
     """
     store = RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME)
+    resolution: FastResolution | None = None
     try:
-        outcome = ensure_record(request, store)
+        if request.tier == VERIFICATION_TIER_FAST:
+            resolved = _resolve_fast_request(unit, request)
+            if isinstance(resolved, str):
+                print(f"ERROR: {resolved}", file=sys.stderr)
+                return VERIFICATION_EXIT_FAIL
+            resolution = resolved
+            outcome = ensure_record(resolution.request, store, state=resolution.state)
+        else:
+            outcome = ensure_record(request, store)
     except (CodeStateError, VerificationStoreError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return VERIFICATION_EXIT_FAIL
-    _print_verification_block(outcome, unit.id, args.tier, store, command)
+    tier = args.tier if resolution is None else resolution.request.tier
+    _print_verification_block(outcome, unit.id, tier, store, command, resolution)
     if outcome.stored is None:
         return VERIFICATION_EXIT_RUNNING
     record = outcome.stored.record
@@ -4933,7 +5028,7 @@ def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _Run
             BacklogManager().append_verification_run(
                 _resolve_work_unit_file(unit),
                 key=key,
-                tier=args.tier,
+                tier=tier,
                 result=record.result,
                 duration_seconds=record.duration_seconds,
                 cached=outcome.cached,
@@ -4956,7 +5051,10 @@ def cmd_run_verification(*argv: str) -> int:
     The tier's declared commands run in the unit's repo, unless a record of this exact code state already exists:
     a pass or a fail is served without a run, an aborted record never is, and callers that arrive together share
     one run. The block that is printed ends with the tail of the record's log. A line is appended to the unit's
-    comments for every result (``[VERIFICATION_RUN]``). See ``docs/verification.md``.
+    comments for every result (``[VERIFICATION_RUN]``). A request for ``fast`` is resolved first: the fast commands
+    the unit's task type allows run, narrowed by the selector when one is declared, unless a changed path matches
+    ``escalate_paths`` or the fast tier cannot decide, and then the ``full`` tier runs instead; the block names the tier
+    that ran, and the one that was asked for. See ``docs/verification.md``.
 
     Returns 0 on pass; 1 on fail, when refused (verification is not enabled for the repo, a tier of ``fast`` or
     ``full`` that the repo does not declare, the unit or repo is unknown, the index has unmerged paths, a key file is
@@ -4983,8 +5081,9 @@ def cmd_run_verification(*argv: str) -> int:
 def _verification_field(unit: WorkUnit, canonical_repo: str, repo_path: Path) -> dict[str, Any] | None:
     """The ``verification`` object of ``read-unit`` for the unit's repo, or ``None`` when verification is off there.
 
-    One function for every caller of the object. It reads only: it runs no verification command and never fails
-    the caller.
+    One function for every caller of the object, with or without ``--strip-comments``. It reads only: it runs no
+    verification command and no selector, and never fails the caller. The object is that of the full tier, which is
+    the one a record can be looked up for without running anything.
     """
     if not get_effective_verification(canonical_repo, RUNTIME_CONFIG).enabled:
         return None
@@ -14625,7 +14724,8 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         "Run test suite for work unit's repo: run-tests <id>\n"
         f"usage: run-tests <id> [--tier {'|'.join(VERIFICATION_TIERS)}] [--no-cache]\n"
         "With verification enabled for the repo it prints the record of the exact code state, running the tier "
-        "only when nobody has; --tier defaults to full and --no-cache runs it again.\n"
+        "only when nobody has; --tier defaults to full and --no-cache runs it again. --tier fast is resolved as "
+        "run-verification does and may run the full tier.\n"
         "With verification off, the flags are accepted and ignored and the repo's own test suite runs.",
     ),
     "run-verification": (
@@ -14635,7 +14735,10 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         f"run-verification <id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]\n"
         "  --tier T      the tier to run; it must be declared for the unit's repo (required)\n"
         "  --no-cache    run again even when a pass or fail record of this code state exists\n"
-        "Prints verification, tier, key, cached and duration_seconds, then the tail of the log.\n"
+        "--tier fast runs the fast commands that the unit's task type allows, narrowed by the declared selector; it "
+        "runs the full tier instead when a changed path matches escalate_paths or the fast tier cannot decide.\n"
+        "Prints verification, tier, key, cached and duration_seconds, then the tail of the log; "
+        "for --tier fast it also prints tier_requested, reason and, for a fallback, fallback.\n"
         "Exit 0 pass; 1 fail, refused, or no argument at all; 2 bad arguments; 3 aborted; "
         "4 another run was still going.\n"
         f"{VERIFICATION_AUDIT_CLAUSE}",

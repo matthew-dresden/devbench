@@ -7,6 +7,7 @@ what is proved here; the push path has its own tests in ``tests/test_integration
 
 from __future__ import annotations
 
+import dataclasses
 import queue
 import shutil
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from test_verification.conftest import (
 )
 
 from devbench.config_loader import VerificationRepoConfig, VerificationTierConfig
+from devbench.constants import VERIFICATION_KEY_DISPLAY_LENGTH
 from devbench.github import git_ops
 from devbench.github.git_ops import GitOpsService
 from devbench.verification import service
@@ -326,3 +328,76 @@ def test_another_units_unstaged_edit_in_a_shared_checkout_refuses_this_commit(
     assert (raised.value.reason, raised.value.paths) == ("unstaged", ("README.md",))
     assert executions(counter) == 0
     assert head(check.repo) == before
+
+
+def tiers_by_key(check: CommitCheck) -> dict[str, list[str]]:
+    """The tier of every record of every key directory, by the key's directory name."""
+    store = check.store()
+    return {
+        directory.name: [stored.record.tier for stored in store.read_all(directory.name)]
+        for directory in check.key_directories()
+    }
+
+
+def test_a_decisive_fast_pass_for_the_tree_does_not_satisfy_the_commit_check_which_runs_the_full_tier_once(
+    bind: Callable[..., GitOpsService], unit_check: Callable[..., CommitCheck], tmp_path: Path
+) -> None:
+    counter, fast_counter = tmp_path / "counter", tmp_path / "fast"
+    check = unit_check(commands=(count_to(counter),), fast=[count_to(fast_counter)])
+    service_ = bind(check)
+    write_manifest_file(check.repo, "first\n")
+    outcome = check.serve(check.resolve())
+    assert outcome.stored is not None
+    fast_key = outcome.key
+    fast_record = (check.store().key_dir(fast_key) / "0001.json").read_bytes()
+    assert (executions(counter), executions(fast_counter)) == (0, 1)
+
+    commit(service_, check)
+
+    assert (executions(counter), executions(fast_counter)) == (1, 1)
+    assert subjects(check.repo)[0] == MESSAGE
+    by_key = tiers_by_key(check)
+    assert by_key.pop(fast_key) == ["fast"]
+    assert list(by_key.values()) == [["full"]]
+    assert (check.store().key_dir(fast_key) / "0001.json").read_bytes() == fast_record
+
+
+def test_a_fast_run_after_a_full_pass_of_the_tree_leaves_the_pass_that_the_commit_check_uses_with_zero_runs(
+    bind: Callable[..., GitOpsService], unit_check: Callable[..., CommitCheck], tmp_path: Path
+) -> None:
+    counter, fast_counter = tmp_path / "counter", tmp_path / "fast"
+    check = unit_check(commands=(count_to(counter),), fast=[count_to(fast_counter)])
+    service_ = bind(check)
+    write_manifest_file(check.repo, "first\n")
+    git(check.repo, "add", MANIFEST)
+    full_key = check.record_as_another_consumer().record.key
+
+    outcome = check.serve(check.resolve())
+
+    assert outcome.key != full_key
+    assert (executions(counter), executions(fast_counter)) == (1, 1)
+    commit(service_, check)
+    assert (executions(counter), executions(fast_counter)) == (1, 1)
+    assert sorted(tier for tiers in tiers_by_key(check).values() for tier in tiers) == ["fast", "full"]
+
+
+def test_a_record_labelled_fast_in_the_directory_of_the_full_key_is_not_a_pass_and_refuses_without_a_run(
+    bind: Callable[..., GitOpsService], unit_check: Callable[..., CommitCheck], tmp_path: Path
+) -> None:
+    counter = tmp_path / "counter"
+    check = unit_check(commands=(count_to(counter),))
+    service_ = bind(check)
+    write_manifest_file(check.repo, "first\n")
+    stored = check.record_as_another_consumer()
+    (key_directory,) = check.key_directories()
+    (key_directory / "0001.json").unlink()
+    check.store().write(key_directory.name, 1, dataclasses.replace(stored.record, tier="fast"))
+    before = head(check.repo)
+
+    with pytest.raises(VerificationRefusal) as raised:
+        commit(service_, check)
+
+    assert (raised.value.reason, raised.value.key) == ("record", key_directory.name[:VERIFICATION_KEY_DISPLAY_LENGTH])
+    assert executions(counter) == 1
+    assert head(check.repo) == before
+    assert tiers_by_key(check) == {key_directory.name: ["fast"]}

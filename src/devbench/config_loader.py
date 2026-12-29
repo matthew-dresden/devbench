@@ -89,6 +89,9 @@ from devbench.constants import (
     STATUS_DRAFT,
     STATUS_IN_QUEUE,
     VERIFICATION_KEY_FILE_GLOB_CHARACTERS,
+    VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
+    VERIFICATION_SELECTED_PLACEHOLDER,
+    VERIFICATION_TIER_FAST,
     VERIFICATION_TIER_FULL,
     ModelRates,
 )
@@ -740,12 +743,18 @@ class VerificationTierConfig:
     """One declared verification tier.
 
     Attributes:
-        commands: Commands run in order, each split by shell quoting rules and run without a shell.
+        commands: Commands run in order, each split by shell quoting rules and run without a shell. A ``fast`` command
+            may hold the placeholder ``{selected}`` as one whole argument.
         timeout_seconds: Seconds the whole tier may run. ``None`` means the ``timeouts.test`` setting.
+        select: The selector of the ``fast`` tier: a command line that reads the changed paths on standard input and
+            prints one selector per line. ``None`` when none is declared; always ``None`` for ``full``.
+        select_timeout_seconds: Seconds the selector may run.
     """
 
     commands: tuple[str, ...]
     timeout_seconds: int | None = None
+    select: str | None = None
+    select_timeout_seconds: int = VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -756,6 +765,7 @@ class VerificationRepoConfig:
     tiers: dict[str, VerificationTierConfig] = field(default_factory=dict)
     key_files: tuple[str, ...] | None = None
     exclude: tuple[str, ...] | None = None
+    escalate_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -768,6 +778,8 @@ class VerificationConfig:
         key_files: Repo-relative files whose contents join the code-state key.
         exclude: Git pathspec globs; untracked files and unstaged changes under them are left out of the code-state key.
         repos: Per-repo overrides keyed ``org/repo``.
+        escalate_paths: Git pathspec globs, relative to the repository root; a changed path that matches one makes a
+            request for the ``fast`` tier run the ``full`` tier instead.
     """
 
     enabled: bool = False
@@ -775,6 +787,7 @@ class VerificationConfig:
     key_files: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     repos: dict[str, VerificationRepoConfig] = field(default_factory=dict)
+    escalate_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -785,6 +798,7 @@ class EffectiveVerification:
     tiers: dict[str, VerificationTierConfig]
     key_files: tuple[str, ...]
     exclude: tuple[str, ...]
+    escalate_paths: tuple[str, ...] = ()
 
 
 def _parse_model_rates(model_id: str, raw: object, source: str) -> ModelRates:
@@ -1245,22 +1259,74 @@ def _parse_notifications_config(raw: dict) -> NotificationsConfig:
     )
 
 
-def _parse_verification_commands(path: Path, label: str, commands: list[str]) -> tuple[str, ...]:
-    """Check that every command of ``label`` is a parseable command line; return them as a tuple.
+def _command_tokens(path: Path, label: str, command: str) -> list[str]:
+    """The arguments of the command line at ``label``, split by shell quoting rules.
 
     Raises:
-        ValueError: A command is not valid by shell quoting rules, or holds no command.
+        ValueError: The text is not valid by shell quoting rules, or holds no command.
     """
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"Config file '{path}': {label} is not a valid command line: {exc}.") from exc
+    if not tokens:
+        raise ValueError(f"Config file '{path}': {label} holds no command.")
+    return tokens
+
+
+def _parse_verification_commands(
+    path: Path, label: str, commands: list[str], *, placeholder_allowed: bool
+) -> tuple[str, ...]:
+    """Check that every command of ``label`` is a parseable command line that uses the placeholder as it may.
+
+    Raises:
+        ValueError: A command is not valid by shell quoting rules, holds no command, or holds the placeholder in a
+            tier that is not ``fast``, inside a longer argument, or more than once.
+    """
+    placeholder = VERIFICATION_SELECTED_PLACEHOLDER
     for index, command in enumerate(commands):
-        try:
-            tokens = shlex.split(command)
-        except ValueError as exc:
+        where = f"{label}.commands[{index}]"
+        uses = [token for token in _command_tokens(path, where, command) if placeholder in token]
+        if not uses:
+            continue
+        if not placeholder_allowed:
             raise ValueError(
-                f"Config file '{path}': {label}.commands[{index}] is not a valid command line: {exc}."
-            ) from exc
-        if not tokens:
-            raise ValueError(f"Config file '{path}': {label}.commands[{index}] holds no command.")
+                f"Config file '{path}': {where} holds '{placeholder}', which only the {VERIFICATION_TIER_FAST} tier "
+                "can use."
+            )
+        if any(token != placeholder for token in uses):
+            raise ValueError(
+                f"Config file '{path}': {where} holds '{placeholder}' inside a longer argument; "
+                "it must be an argument of its own."
+            )
+        if len(uses) > 1:
+            raise ValueError(f"Config file '{path}': {where} holds '{placeholder}' more than once.")
     return tuple(commands)
+
+
+def _parse_verification_selector(
+    path: Path, label: str, raw: Mapping[str, Any], commands: tuple[str, ...]
+) -> str | None:
+    """The ``select`` of the tier at ``label``, checked against its commands and its ``select_timeout_seconds``.
+
+    Raises:
+        ValueError: ``select_timeout_seconds`` is declared without ``select``, ``select`` is not a command line, or
+            no command of the tier holds the placeholder that ``select`` would fill.
+    """
+    select = raw.get("select")
+    if select is None:
+        if "select_timeout_seconds" in raw:
+            raise ValueError(
+                f"Config file '{path}': {label}.select_timeout_seconds is declared without {label}.select."
+            )
+        return None
+    _command_tokens(path, f"{label}.select", select)
+    if not any(VERIFICATION_SELECTED_PLACEHOLDER in shlex.split(command) for command in commands):
+        raise ValueError(
+            f"Config file '{path}': {label}.select is declared but no command of {label} holds "
+            f"'{VERIFICATION_SELECTED_PLACEHOLDER}', so the selector would never be used."
+        )
+    return str(select)
 
 
 def _parse_verification_tiers(
@@ -1269,10 +1335,18 @@ def _parse_verification_tiers(
     """Parse the ``tiers`` mapping at ``label`` (schema-validated) into tier configs."""
     tiers: dict[str, VerificationTierConfig] = {}
     for name, tier_raw in raw.items():
+        tier_label = f"{label}.{name}"
+        commands = _parse_verification_commands(
+            path, tier_label, tier_raw["commands"], placeholder_allowed=name == VERIFICATION_TIER_FAST
+        )
         timeout = tier_raw.get("timeout_seconds")
         tiers[name] = VerificationTierConfig(
-            commands=_parse_verification_commands(path, f"{label}.{name}", tier_raw["commands"]),
+            commands=commands,
             timeout_seconds=int(timeout) if timeout is not None else None,
+            select=_parse_verification_selector(path, tier_label, tier_raw, commands),
+            select_timeout_seconds=int(
+                tier_raw.get("select_timeout_seconds", VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS)
+            ),
         )
     return tiers
 
@@ -1303,6 +1377,7 @@ def _parse_verification_repo(path: Path, repo: str, raw: Mapping[str, Any]) -> V
         tiers=_parse_verification_tiers(path, f"{label}.tiers", raw.get("tiers") or {}),
         key_files=_parse_verification_key_files(path, label, raw["key_files"]) if "key_files" in raw else None,
         exclude=tuple(raw["exclude"]) if "exclude" in raw else None,
+        escalate_paths=tuple(raw["escalate_paths"]) if "escalate_paths" in raw else None,
     )
 
 
@@ -1323,6 +1398,7 @@ def _parse_verification_config(
         repos={
             repo: _parse_verification_repo(path, repo, repo_raw) for repo, repo_raw in (raw.get("repos") or {}).items()
         },
+        escalate_paths=tuple(raw.get("escalate_paths") or []),
     )
     for repo in repos:
         effective = _resolve_effective_verification(repo, config)
@@ -1571,7 +1647,8 @@ class RuntimeConfig:
         backlog: Backlog lifecycle settings (default status for new WUs).
         quota_handling: Quota wait-and-resume configuration (issue #236,
             spec S5.2). Absent YAML block yields the full default set.
-        verification: Run-each-tier-once-per-code-state settings. Off by default;
+        verification: Run-each-tier-once-per-code-state settings, the fast tier's
+            selector and escalation paths included. Off by default;
             an absent YAML block yields the disabled default.
         allowed_orgs: List of permitted GitHub organisations.
         use_bedrock: Whether to route LLM calls through AWS Bedrock.
@@ -2377,6 +2454,7 @@ def _resolve_effective_verification(repo: str, config: VerificationConfig) -> Ef
         tiers={**config.tiers, **override.tiers},
         key_files=config.key_files if override.key_files is None else override.key_files,
         exclude=config.exclude if override.exclude is None else override.exclude,
+        escalate_paths=config.escalate_paths if override.escalate_paths is None else override.escalate_paths,
     )
 
 
@@ -2384,9 +2462,9 @@ def get_effective_verification(repo: str, runtime_config: RuntimeConfig) -> Effe
     """Return the verification settings in force for ``repo``.
 
     Resolution: a per-repo ``verification.repos.<org/repo>`` ``enabled`` overrides the project value; a per-repo
-    ``key_files``, ``exclude`` or tier ``commands`` list replaces the project list; a per-repo tier replaces that whole
-    tier; a tier the repo does not name is inherited. Pure function -- no env reads, no I/O, and the result shares no
-    container with ``runtime_config``.
+    ``key_files``, ``exclude``, ``escalate_paths`` or tier ``commands`` list replaces the project list; a per-repo tier
+    replaces that whole tier, its selector included; a tier the repo does not name is inherited. Pure function -- no
+    env reads, no I/O, and the result shares no container with ``runtime_config``.
 
     Args:
         repo: Fully-qualified repository name (e.g. ``'org/repo'``).

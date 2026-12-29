@@ -672,15 +672,22 @@ skills:
 #     exit ends the tier.
 #   tiers.<fast|full>.timeout_seconds: seconds the whole tier may run before it
 #     is stopped and recorded as aborted (default: timeouts.test).
+#   tiers.fast.select: a command that reads the changed paths on standard input
+#     and prints one selector per line; the lines replace the placeholder
+#     {selected} in the fast commands, one argument each (docs/verification.md).
+#   tiers.fast.select_timeout_seconds: seconds the selector may run (default 60).
 #   key_files: repo-relative files whose contents join the code-state key. A
 #     tracked file is already in the key: list a file only when it is ignored
 #     or lives outside the tracked content. No absolute path, no `..`, no glob.
 #   exclude: git pathspec globs, relative to the repo root. Untracked files and
 #     unstaged changes under them are left out of the key (generated output).
 #     devbench's own state files are always left out.
-#   repos.<org/repo>: per-repo override. A list (key_files, exclude, a tier's
-#     commands) replaces the project list; a tier replaces that whole tier; a
-#     tier not named is inherited; enabled overrides the project value.
+#   escalate_paths: git pathspec globs, relative to the repo root. A changed path
+#     that matches one makes a fast request run the full tier.
+#   repos.<org/repo>: per-repo override. A list (key_files, exclude,
+#     escalate_paths, a tier's commands) replaces the project list; a tier
+#     replaces that whole tier; a tier not named is inherited; enabled overrides
+#     the project value.
 # ---------------------------------------------------------------------------
 # verification:
 #   enabled: true
@@ -688,7 +695,10 @@ skills:
 #     fast:
 #       commands:
 #         - make lint
+#         - check-tool -- {selected}
 #       timeout_seconds: 300
+#       select: scripts/select-checks
+#       select_timeout_seconds: 60
 #     full:
 #       commands:
 #         - make lint
@@ -698,6 +708,8 @@ skills:
 #     - uv.lock
 #   exclude:
 #     - "generated/**"
+#   escalate_paths:
+#     - "config/**"
 #   repos:
 #     matthew-dresden/devbench:
 #       tiers:

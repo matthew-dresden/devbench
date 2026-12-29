@@ -599,7 +599,10 @@ verification:
     fast:                          # optional
       commands:
         - make lint
+        - check-tool -- {selected}   # {selected}: the selector's lines, one argument each
       timeout_seconds: 300         # default: timeouts.test
+      select: scripts/select-checks  # reads the changed paths, prints one selector per line
+      select_timeout_seconds: 60   # default 60
     full:                          # required wherever verification is enabled
       commands:
         - make lint
@@ -609,6 +612,8 @@ verification:
     - uv.lock
   exclude:
     - "generated/**"
+  escalate_paths:                  # a changed path that matches runs the full tier for a fast request
+    - "config/**"
   repos:
     org/repo:
       tiers:
@@ -622,14 +627,20 @@ verification:
 | `enabled` | boolean | `false` | Turn verification on. When `true`, the `full` tier must be declared here or in the override of every configured repo that has verification enabled. `git-ops` and `git-ops-finalize` also require a passing `full` tier record for the tree they commit ([details](verification.md#before-every-commit)). |
 | `tiers.<fast\|full>.commands` | list of strings | none | Commands run in order in the repository checkout; the first non-zero exit ends the tier. Each is split by shell quoting rules and run without a shell: declare a pipeline as `sh -c '...'`. At least one, none empty. |
 | `tiers.<fast\|full>.timeout_seconds` | integer >= 1 | `timeouts.test` | Seconds the whole tier may run before it is stopped and recorded as aborted. |
+| `tiers.fast.select` | string | none | The selector: one command, split by shell quoting rules and run without a shell in the repository checkout. It reads the changed paths on standard input, one per line, and prints one selector per line, which replace the placeholder `{selected}` in the fast commands. Only the `fast` tier has it. When a kept fast command carries the placeholder, a selector that is not declared, fails or prints nothing makes the request run the `full` tier ([the contract](verification.md#the-fast-tier)). |
+| `tiers.fast.select_timeout_seconds` | integer 1 to 3600 | `60` | Seconds the selector may run before it is stopped. Declare it only with `select`. |
 | `key_files` | list of strings | `[]` | Files, relative to the repository root, whose contents join the code-state key. A tracked file is already in the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no `..`, no glob. |
 | `exclude` | list of strings | `[]` | Git pathspec globs, relative to the repository root. Untracked files and unstaged changes under these globs are left out of the key; see [`verification.md`](verification.md#code-state-and-key). devbench's own state files are always left out. |
-| `repos.<org/repo>` | mapping | none | Per-repo override with the keys `enabled`, `tiers`, `key_files` and `exclude`. |
+| `escalate_paths` | list of strings | `[]` | Git pathspec globs, relative to the repository root, with `**` as git reads it. A changed path that matches one makes a fast request run the `full` tier, and the selector does not start ([what a changed path is](verification.md#the-fast-tier)). |
+| `repos.<org/repo>` | mapping | none | Per-repo override with the keys `enabled`, `tiers`, `key_files`, `exclude` and `escalate_paths`. |
 
-A per-repo list (`key_files`, `exclude` or a tier's `commands`) replaces the project list, a per-repo tier replaces that
-whole tier, a tier the repo does not name is inherited, and a per-repo `enabled` overrides the project value. Unknown
-keys are rejected at every level. How the key is made, what a record holds and what a result means:
-[`verification.md`](verification.md). The command: [`run-verification`](cli-reference.md#run-verification).
+The placeholder `{selected}` is the one token that devbench knows inside a command; where it may stand and how it is
+replaced is stated once, in [the fast tier](verification.md#the-fast-tier), and the loader names the key of any other
+use. A per-repo list (`key_files`, `exclude`, `escalate_paths` or a tier's `commands`) replaces the project list, a
+per-repo tier replaces that whole tier (the selector and its time bound included), a tier the repo does not name is
+inherited, and a per-repo `enabled` overrides the project value. Unknown keys are rejected at every level. How
+the key is made, what a record holds and what a result means: [`verification.md`](verification.md). The command:
+[`run-verification`](cli-reference.md#run-verification).
 
 ---
 

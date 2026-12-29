@@ -238,9 +238,9 @@ Agents never know how repo paths are resolved. Multi-repo routing is invisible t
 |---------|---------|
 | `devbench next` | Find next actionable unit, mark in-progress, return JSON `{id, repo_path}` |
 | `devbench claim <id>` | Claim a unit (set to in-progress) |
-| `devbench read-unit [--strip-comments] <id>` | Return JSON: work unit content + resolved `repo_path` + `unit_id`; with verification on, `--strip-comments` adds a read-only `verification` key |
+| `devbench read-unit [--strip-comments] <id>` | Return JSON: work unit content + resolved `repo_path` + `unit_id`; with verification on, both forms add a read-only `verification` key, and the plain form adds `guidance` when a fast tier is declared |
 | `devbench get-diff <id>` | Run `git diff` in correct repo cwd, return output |
-| `devbench run-tests <id> [--tier fast\|full] [--no-cache]` | Run test suite in correct repo cwd, return output; with verification on, serve the record of the exact code state instead |
+| `devbench run-tests <id> [--tier fast\|full] [--no-cache]` | Run test suite in correct repo cwd, return output; with verification on, serve the record of the exact code state instead; `--tier fast` is resolved by the fast tier policy and may run the full tier |
 | `devbench log-verdict <judge> <id> <pass\|fail> [msg]` | Append structured verdict to work unit Comments |
 | `devbench log-comment <agent> <id> <message>` | Append agent comment to work unit Comments |
 | `devbench log-tdd <id> <RED\|GREEN\|REFACTOR> <message>` | Append TDD phase entry to work unit. `VALID_TDD_PHASES` has two orchestrator-only phases: `RED_OBSERVED` (written by `write_red_observed_entry`) and `GREEN_GREEN_OBSERVED` (written by `devbench green-green-check`); an agent-facing invocation naming either is rejected with exit 1 |

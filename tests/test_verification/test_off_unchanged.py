@@ -19,6 +19,7 @@ import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -34,6 +35,21 @@ from test_verification.conftest import (
 from devbench.config_loader import RuntimeConfig, VerificationConfig, load_runtime_config
 from devbench.github import git_ops
 
+FAST_COMMAND_WITH_A_SELECTION = "check-tool {selected}"
+SELECTOR = "list-affected"
+FAST_TIER_DECLARED: dict[str, Any] = {
+    "fast": [FAST_COMMAND_WITH_A_SELECTION],
+    "select": SELECTOR,
+    "select_timeout": 5,
+    "escalate_paths": ["pyproject.toml", "src/**"],
+}
+# The three ways verification is off, each with a fast tier, a selector and escalation paths declared where the
+# configuration can hold them, so that a selector that started or a path that was listed would show.
+OFF_WITH_FAST_TIER_DECLARED: dict[str, dict[str, Any]] = {
+    "no-section": {"section": False},
+    "disabled-with-tiers": {"enabled": False, **FAST_TIER_DECLARED},
+    "disabled-for-the-repo": {**FAST_TIER_DECLARED, "repo_override": {"enabled": False}},
+}
 NEW_COMMANDS = ("run-verification",)
 LISTING_GOLDENS = ("usage.txt", "help.txt")
 UNKNOWN_COMMAND_GOLDEN = "unknown-command.txt"
@@ -58,7 +74,15 @@ COMMIT_GOLDENS = (
 DEFERRED_GOLDEN = "git-ops-deferred.txt"
 PLUGIN_ROOT = surfaces.tree_root() / "plugin" / "devbench-orchestrate"
 PINNED_PROMPTS = (PLUGIN_ROOT / "agents", PLUGIN_ROOT / "skills" / "orchestrate" / "SKILL.md")
-FEATURE_STRINGS = ("run-verification", "verification-records", "VERIFICATION_RUN")
+FEATURE_STRINGS = (
+    "run-verification",
+    "verification-records",
+    "VERIFICATION_RUN",
+    "VERIFICATION_FALLBACK",
+    "escalate_paths",
+    "{selected}",
+    "tier_requested",
+)
 
 
 def test_every_golden_file_has_a_renderer_and_the_reverse() -> None:
@@ -173,6 +197,65 @@ def test_a_disabled_run_verification_spawns_nothing_and_creates_nothing(
 
     assert (result.exit_code, result.stdout) == (1, "")
     assert result.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
+    assert snapshot(tmp_path) == before
+    assert not (prepared.workspace.root / ".devbench").exists()
+
+
+@pytest.mark.parametrize("configured", OFF_WITH_FAST_TIER_DECLARED)
+def test_a_disabled_fast_run_verification_with_a_selector_declared_spawns_nothing_and_reads_nothing(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    tmp_path: Path,
+    configured: str,
+) -> None:
+    prepared = make_workspace(**OFF_WITH_FAST_TIER_DECLARED[configured])
+    before = snapshot(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a child process was started, a path was listed or a unit was read")
+
+    with (
+        mock.patch("subprocess.Popen", refuse),
+        mock.patch("devbench.cli.run_command", refuse),
+        mock.patch("devbench.verification.state.run_command", refuse),
+        mock.patch("devbench.cli._resolve_work_unit_file", refuse),
+        mock.patch("devbench.cli._policy_inputs", refuse),
+        mock.patch("devbench.cli.resolve_fast_request", refuse),
+        mock.patch("devbench.verification.request.run_selector", refuse),
+        mock.patch("devbench.verification.request.changed_paths", refuse),
+    ):
+        result = run_cli(prepared, "run-verification", FIRST_UNIT, "--tier", "fast")
+
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
+    assert snapshot(tmp_path) == before
+    assert not (prepared.workspace.root / ".devbench").exists()
+
+
+@pytest.mark.parametrize("configured", OFF_WITH_FAST_TIER_DECLARED)
+def test_with_the_feature_off_plain_read_unit_is_the_golden_and_starts_and_creates_nothing(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    golden: Callable[[str], str],
+    tmp_path: Path,
+    configured: str,
+) -> None:
+    prepared = make_workspace(**OFF_WITH_FAST_TIER_DECLARED[configured])
+    before = snapshot(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a child process was started")
+
+    with (
+        mock.patch("subprocess.Popen", refuse),
+        mock.patch("devbench.cli.run_command", refuse),
+        mock.patch("devbench.verification.state.run_command", refuse),
+    ):
+        result = run_cli(prepared, "read-unit", FIRST_UNIT)
+
+    assert result.render(replace={str(prepared.workspace.root): surfaces.WORKSPACE_PLACEHOLDER}) == golden(
+        "read-unit.txt"
+    )
     assert snapshot(tmp_path) == before
     assert not (prepared.workspace.root / ".devbench").exists()
 

@@ -34,7 +34,7 @@ from devbench.constants import (
     VERIFICATION_WAIT_GRACE_SECONDS,
 )
 from devbench.utils.locking import acquire_flock
-from devbench.verification.key import VerificationKey, compute_key
+from devbench.verification.key import Selection, VerificationKey, compute_key
 from devbench.verification.runner import RunOutcome, group_is_alive, run_commands
 from devbench.verification.state import CodeState, build_exclude_pathspecs, compute_code_state, tree_diff_paths
 from devbench.verification.store import (
@@ -57,11 +57,14 @@ class VerificationRequest:
         checkout_path: Where the commands run.
         toplevel: The top level of the repository that contains ``checkout_path``; the whole of it is the code state.
         owned_paths: Paths inside ``toplevel`` that devbench writes itself, relative to it; they are not code.
-        commands: The tier's declared commands.
+        commands: The commands that run: the tier's declared commands, or for a fast request the ones its policy kept,
+            with the selector's lines substituted.
         key_files: Repo-relative files whose contents join the key.
         exclude: Declared exclude globs.
         timeout_seconds: The bound on running the whole tier.
         no_cache: Run the tier again even when a decisive record exists.
+        selection: The digests of the selector and of its output, when a selector decided ``commands``; they join the
+            key.
     """
 
     repo: str
@@ -75,6 +78,7 @@ class VerificationRequest:
     exclude: tuple[str, ...]
     timeout_seconds: int
     no_cache: bool
+    selection: Selection | None = None
 
 
 @dataclass(frozen=True)
@@ -110,17 +114,37 @@ class KeyedState:
     key: VerificationKey
 
 
-def keyed_state(request: VerificationRequest) -> KeyedState:
-    """Compute the code state of ``request``'s repository and the key of the request for it.
+def _exclude_pathspecs(request: VerificationRequest) -> list[str]:
+    return build_exclude_pathspecs(request.owned_paths, request.exclude)
 
-    The one place the state and the key are computed, so that a run and a read-only lookup agree on the key.
+
+def code_state_of(request: VerificationRequest) -> CodeState:
+    """Compute the code state of ``request``'s repository, with devbench's own paths and the declared excludes left out.
+
+    Raises:
+        CodeStateError: The code state could not be computed (not a repository, unmerged paths, git failed).
+    """
+    return compute_code_state(request.toplevel, _exclude_pathspecs(request))
+
+
+def keyed_state(request: VerificationRequest, state: CodeState | None = None) -> KeyedState:
+    """The code state of ``request``'s repository and the key of the request for it.
+
+    The one place the key is computed, so that a run and a read-only lookup agree on it. A caller that has already
+    computed the state of this request's repository (a request that chose its commands from it) passes it on, so that
+    the state is computed once and the key, the selection and the drift check are about one tree.
+
+    Args:
+        request: What to key.
+        state: The code state to key, when the caller has it; otherwise it is computed here.
 
     Raises:
         CodeStateError: The code state could not be computed (not a repository, unmerged paths, git failed), or a key
             file is not a regular file.
     """
-    pathspecs = build_exclude_pathspecs(request.owned_paths, request.exclude)
-    state = compute_code_state(request.toplevel, pathspecs)
+    pathspecs = _exclude_pathspecs(request)
+    if state is None:
+        state = compute_code_state(request.toplevel, pathspecs)
     key = compute_key(
         repo=request.repo,
         tier=request.tier,
@@ -129,6 +153,7 @@ def keyed_state(request: VerificationRequest) -> KeyedState:
         commands=request.commands,
         key_files=request.key_files,
         exclude=request.exclude,
+        selection=request.selection,
     )
     return KeyedState(pathspecs=pathspecs, state=state, key=key)
 
@@ -281,6 +306,7 @@ def ensure_record(
     *,
     kill_grace_seconds: float = VERIFICATION_KILL_GRACE_SECONDS,
     wait_grace_seconds: float = VERIFICATION_WAIT_GRACE_SECONDS,
+    state: CodeState | None = None,
 ) -> VerificationOutcome:
     """Return the record of ``request.tier`` for the current code state, running the tier only when nobody has.
 
@@ -294,6 +320,8 @@ def ensure_record(
         store: The records directory of the workspace.
         kill_grace_seconds: How long a process group gets to stop after SIGTERM before SIGKILL.
         wait_grace_seconds: Added to the tier's time bound to make the longest wait for another caller's run.
+        state: The code state of the request's repository when the caller has computed it already; it is keyed and
+            checked for drift instead of a state computed here.
 
     Raises:
         CodeStateError: The code state could not be computed (not a repository, unmerged paths, git failed), or a
@@ -301,7 +329,7 @@ def ensure_record(
         VerificationStoreError: A record or marker in the store is corrupt.
         Exception: Whatever went wrong while the commands ran, after the attempt was recorded as ``aborted/crashed``.
     """
-    keyed = keyed_state(request)
+    keyed = keyed_state(request, state)
     digest = keyed.key.digest
     arrival = time.monotonic()
     seen = store.read_all(digest)

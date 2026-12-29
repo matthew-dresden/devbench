@@ -1520,7 +1520,7 @@ VERIFICATION_EXCLUDE_GLOB_TEMPLATE: str = ":(exclude,glob){pattern}"
 
 # Version of the composition of a verification key. Any change to what the key hashes raises it, so a record made
 # under another composition never matches silently.
-VERIFICATION_KEY_VERSION: int = 1
+VERIFICATION_KEY_VERSION: int = 2
 
 # Version of the layout and fields of a verification record. A reader refuses a record of any other version.
 VERIFICATION_RECORD_VERSION: int = 1
@@ -1589,7 +1589,7 @@ VERIFICATION_EXIT_RUNNING: int = 4
 # What `run-verification` prints as the verification line when another caller's run was still going at the end of
 # the wait, so there is no result to print.
 VERIFICATION_STATUS_RUNNING: str = "running"
-# What `read-unit --strip-comments` reports for a code state that no record and no run answers for.
+# What `read-unit` reports for a code state that no record and no run answers for.
 VERIFICATION_STATUS_NONE: str = "none"
 # What the `request` of that report says to run, with the canonical unit id; and the two phrases that `error` holds
 # when the report could not be completed. They are fixed text: what went wrong is told by `run-tests` itself.
@@ -1653,3 +1653,58 @@ VERIFICATION_UNSTAGED_HINT: str = (
 )
 # What `git-ops` tells a caller to run to get a fresh run, for a unit it cannot name.
 VERIFICATION_UNIT_ID_PLACEHOLDER: str = "<unit-id>"
+
+# The fast tier (docs/verification.md, "The fast tier"): declared commands, an optional selector, escalation paths and
+# a policy by task type. The one token devbench knows inside a command is this placeholder; it stands for the lines
+# that the selector printed, each as an argument of its own.
+VERIFICATION_SELECTED_PLACEHOLDER: str = "{selected}"
+# Seconds a selector may run when `select_timeout_seconds` is not declared, and the most bytes of its output that are
+# read: output past the cap stops the selector and the request falls back to the full tier.
+VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS: int = 60
+VERIFICATION_SELECT_OUTPUT_MAX_BYTES: int = 65536
+# The git pathspec of one `escalate_paths` entry: a glob relative to the repository root, `**` as git reads it.
+VERIFICATION_ESCALATE_PATHSPEC_TEMPLATE: str = ":(glob){pattern}"
+# The task types whose fast commands that take a selection run only when the Changes Manifest has a production row.
+VERIFICATION_PRODUCTION_FREE_TASK_TYPES: tuple[str, ...] = (TASK_TYPE_DOCS, TASK_TYPE_CHORE)
+
+# Why a fast request ran as it did, and the block line `reason:` that says it. The first three are not failures; the
+# rest are the fallbacks: each runs the request as the full tier, the commands that stay mandatory at the commit.
+VERIFICATION_REASON_SELECTED: str = "selected"
+VERIFICATION_REASON_UNSELECTED: str = "unselected"
+VERIFICATION_REASON_ESCALATION: str = "escalation"
+VERIFICATION_FALLBACK_SELECTOR_NOT_DECLARED: str = "selector_not_declared"
+VERIFICATION_FALLBACK_SELECTOR_START_FAILED: str = "selector_start_failed"
+VERIFICATION_FALLBACK_SELECTOR_FAILED: str = "selector_failed"
+VERIFICATION_FALLBACK_SELECTOR_TIMEOUT: str = "selector_timeout"
+VERIFICATION_FALLBACK_SELECTOR_OUTPUT_INVALID: str = "selector_output_invalid"
+VERIFICATION_FALLBACK_SELECTOR_EMPTY: str = "selector_empty"
+VERIFICATION_FALLBACK_CHANGED_PATHS_UNAVAILABLE: str = "changed_paths_unavailable"
+VERIFICATION_FALLBACK_NO_APPLICABLE_COMMANDS: str = "no_applicable_commands"
+VERIFICATION_FALLBACK_REASONS: tuple[str, ...] = (
+    VERIFICATION_FALLBACK_SELECTOR_NOT_DECLARED,
+    VERIFICATION_FALLBACK_SELECTOR_START_FAILED,
+    VERIFICATION_FALLBACK_SELECTOR_FAILED,
+    VERIFICATION_FALLBACK_SELECTOR_TIMEOUT,
+    VERIFICATION_FALLBACK_SELECTOR_OUTPUT_INVALID,
+    VERIFICATION_FALLBACK_SELECTOR_EMPTY,
+    VERIFICATION_FALLBACK_CHANGED_PATHS_UNAVAILABLE,
+    VERIFICATION_FALLBACK_NO_APPLICABLE_COMMANDS,
+)
+# The warning a fallback writes to the orchestrator log, as a logging format of the tag, the canonical unit id, the
+# repository and the reason: fixed fields only, never the selector's output or an error.
+VERIFICATION_FALLBACK_TAG: str = "[VERIFICATION_FALLBACK]"
+VERIFICATION_FALLBACK_LOG_FORMAT: str = "%s unit=%s repo=%s reason=%s"
+
+# What a plain `read-unit` adds as `guidance` when a fast tier is declared for the unit's repository, in this order,
+# with the canonical unit id in the first.
+VERIFICATION_GUIDANCE_FAST_TEMPLATE: str = (
+    "To iterate with fast feedback, run: uv run devbench run-verification {unit_id} --tier fast"
+)
+VERIFICATION_GUIDANCE_FEEDBACK_ONLY: str = (
+    "A fast pass is feedback only: the full tier runs once per code state for review and for the commit, "
+    "and the commit is refused without a passing full-tier record for its tree."
+)
+VERIFICATION_GUIDANCE_NO_RAW_RUNS: str = (
+    "Do not run the declared full-tier commands directly: run-tests and run-verification run them once per code "
+    "state and share the result. Single test runs that you record in the TDD log are not affected."
+)

@@ -894,34 +894,67 @@
           "additionalProperties": false,
           "properties": {
             "fast": {
-              "$ref": "#/properties/verification/definitions/tier"
+              "$ref": "#/properties/verification/definitions/fast_tier"
             },
             "full": {
-              "$ref": "#/properties/verification/definitions/tier"
+              "$ref": "#/properties/verification/definitions/full_tier"
             }
           }
         },
-        "tier": {
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Commands run in order, each in the repository checkout. The first non-zero exit ends the tier. A command is split by shell quoting rules and run without a shell. A fast command may hold {selected} as one whole argument, once: it stands for the lines the selector printed."
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds the whole tier may run before it is stopped and recorded as aborted. Default: the timeouts.test setting."
+        },
+        "full_tier": {
           "type": "object",
-          "description": "One verification tier.",
+          "description": "The full verification tier: the commands that stay mandatory before a commit.",
           "additionalProperties": false,
           "required": [
             "commands"
           ],
           "properties": {
             "commands": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              },
-              "description": "Commands run in order, each in the repository checkout. The first non-zero exit ends the tier. A command is split by shell quoting rules and run without a shell."
+              "$ref": "#/properties/verification/definitions/commands"
             },
             "timeout_seconds": {
+              "$ref": "#/properties/verification/definitions/timeout_seconds"
+            }
+          }
+        },
+        "fast_tier": {
+          "type": "object",
+          "description": "The fast verification tier: cheap commands for iteration, optionally narrowed by a selector. A request for it that cannot be decided runs the full tier instead; see docs/verification.md.",
+          "additionalProperties": false,
+          "required": [
+            "commands"
+          ],
+          "properties": {
+            "commands": {
+              "$ref": "#/properties/verification/definitions/commands"
+            },
+            "timeout_seconds": {
+              "$ref": "#/properties/verification/definitions/timeout_seconds"
+            },
+            "select": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A command line, split by shell quoting rules and run without a shell in the repository checkout. It reads the changed paths on standard input, one per line, and prints one selector per line; the lines replace {selected} in the fast commands, each as an argument of its own. Needs a fast command that holds {selected}."
+            },
+            "select_timeout_seconds": {
               "type": "integer",
               "minimum": 1,
-              "description": "Seconds the whole tier may run before it is stopped and recorded as aborted. Default: the timeouts.test setting."
+              "maximum": 3600,
+              "description": "Seconds the selector may run, from 1 to 3600, before it is stopped and the request runs the full tier. Default: 60. Needs select."
             }
           }
         },
@@ -940,6 +973,14 @@
             "minLength": 1
           },
           "description": "Untracked files and unstaged changes under these globs are left out of the key; see docs/verification.md. devbench's own state files are always left out."
+        },
+        "escalate_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Git pathspec globs, relative to the repository root. A changed path that matches one makes a request for the fast tier run the full tier instead; see docs/verification.md."
         }
       },
       "properties": {
@@ -956,9 +997,12 @@
         "exclude": {
           "$ref": "#/properties/verification/definitions/exclude"
         },
+        "escalate_paths": {
+          "$ref": "#/properties/verification/definitions/escalate_paths"
+        },
         "repos": {
           "type": "object",
-          "description": "Per-repository overrides, keyed org/repo. A list given here (key_files, exclude or a tier's commands) replaces the project list, a tier given here replaces that whole tier, a tier not given is inherited, and enabled overrides the project value.",
+          "description": "Per-repository overrides, keyed org/repo. A list given here (key_files, exclude, escalate_paths or a tier's commands) replaces the project list, a tier given here replaces that whole tier, a tier not given is inherited, and enabled overrides the project value.",
           "additionalProperties": false,
           "patternProperties": {
             "^[^/]+/[^/]+$": {
@@ -977,6 +1021,9 @@
                 },
                 "exclude": {
                   "$ref": "#/properties/verification/definitions/exclude"
+                },
+                "escalate_paths": {
+                  "$ref": "#/properties/verification/definitions/escalate_paths"
                 }
               }
             }

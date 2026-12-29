@@ -22,6 +22,7 @@ from pathlib import Path
 
 from devbench.constants import (
     HOOK_LOG_FILENAME,
+    VERIFICATION_ESCALATE_PATHSPEC_TEMPLATE,
     VERIFICATION_EXCLUDE_GLOB_TEMPLATE,
     VERIFICATION_EXCLUDE_LITERAL_TEMPLATE,
     VERIFICATION_GIT_TIMEOUT_SECONDS,
@@ -138,3 +139,36 @@ def tree_diff_paths(repo_path: Path, before: str, after: str, limit: int) -> lis
     """The first ``limit`` paths that differ between two trees of the repository that contains ``repo_path``."""
     listing = _git(["diff-tree", "-r", "--name-only", "-z", before, after], repo_path)
     return [path for path in listing.split("\0") if path][:limit]
+
+
+def build_escalation_pathspecs(patterns: Sequence[str]) -> list[str]:
+    """Git pathspecs that match the ``escalate_paths`` globs, which git reads relative to the repository root."""
+    return [VERIFICATION_ESCALATE_PATHSPEC_TEMPLATE.format(pattern=pattern) for pattern in patterns]
+
+
+def changed_paths(toplevel: Path, worktree_tree: str, pathspecs: Sequence[str] = ()) -> list[str]:
+    """Every path that differs between ``HEAD`` and ``worktree_tree``, relative to the repository root, as git names it.
+
+    ``HEAD`` is the base because it is cumulative: it holds everything changed since the last commit, whatever was
+    verified since. Deleted paths are listed, and so are untracked ones; devbench's own paths and the declared excludes
+    are not in the tree. The names are read as git writes them, NUL separated, and none is stripped, so a name that
+    starts or ends with a space, or holds a newline, comes back as it is.
+
+    Args:
+        toplevel: The repository top level, which ``pathspecs`` are relative to.
+        worktree_tree: The worktree tree of the code state (:attr:`CodeState.worktree_tree`).
+        pathspecs: Narrow the listing to these git pathspecs (see :func:`build_escalation_pathspecs`); none lists all.
+
+    Raises:
+        CodeStateError: Git fails (a repository with no commit, a pathspec git rejects) or prints a name that is not
+            text.
+    """
+    # The `--` ends the revisions, so a root entry named like one (`HEAD`) is a path and not an ambiguous argument.
+    command = ["git", "diff-tree", "-r", "--name-only", "-z", "HEAD", worktree_tree, "--", *pathspecs]
+    try:
+        return_code, stdout, stderr = run_command(command, cwd=toplevel, timeout=VERIFICATION_GIT_TIMEOUT_SECONDS)
+    except UnicodeDecodeError as exc:
+        raise CodeStateError(f"git diff-tree printed a path that is not text in {toplevel}.") from exc
+    if return_code != 0:
+        raise CodeStateError(f"git diff-tree failed in {toplevel} (exit {return_code}): {stderr.strip()}")
+    return [path for path in stdout.split("\0") if path]

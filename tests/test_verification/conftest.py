@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from test_integration.conftest import git
@@ -30,11 +30,15 @@ from devbench.config_loader import (
     VerificationConfig,
     VerificationRepoConfig,
     VerificationTierConfig,
+    get_effective_verification,
     load_runtime_config,
 )
-from devbench.constants import VERIFICATION_RECORDS_DIR_NAME
-from devbench.verification.service import VerificationRequest
+from devbench.constants import VERIFICATION_RECORDS_DIR_NAME, VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
+from devbench.verification.service import VerificationOutcome, VerificationRequest
 from devbench.verification.store import RecordStore, StoredRecord
+
+if TYPE_CHECKING:
+    from devbench.verification.request import FastResolution
 
 WAIT_SECONDS = 30
 WAIT_LOOPS = 1500
@@ -336,15 +340,27 @@ def verification_section(
     timeout: int | None,
     key_files: Sequence[str] = (),
     repo_override: Mapping[str, Any] | None = None,
+    select: str | None = None,
+    select_timeout: int | None = None,
+    escalate_paths: Sequence[str] = (),
 ) -> str:
-    """The ``verification`` section of a config file, in YAML flow style; ``repo_override`` is the repo's own entry."""
+    """The ``verification`` section of a config file, in YAML flow style; ``repo_override`` is the repo's own entry.
+
+    ``select`` and ``select_timeout`` belong to the ``fast`` tier; ``escalate_paths`` is the project's list.
+    """
     tiers: dict[str, Any] = {}
     for name, commands in (("fast", fast), ("full", full)):
         if commands is not None:
             tiers[name] = {"commands": list(commands), **({} if timeout is None else {"timeout_seconds": timeout})}
+    if select is not None and "fast" in tiers:
+        tiers["fast"]["select"] = select
+    if select_timeout is not None and "fast" in tiers:
+        tiers["fast"]["select_timeout_seconds"] = select_timeout
     section: dict[str, Any] = {"enabled": enabled, "tiers": tiers}
     if key_files:
         section["key_files"] = list(key_files)
+    if escalate_paths:
+        section["escalate_paths"] = list(escalate_paths)
     if repo_override is not None:
         section["repos"] = {surfaces.REPO: dict(repo_override)}
     return "verification: " + json.dumps(section) + "\n"
@@ -363,6 +379,9 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
         section: bool = True,
         key_files: Sequence[str] = (),
         repo_override: Mapping[str, Any] | None = None,
+        select: str | None = None,
+        select_timeout: int | None = None,
+        escalate_paths: Sequence[str] = (),
     ) -> VerificationWorkspace:
         extra = (
             verification_section(
@@ -372,6 +391,9 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
                 timeout=timeout,
                 key_files=key_files,
                 repo_override=repo_override,
+                select=select,
+                select_timeout=select_timeout,
+                escalate_paths=escalate_paths,
             )
             if section
             else ""
@@ -439,14 +461,21 @@ def commit_check_config(
     repo_override: VerificationRepoConfig | None = None,
     repos: Mapping[str, VerificationRepoConfig] | None = None,
     section: bool = True,
+    fast: Sequence[str] | None = None,
+    select: str | None = None,
+    select_timeout: int = VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
+    escalate_paths: Sequence[str] = (),
 ) -> RuntimeConfig:
     """A runtime configuration whose ``full`` tier runs ``commands``.
 
-    ``None`` declares no tier and ``section=False`` no section.
+    ``None`` declares no tier and ``section=False`` no section. ``fast`` declares a ``fast`` tier of those commands,
+    with the selector ``select`` and its time bound ``select_timeout``; ``escalate_paths`` is the project's list.
 
     ``repo_override`` is the entry of the sample repository ``surfaces.REPO``; ``repos`` holds entries by name.
     """
     tiers = {} if commands is None else {"full": VerificationTierConfig(tuple(commands), timeout)}
+    if fast is not None:
+        tiers["fast"] = VerificationTierConfig(tuple(fast), timeout, select, select_timeout)
     overrides = {**({} if repo_override is None else {surfaces.REPO: repo_override}), **(repos or {})}
     verification = VerificationConfig(
         enabled=enabled,
@@ -454,6 +483,7 @@ def commit_check_config(
         key_files=tuple(key_files),
         exclude=tuple(exclude),
         repos=overrides,
+        escalate_paths=tuple(escalate_paths),
     )
     return dataclasses.replace(RuntimeConfig(), verification=verification if section else VerificationConfig())
 
@@ -494,6 +524,42 @@ class CommitCheck:
         request = build_request(unit_id, self.name, self.repo, tier="full", no_cache=False, **self.names())
         assert isinstance(request, VerificationRequest)
         return request
+
+    def fast_request(self, unit_id: str = FIRST_UNIT, *, no_cache: bool = False) -> VerificationRequest:
+        """The request a consumer of unit ``unit_id`` makes for this repository's ``fast`` tier, unresolved."""
+        from devbench.verification.request import build_request
+
+        request = build_request(unit_id, self.name, self.repo, tier="fast", no_cache=no_cache, **self.names())
+        assert isinstance(request, VerificationRequest)
+        return request
+
+    def resolve(
+        self,
+        *,
+        task_type: str | None = None,
+        production_rows: bool = True,
+        unit_id: str = FIRST_UNIT,
+        no_cache: bool = False,
+    ) -> FastResolution:
+        """What a request for the ``fast`` tier of this repository is answered with, as the commands resolve it."""
+        from devbench.verification.request import build_request, resolve_fast_request
+
+        names = self.names()
+        resolution = resolve_fast_request(
+            self.fast_request(unit_id, no_cache=no_cache),
+            settings=get_effective_verification(self.name, self.config),
+            task_type=task_type,
+            production_rows=production_rows,
+            build_full=lambda: build_request(unit_id, self.name, self.repo, tier="full", no_cache=no_cache, **names),
+        )
+        assert not isinstance(resolution, str)
+        return resolution
+
+    def serve(self, resolution: FastResolution) -> VerificationOutcome:
+        """The record that answers a resolved request, run when nobody has run it, as the commands get it."""
+        from devbench.verification.service import ensure_record
+
+        return ensure_record(resolution.request, self.store(), state=resolution.state)
 
     def store(self) -> RecordStore:
         return RecordStore(self.workspace / VERIFICATION_RECORDS_DIR_NAME)

@@ -188,6 +188,7 @@ def test_the_unit_id_does_not_change_the_key() -> None:
         "commands",
         "key_files",
         "exclude",
+        "selection",
     }
     assert {field.name for field in dataclasses.fields(KeyComponents)} == {
         "staged_tree",
@@ -195,6 +196,8 @@ def test_the_unit_id_does_not_change_the_key() -> None:
         "commands_sha256",
         "key_files",
         "exclude_sha256",
+        "select_sha256",
+        "selected_sha256",
     }
 
 

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from devbench import config_loader
+from devbench import config_loader, constants
 from devbench.config_loader import RuntimeConfig, load_runtime_config
 
 REPOS = "repos:\n  org/repo-a: {}\n  org/repo-b: {}\n"
@@ -63,8 +65,13 @@ def load(tmp_path: Path, verification: str, repos: str = REPOS) -> RuntimeConfig
     return load_runtime_config(config_file, {})
 
 
-def tier(commands: tuple[str, ...], timeout_seconds: int | None = None) -> config_loader.VerificationTierConfig:
-    return config_loader.VerificationTierConfig(commands=commands, timeout_seconds=timeout_seconds)
+def tier(
+    commands: tuple[str, ...],
+    timeout_seconds: int | None = None,
+    **selection: Any,
+) -> config_loader.VerificationTierConfig:
+    """A tier config; ``selection`` holds ``select`` and ``select_timeout_seconds`` when the test sets them."""
+    return config_loader.VerificationTierConfig(commands=commands, timeout_seconds=timeout_seconds, **selection)
 
 
 def test_schema_accepts_the_documented_section(tmp_path: Path) -> None:
@@ -89,11 +96,12 @@ def test_schema_accepts_the_documented_section(tmp_path: Path) -> None:
     [
         "verification:\n  bogus: 1\n",
         "verification:\n  select: make selected\n",
-        "verification:\n  escalate_paths: ['src/**']\n",
         "verification:\n  canary_every_n_units: 3\n",
         "verification:\n  tiers:\n    bogus:\n      commands: [make test]\n",
         "verification:\n  tiers:\n    full:\n      commands: [make test]\n      bogus: 1\n",
-        "verification:\n  tiers:\n    fast:\n      commands: [make lint]\n      select: make selected\n",
+        "verification:\n  tiers:\n    fast:\n      commands: [make lint]\n      select_timeout: 5\n",
+        "verification:\n  tiers:\n    fast:\n      commands: [make lint]\n      escalate_paths: ['src/**']\n",
+        "verification:\n  repos:\n    org/repo-a:\n      select: make selected\n",
         "verification:\n  repos:\n    org/repo-a:\n      bogus: 1\n",
         "verification:\n  repos:\n    no-slash:\n      enabled: true\n",
         "verification:\n  repos:\n    org/repo-a:\n      tiers:\n        bogus:\n          commands: [make test]\n",
@@ -103,12 +111,13 @@ def test_schema_accepts_the_documented_section(tmp_path: Path) -> None:
     ],
     ids=[
         "section",
-        "select-before-its-phase",
-        "escalate-paths-before-its-phase",
+        "select-outside-a-tier",
         "canary-before-its-phase",
         "tier-name",
         "tier-key",
-        "fast-tier-select",
+        "fast-tier-misspelt-timeout",
+        "escalate-paths-inside-a-tier",
+        "select-in-a-repo-entry",
         "repo-key",
         "repo-name",
         "repo-tier-name",
@@ -309,3 +318,302 @@ def test_default_runtime_config_is_disabled() -> None:
     assert config.verification == config_loader.VerificationConfig()
     assert config.verification.enabled is False
     assert config_loader.get_effective_verification("org/repo-a", config).enabled is False
+
+
+FAST_TIER_SECTION = """\
+verification:
+  enabled: true
+  escalate_paths: ["pyproject.toml", "src/**"]
+  tiers:
+    fast:
+      commands: ["check-tool {selected}", "check-other"]
+      select: list-affected --changed
+      select_timeout_seconds: 7
+    full:
+      commands: [make test]
+  repos:
+    org/repo-b:
+      escalate_paths: ["only/**"]
+      tiers:
+        fast:
+          commands: ["other-tool -- {selected}"]
+          select: other-selector
+          select_timeout_seconds: 3
+"""
+
+
+def fast_section(
+    *, project_fast: str = "      commands: [make lint]\n", full: str = "      commands: [make test]\n", repo: str = ""
+) -> str:
+    """A section whose project ``fast`` tier is ``project_fast`` (the lines under ``fast:``) and whose ``full`` tier is
+    ``full``; ``repo`` is appended as the entry of ``org/repo-b``."""
+    return f"verification:\n  enabled: true\n  tiers:\n    fast:\n{project_fast}    full:\n{full}" + (
+        f"  repos:\n    org/repo-b:\n{repo}" if repo else ""
+    )
+
+
+def test_the_fast_tier_accepts_select_select_timeout_and_escalate_paths_at_both_levels(tmp_path: Path) -> None:
+    verification = load(tmp_path, FAST_TIER_SECTION).verification
+
+    assert verification.tiers["fast"] == tier(
+        ("check-tool {selected}", "check-other"), None, select="list-affected --changed", select_timeout_seconds=7
+    )
+    assert verification.escalate_paths == ("pyproject.toml", "src/**")
+    repo_b = verification.repos["org/repo-b"]
+    assert repo_b.tiers["fast"] == tier(
+        ("other-tool -- {selected}",), None, select="other-selector", select_timeout_seconds=3
+    )
+    assert repo_b.escalate_paths == ("only/**",)
+    assert verification.repos == {"org/repo-b": repo_b}
+    longest = FAST_TIER_SECTION.replace("select_timeout_seconds: 7", "select_timeout_seconds: 3600")
+    assert load(tmp_path, longest).verification.tiers["fast"].select_timeout_seconds == 3600
+
+
+def test_a_fast_tier_without_a_selector_has_no_select_and_the_default_timeout(tmp_path: Path) -> None:
+    section = fast_section(project_fast="      commands: [make lint]\n")
+
+    declared = load(tmp_path, section).verification.tiers["fast"]
+
+    assert declared.select is None
+    assert declared.select_timeout_seconds == constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
+    assert declared == config_loader.VerificationTierConfig(commands=("make lint",))
+    assert constants.VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS == 60
+
+
+def test_a_section_without_escalate_paths_has_none(tmp_path: Path) -> None:
+    config = load(tmp_path, fast_section(project_fast="      commands: [make lint]\n"))
+
+    assert config.verification.escalate_paths == ()
+    assert config_loader.VerificationConfig().escalate_paths == ()
+    assert config_loader.VerificationRepoConfig().escalate_paths is None
+    assert config_loader.get_effective_verification("org/repo-a", config).escalate_paths == ()
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ("", ("pyproject.toml", "src/**")),
+        ("      escalate_paths: ['only/**']\n", ("only/**",)),
+        ("      escalate_paths: []\n", ()),
+    ],
+    ids=["inherited", "replaced", "replaced-with-none"],
+)
+def test_a_repo_list_of_escalate_paths_replaces_the_project_list(
+    tmp_path: Path, override: str, expected: object
+) -> None:
+    project = FAST_TIER_SECTION.partition("  repos:")[0]
+    section = project + "  repos:\n    org/repo-b:\n" + (override or "      enabled: true\n")
+
+    config = load(tmp_path, section)
+
+    assert config_loader.get_effective_verification("org/repo-a", config).escalate_paths == ("pyproject.toml", "src/**")
+    assert config_loader.get_effective_verification("org/repo-b", config).escalate_paths == expected
+
+
+def test_a_repo_that_declares_a_fast_tier_replaces_the_whole_tier_and_inherits_no_select(tmp_path: Path) -> None:
+    section = fast_section(
+        project_fast=(
+            "      commands: ['check-tool {selected}']\n      select: list-affected\n      select_timeout_seconds: 9\n"
+        ),
+        repo="      tiers:\n        fast:\n          commands: ['plain-check']\n",
+    )
+
+    config = load(tmp_path, section)
+
+    inherited = config_loader.get_effective_verification("org/repo-a", config).tiers["fast"]
+    replaced = config_loader.get_effective_verification("org/repo-b", config).tiers["fast"]
+    assert inherited == tier(("check-tool {selected}",), None, select="list-affected", select_timeout_seconds=9)
+    assert replaced == tier(("plain-check",))
+    assert replaced.select is None
+
+
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_enabled_does_not_change_what_the_fast_keys_load_as(tmp_path: Path, enabled: str) -> None:
+    section = FAST_TIER_SECTION.replace("enabled: true", f"enabled: {enabled}", 1)
+
+    verification = load(tmp_path, section).verification
+
+    assert verification.enabled is (enabled == "true")
+    assert verification.tiers["fast"].select == "list-affected --changed"
+    assert verification.escalate_paths == ("pyproject.toml", "src/**")
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "verification:\n  tiers:\n    full:\n      commands: [make test]\n      select: list-affected\n",
+        "verification:\n  tiers:\n    full:\n      commands: [make test]\n      select_timeout_seconds: 5\n",
+        "verification:\n  repos:\n    org/repo-a:\n      tiers:\n        full:\n          commands: [make test]\n"
+        "          select: list-affected\n",
+        "verification:\n  repos:\n    org/repo-a:\n      tiers:\n        full:\n          commands: [make test]\n"
+        "          select_timeout_seconds: 5\n",
+    ],
+    ids=["project-select", "project-select-timeout", "repo-select", "repo-select-timeout"],
+)
+def test_the_full_tier_has_no_select_at_either_level(tmp_path: Path, section: str) -> None:
+    with pytest.raises(ValueError, match="failed schema validation"):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize(
+    "tier_lines",
+    [
+        "      commands: [make lint]\n      select: ''\n",
+        "      commands: [make lint]\n      select: 7\n",
+        "      commands: [make lint]\n      select: x\n      select_timeout_seconds: 0\n",
+        "      commands: [make lint]\n      select: x\n      select_timeout_seconds: '5'\n",
+        "      commands: [make lint]\n      select: x\n      select_timeout_seconds: 1.5\n",
+        "      commands: [make lint]\n      select: x\n      select_timeout_seconds: 3601\n",
+        "      commands: [make lint]\n      select: x\n      select_timeout_seconds: 999999999\n",
+    ],
+    ids=[
+        "empty-select",
+        "numeric-select",
+        "timeout-zero",
+        "timeout-text",
+        "timeout-fraction",
+        "timeout-over-the-maximum",
+        "timeout-no-limit-idiom",
+    ],
+)
+def test_the_schema_rejects_an_invalid_select_or_select_timeout(tmp_path: Path, tier_lines: str) -> None:
+    with pytest.raises(ValueError, match="failed schema validation"):
+        load(tmp_path, f"verification:\n  tiers:\n    fast:\n{tier_lines}")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["  escalate_paths: ['']\n", "  escalate_paths: [1]\n", "  escalate_paths: src/**\n"],
+    ids=["empty-entry", "number-entry", "not-a-list"],
+)
+def test_the_schema_rejects_an_invalid_escalate_paths_at_both_levels(tmp_path: Path, line: str) -> None:
+    repo_line = "  repos:\n    org/repo-a:\n" + line.replace("  escalate", "      escalate", 1)
+
+    for section in (f"verification:\n{line}", f"verification:\n{repo_line}"):
+        with pytest.raises(ValueError, match="failed schema validation"):
+            load(tmp_path, section)
+
+
+PLACEHOLDER_ERRORS = [
+    pytest.param(
+        "project",
+        "check-tool --only={selected}",
+        r"verification\.tiers\.fast\.commands\[0\].*\{selected\}.*inside a longer argument",
+        id="project-in-a-longer-argument",
+    ),
+    pytest.param(
+        "project",
+        "check-tool {selected} {selected}",
+        r"verification\.tiers\.fast\.commands\[0\].*more than once",
+        id="project-twice",
+    ),
+    pytest.param(
+        "repo",
+        "check-tool x{selected}",
+        r"verification\.repos\.org/repo-b\.tiers\.fast\.commands\[0\].*inside a longer argument",
+        id="repo-in-a-longer-argument",
+    ),
+    pytest.param(
+        "repo",
+        "check-tool {selected} -- {selected}",
+        r"verification\.repos\.org/repo-b\.tiers\.fast\.commands\[0\].*more than once",
+        id="repo-twice",
+    ),
+]
+
+
+@pytest.mark.parametrize(("level", "command", "named"), PLACEHOLDER_ERRORS)
+def test_a_placeholder_that_is_not_one_whole_argument_once_is_a_load_error(
+    tmp_path: Path, level: str, command: str, named: str
+) -> None:
+    if level == "project":
+        section = fast_section(project_fast=f"      commands: ['{command}']\n      select: list-affected\n")
+    else:
+        section = fast_section(
+            project_fast="      commands: [make lint]\n",
+            repo=f"      tiers:\n        fast:\n          commands: ['{command}']\n          select: list-affected\n",
+        )
+
+    with pytest.raises(ValueError, match=named):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize("level", ["project", "repo"])
+def test_a_placeholder_in_a_full_command_is_a_load_error_at_both_levels(tmp_path: Path, level: str) -> None:
+    if level == "project":
+        section = fast_section(full="      commands: [make test, 'run-all {selected}']\n")
+        named = r"verification\.tiers\.full\.commands\[1\].*\{selected\}.*only the fast tier"
+    else:
+        section = fast_section(repo="      tiers:\n        full:\n          commands: ['run-all {selected}']\n")
+        named = r"verification\.repos\.org/repo-b\.tiers\.full\.commands\[0\].*\{selected\}.*only the fast tier"
+
+    with pytest.raises(ValueError, match=named):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize("level", ["project", "repo"])
+def test_a_select_with_no_command_that_holds_the_placeholder_is_a_load_error(tmp_path: Path, level: str) -> None:
+    if level == "project":
+        section = fast_section(project_fast="      commands: [make lint]\n      select: list-affected\n")
+        named = r"verification\.tiers\.fast\.select.*\{selected\}"
+    else:
+        section = fast_section(
+            repo="      tiers:\n        fast:\n          commands: [make lint]\n          select: list-affected\n"
+        )
+        named = r"verification\.repos\.org/repo-b\.tiers\.fast\.select.*\{selected\}"
+
+    with pytest.raises(ValueError, match=named):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize("level", ["project", "repo"])
+def test_a_select_timeout_without_a_select_is_a_load_error(tmp_path: Path, level: str) -> None:
+    if level == "project":
+        section = fast_section(project_fast="      commands: ['check {selected}']\n      select_timeout_seconds: 5\n")
+        named = r"verification\.tiers\.fast\.select_timeout_seconds.*verification\.tiers\.fast\.select"
+    else:
+        section = fast_section(
+            repo="      tiers:\n        fast:\n          commands: ['check {selected}']\n"
+            "          select_timeout_seconds: 5\n"
+        )
+        named = (
+            r"verification\.repos\.org/repo-b\.tiers\.fast\.select_timeout_seconds.*"
+            r"verification\.repos\.org/repo-b\.tiers\.fast\.select"
+        )
+
+    with pytest.raises(ValueError, match=named):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize(
+    ("select", "named"),
+    [
+        ("'   '", r"verification\.tiers\.fast\.select holds no command"),
+        ('"list \'unterminated"', r"verification\.tiers\.fast\.select is not a valid command line"),
+    ],
+    ids=["blank", "unterminated-quote"],
+)
+def test_a_select_that_is_not_a_command_line_is_a_load_error(tmp_path: Path, select: str, named: str) -> None:
+    section = fast_section(project_fast=f"      commands: ['check {{selected}}']\n      select: {select}\n")
+
+    with pytest.raises(ValueError, match=named):
+        load(tmp_path, section)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["check-tool '{selected}'", 'check-tool "{selected}"', "check-tool -- {selected}", "{selected}"],
+    ids=["single-quoted", "double-quoted", "after-a-separator", "alone"],
+)
+def test_a_placeholder_that_is_one_whole_argument_loads_however_it_is_quoted(tmp_path: Path, command: str) -> None:
+    section = fast_section(project_fast=f"      commands: [{json.dumps(command)}]\n")
+
+    assert load(tmp_path, section).verification.tiers["fast"].commands == (command,)
+
+
+def test_a_placeholder_command_with_no_select_loads_because_the_run_falls_back(tmp_path: Path) -> None:
+    section = fast_section(project_fast="      commands: ['check {selected}']\n")
+
+    declared = load(tmp_path, section).verification.tiers["fast"]
+
+    assert (declared.commands, declared.select) == (("check {selected}",), None)

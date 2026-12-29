@@ -252,6 +252,17 @@ def background_then_wait(command: str, pid_file: Path) -> str:
     return sh(f"{command} & echo $! > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; wait")
 
 
+def flood_once_its_pid_is_recorded(pid_file: Path) -> str:
+    """A selector whose child records its own pid in ``pid_file`` and only then becomes an endless flood of output.
+
+    The cap stops the whole group at the first output past the limit, so no output may come before the pid is there,
+    however late the shell is scheduled. The pid is written to a file of another name and moved, so a reader never
+    sees a file that is still empty.
+    """
+    child = f"echo $$ > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; exec yes xxxxxxx"
+    return sh(f"{sh(child)} & wait")
+
+
 def test_output_past_the_cap_stops_a_selector_that_would_never_end(
     checkout: Path,
     tmp_path: Path,
@@ -260,7 +271,7 @@ def test_output_past_the_cap_stops_a_selector_that_would_never_end(
 ) -> None:
     child_pid_file = tmp_path / "child.pid"
 
-    reason = reason_of(checkout, background_then_wait("yes xxxxxxx", child_pid_file))
+    reason = reason_of(checkout, flood_once_its_pid_is_recorded(child_pid_file))
 
     (process,) = started
     wait_until_exists(child_pid_file)

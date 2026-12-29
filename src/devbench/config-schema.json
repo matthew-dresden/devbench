@@ -1000,6 +1000,17 @@
         "escalate_paths": {
           "$ref": "#/properties/verification/definitions/escalate_paths"
         },
+        "suite_wait_warning_share": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "description": "Project level only. A share above 0 and up to 1. When the time that callers spent waiting for the verification runs of a unit, summed, is more than this share of the unit's elapsed time since its first claim, report lists the unit and run-verification prints a warning. Default: no warning. See docs/verification.md."
+        },
+        "canary_every_n_units": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Project level only. An integer from 1. Every this many code states that the check before a commit looks at, one that already has a passing record is verified again, and a failure is logged as a defect of the mechanism. Default: no canary. See docs/verification.md."
+        },
         "repos": {
           "type": "object",
           "description": "Per-repository overrides, keyed org/repo. A list given here (key_files, exclude, escalate_paths or a tier's commands) replaces the project list, a tier given here replaces that whole tier, a tier not given is inherited, and enabled overrides the project value.",

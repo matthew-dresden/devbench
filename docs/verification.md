@@ -5,9 +5,9 @@ code state of a unit's repository and keeps the outcome as a record. Asked again
 another, it reads the record instead of running the commands. Callers that ask at the same moment share one run.
 
 The feature is off by default. With the `verification:` section absent, or `enabled: false`, no command runs and no file
-is written. With the feature off, six things differ: `run-verification` is listed; `log-tdd`, `log-comment` and
-`log-verdict` refuse text that contains `[VERIFICATION_RUN]`; `config-resolve` accepts `verification` and lists it among
-the valid fields; `run-tests` with more than one argument, which used to end in an uncaught error, now runs the tests
+is written. With the feature off, six things differ: `run-verification` and `verification-runs` are listed; `log-tdd`,
+`log-comment` and `log-verdict` refuse text that contains `[VERIFICATION_RUN]`; `config-resolve` accepts `verification`
+and lists it among the valid fields; `run-tests` with more than one argument, which used to end in an uncaught error, now runs the tests
 (`--tier` and `--no-cache` are accepted and ignored) or exits 2 with a usage line, and `run-tests` with a single flag
 (an argument that starts with `-` and is longer than one character, such as `-x` or `--no-cache`), which used to exit 1
 as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, which print the help (the next item);
@@ -24,6 +24,8 @@ as an unknown unit, now exits 2 with a usage line, except `-h` and `--help`, whi
 - [How judges read a record](#how-judges-read-a-record)
 - [The fast tier](#the-fast-tier)
 - [Before every commit](#before-every-commit)
+- [Figures and the listing](#figures-and-the-listing)
+- [The canary](#the-canary)
 - [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
 - [Limits](#limits)
 
@@ -391,6 +393,9 @@ staged and before the staged secret scan, the commit and any push. It ensures a 
    runs once, shared with any caller that is already running it, and the outcome decides
    ([how long a caller waits](cli-reference.md#run-verification)).
 
+With `canary_every_n_units` set, one check in N runs the full tier again before it decides; see
+[The canary](#the-canary).
+
 At `git-ops-finalize` the check also runs when nothing is left to commit, on the head that the push would upload. It is
 a record hit when every unit was checked at its commit, and otherwise one run of the tier before the push.
 
@@ -453,6 +458,146 @@ deferred mode the check of the branch head at `git-ops-finalize` covers them; in
 `commit_and_push` of the unit checks the tree that results. What each mode does around the check is in
 [`git-ops-modes.md`](git-ops-modes.md#verification-before-every-commit).
 
+## Figures and the listing
+
+With verification enabled for a repository, `report` shows what the records and the markers hold, and
+[`verification-runs`](cli-reference.md#verification-runs) lists them. With the feature off for every repository none of
+this exists: `report` reads no record and no unit file for it, and `verification-runs` refuses with exit 1.
+
+Two sources feed every figure, and both are read on each call and kept nowhere else:
+
+- **Records.** A record names its unit in `unit_id` ([Records](#records)). The runs of a unit are its records of the
+  `full` tier, aborted attempts included, because each is one attempt. Its suite wait counts the duration of every
+  record of the unit, in any tier.
+- **Valid markers.** A marker is a line of the unit's `## Comments` section, read only after the line `## Comments`, that
+  matches [the marker template](#the-command-and-its-marker) in full from the start of the line, with the author
+  `agent/orchestrator`, finite numbers and a time that parses, and whose 12-digit key is the prefix of exactly one key
+  directory that holds a record of the marker's tier. Any other line is not counted and raises nothing. A cache hit is
+  a valid marker of the `full` tier with `cached=true`; an answer is any valid marker of the `full` tier; the minutes
+  saved are the durations of the cache hits; the suite wait adds the `waited` of every valid marker, in any tier.
+
+Read the figures as bounds, not totals. The hit rate and the minutes saved are lower bounds: the check before a commit
+that finds a record leaves no marker, and a record that is removed takes its markers out of the count. Suite wait is
+consumer-seconds: callers that wait for the same run at the same moment each count in full. A marker is a convenience,
+not evidence ([the marker](#the-command-and-its-marker)). The figures are as complete as the records and markers that
+exist. A forged record or marker inflates them, as [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)
+says of every record.
+
+`report` adds three things, each only when it has something to say, and none of them when verification is enabled for no
+repository. The totals row follows the existing rows under the banner line, and the warning row follows it:
+
+```
+Verification              full-tier runs 12, cache hits 31 of 43 (72%), minutes saved 184.5, disagreements 1
+Suite wait over limit     E1-F1-S1-T2 62.5% of 40.0 min (limit 50%); E1-F2-S1-T1 80.0% of 12.5 min (limit 50%)
+
+Verification by unit (active units):
+  - E1-F1-S1-T2: full-tier runs 3, cache hits 5 of 8 (62%), suite wait 25.0 min, saved 12.5 min
+  - git-ops (commit checks): full-tier runs 2
+```
+
+- **The totals row** is shown when there is a run, an answer, a disagreement or an unreadable key directory. It counts
+  every unit that the report shows, finished units included, after `--include`, `--exclude` and `--session`. The rate in
+  brackets is the share of the answers that were cache hits, rounded to the nearest whole percent (a tie goes to the
+  even number: 5 of 8 is 62%), and is left out when nothing was answered.
+  `, unreadable key directories <n>` ends the row when a key directory could not be read, and is left out otherwise. The
+  disagreements are counted per key that holds a record of a shown unit or, in a report with no filter, of the commit
+  check.
+- **The warning row** is shown only with `suite_wait_warning_share` set, and lists the active units (in progress, in
+  review, blocked or on hold) whose suite wait is over the share, in index order.
+- **The panel** lists the active units that have a record or a valid marker, in index order, then the `git-ops` line (the
+  `full`-tier records of the check before a commit) in a report with no filter when it has a run. It follows the
+  Declined listing and comes before the closing line, and a report with `--since` leaves it out.
+
+The stored snapshot is not changed: its rows come from files outside its freshness key, so a snapshot served while the
+orchestrator log is unchanged can lag a new record until the log advances.
+
+**The listing.** `verification-runs [--repo <org/repo>] [--unit <id>]` prints one line per record and one per valid
+cached marker, oldest first by the UTC minute, records before cached answers inside a minute, then by key, sequence and
+unit:
+
+```
+2026-12-29T10:05Z ran tier=full result=pass key=7f3a7f3a7f3a seq=0001 duration=412.8s abort_reason=- disagreement=false unit="E1-F1-S1-T2" repo="org/repo"
+2026-12-29T10:31Z cached tier=full result=pass key=7f3a7f3a7f3a seq=- duration=412.8s abort_reason=- disagreement=- unit="E1-F1-S1-T3" repo="org/repo"
+```
+
+The provenance is `ran` for a record that passed or failed, `aborted` for an aborted record, and `cached` for a valid
+marker with `cached=true`, which names the unit of the file that holds it and takes its repository and tier from the
+records of the key it names. A cached answer writes no record, so it has no sequence. `disagreement=true` marks a record
+that disagrees ([The canary](#the-canary)). A line holds fixed fields only: `unit` and `repo` are free text in a record,
+so they are printed as JSON strings, and no command and no log text is printed. `--repo` and `--unit` keep the lines
+whose field equals the value exactly, and the unit is not looked up, so `--unit git-ops` lists the records of the check
+before a commit. Only the directories of the records directory that are named by 64 lower-case hex digits are key
+directories; `canary.json`, `canary.lock`, a stray file and a link are never listed. A key directory that cannot be read
+is skipped and counted on standard error as `warning: <n> key directories could not be read`, and the exit code stays 0.
+The exit codes are in [the entry of the command](cli-reference.md#verification-runs).
+
+**The budget.** With `suite_wait_warning_share` set
+([the key](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)), a unit is over the share when
+its suite wait is strictly more than the share times its elapsed time. The elapsed time runs from the unit's first
+claim, not its latest, to now: a unit that was claimed again keeps the start of its first attempt, which can only make the warning rarer, and a
+warning that is missed costs less than one that is false. A unit with no claim, or whose elapsed time is not above 0,
+gets no warning. `report` lists the active units that are over. `run-verification` prints one line before the log tail,
+after any hint, when its own unit is over, and counts the wait of this call, whose marker is appended after the block is
+printed. It prints nothing when the run is still going (exit 4), and when it cannot read what the numbers need it logs
+one warning line and prints nothing. `run-tests` and `read-unit` never print it.
+
+## The canary
+
+With `canary_every_n_units` set ([the key](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)),
+one look in N of [the check before a commit](#before-every-commit) runs the full tier again for a tree that already has
+a passing record, and decides on the result. The look is the canary's turn.
+
+The counter is one for the workspace, shared by every repository that has verification on. It counts the code states
+that the check looks at: a look at a state other than the last one it looked at is one more unit, and a look at the
+same state again (a retried commit, or `git-ops-finalize` on the tree of the last unit) changes nothing. A unit is one
+code state in the usual flow, and a fix round after a refusal adds one. The check takes the turn after it has found the
+staged tree equal to the worktree tree and before it ensures the record, so a refusal for an unstaged path never
+reaches it. The rule, under a lock:
+
+| Case | The look | Result | Counter |
+|------|----------|--------|---------|
+| a | is at the state of the last look | ordinary | unchanged |
+| b | is at a new state, and the count with it is below N | ordinary | count + 1 |
+| c | is at a new state, the count with it is at least N, and the state has a passing record | the turn: the full tier runs again | 0, written before the run |
+| d | is at a new state, the count with it is at least N, and the state has no passing record | ordinary | count + 1 |
+| e | finds the counter file unreadable or invalid, or the lock path or the temporary path (`canary.json.tmp`) neither absent nor a regular file | ordinary, with a note | unchanged |
+| f | finds the lock not free within 10 seconds | ordinary, with a note | unchanged |
+
+The turn is used up at the first attempt, so a retry never repeats a long suite. With N = 1 every state is forced. With
+no passing record (case d) the count stays at or above N, so the next state is due again.
+
+The forced run is the `full` tier run again, as `--no-cache` runs it, shared with a run of the same state that is
+already going. The record it writes carries the label `git-ops` and the usual fields. It has three outcomes:
+
+- **Pass.** The commit goes on. The record of the run joins the history of the key.
+- **Fail.** The check refuses with the reason `failed` ([the table](#before-every-commit)) and logs one warning,
+  `[VERIFICATION_CANARY_DEFECT] key=<12 hex> earlier_sequence=<n> sequence=<n>`, with fixed fields only. A later
+  `--no-cache` pass lets the commit through, and the history keeps the disagreement.
+- **Aborted, or no record when the wait ended.** The earlier passing record stays in force and the commit goes on. The
+  check logs one warning, `[VERIFICATION_CANARY_NOTE] key=<12 hex> reason=aborted` or `reason=running`. A termination
+  signal still ends the command with nothing committed, and the retry finds the earlier pass.
+
+A **disagreement** is the `fail` after a `pass` on the same key that [What a result means](#what-a-result-means)
+describes, made exact: a record with the result `fail` whose sequence is higher than that of some record with the result
+`pass` in the same [key](#code-state-and-key). An aborted record is never one side of it. It is computed from the
+records alone, so a judge's `--no-cache` run and a forced run count alike. It is reported in the log by the defect
+line, in `report` as the disagreements of the totals row, and in the listing as `disagreement=true` on the record that
+disagrees. The newest decisive record still decides a caller, so after a disagreeing `fail` callers see a fail until
+someone runs `--no-cache` again.
+
+The counter is `canary.json` in the records directory, `{"version": 1, "units_since_canary": <n>, "last_key": <64 hex or
+null>}`, and the lock is `canary.lock` beside it; the state is written through `canary.json.tmp`, which exists for a
+moment. Neither file is created while the key is absent or the feature is off. The counter is read as a record is read
+by the bulk readers, and an unreadable counter, an unusable lock or temporary path or a lock that is not free within the
+bound never blocks or refuses a commit: the canary is skipped, one warning `[VERIFICATION_CANARY_NOTE] key=<12 hex>
+reason=counter_unreadable` or `reason=counter_locked` is logged, and devbench does not rewrite a file it cannot read.
+The operator removes it.
+
+The canary never refuses a commit whose decisive record is a pass unless the forced run decided `fail`. It never
+repeats a forced suite on a retry, writes no marker, no unit comment and no output of its own, and adds no field to a
+record. It can notice a suite that disagrees with itself at the one state in N that it forces. It cannot notice a result
+that is wrong the same way twice, and a pass does not prove the suite meaningful, hermetic or deterministic.
+
 ## Audit evidence, not tamper-proof
 
 <!-- canonical-sentences:start -->
@@ -510,3 +655,18 @@ Other places carry only the first sentence, shortened to a clause, where the tex
   unstages a path afterwards (for example `git rm --cached` of a file that stays on disk) changes neither the worktree
   tree nor the key, so the record stays a `pass` and the commit that follows can hold a staged tree that no record
   covers. The check does not take the staged tree again.
+- **Reading every record.** `report`, `verification-runs` and the warning of `run-verification` read every key directory
+  of the records directory on each call; `report` and `verification-runs` also read every unit file they show, and the
+  warning reads the unit's own file, so the cost grows with the records and the units ([Figures and the
+  listing](#figures-and-the-listing)). `write-snapshot` renders the report once per orchestrator iteration and pays it
+  each time. Each record file is opened once, without blocking and without following a link, must be a regular file, and
+  is read up to 1048576 bytes; a key directory that holds a file that fails any of this, or that is not a valid record
+  (text that is not JSON, JSON nested too deep to read, a time or a number out of range), is skipped and counted, never
+  printed. The readers of one key (`read-unit`, `run-tests`, the check before a commit) are as the bullet on files in a
+  records directory says.
+- **The counter file.** `canary.json` is the one file that devbench rewrites in the records directory. It is the same
+  class as the bullet on files in a records directory, softened by the bounded read and by a check of the lock path and
+  the temporary path (`canary.json.tmp`) before the lock is opened: an agent can write it, a pipe or a link in its place
+  is refused, and a counter that cannot be read stops the canary, not a commit ([The canary](#the-canary)).
+- **A forced run inside a commit.** When the canary's turn comes, the check runs the full tier again inside the
+  `git-ops` call, so that call lasts as long as the tier does, and the time bound of the tier applies. It is one in N.

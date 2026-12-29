@@ -11,6 +11,7 @@ a record or from another exception.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -18,6 +19,14 @@ from pathlib import Path
 
 from devbench.config_loader import RuntimeConfig, get_effective_verification
 from devbench.constants import (
+    VERIFICATION_CANARY_DEFECT_LOG_FORMAT,
+    VERIFICATION_CANARY_DEFECT_TAG,
+    VERIFICATION_CANARY_NOTE_ABORTED,
+    VERIFICATION_CANARY_NOTE_LOCKED,
+    VERIFICATION_CANARY_NOTE_LOG_FORMAT,
+    VERIFICATION_CANARY_NOTE_RUNNING,
+    VERIFICATION_CANARY_NOTE_TAG,
+    VERIFICATION_CANARY_NOTE_UNREADABLE,
     VERIFICATION_COMMIT_CHECK_UNIT_ID,
     VERIFICATION_DRIFT_PATHS_MAX,
     VERIFICATION_KEY_DISPLAY_LENGTH,
@@ -34,11 +43,12 @@ from devbench.constants import (
     VERIFICATION_RESULT_PASS,
     VERIFICATION_TIER_FULL,
 )
+from devbench.verification.canary import Turn, take_turn
 from devbench.verification.request import build_request
 from devbench.verification.runner import raise_on_termination
 from devbench.verification.service import VerificationOutcome, ensure_record, keyed_state
 from devbench.verification.state import CodeStateError, tree_diff_paths
-from devbench.verification.store import RecordStore, VerificationStoreError
+from devbench.verification.store import RecordStore, StoredRecord, VerificationStoreError, decisive_record
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +131,60 @@ def _decide(outcome: VerificationOutcome, key: str, store: RecordStore, workspac
     raise VerificationRefusal(VERIFICATION_REFUSAL_ABORTED, abort_reason=record.abort_reason, **facts)
 
 
+def _note(key: str, reason: str) -> None:
+    """Log that the canary could not do its work for ``key``: fixed fields only."""
+    logger.warning(
+        VERIFICATION_CANARY_NOTE_LOG_FORMAT,
+        VERIFICATION_CANARY_NOTE_TAG,
+        key[:VERIFICATION_KEY_DISPLAY_LENGTH],
+        reason,
+    )
+
+
+def _forcing_pass(
+    runtime_config: RuntimeConfig, store: RecordStore, records_root: Path, key: str
+) -> StoredRecord | None:
+    """The passing record of ``key`` that the tier is run again against, when this look is the canary's turn.
+
+    ``None`` when no canary is configured (nothing is read or written then), when the look is not the turn, or when
+    the counter cannot be used, which is noted and never stops the commit.
+    """
+    every = runtime_config.verification.canary_every_n_units
+    if every is None:
+        return None
+    decisive = decisive_record(store.read_all(key))
+    prior = decisive if decisive is not None and decisive.record.result == VERIFICATION_RESULT_PASS else None
+    turn = take_turn(records_root, every, key, has_prior_pass=prior is not None)
+    if turn is Turn.UNREADABLE:
+        _note(key, VERIFICATION_CANARY_NOTE_UNREADABLE)
+    elif turn is Turn.LOCKED:
+        _note(key, VERIFICATION_CANARY_NOTE_LOCKED)
+    return prior if turn is Turn.FORCE else None
+
+
+def _settle_forced(outcome: VerificationOutcome, key: str, prior: StoredRecord) -> VerificationOutcome:
+    """What decides the commit after the tier ran again for ``key``, which had the passing record ``prior``.
+
+    A failure is a disagreement between two runs of the same code: it is logged as a defect of the mechanism and
+    decides, so the commit is refused. A run that was aborted or never finished proved nothing, so the earlier pass
+    stays in force, and the note says so.
+    """
+    stored = outcome.stored
+    if outcome.key != key or (stored is not None and stored.record.result == VERIFICATION_RESULT_PASS):
+        return outcome
+    if stored is not None and stored.record.result == VERIFICATION_RESULT_FAIL:
+        logger.warning(
+            VERIFICATION_CANARY_DEFECT_LOG_FORMAT,
+            VERIFICATION_CANARY_DEFECT_TAG,
+            key[:VERIFICATION_KEY_DISPLAY_LENGTH],
+            prior.sequence,
+            stored.sequence,
+        )
+        return outcome
+    _note(key, VERIFICATION_CANARY_NOTE_RUNNING if stored is None else VERIFICATION_CANARY_NOTE_ABORTED)
+    return VerificationOutcome(key, prior, cached=True, waited_seconds=outcome.waited_seconds)
+
+
 def require_verified_tree(
     repo: str,
     repo_path: Path,
@@ -138,6 +202,10 @@ def require_verified_tree(
     before any git command. Otherwise the staged tree must equal the working tree that the record is keyed by, and
     the full tier must have a passing record for it; with no record the tier runs once, shared with a caller that is
     already running it, and its outcome decides.
+
+    With ``verification.canary_every_n_units`` set, one look in that many at a tree that already has a passing record
+    runs the tier again first (see :mod:`devbench.verification.canary`): a failure of that run refuses the commit and
+    is logged as a defect, and a run that is aborted or unfinished leaves the earlier pass in force.
 
     Args:
         repo: Canonical ``org/repo`` name.
@@ -172,7 +240,8 @@ def require_verified_tree(
     if isinstance(request, str):
         logger.warning("verification before a commit: %r", request)
         raise VerificationRefusal(VERIFICATION_REFUSAL_REQUEST)
-    store = RecordStore(workspace_root / VERIFICATION_RECORDS_DIR_NAME)
+    records_root = workspace_root / VERIFICATION_RECORDS_DIR_NAME
+    store = RecordStore(records_root)
     try:
         keyed = keyed_state(request)
         key = keyed.key.digest
@@ -184,8 +253,13 @@ def require_verified_tree(
             raise VerificationRefusal(
                 VERIFICATION_REFUSAL_UNSTAGED, key=key[:VERIFICATION_KEY_DISPLAY_LENGTH], paths=paths
             )
+        earlier_pass = _forcing_pass(runtime_config, store, records_root, key)
         with _termination_window():
-            outcome = ensure_record(request, store)
+            outcome = ensure_record(
+                request if earlier_pass is None else dataclasses.replace(request, no_cache=True), store
+            )
+        if earlier_pass is not None:
+            outcome = _settle_forced(outcome, key, earlier_pass)
     except CodeStateError as exc:
         raise _refuse_for(exc, VERIFICATION_REFUSAL_STATE) from None
     except VerificationStoreError as exc:

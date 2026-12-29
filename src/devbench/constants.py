@@ -1708,3 +1708,70 @@ VERIFICATION_GUIDANCE_NO_RAW_RUNS: str = (
     "Do not run the declared full-tier commands directly: run-tests and run-verification run them once per code "
     "state and share the result. Single test runs that you record in the TDD log are not affected."
 )
+
+# Phase 5: the figures, the listing, the budget warning and the canary (docs/verification.md, "Figures and the
+# listing" and "The canary"). The two project settings are in config-schema.json.
+VERIFICATION_PROVENANCE_RAN: str = "ran"
+VERIFICATION_PROVENANCE_CACHED: str = "cached"
+VERIFICATION_PROVENANCE_ABORTED: str = "aborted"
+VERIFICATION_LISTING_NONE: str = "-"
+VERIFICATION_LISTING_TIME_FORMAT: str = "%Y-%m-%dT%H:%MZ"
+VERIFICATION_LISTING_LINE_TEMPLATE: str = (
+    "{when} {provenance} tier={tier} result={result} key={key} seq={sequence} duration={duration:.1f}s "
+    "abort_reason={abort_reason} disagreement={disagreement} unit={unit} repo={repo}"
+)
+VERIFICATION_LISTING_USAGE: str = "usage: verification-runs [--repo <org/repo>] [--unit <id>]"
+VERIFICATION_NOT_ENABLED_TEMPLATE: str = "verification is not enabled for {repo}"
+VERIFICATION_NOT_ENABLED_ANYWHERE: str = "verification is not enabled for any repository"
+VERIFICATION_UNREADABLE_WARNING_TEMPLATE: str = "warning: {count} key directories could not be read"
+# The most that a bulk reader reads of one record file; a record is a few kilobytes.
+VERIFICATION_RECORD_READ_MAX_BYTES: int = 1048576
+
+# `report`: two rows and a panel, shown only with verification on.
+VERIFICATION_REPORT_LABEL_WIDTH: int = 26
+VERIFICATION_REPORT_TOTALS_LABEL: str = "Verification"
+VERIFICATION_REPORT_TOTALS_TEMPLATE: str = (
+    "full-tier runs {runs}, cache hits {hits} of {answered}{rate}, minutes saved {saved:.1f}, "
+    "disagreements {disagreements}{unreadable}"
+)
+VERIFICATION_REPORT_RATE_TEMPLATE: str = " ({percent}%)"
+VERIFICATION_REPORT_UNREADABLE_TEMPLATE: str = ", unreadable key directories {count}"
+VERIFICATION_REPORT_WARNING_LABEL: str = "Suite wait over limit"
+VERIFICATION_REPORT_WARNING_ENTRY_TEMPLATE: str = (
+    "{unit_id} {share_percent:.1f}% of {elapsed_minutes:.1f} min (limit {limit_percent:g}%)"
+)
+VERIFICATION_REPORT_PANEL_HEADING: str = "Verification by unit (active units):"
+VERIFICATION_REPORT_PANEL_UNIT_TEMPLATE: str = (
+    "  - {unit_id}: full-tier runs {runs}, cache hits {hits} of {answered}{rate}, "
+    "suite wait {wait:.1f} min, saved {saved:.1f} min"
+)
+VERIFICATION_REPORT_PANEL_COMMIT_TEMPLATE: str = "  - {label} (commit checks): full-tier runs {runs}"
+
+# The line that `run-verification` prints before the log tail when the unit's suite wait is over its share, and the
+# one line it logs when the numbers cannot be read.
+VERIFICATION_BUDGET_WARNING_TEMPLATE: str = (
+    "warning: suite wait for {unit_id} is {share_percent:.1f}% of its elapsed time "
+    "({wait_minutes:.1f} of {elapsed_minutes:.1f} minutes); the limit is {limit_percent:g}%"
+)
+VERIFICATION_WARNING_UNAVAILABLE_LOG: str = "suite wait warning skipped: the records or the unit could not be read"
+
+# The canary: a counter file beside the key directories, its lock, and the lines that the check logs. A note is
+# logged when the canary could not do its work, a defect when a forced run disagrees with an earlier pass.
+VERIFICATION_CANARY_FILE_NAME: str = "canary.json"
+VERIFICATION_CANARY_LOCK_FILE_NAME: str = "canary.lock"
+VERIFICATION_CANARY_STATE_VERSION: int = 1
+VERIFICATION_CANARY_LOCK_TIMEOUT_SECONDS: int = 10
+VERIFICATION_CANARY_DEFECT_TAG: str = "[VERIFICATION_CANARY_DEFECT]"
+VERIFICATION_CANARY_DEFECT_LOG_FORMAT: str = "%s key=%s earlier_sequence=%d sequence=%d"
+VERIFICATION_CANARY_NOTE_TAG: str = "[VERIFICATION_CANARY_NOTE]"
+VERIFICATION_CANARY_NOTE_LOG_FORMAT: str = "%s key=%s reason=%s"
+VERIFICATION_CANARY_NOTE_ABORTED: str = "aborted"
+VERIFICATION_CANARY_NOTE_RUNNING: str = "running"
+VERIFICATION_CANARY_NOTE_UNREADABLE: str = "counter_unreadable"
+VERIFICATION_CANARY_NOTE_LOCKED: str = "counter_locked"
+VERIFICATION_CANARY_NOTE_REASONS: tuple[str, ...] = (
+    VERIFICATION_CANARY_NOTE_ABORTED,
+    VERIFICATION_CANARY_NOTE_RUNNING,
+    VERIFICATION_CANARY_NOTE_UNREADABLE,
+    VERIFICATION_CANARY_NOTE_LOCKED,
+)

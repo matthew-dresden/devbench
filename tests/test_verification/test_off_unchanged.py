@@ -27,8 +27,10 @@ from test_verification import surfaces
 from test_verification.conftest import (
     FIRST_UNIT,
     OFF_CONFIGURATIONS,
+    CommitCheck,
     VerificationWorkspace,
     commit_check_config,
+    markers,
     snapshot,
 )
 
@@ -42,15 +44,18 @@ FAST_TIER_DECLARED: dict[str, Any] = {
     "select": SELECTOR,
     "select_timeout": 5,
     "escalate_paths": ["pyproject.toml", "src/**"],
+    "suite_wait_warning_share": 0.5,
+    "canary_every_n_units": 1,
 }
-# The three ways verification is off, each with a fast tier, a selector and escalation paths declared where the
-# configuration can hold them, so that a selector that started or a path that was listed would show.
+# The three ways verification is off, each with a fast tier, a selector, escalation paths, a share and a canary
+# declared where the configuration can hold them, so that a selector that started, a path that was listed, a figure
+# that was computed or a counter that was written would show.
 OFF_WITH_FAST_TIER_DECLARED: dict[str, dict[str, Any]] = {
     "no-section": {"section": False},
     "disabled-with-tiers": {"enabled": False, **FAST_TIER_DECLARED},
     "disabled-for-the-repo": {**FAST_TIER_DECLARED, "repo_override": {"enabled": False}},
 }
-NEW_COMMANDS = ("run-verification",)
+NEW_COMMANDS = ("run-verification", "verification-runs")
 LISTING_GOLDENS = ("usage.txt", "help.txt")
 UNKNOWN_COMMAND_GOLDEN = "unknown-command.txt"
 AVAILABLE_PREFIX = "Available: "
@@ -76,10 +81,14 @@ PLUGIN_ROOT = surfaces.tree_root() / "plugin" / "devbench-orchestrate"
 PINNED_PROMPTS = (PLUGIN_ROOT / "agents", PLUGIN_ROOT / "skills" / "orchestrate" / "SKILL.md")
 FEATURE_STRINGS = (
     "run-verification",
+    "verification-runs",
     "verification-records",
     "VERIFICATION_RUN",
     "VERIFICATION_FALLBACK",
+    "VERIFICATION_CANARY",
     "escalate_paths",
+    "canary_every_n_units",
+    "suite_wait_warning_share",
     "{selected}",
     "tier_requested",
 )
@@ -149,10 +158,11 @@ def test_the_unknown_command_output_differs_only_by_the_new_command_names(golden
     assert names_now - names_before <= set(NEW_COMMANDS)
 
 
-def test_the_new_command_is_listed() -> None:
+@pytest.mark.parametrize("command", NEW_COMMANDS)
+def test_each_new_command_is_listed(command: str) -> None:
     listed = surfaces.RENDERERS["usage.txt"]().splitlines()
 
-    assert [line for line in listed if line.startswith("  run-verification ")] != []
+    assert [line for line in listed if line.startswith(f"  {command} ")] != []
 
 
 @pytest.mark.parametrize(
@@ -197,6 +207,39 @@ def test_a_disabled_run_verification_spawns_nothing_and_creates_nothing(
 
     assert (result.exit_code, result.stdout) == (1, "")
     assert result.stderr == f"ERROR: verification is not enabled for {surfaces.REPO}\n"
+    assert snapshot(tmp_path) == before
+    assert not (prepared.workspace.root / ".devbench").exists()
+
+
+@pytest.mark.parametrize("configured", OFF_WITH_FAST_TIER_DECLARED)
+def test_with_the_feature_off_verification_runs_says_so_and_starts_reads_and_creates_nothing(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    tmp_path: Path,
+    configured: str,
+) -> None:
+    prepared = make_workspace(**OFF_WITH_FAST_TIER_DECLARED[configured])
+    before = snapshot(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a child process was started or a store, an index or a unit was read")
+
+    with (
+        mock.patch("subprocess.Popen", refuse),
+        mock.patch("devbench.cli.run_command", refuse),
+        mock.patch("devbench.verification.state.run_command", refuse),
+        mock.patch("devbench.cli.read_store", refuse),
+        mock.patch("devbench.cli.read_unit_markers", refuse),
+        mock.patch("devbench.cli.listing_lines", refuse),
+        mock.patch("devbench.cli.BacklogParser", refuse),
+        mock.patch("devbench.cli._resolve_work_unit_file", refuse),
+        mock.patch("devbench.verification.store.RecordStore.keys", refuse),
+        mock.patch("devbench.verification.store.RecordStore.read_all", refuse),
+    ):
+        result = run_cli(prepared, "verification-runs")
+
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == "ERROR: verification is not enabled for any repository\n"
     assert snapshot(tmp_path) == before
     assert not (prepared.workspace.root / ".devbench").exists()
 
@@ -260,6 +303,80 @@ def test_with_the_feature_off_plain_read_unit_is_the_golden_and_starts_and_creat
     assert not (prepared.workspace.root / ".devbench").exists()
 
 
+def report_rendering(result: surfaces.CliResult, prepared: VerificationWorkspace) -> str:
+    """What ``report`` printed, in the form of its golden."""
+    return surfaces.without_window_start(
+        result.render(replace={str(prepared.workspace.root): surfaces.WORKSPACE_PLACEHOLDER})
+    )
+
+
+@pytest.mark.parametrize("configured", OFF_WITH_FAST_TIER_DECLARED)
+def test_with_the_feature_off_report_once_is_the_golden_and_creates_no_record(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_report: Callable[..., surfaces.CliResult],
+    golden: Callable[[str], str],
+    configured: str,
+) -> None:
+    prepared = make_workspace(**OFF_WITH_FAST_TIER_DECLARED[configured])
+
+    result = run_report(prepared, "report", "--once")
+
+    assert report_rendering(result, prepared) == golden("report-once.txt")
+    assert not prepared.records.exists()
+
+
+@pytest.mark.parametrize("configured", OFF_WITH_FAST_TIER_DECLARED)
+def test_with_the_feature_off_the_stored_snapshot_text_is_the_golden_and_creates_no_record(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_report: Callable[..., surfaces.CliResult],
+    golden: Callable[[str], str],
+    configured: str,
+) -> None:
+    prepared = make_workspace(**OFF_WITH_FAST_TIER_DECLARED[configured])
+
+    result = run_report(prepared, "write-snapshot")
+
+    assert (result.exit_code, result.stdout) == (0, "")
+    assert surfaces.stored_snapshot_text(prepared.workspace) == golden("report-snapshot.txt")
+    assert not prepared.records.exists()
+
+
+@pytest.mark.parametrize("surface", ["report", "snapshot"])
+def test_with_the_feature_off_a_record_and_a_marker_on_disk_leave_the_report_and_the_snapshot_as_they_were(
+    make_workspace: Callable[..., VerificationWorkspace],
+    run_cli: Callable[..., surfaces.CliResult],
+    run_report: Callable[..., surfaces.CliResult],
+    golden: Callable[[str], str],
+    surface: str,
+) -> None:
+    prepared = make_workspace(full=["true"])
+    assert run_cli(prepared, "run-verification", FIRST_UNIT, "--tier", "full").exit_code == 0
+    assert len(prepared.key_directories()) == 1
+    assert len(markers(prepared)) == 1
+    config = prepared.workspace.config_file
+    config.write_text(
+        config.read_text(encoding="utf-8").replace('"enabled": true', '"enabled": false'), encoding="utf-8"
+    )
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a record, a store or a figure was read")
+
+    with (
+        mock.patch("devbench.reporting.report.read_store", refuse),
+        mock.patch("devbench.reporting.report.report_figures", refuse),
+        mock.patch("devbench.verification.stats.read_store", refuse),
+        mock.patch("devbench.verification.stats.read_unit_markers", refuse),
+        mock.patch("devbench.verification.store.RecordStore.keys", refuse),
+        mock.patch("devbench.verification.store.RecordStore.read_all", refuse),
+    ):
+        if surface == "report":
+            result = run_report(prepared, "report", "--once")
+            assert report_rendering(result, prepared) == golden("report-once.txt")
+        else:
+            assert run_report(prepared, "write-snapshot").exit_code == 0
+            assert surfaces.stored_snapshot_text(prepared.workspace) == golden("report-snapshot.txt")
+
+
 @pytest.mark.parametrize("configured", OFF_CONFIGURATIONS)
 def test_with_the_feature_off_the_check_before_a_commit_spawns_nothing_and_creates_nothing(
     tmp_repo_dir: Path, tmp_path: Path, configured: str
@@ -284,6 +401,20 @@ def test_with_the_feature_off_the_check_before_a_commit_spawns_nothing_and_creat
 
     assert snapshot(tmp_path) == before
     assert not (workspace / ".devbench").exists()
+
+
+def test_with_both_new_keys_absent_the_check_before_a_commit_makes_no_counter_file_and_takes_no_turn(
+    make_check: Callable[..., CommitCheck],
+) -> None:
+    check = make_check(commands=("true",))
+    check.record_as_another_consumer()
+    before = check.store().keys()
+
+    with mock.patch("devbench.verification.commit_check.take_turn", side_effect=AssertionError("a turn was taken")):
+        check.call()
+
+    assert [path.name for path in check.key_directories()] == before
+    assert check.store().keys() == before
 
 
 @pytest.mark.parametrize("configured", ["no-section", "disabled-with-tiers"])

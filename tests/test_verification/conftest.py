@@ -19,12 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest import mock
 
 import pytest
 from test_integration.conftest import git
 from test_verification import surfaces
 from test_verification.surfaces import CliResult
 
+from devbench.backlog.manager import BacklogManager
 from devbench.config_loader import (
     RuntimeConfig,
     VerificationConfig,
@@ -35,7 +37,7 @@ from devbench.config_loader import (
 )
 from devbench.constants import VERIFICATION_RECORDS_DIR_NAME, VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
 from devbench.verification.service import VerificationOutcome, VerificationRequest
-from devbench.verification.store import RecordStore, StoredRecord
+from devbench.verification.store import RecordStore, StoredRecord, VerificationRecord
 
 if TYPE_CHECKING:
     from devbench.verification.request import FastResolution
@@ -158,6 +160,49 @@ def process_is_running() -> Callable[[int], bool]:
 def record_store(tmp_path: Path) -> RecordStore:
     """A record store beside, not inside, any repository a test hashes."""
     return RecordStore(tmp_path / "records")
+
+
+def key_of(letter: str) -> str:
+    """A key of 64 hex digits that is one digit repeated, so that no test holds a literal that looks like a secret."""
+    return letter * 64
+
+
+def make_record(
+    *,
+    key: str,
+    sequence: int = 1,
+    result: str = "pass",
+    tier: str = "full",
+    unit_id: str = FIRST_UNIT,
+    repo: str = surfaces.REPO,
+    ended_at: str = "2026-01-02T03:04:05+00:00",
+    duration_seconds: float = 1.0,
+    **changes: Any,
+) -> VerificationRecord:
+    """A valid record of attempt ``sequence`` of ``key``; ``changes`` replace any field by name."""
+    fields: dict[str, Any] = {
+        "record_version": 1,
+        "key": key,
+        "key_version": 2,
+        "repo": repo,
+        "tier": tier,
+        "key_components": {},
+        "commands": ["true"],
+        "result": result,
+        "abort_reason": "timeout" if result == "aborted" else None,
+        "exit_code": {"pass": 0, "fail": 1}.get(result),
+        "failed_command_index": 0 if result == "fail" else None,
+        "drift_paths": [],
+        "orphan_possible": False,
+        "started_at": "2026-01-02T03:04:00+00:00",
+        "ended_at": ended_at,
+        "duration_seconds": duration_seconds,
+        "log": f"{key}/{sequence:04d}.log",
+        "unit_id": unit_id,
+        "host_load_start": [0.0, 0.0, 0.0],
+        "devbench_version": "0.0.0",
+    }
+    return VerificationRecord(**{**fields, **changes})
 
 
 @dataclass(frozen=True)
@@ -343,10 +388,13 @@ def verification_section(
     select: str | None = None,
     select_timeout: int | None = None,
     escalate_paths: Sequence[str] = (),
+    suite_wait_warning_share: float | None = None,
+    canary_every_n_units: int | None = None,
 ) -> str:
     """The ``verification`` section of a config file, in YAML flow style; ``repo_override`` is the repo's own entry.
 
-    ``select`` and ``select_timeout`` belong to the ``fast`` tier; ``escalate_paths`` is the project's list.
+    ``select`` and ``select_timeout`` belong to the ``fast`` tier; ``escalate_paths``, ``suite_wait_warning_share`` and
+    ``canary_every_n_units`` are the project's.
     """
     tiers: dict[str, Any] = {}
     for name, commands in (("fast", fast), ("full", full)):
@@ -361,6 +409,10 @@ def verification_section(
         section["key_files"] = list(key_files)
     if escalate_paths:
         section["escalate_paths"] = list(escalate_paths)
+    if suite_wait_warning_share is not None:
+        section["suite_wait_warning_share"] = suite_wait_warning_share
+    if canary_every_n_units is not None:
+        section["canary_every_n_units"] = canary_every_n_units
     if repo_override is not None:
         section["repos"] = {surfaces.REPO: dict(repo_override)}
     return "verification: " + json.dumps(section) + "\n"
@@ -382,6 +434,8 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
         select: str | None = None,
         select_timeout: int | None = None,
         escalate_paths: Sequence[str] = (),
+        suite_wait_warning_share: float | None = None,
+        canary_every_n_units: int | None = None,
     ) -> VerificationWorkspace:
         extra = (
             verification_section(
@@ -394,6 +448,8 @@ def make_workspace(tmp_path: Path, tmp_repo_dir: Path) -> Callable[..., Verifica
                 select=select,
                 select_timeout=select_timeout,
                 escalate_paths=escalate_paths,
+                suite_wait_warning_share=suite_wait_warning_share,
+                canary_every_n_units=canary_every_n_units,
             )
             if section
             else ""
@@ -432,6 +488,75 @@ def run_cli(bind_cli: Callable[[VerificationWorkspace], None]) -> Callable[..., 
     return run
 
 
+@pytest.fixture
+def run_report(
+    run_cli: Callable[..., surfaces.CliResult], monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., surfaces.CliResult]:
+    """Run ``devbench report`` or ``write-snapshot`` in this process against a workspace that has no orchestrator log.
+
+    The report module reads its own copy of the workspace paths and of the configuration, and the log is the one of the
+    workspace, not the one that the test run exports.
+    """
+
+    def run(prepared: VerificationWorkspace, *args: str) -> surfaces.CliResult:
+        root = prepared.workspace.root
+        workspace = prepared.workspace
+        monkeypatch.delenv("DEVBENCH_LOG_FILE", raising=False)
+        monkeypatch.setattr("devbench.reporting.report.WORKSPACE_ROOT", root)
+        monkeypatch.setattr("devbench.reporting.report.BACKLOG_ROOT", root / "backlog")
+        monkeypatch.setattr("devbench.reporting.report.BACKLOG_INDEX", root / "BACKLOG.md")
+        monkeypatch.setattr(
+            "devbench.reporting.report.RUNTIME_CONFIG", load_runtime_config(workspace.config_file, workspace.env)
+        )
+        return run_cli(prepared, *args)
+
+    return run
+
+
+def add_a_unit(prepared: VerificationWorkspace, unit_id: str, *, status: str = "in-progress") -> Path:
+    """Add a unit of the same repository to the workspace, with a file of its own and a row in the index."""
+    root = prepared.workspace.root
+    unit_file = root / "backlog" / f"{unit_id}.md"
+    unit_file.write_text(
+        prepared.workspace.unit_file.read_text(encoding="utf-8")
+        .replace(FIRST_UNIT, unit_id)
+        .replace("in-progress", status),
+        encoding="utf-8",
+    )
+    index = root / "BACKLOG.md"
+    text = index.read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith(f"| {FIRST_UNIT} "))
+    index.write_text(
+        text.rstrip("\n") + "\n" + row.replace(FIRST_UNIT, unit_id).replace("in-progress", status) + "\n",
+        encoding="utf-8",
+    )
+    return unit_file
+
+
+def append_marker(
+    unit_file: Path,
+    key: str,
+    *,
+    tier: str = "full",
+    result: str = "pass",
+    duration: float = 1.0,
+    cached: bool = False,
+    waited: float = 0.0,
+    stamp: str = "2026-01-02 03:04 UTC",
+) -> None:
+    """Append the marker of one answer to a unit file with the real writer, at the time ``stamp``."""
+    with mock.patch("devbench.backlog.manager.comment_timestamp", return_value=stamp):
+        BacklogManager().append_verification_run(
+            unit_file,
+            key=key[:12],
+            tier=tier,
+            result=result,
+            duration_seconds=duration,
+            cached=cached,
+            waited_seconds=waited,
+        )
+
+
 def snapshot(root: Path, *, skip: str | None = None) -> dict[str, str]:
     """Every file under ``root`` by relative path, with a digest of its bytes, but none under the directory ``skip``."""
     return {
@@ -465,11 +590,14 @@ def commit_check_config(
     select: str | None = None,
     select_timeout: int = VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
     escalate_paths: Sequence[str] = (),
+    suite_wait_warning_share: float | None = None,
+    canary_every_n_units: int | None = None,
 ) -> RuntimeConfig:
     """A runtime configuration whose ``full`` tier runs ``commands``.
 
     ``None`` declares no tier and ``section=False`` no section. ``fast`` declares a ``fast`` tier of those commands,
-    with the selector ``select`` and its time bound ``select_timeout``; ``escalate_paths`` is the project's list.
+    with the selector ``select`` and its time bound ``select_timeout``; ``escalate_paths``,
+    ``suite_wait_warning_share`` and ``canary_every_n_units`` are the project's.
 
     ``repo_override`` is the entry of the sample repository ``surfaces.REPO``; ``repos`` holds entries by name.
     """
@@ -484,6 +612,8 @@ def commit_check_config(
         exclude=tuple(exclude),
         repos=overrides,
         escalate_paths=tuple(escalate_paths),
+        suite_wait_warning_share=suite_wait_warning_share,
+        canary_every_n_units=canary_every_n_units,
     )
     return dataclasses.replace(RuntimeConfig(), verification=verification if section else VerificationConfig())
 

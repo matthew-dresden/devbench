@@ -684,6 +684,12 @@ skills:
 #     devbench's own state files are always left out.
 #   escalate_paths: git pathspec globs, relative to the repo root. A changed path
 #     that matches one makes a fast request run the full tier.
+#   suite_wait_warning_share: a number above 0 and up to 1, project level only. When the time that callers
+#     spent waiting for the runs of a unit, summed, is more than this share of the unit's elapsed time since its
+#     first claim, report lists the unit and run-verification prints a warning (default: no warning).
+#   canary_every_n_units: an integer from 1, project level only. Every Nth code state that the check before a
+#     commit looks at, when it already has a passing record, is verified again; a failure is logged as a defect
+#     of the mechanism (default: no canary).
 #   repos.<org/repo>: per-repo override. A list (key_files, exclude,
 #     escalate_paths, a tier's commands) replaces the project list; a tier
 #     replaces that whole tier; a tier not named is inherited; enabled overrides
@@ -710,6 +716,8 @@ skills:
 #     - "generated/**"
 #   escalate_paths:
 #     - "config/**"
+#   suite_wait_warning_share: 0.5
+#   canary_every_n_units: 5
 #   repos:
 #     matthew-dresden/devbench:
 #       tiers:

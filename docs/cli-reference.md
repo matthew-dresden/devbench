@@ -160,6 +160,32 @@ This row exists because a review-rejection loop is otherwise indistinguishable f
 
 The denominator is resolved by the same `backlog.manager.resolve_judge_retry_budget` that [`log-verdict`](#log-verdict) enforces, so the number displayed can never disagree with the budget actually applied. Audit-only workflow agents are excluded -- they own no review gate. Rendered only when some non-terminal task has a rejection; omitted entirely otherwise, so a clean run's report stays byte-identical.
 
+**Verification totals row:** rendered immediately below the review-rejections row (or the rows above it that are present), only when [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) is on for at least one repo:
+
+```
+Verification              full-tier runs 12, cache hits 31 of 43 (72%), minutes saved 184.5, disagreements 1
+```
+
+It counts the full-tier runs, the cache hits and the answers that the records and the markers of the shown units hold, finished units included. When the row is shown, what the rate and the unreadable suffix mean, and that the figures are lower bounds: [Figures and the listing](verification.md#figures-and-the-listing). It is absent with the feature off and with no repo enabled.
+
+**Suite wait row:** rendered immediately below the totals row, only when `verification.suite_wait_warning_share` is set and an active unit (in progress, in review, blocked or on hold) has spent more than that share of its elapsed time since its first claim waiting for verification runs:
+
+```
+Suite wait over limit     E1-F1-S1-T2 62.5% of 40.0 min (limit 50%); E1-F2-S1-T1 80.0% of 12.5 min (limit 50%)
+```
+
+One entry per unit over the share, in index order. Absent when no share is set or no active unit is over it.
+
+**Verification panel:** after the Declined listing and before the closing actionability line, one line per active unit that has a verification record or a valid marker, and the commit checks' line (`git-ops`) in a report with no `--include`, `--exclude` or `--session`:
+
+```
+Verification by unit (active units):
+  - E1-F1-S1-T2: full-tier runs 3, cache hits 5 of 8 (62%), suite wait 25.0 min, saved 12.5 min
+  - git-ops (commit checks): full-tier runs 2
+```
+
+Absent under `--since`, with the feature off, and when there is nothing to list. Why a stored snapshot can lag it: [Figures and the listing](verification.md#figures-and-the-listing).
+
 **Required environment variables (issue #221 B7):** every `devbench` subcommand -- including `report` -- requires both `DEVBENCH_WORKSPACE_ROOT` and `DEVBENCH_CLAUDE_MODEL` to be set before invocation. The check fires at module-import time (`src/devbench/config.py::_require_env`); when either variable is missing devbench prints a single actionable line to stderr (`devbench: DEVBENCH_WORKSPACE_ROOT environment variable is not set. Set it to the absolute path of your workspace root.`) and exits with code 2. Before the issue #221 B7 fix this path raised a Python traceback to stderr instead, which stdout-only consumers (`devbench report > out.txt`) saw as "rc=0, empty output" -- the symptom that the issue is filed against. The current behaviour is fail-fast (CLAUDE.md): non-zero exit, no traceback, no silent fallback.
 
 - `--once` (alias `--no-stream`) -- forces the legacy one-shot snapshot, suitable for scripts and CI consumers that pipe the output. Auto-engaged when stdout is not a TTY (pipe / file redirect / CI).
@@ -1244,7 +1270,11 @@ uv run devbench run-verification <id> --tier fast|full [--no-cache]
 
 Run a verification tier once per code state of the work unit's repo, or read the record of a run that already happened. Off unless `verification.enabled` is true for the repo ([`verification:`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)); how the key, the records and the results work is in [`verification.md`](verification.md). `--tier` is required and names a tier the repo declares. `--no-cache` runs the tier again even when a `pass` or `fail` record of this code state exists; a run already in flight is shared, not repeated. No other flag exists: a result, key, duration or marker text cannot be supplied.
 
-Output: `verification: pass|fail|aborted|running`, `tier` (the tier that ran), then for a fast request `tier_requested: fast`, `reason` and, for a fallback only, `fallback` ([the reasons](verification.md#the-fast-tier)), then `key` (the first 12 hex digits), `cached`, `duration_seconds`, `log` (workspace-relative), then `abort_reason` and one `drift` line per changed path when present, a `hint` where one helps, and the last 50 lines of the log under `--- log tail ---`. When the wait ended with another caller's run still going (exit 4), only five lines are printed, plus the fast request lines after `tier` when there are any: `verification: running`, `tier`, `key`, `cached` and the `hint`, and no marker is appended. Otherwise a result is also appended to the unit's comments as a `[VERIFICATION_RUN]` marker ([format](verification.md#the-command-and-its-marker)).
+Output: `verification: pass|fail|aborted|running`, `tier` (the tier that ran), then for a fast request `tier_requested: fast`, `reason` and, for a fallback only, `fallback` ([the reasons](verification.md#the-fast-tier)), then `key` (the first 12 hex digits), `cached`, `duration_seconds`, `log` (workspace-relative), then `abort_reason` and one `drift` line per changed path when present, a `hint` where one helps, and the last 50 lines of the log under `--- log tail ---`. When the wait ended with another caller's run still going (exit 4), only five lines are printed, plus the fast request lines after `tier` when there are any: `verification: running`, `tier`, `key`, `cached` and the `hint`, and no marker is appended. Otherwise a result is also appended to the unit's comments as a `[VERIFICATION_RUN]` marker ([format](verification.md#the-command-and-its-marker)). With `suite_wait_warning_share` set, it prints one `warning:` line before the log tail, after any hint, when the unit's suite wait is over the share; see [the budget](verification.md#figures-and-the-listing). The line, with example numbers:
+
+```
+warning: suite wait for E1-F1-S1-T2 is 62.5% of its elapsed time (25.0 of 40.0 minutes); the limit is 50%
+```
 
 Exit codes:
 
@@ -1253,6 +1283,27 @@ Exit codes:
 - **2** -- bad arguments: no `--tier`, a tier other than `fast` or `full`, an unknown flag, or not exactly one unit id when at least one other argument is given.
 - **3** -- the result is `aborted`, for any of the reasons of the [`abort_reason` field](verification.md#records): this caller's run ended that way (a crash of this caller's own run is raised again instead), or another caller's did and its record was served to this caller.
 - **4** -- another caller's run of the same state had not finished when the wait ended (the tier's time bound plus 60 seconds); call again to wait for it.
+
+### `verification-runs`
+
+```
+uv run devbench verification-runs [--repo <org/repo>] [--unit <id>]
+```
+
+List every verification record and every cached answer of the workspace, read only. Off unless `verification.enabled` is true for at least one repo ([`verification:`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)). One line per record and one per cached answer that a unit's comments hold, oldest first by the UTC minute, records before cached answers inside a minute, then by key, sequence and unit:
+
+```
+2026-12-29T10:05Z ran tier=full result=pass key=7f3a7f3a7f3a seq=0001 duration=412.8s abort_reason=- disagreement=false unit="E1-F1-S1-T2" repo="org/repo"
+2026-12-29T10:31Z cached tier=full result=pass key=7f3a7f3a7f3a seq=- duration=412.8s abort_reason=- disagreement=- unit="E1-F1-S1-T3" repo="org/repo"
+```
+
+The provenance is `ran`, `aborted` or `cached`; `unit` and `repo` are JSON strings; the other fields are fixed, and no command and no log text is printed ([what each field is](verification.md#figures-and-the-listing)). `--repo` and `--unit` keep the lines whose field equals the value exactly; the unit is not looked up, so `--unit git-ops` lists the records of the check before a commit. The last of a repeated flag wins. A key directory that cannot be read is skipped, and standard error then says `warning: <n> key directories could not be read`. Nothing is written and nothing is run.
+
+Exit codes:
+
+- **0** -- listed, also when nothing matched.
+- **1** -- refused: verification is not enabled for any repo (`ERROR: verification is not enabled for any repository`), or not for the repo that `--repo` names (`ERROR: verification is not enabled for <repo>`), or the backlog index cannot be read. Nothing is read or written when it is off.
+- **2** -- bad arguments: an unknown flag, a flag without a value, or a positional argument; the usage line is on standard error. The arguments are read first, so this also holds with the feature off.
 
 ### `log`
 
@@ -1398,7 +1449,7 @@ Enforces three deterministic safety rails:
 
 Each rail exits 1 with a clear diagnostic when violated.
 
-**Verification before every commit.** With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for the repo, the staged tree must be the worktree tree and the `full` tier must have a passing record for it, after the files are staged and before the secret scan, the commit and any push. A tree without one runs the tier once, shared with any caller already running it. A refusal exits 1 with `[VERIFICATION_REFUSED] <phrase>: ...` in the unit's audit comments, and nothing is committed or pushed. With the feature off the check returns before any git command. See [Before every commit](verification.md#before-every-commit).
+**Verification before every commit.** With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for the repo, the staged tree must be the worktree tree and the `full` tier must have a passing record for it, after the files are staged and before the secret scan, the commit and any push. A tree without one runs the tier once, shared with any caller already running it. A refusal exits 1 with `[VERIFICATION_REFUSED] <phrase>: ...` in the unit's audit comments, and nothing is committed or pushed. With the feature off the check returns before any git command. With `canary_every_n_units` set, one check in N runs the full tier again before it decides; see [The canary](verification.md#the-canary). See [Before every commit](verification.md#before-every-commit).
 
 **Secret scan (spec 2).** Every push is scanned first: the staged changes before the commit (not under `git_ops.local_only: true`, which pushes nothing), the commits the server lacks and their messages, and a tag's message, before a branch push or a tag, and the pull request title and body before `gh pr create`. A finding in the staged changes or an unpushed commit returns exit `4` while the fix budget lasts and is sent to the executor ([When a secret is found](git-ops-modes.md#when-a-secret-is-found)). A finding in pull request text exits 1 with a redacted audit comment `[SECRET_SCAN_BLOCKED] source=pr-text: <entries>`; a finding once the budget is spent exits 1 with `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] source=<s> findings=<path>: <entries>`. Either comment holds at most 20 entries and never the secret value. Each entry is `<rule> <file>:<line>`, or `<rule> line <n>` for a commit message or pull request text, which have no file; a finding in a commit adds `@<commit>` (its first seven characters), and after 20 entries the comment ends with `and <n> more`. A scanner that is missing, another version, or whose result cannot be trusted exits 1 with `[SECRET_SCAN_ERROR] <reason>`. Nothing is pushed in either case. See [Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push).
 

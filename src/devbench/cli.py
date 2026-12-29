@@ -48,6 +48,7 @@ Plugin agent bridge commands (used by devbench plugin agents)::
     run-verification <id> --tier T [--no-cache]
                                             Run a verification tier once per code state; print its record. A request
                                              for the fast tier may run the full tier instead
+    verification-runs [--repo R] [--unit U] List every verification record and every cached answer, one per line
     tdd-gate <id>                           Run the machine-observed RED gate for a gated task;
                                              on a genuine RED, records the orchestrator-only
                                              RED_OBSERVED entry (FR-4.2, exits 1 on any rejection)
@@ -318,9 +319,12 @@ from devbench.constants import (
     VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
     VERIFICATION_GUIDANCE_NO_RAW_RUNS,
     VERIFICATION_KEY_DISPLAY_LENGTH,
+    VERIFICATION_LISTING_USAGE,
     VERIFICATION_LOG_TAIL_HEADER,
     VERIFICATION_LOG_TAIL_LINES,
     VERIFICATION_MARKER_TAG,
+    VERIFICATION_NOT_ENABLED_ANYWHERE,
+    VERIFICATION_NOT_ENABLED_TEMPLATE,
     VERIFICATION_RECORDS_DIR_NAME,
     VERIFICATION_REFETCH_HINT_TEMPLATE,
     VERIFICATION_REFUSAL_ABORTED,
@@ -338,7 +342,9 @@ from devbench.constants import (
     VERIFICATION_TIER_FULL,
     VERIFICATION_TIERS,
     VERIFICATION_UNIT_ID_PLACEHOLDER,
+    VERIFICATION_UNREADABLE_WARNING_TEMPLATE,
     VERIFICATION_UNSTAGED_HINT,
+    VERIFICATION_WARNING_UNAVAILABLE_LOG,
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
@@ -390,6 +396,15 @@ from devbench.verification.request import FastResolution, build_request, resolve
 from devbench.verification.runner import raise_on_termination
 from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
 from devbench.verification.state import CodeStateError
+from devbench.verification.stats import (
+    budget_warning,
+    elapsed_seconds,
+    enabled_repos,
+    listing_lines,
+    read_store,
+    read_unit_markers,
+    unit_figures,
+)
 from devbench.verification.store import RecordStore, VerificationStoreError
 
 __all__ = ["_format_duration", "green_green_observed_satisfied", "red_gate_satisfied"]
@@ -1054,6 +1069,25 @@ def _latest_audit_in_progress_ts(task_id: str) -> datetime | None:
         if latest is None or ts > latest:
             latest = ts
     return latest
+
+
+def _first_audit_in_progress_ts(content: str, task_id: str) -> datetime | None:
+    """Return the earliest in-progress audit-comment timestamp for the task in the work-unit text ``content``.
+
+    A unit that was claimed again keeps the time of its first claim: the share of its time that went on waiting can
+    only be smaller measured from there, and a warning that is missed costs less than one that is false.
+    """
+    earliest: datetime | None = None
+    for match in _AUDIT_PROGRESS_RE.finditer(content):
+        if match.group("id") != task_id:
+            continue
+        try:
+            ts = audit_timestamp_to_utc(match.group("ts"), match.group("zone"))
+        except (ValueError, OverflowError):
+            continue
+        if earliest is None or ts < earliest:
+            earliest = ts
+    return earliest
 
 
 def _in_progress_attempt_duration(task_id: str, log_path: Path | None = None) -> str | None:
@@ -4890,12 +4924,14 @@ def _print_verification_block(
     store: RecordStore,
     command: str,
     resolution: FastResolution | None = None,
+    warning: str | None = None,
 ) -> None:
     """Print what ``command`` (``run-verification`` or ``run-tests``) found: ``key: value`` lines, then the log tail.
 
     The tier is the one that ran, which is the one that was asked for unless a request for the fast tier ran as the
     full tier (``resolution`` then adds the lines that say what was asked for and why), and the log is the one the store
     holds for the record's sequence: nothing in the record's own text is printed as a field or opened as a path.
+    ``warning``, when given, is one line printed after the hints and before the log tail.
     """
     key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
     if outcome.stored is None:
@@ -4921,6 +4957,8 @@ def _print_verification_block(
         print(f"hint: {VERIFICATION_DRIFT_HINT}")
     if outcome.cached and record.result == VERIFICATION_RESULT_FAIL:
         print(f"hint: {VERIFICATION_REFETCH_HINT_TEMPLATE.format(command=command, unit_id=unit_id, tier=tier)}")
+    if warning is not None:
+        print(warning)
     print(VERIFICATION_LOG_TAIL_HEADER)
     print("\n".join(_log_tail(log_path)))
 
@@ -4995,6 +5033,29 @@ def _resolve_fast_request(unit: WorkUnit, request: VerificationRequest) -> FastR
     )
 
 
+def _suite_wait_warning(unit: WorkUnit, store: RecordStore, outcome: VerificationOutcome) -> str | None:
+    """The warning line of ``run-verification`` when the unit's suite wait is over its share, else ``None``.
+
+    The wait is that of the unit's records and markers on disk plus this call's own wait, because this call's marker is
+    appended after the block is printed. Nothing is read when no share is set or the answer is still running; when
+    anything that the numbers need cannot be read, one line is logged and nothing is printed.
+    """
+    share = RUNTIME_CONFIG.verification.suite_wait_warning_share
+    if share is None or outcome.stored is None:
+        return None
+    try:
+        text = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        text = None
+    contents = read_store(store)
+    if text is None or contents.unreadable:
+        logger.warning(VERIFICATION_WARNING_UNAVAILABLE_LOG)
+        return None
+    wait = unit_figures(unit.id, contents, read_unit_markers(text, contents)).wait_seconds + outcome.waited_seconds
+    elapsed = elapsed_seconds(_first_audit_in_progress_ts(text, unit.id), datetime.now(UTC))
+    return budget_warning(unit.id, wait, elapsed, share)
+
+
 def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _RunVerificationArgs, command: str) -> int:
     """Get the record of ``request``, print it, mark the unit and return the exit code of ``command``.
 
@@ -5018,7 +5079,8 @@ def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _Run
         print(f"ERROR: {exc}", file=sys.stderr)
         return VERIFICATION_EXIT_FAIL
     tier = args.tier if resolution is None else resolution.request.tier
-    _print_verification_block(outcome, unit.id, tier, store, command, resolution)
+    warning = _suite_wait_warning(unit, store, outcome) if command == "run-verification" else None
+    _print_verification_block(outcome, unit.id, tier, store, command, resolution, warning=warning)
     if outcome.stored is None:
         return VERIFICATION_EXIT_RUNNING
     record = outcome.stored.record
@@ -5076,6 +5138,79 @@ def cmd_run_verification(*argv: str) -> int:
     unit, request = prepared
     with raise_on_termination():
         return _serve_verification(unit, request, args, "run-verification")
+
+
+@dataclass(frozen=True)
+class _VerificationRunsArgs:
+    repo: str | None
+    unit: str | None
+
+
+def _parse_verification_runs_argv(argv: tuple[str, ...]) -> _VerificationRunsArgs:
+    """Read the arguments of ``verification-runs``: ``--repo <org/repo>`` and ``--unit <id>``, the last of each wins.
+
+    Raises:
+        ValueError: A flag is unknown, a flag has no value, or a positional argument was given; the message says which.
+    """
+    values: dict[str, str] = {}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("--repo", "--unit"):
+            if not args:
+                raise ValueError(f"{arg} requires a value")
+            values[arg] = args.pop(0)
+        elif arg.startswith("-"):
+            raise ValueError(f"unknown flag for 'verification-runs': {arg!r}")
+        else:
+            raise ValueError(f"verification-runs takes no positional argument, got {arg!r}")
+    return _VerificationRunsArgs(repo=values.get("--repo"), unit=values.get("--unit"))
+
+
+def cmd_verification_runs(*argv: str) -> int:
+    """List every verification record and every cached answer: ``verification-runs [--repo <org/repo>] [--unit <id>]``.
+
+    One line per record (provenance ``ran``, or ``aborted`` for an aborted one) and one per cached answer that a
+    unit's comments hold (provenance ``cached``), oldest first by the UTC minute, records before cached answers inside
+    a minute. A line holds fixed fields only; ``unit`` and ``repo`` are JSON strings. ``--repo`` and ``--unit`` are
+    exact matches on those two fields, and the unit is not looked up (``git-ops`` is the label of the commit check).
+    A key directory that cannot be read is skipped and counted on standard error. See ``docs/verification.md``.
+
+    Returns 0 when it listed, also when nothing matched; 1 when verification is not enabled for the repo given, or for
+    any repo, or when the backlog index cannot be read; 2 when the arguments are wrong, with the usage line on
+    standard error. The arguments are read first, whether verification is enabled or not.
+    """
+    try:
+        args = _parse_verification_runs_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {VERIFICATION_LISTING_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    enabled = enabled_repos(RUNTIME_CONFIG)
+    if not enabled:
+        print(f"ERROR: {VERIFICATION_NOT_ENABLED_ANYWHERE}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    if args.repo is not None and args.repo not in enabled:
+        print(f"ERROR: {VERIFICATION_NOT_ENABLED_TEMPLATE.format(repo=args.repo)}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    try:
+        units = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX).parse_index()
+    except (FileNotFoundError, ValueError) as exc:
+        exit_with_index_error("verification-runs", BACKLOG_INDEX, exc)
+    contents = read_store(RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME))
+    markers = {}
+    for unit in units:
+        if args.unit is not None and unit.id != args.unit:
+            continue
+        try:
+            text = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        markers[unit.id] = read_unit_markers(text, contents)
+    for line in listing_lines(contents, markers, repo=args.repo, unit=args.unit):
+        print(line)
+    if contents.unreadable:
+        print(VERIFICATION_UNREADABLE_WARNING_TEMPLATE.format(count=contents.unreadable), file=sys.stderr)
+    return VERIFICATION_EXIT_PASS
 
 
 def _verification_field(unit: WorkUnit, canonical_repo: str, repo_path: Path) -> dict[str, Any] | None:
@@ -14741,6 +14876,21 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         "for --tier fast it also prints tier_requested, reason and, for a fallback, fallback.\n"
         "Exit 0 pass; 1 fail, refused, or no argument at all; 2 bad arguments; 3 aborted; "
         "4 another run was still going.\n"
+        "With verification.suite_wait_warning_share set, one warning line is printed before the log tail when the "
+        "suite wait of the unit is over that share of its elapsed time.\n"
+        f"{VERIFICATION_AUDIT_CLAUSE}",
+    ),
+    "verification-runs": (
+        cmd_verification_runs,
+        0,
+        "List the verification records and cached answers: "
+        f"{VERIFICATION_LISTING_USAGE.removeprefix('usage: ')}\n"
+        "  --repo R      only the lines of this repository (an exact match)\n"
+        "  --unit U      only the lines of this unit, or of the commit check's label git-ops (an exact match)\n"
+        "One line per record (provenance ran, or aborted) and per cached answer in a unit's comments (provenance "
+        "cached), oldest first by the UTC minute.\n"
+        "Exit 0 listed, also when nothing matched; 1 verification is not enabled for the repo or for any repo, or the "
+        "backlog cannot be read; 2 bad arguments.\n"
         f"{VERIFICATION_AUDIT_CLAUSE}",
     ),
     "tdd-gate": (
@@ -14908,6 +15058,8 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         # Spec 2: --tier <tier> and --no-cache are flags, not positionals.
         "run-verification",
         "run-tests",
+        # Spec 2: --repo <org/repo> and --unit <id> are flags, not positionals.
+        "verification-runs",
     }
 )
 

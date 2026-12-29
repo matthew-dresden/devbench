@@ -12,6 +12,7 @@ import json
 import re
 from collections.abc import Iterator
 from dataclasses import fields
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,8 @@ import yaml
 
 from devbench import cli, constants
 from devbench.config_loader import VerificationConfig, VerificationTierConfig, load_runtime_config
-from devbench.verification import lookup, policy, state
+from devbench.verification import canary as canary_module
+from devbench.verification import lookup, policy, state, stats
 from devbench.verification.key import KeyComponents
 from devbench.verification.store import VerificationRecord
 
@@ -152,6 +154,8 @@ def test_the_yaml_reference_names_every_key_of_the_schema_and_no_other() -> None
         "key_files",
         "exclude",
         "escalate_paths",
+        "suite_wait_warning_share",
+        "canary_every_n_units",
         "repos",
     }
     assert used <= declared
@@ -167,6 +171,7 @@ def test_the_documented_example_loads(tmp_path: Path) -> None:
     assert verification.enabled is True
     assert sorted(verification.tiers) == list(constants.VERIFICATION_TIERS)
     assert sorted(verification.repos) == [CONFIGURED_REPO]
+    assert (verification.suite_wait_warning_share, verification.canary_every_n_units) == (0.5, 5)
 
 
 def test_the_commented_block_of_the_sample_config_loads(tmp_path: Path) -> None:
@@ -179,6 +184,7 @@ def test_the_commented_block_of_the_sample_config_loads(tmp_path: Path) -> None:
 
     assert verification.enabled is True
     assert verification.key_files == ("uv.lock",)
+    assert (verification.suite_wait_warning_share, verification.canary_every_n_units) == (0.5, 5)
 
 
 def test_the_fields_of_a_record_are_the_fields_the_page_lists() -> None:
@@ -365,7 +371,8 @@ def test_the_page_says_what_an_agent_can_and_cannot_do_with_the_marker_tag() -> 
 
 def test_the_page_says_with_the_feature_off_six_things_differ() -> None:
     assert (
-        "With the feature off, six things differ: `run-verification` is listed; `log-tdd`, `log-comment` and "
+        "With the feature off, six things differ: `run-verification` and `verification-runs` are listed; `log-tdd`, "
+        "`log-comment` and "
         f"`log-verdict` refuse text that contains `[{constants.VERIFICATION_MARKER_TAG}]`; `config-resolve` "
         "accepts `verification` and lists it among the valid fields; `run-tests` with more than one argument, which "
         "used to end in an uncaught error, now runs the tests (`--tier` and `--no-cache` are accepted and ignored) or "
@@ -481,6 +488,13 @@ def test_the_defaults_and_the_minimum_in_the_pages_are_those_of_the_code_and_the
     assert rows["key_files"][2] == f"`{list(defaults.key_files)}`".replace("'", "")
     assert rows["exclude"][2] == f"`{list(defaults.exclude)}`".replace("'", "")
     assert rows["escalate_paths"][2] == f"`{list(defaults.escalate_paths)}`".replace("'", "")
+    share = VERIFICATION_SCHEMA["properties"]["suite_wait_warning_share"]
+    canary = VERIFICATION_SCHEMA["properties"]["canary_every_n_units"]
+    assert (defaults.suite_wait_warning_share, defaults.canary_every_n_units) == (None, None)
+    assert (share["type"], share["exclusiveMinimum"], share["maximum"]) == ("number", 0, 1)
+    assert (canary["type"], canary["minimum"]) == ("integer", 1)
+    assert rows["suite_wait_warning_share"][1:3] == ["number above 0 and up to 1", "`none`"]
+    assert rows["canary_every_n_units"][1:3] == [f"integer >= {canary['minimum']}", "`none`"]
     assert rows[f"tiers.<{tiers}>.timeout_seconds"][1] == f"integer >= {minimum}"
     assert (select_row[1], select_row[2]) == (
         f"integer {select_minimum} to {select_maximum}",
@@ -1191,3 +1205,299 @@ def test_the_commit_section_says_a_fast_pass_does_not_count_and_the_record_row_n
 
     assert "A pass of the `fast` tier for the same tree is under another key and does not count" in commit
     assert "is labelled with a tier other than `full`" in table_rows(commit_section())["record"][2]
+
+
+FIGURES_HEADING = "## Figures and the listing"
+CANARY_HEADING = "## The canary"
+LISTING_HEADING = "### `verification-runs`"
+BOTH_PAGES = (PAGE, CLI_REFERENCE)
+
+
+def label(text: str) -> str:
+    return f"{text:<{constants.VERIFICATION_REPORT_LABEL_WIDTH}}"
+
+
+def report_example() -> list[str]:
+    """The example of the report in the pages, built from the templates with the example's numbers."""
+    totals = constants.VERIFICATION_REPORT_TOTALS_TEMPLATE.format(
+        runs=12,
+        hits=31,
+        answered=43,
+        rate=constants.VERIFICATION_REPORT_RATE_TEMPLATE.format(percent=72),
+        saved=184.5,
+        disagreements=1,
+        unreadable="",
+    )
+    entries = [
+        constants.VERIFICATION_REPORT_WARNING_ENTRY_TEMPLATE.format(
+            unit_id=unit, share_percent=share, elapsed_minutes=elapsed, limit_percent=50.0
+        )
+        for unit, share, elapsed in (("E1-F1-S1-T2", 62.5, 40.0), ("E1-F2-S1-T1", 80.0, 12.5))
+    ]
+    unit = constants.VERIFICATION_REPORT_PANEL_UNIT_TEMPLATE.format(
+        unit_id="E1-F1-S1-T2",
+        runs=3,
+        hits=5,
+        answered=8,
+        rate=constants.VERIFICATION_REPORT_RATE_TEMPLATE.format(percent=62),
+        wait=25.0,
+        saved=12.5,
+    )
+    commit = constants.VERIFICATION_REPORT_PANEL_COMMIT_TEMPLATE.format(
+        label=constants.VERIFICATION_COMMIT_CHECK_UNIT_ID, runs=2
+    )
+    return [
+        label(constants.VERIFICATION_REPORT_TOTALS_LABEL) + totals,
+        label(constants.VERIFICATION_REPORT_WARNING_LABEL) + "; ".join(entries),
+        constants.VERIFICATION_REPORT_PANEL_HEADING,
+        unit,
+        commit,
+    ]
+
+
+EXAMPLE_KEY = "7f3a7f3a7f3a"  # low entropy on purpose: the pages show a key that a scanner must not take for a secret
+
+
+def listing_example() -> list[str]:
+    ran = constants.VERIFICATION_LISTING_LINE_TEMPLATE.format(
+        when=datetime(2026, 12, 29, 10, 5, tzinfo=UTC).strftime(constants.VERIFICATION_LISTING_TIME_FORMAT),
+        provenance=constants.VERIFICATION_PROVENANCE_RAN,
+        tier="full",
+        result="pass",
+        key=EXAMPLE_KEY,
+        sequence=f"{1:0{constants.VERIFICATION_SEQUENCE_WIDTH}d}",
+        duration=412.8,
+        abort_reason=constants.VERIFICATION_LISTING_NONE,
+        disagreement="false",
+        unit='"E1-F1-S1-T2"',
+        repo='"org/repo"',
+    )
+    cached = constants.VERIFICATION_LISTING_LINE_TEMPLATE.format(
+        when=datetime(2026, 12, 29, 10, 31, tzinfo=UTC).strftime(constants.VERIFICATION_LISTING_TIME_FORMAT),
+        provenance=constants.VERIFICATION_PROVENANCE_CACHED,
+        tier="full",
+        result="pass",
+        key=EXAMPLE_KEY,
+        sequence=constants.VERIFICATION_LISTING_NONE,
+        duration=412.8,
+        abort_reason=constants.VERIFICATION_LISTING_NONE,
+        disagreement=constants.VERIFICATION_LISTING_NONE,
+        unit='"E1-F1-S1-T3"',
+        repo='"org/repo"',
+    )
+    return [ran, cached]
+
+
+def test_the_two_new_sections_exist_and_the_contents_list_links_them_after_the_commit_section() -> None:
+    contents = [line for line in PAGE.splitlines() if line.startswith("- [")]
+    headings = [line for line in PAGE.splitlines() if line.startswith("## ")]
+
+    assert FIGURES_HEADING in headings and CANARY_HEADING in headings
+    assert [slug(FIGURES_HEADING), slug(CANARY_HEADING)] == ["figures-and-the-listing", "the-canary"]
+    assert "- [Figures and the listing](#figures-and-the-listing)" in contents
+    assert "- [The canary](#the-canary)" in contents
+    assert contents.index("- [Figures and the listing](#figures-and-the-listing)") == (
+        contents.index("- [Before every commit](#before-every-commit)") + 1
+    )
+    audit_item = "- [Audit evidence, not tamper-proof](#audit-evidence-not-tamper-proof)"
+    assert contents.index("- [The canary](#the-canary)") == contents.index(audit_item) - 1
+    assert headings.index(FIGURES_HEADING) == headings.index(COMMIT_HEADING) + 1
+    assert headings.index(CANARY_HEADING) == headings.index(FIGURES_HEADING) + 1
+
+
+def test_the_commit_section_links_the_canary_in_one_sentence_after_the_numbered_list() -> None:
+    commit = one_line(commit_section())
+
+    assert (
+        "With `canary_every_n_units` set, one check in N runs the full tier again before it decides; "
+        "see [The canary](#the-canary)."
+    ) in commit
+    assert commit.index("([how long a caller waits]") < commit.index("see [The canary](#the-canary)")
+    assert commit.index("see [The canary](#the-canary)") < commit.index("At `git-ops-finalize` the check also runs")
+
+
+def test_the_report_rows_and_the_panel_in_the_pages_are_the_templates() -> None:
+    for text in BOTH_PAGES:
+        for example in report_example():
+            assert example in text
+    assert constants.VERIFICATION_REPORT_LABEL_WIDTH == 26
+    assert constants.VERIFICATION_REPORT_UNREADABLE_TEMPLATE.format(count="<n>") in PAGE
+
+
+def test_the_listing_lines_in_the_pages_are_the_template_with_the_provenance_words_of_the_constants() -> None:
+    assert (
+        constants.VERIFICATION_PROVENANCE_RAN,
+        constants.VERIFICATION_PROVENANCE_CACHED,
+        constants.VERIFICATION_PROVENANCE_ABORTED,
+    ) == ("ran", "cached", "aborted")
+    for text in BOTH_PAGES:
+        for line in listing_example():
+            assert line in text
+    figures = one_line(section(PAGE, FIGURES_HEADING))
+    for word in ("ran", "aborted", "cached"):
+        assert f"`{word}`" in figures
+    assert constants.VERIFICATION_UNREADABLE_WARNING_TEMPLATE.format(count="<n>") in PAGE
+    assert constants.VERIFICATION_UNREADABLE_WARNING_TEMPLATE.format(count="<n>") in CLI_REFERENCE
+
+
+def test_the_listing_entry_has_the_usage_the_flags_of_the_parser_and_the_exit_codes_of_the_constants() -> None:
+    entry = section(CLI_REFERENCE, LISTING_HEADING)
+    usage = constants.VERIFICATION_LISTING_USAGE.removeprefix("usage: ")
+    documented = {int(code): text for code, text in re.findall(r"^- \*\*(\d)\*\* -- (.*)$", entry, re.MULTILINE)}
+    parsed = set(re.findall(r'"(--[a-z-]+)"', inspect.getsource(cli._parse_verification_runs_argv)))
+
+    assert f"uv run devbench {usage}" in entry
+    assert usage in cli._COMMANDS["verification-runs"][2].splitlines()[0]
+    assert set(re.findall(FLAG, entry)) == parsed == {"--repo", "--unit"}
+    assert sorted(documented) == [
+        constants.VERIFICATION_EXIT_PASS,
+        constants.VERIFICATION_EXIT_FAIL,
+        constants.VERIFICATION_EXIT_USAGE,
+    ]
+    assert f"`ERROR: {constants.VERIFICATION_NOT_ENABLED_ANYWHERE}`" in documented[constants.VERIFICATION_EXIT_FAIL]
+    assert (
+        f"`ERROR: {constants.VERIFICATION_NOT_ENABLED_TEMPLATE.format(repo='<repo>')}`"
+        in documented[constants.VERIFICATION_EXIT_FAIL]
+    )
+    assert "(verification.md#figures-and-the-listing)" in entry
+    assert "--repo" not in section(CLI_REFERENCE, CLI_HEADING)
+    assert "--unit" not in section(CLI_REFERENCE, CLI_HEADING)
+
+
+def test_the_run_verification_entry_and_the_report_entry_say_when_the_warning_and_the_rows_appear() -> None:
+    entry = one_line(section(CLI_REFERENCE, CLI_HEADING))
+    report = one_line(section(CLI_REFERENCE, "### `report`"))
+    warning = constants.VERIFICATION_BUDGET_WARNING_TEMPLATE.format(
+        unit_id="E1-F1-S1-T2", share_percent=62.5, wait_minutes=25.0, elapsed_minutes=40.0, limit_percent=50.0
+    )
+
+    assert "The line, with example numbers:" in entry
+    assert warning in section(CLI_REFERENCE, CLI_HEADING).splitlines()
+    assert "With `suite_wait_warning_share` set, it prints one `warning:` line before the log tail" in entry
+    assert "(verification.md#figures-and-the-listing)" in entry
+    assert "**Verification totals row:**" in report and "**Suite wait row:**" in report
+    assert "**Verification panel:**" in report
+    assert "Absent under `--since`" in report
+
+
+def test_the_git_ops_entry_says_one_check_in_n_runs_the_full_tier_again_and_links_the_canary() -> None:
+    entry = one_line(section(CLI_REFERENCE, "### `git-ops`"))
+
+    assert (
+        "With `canary_every_n_units` set, one check in N runs the full tier again before it decides; "
+        "see [The canary](verification.md#the-canary)."
+    ) in entry
+
+
+def test_the_canary_section_names_the_files_the_tags_their_formats_and_the_notes_of_the_constants() -> None:
+    canary = one_line(section(PAGE, CANARY_HEADING))
+    defect = constants.VERIFICATION_CANARY_DEFECT_LOG_FORMAT.replace("%d", "<n>") % (
+        constants.VERIFICATION_CANARY_DEFECT_TAG,
+        "<12 hex>",
+    )
+    note = constants.VERIFICATION_CANARY_NOTE_LOG_FORMAT % (constants.VERIFICATION_CANARY_NOTE_TAG, "<12 hex>", "")
+
+    assert f"`{defect}`" in canary
+    assert note.removesuffix("reason=") in canary
+    for reason in constants.VERIFICATION_CANARY_NOTE_REASONS:
+        assert f"reason={reason}" in canary
+    assert f"`{constants.VERIFICATION_CANARY_FILE_NAME}`" in canary
+    assert f"`{constants.VERIFICATION_CANARY_LOCK_FILE_NAME}`" in canary
+    assert f"`{constants.VERIFICATION_CANARY_FILE_NAME}.tmp`" in canary
+    assert (
+        f'{{"version": {constants.VERIFICATION_CANARY_STATE_VERSION}, "units_since_canary": <n>, "last_key"' in canary
+    )
+    assert f"not free within {constants.VERIFICATION_CANARY_LOCK_TIMEOUT_SECONDS} seconds" in canary
+    assert [line[:5] for line in section(PAGE, CANARY_HEADING).splitlines() if re.match(r"^\| [a-f] \|", line)] == [
+        f"| {case} |" for case in "abcdef"
+    ]
+
+
+def test_the_canary_files_are_the_names_the_code_writes_and_the_state_keys_are_the_ones_the_page_gives() -> None:
+    source = inspect.getsource(canary_module)
+    canary = one_line(section(PAGE, CANARY_HEADING))
+
+    assert constants.VERIFICATION_CANARY_FILE_NAME == "canary.json"
+    assert constants.VERIFICATION_CANARY_LOCK_FILE_NAME == "canary.lock"
+    for key in ("version", "units_since_canary", "last_key"):
+        assert f'"{key}"' in source
+        assert f'"{key}"' in canary
+
+
+def test_the_read_cap_and_the_provenance_of_the_bulk_readers_are_the_constants_in_the_page() -> None:
+    limits = one_line(section(PAGE, "## Limits"))
+
+    assert f"is read up to {constants.VERIFICATION_RECORD_READ_MAX_BYTES} bytes" in limits
+    assert "**Reading every record.**" in limits
+    assert "**The counter file.**" in limits
+    assert "**A forced run inside a commit.**" in limits
+
+
+def test_the_rate_in_the_totals_is_said_to_round_to_the_nearest_whole_percent_and_a_tie_to_the_even_number() -> None:
+    figures = one_line(section(PAGE, FIGURES_HEADING))
+
+    assert (
+        "The rate in brackets is the share of the answers that were cache hits, rounded to the nearest whole percent "
+        "(a tie goes to the even number: 5 of 8 is 62%), and is left out when nothing was answered."
+    ) in figures
+    assert stats.hit_percent(5, 8) == 62
+    assert stats.hit_percent(3, 8) == 38
+
+
+def test_the_canary_section_links_what_a_result_means_and_names_the_temporary_file_in_its_table_and_limits() -> None:
+    canary = section(PAGE, CANARY_HEADING)
+    (case_e,) = [line for line in canary.splitlines() if line.startswith("| e |")]
+    temporary = f"`{constants.VERIFICATION_CANARY_FILE_NAME}.tmp`"
+    counter = bullet(section(PAGE, "## Limits"), "- **The counter file.**")
+
+    assert "(#what-a-result-means)" in canary
+    assert slug("## What a result means") == "what-a-result-means"
+    assert temporary in case_e
+    assert temporary in counter
+
+
+def test_the_limits_say_that_the_snapshot_pays_the_read_of_every_record_and_the_listings_read_every_unit() -> None:
+    reading = bullet(section(PAGE, "## Limits"), "- **Reading every record.**")
+
+    assert "`write-snapshot` renders the report once per orchestrator iteration and pays it each time" in reading
+    assert "also read every unit file they show" in reading
+    assert "the warning reads the unit's own file" in reading
+
+
+def test_the_two_keys_have_the_bounds_the_pages_give_and_the_sample_comment_states_them() -> None:
+    share = VERIFICATION_SCHEMA["properties"]["suite_wait_warning_share"]
+    canary = VERIFICATION_SCHEMA["properties"]["canary_every_n_units"]
+    defaults = VerificationConfig()
+    yaml_section = one_line(section(YAML_REFERENCE, YAML_HEADING))
+    rows = table_rows(section(YAML_REFERENCE, YAML_HEADING))
+
+    assert (share["exclusiveMinimum"], share["maximum"], canary["minimum"]) == (0, 1, 1)
+    assert (defaults.suite_wait_warning_share, defaults.canary_every_n_units) == (None, None)
+    assert "a number above 0 and up to 1, project level only" in SAMPLE_CONFIG
+    assert "an integer from 1, project level only" in SAMPLE_CONFIG
+    for name in ("suite_wait_warning_share", "canary_every_n_units"):
+        assert rows[name][3].startswith("Project level only.")
+        assert f"{name}:" in yaml_section
+        assert f"{name}: " in SAMPLE_CONFIG
+    assert "(verification.md#figures-and-the-listing)" in rows["suite_wait_warning_share"][3]
+    assert "(verification.md#the-canary)" in rows["canary_every_n_units"][3]
+    assert "suite_wait_warning_share" not in rows["repos.<org/repo>"][3]
+    assert "canary_every_n_units" not in rows["repos.<org/repo>"][3]
+
+
+def test_the_two_keys_are_project_level_only_in_the_schema() -> None:
+    repos = json.dumps(VERIFICATION_SCHEMA["properties"]["repos"])
+    names = ("suite_wait_warning_share", "canary_every_n_units")
+
+    assert set(names) <= set(VERIFICATION_SCHEMA["properties"])
+    assert [name for name in names if name in repos] == []
+    for definition in VERIFICATION_SCHEMA["definitions"].values():
+        assert set(names).isdisjoint(definition.get("properties", {}))
+
+
+def test_the_six_differences_of_the_opening_hold_the_new_command_and_none_of_the_feature_words() -> None:
+    opening = PAGE.split("- [Configuration](#configuration)")[0]
+
+    assert "`run-verification` and `verification-runs` are listed" in opening
+    for word in ("commit", "check", "select", "escalate", "guidance", "placeholder", "canary", "report"):
+        assert word not in opening

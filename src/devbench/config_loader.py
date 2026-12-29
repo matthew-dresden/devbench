@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -780,6 +781,11 @@ class VerificationConfig:
         repos: Per-repo overrides keyed ``org/repo``.
         escalate_paths: Git pathspec globs, relative to the repository root; a changed path that matches one makes a
             request for the ``fast`` tier run the ``full`` tier instead.
+        suite_wait_warning_share: A number above 0 and up to 1, project level only: the share of a unit's elapsed time
+            that its callers may spend waiting for verification runs before ``report`` lists the unit and
+            ``run-verification`` warns. ``None`` means no warning.
+        canary_every_n_units: An integer from 1, project level only: every this many code states that the check before
+            a commit looks at, one that already has a passing record is verified again. ``None`` means no canary.
     """
 
     enabled: bool = False
@@ -788,6 +794,8 @@ class VerificationConfig:
     exclude: tuple[str, ...] = ()
     repos: dict[str, VerificationRepoConfig] = field(default_factory=dict)
     escalate_paths: tuple[str, ...] = ()
+    suite_wait_warning_share: float | None = None
+    canary_every_n_units: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1389,25 @@ def _parse_verification_repo(path: Path, repo: str, raw: Mapping[str, Any]) -> V
     )
 
 
+def _parse_verification_share(path: Path, raw: Mapping[str, Any]) -> float | None:
+    """The ``suite_wait_warning_share`` of ``raw`` (already schema-validated), or ``None`` when it is absent.
+
+    The schema bounds the share above 0 and up to 1, which a NaN passes because every comparison with it is false.
+
+    Raises:
+        ValueError: The share is not a finite number.
+    """
+    if "suite_wait_warning_share" not in raw:
+        return None
+    share = float(raw["suite_wait_warning_share"])
+    if not math.isfinite(share):
+        raise ValueError(
+            f"Config file '{path}': verification.suite_wait_warning_share must be a number above 0 and up to 1, "
+            f"not {share}."
+        )
+    return share
+
+
 def _parse_verification_config(
     path: Path, raw: Mapping[str, Any], repos: Mapping[str, RepoConfig]
 ) -> VerificationConfig:
@@ -1399,6 +1426,8 @@ def _parse_verification_config(
             repo: _parse_verification_repo(path, repo, repo_raw) for repo, repo_raw in (raw.get("repos") or {}).items()
         },
         escalate_paths=tuple(raw.get("escalate_paths") or []),
+        suite_wait_warning_share=_parse_verification_share(path, raw),
+        canary_every_n_units=int(raw["canary_every_n_units"]) if "canary_every_n_units" in raw else None,
     )
     for repo in repos:
         effective = _resolve_effective_verification(repo, config)

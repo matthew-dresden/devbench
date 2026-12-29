@@ -35,6 +35,10 @@ UNIT_ID = "EX-F1-S1-T1"
 REPO = "org/repo-a"
 CHECKOUT_DIRECTORY = "repo-a"
 WORKSPACE_PLACEHOLDER = "<workspace>"
+# A report heads each window column with the time that window starts, which is the time of the rendering when the
+# workspace has no log; the renderings below hold this placeholder, of the same width, instead.
+WINDOW_START = re.compile(r"\b(All-time|Session|This run) \d\d-\d\d \d\d:\d\d\b")
+WINDOW_START_PLACEHOLDER = "MM-DD hh:mm"
 COMMANDS_WITH_HELP = (
     "run-tests",
     "read-unit",
@@ -227,6 +231,32 @@ def _render_static(argv: Sequence[str]) -> str:
     return cli_in_process(argv).render()
 
 
+def without_window_start(text: str) -> str:
+    """``text`` with the time that heads each column of a report replaced by its placeholder, and nothing else."""
+    return WINDOW_START.sub(rf"\1 {WINDOW_START_PLACEHOLDER}", text)
+
+
+def render_report_once() -> str:
+    """``report --once`` in a fresh workspace: one unit in progress, no orchestrator log yet."""
+    return without_window_start(render_in_workspace(["report", "--once"]))
+
+
+def stored_snapshot_text(workspace: Workspace) -> str:
+    """The report that ``write-snapshot`` stored in ``workspace``, in the form of its golden."""
+    stored = json.loads((workspace.root / ".devbench" / "report-snapshot.json").read_text(encoding="utf-8"))
+    return without_window_start(stored["report_text"].replace(str(workspace.root), WORKSPACE_PLACEHOLDER)) + "\n"
+
+
+def render_report_snapshot() -> str:
+    """The text that ``write-snapshot`` stores for a fresh workspace, which the command gives an empty log."""
+    with tempfile.TemporaryDirectory() as raw:
+        workspace = build_workspace(Path(raw).resolve())
+        written = workspace.run("write-snapshot")
+        if written.exit_code != 0:
+            raise RuntimeError(f"write-snapshot exited {written.exit_code}: {written.stderr}")
+        return stored_snapshot_text(workspace)
+
+
 GIT_OPS_MANIFEST_PATH = "src/app.py"
 GIT_OPS_UNIT_BRANCH = f"backlog/{UNIT_ID.lower()}"
 GIT_OPS_SHARED_BRANCH = "feat/combined"
@@ -411,6 +441,8 @@ RENDERERS: dict[str, Callable[[], str]] = {
         for state in _ORIGIN_STATES
     },
     "git-ops-deferred.txt": render_deferred_git_ops,
+    "report-once.txt": render_report_once,
+    "report-snapshot.txt": render_report_snapshot,
 }
 
 

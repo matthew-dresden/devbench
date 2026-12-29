@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import textwrap
 from pathlib import Path
@@ -96,7 +97,6 @@ def test_schema_accepts_the_documented_section(tmp_path: Path) -> None:
     [
         "verification:\n  bogus: 1\n",
         "verification:\n  select: make selected\n",
-        "verification:\n  canary_every_n_units: 3\n",
         "verification:\n  tiers:\n    bogus:\n      commands: [make test]\n",
         "verification:\n  tiers:\n    full:\n      commands: [make test]\n      bogus: 1\n",
         "verification:\n  tiers:\n    fast:\n      commands: [make lint]\n      select_timeout: 5\n",
@@ -112,7 +112,6 @@ def test_schema_accepts_the_documented_section(tmp_path: Path) -> None:
     ids=[
         "section",
         "select-outside-a-tier",
-        "canary-before-its-phase",
         "tier-name",
         "tier-key",
         "fast-tier-misspelt-timeout",
@@ -617,3 +616,105 @@ def test_a_placeholder_command_with_no_select_loads_because_the_run_falls_back(t
     declared = load(tmp_path, section).verification.tiers["fast"]
 
     assert (declared.commands, declared.select) == (("check {selected}",), None)
+
+
+SHARE = "suite_wait_warning_share"
+CANARY = "canary_every_n_units"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "loaded"),
+    [
+        (SHARE, "0.5", 0.5),
+        (SHARE, "1", 1.0),
+        (SHARE, "0.01", 0.01),
+        (CANARY, "1", 1),
+        (CANARY, "5", 5),
+    ],
+    ids=["share-half", "share-one", "share-hundredth", "canary-every-unit", "canary-every-fifth"],
+)
+def test_the_two_project_settings_load_with_the_kind_of_their_key(
+    tmp_path: Path, key: str, value: str, loaded: float
+) -> None:
+    for enabled in ("true", "false"):
+        section = (
+            f"verification:\n  enabled: {enabled}\n  tiers:\n    full:\n      commands: [make test]\n  {key}: {value}\n"
+        )
+
+        found = getattr(load(tmp_path, section).verification, key)
+
+        assert found == loaded
+        assert type(found) is type(loaded)
+
+
+def test_the_two_project_settings_default_to_none_and_belong_to_the_project_section_only(tmp_path: Path) -> None:
+    declared = load(tmp_path, "verification:\n  tiers:\n    full:\n      commands: [make test]\n").verification
+
+    for found in (declared, load(tmp_path, "").verification, config_loader.VerificationConfig()):
+        assert (found.suite_wait_warning_share, found.canary_every_n_units) == (None, None)
+    effective = {field.name for field in dataclasses.fields(config_loader.EffectiveVerification)}
+    per_repo = {field.name for field in dataclasses.fields(config_loader.VerificationRepoConfig)}
+    assert {SHARE, CANARY}.isdisjoint(effective | per_repo)
+    assert {SHARE, CANARY} <= {field.name for field in dataclasses.fields(config_loader.VerificationConfig)}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (SHARE, "0"),
+        (SHARE, "-0.5"),
+        (SHARE, "1.5"),
+        (SHARE, "1.01"),
+        (SHARE, "half"),
+        (SHARE, "true"),
+        (CANARY, "0"),
+        (CANARY, "-1"),
+        (CANARY, "2.5"),
+        (CANARY, "'5'"),
+        (CANARY, "true"),
+    ],
+    ids=[
+        "share-zero",
+        "share-negative",
+        "share-over-one",
+        "share-just-over-one",
+        "share-text",
+        "share-boolean",
+        "canary-zero",
+        "canary-negative",
+        "canary-fraction",
+        "canary-text",
+        "canary-boolean",
+    ],
+)
+def test_the_schema_rejects_a_setting_outside_its_bounds_and_names_the_key(
+    tmp_path: Path, key: str, value: str
+) -> None:
+    with pytest.raises(ValueError, match="failed schema validation") as raised:
+        load(tmp_path, f"verification:\n  {key}: {value}\n")
+
+    assert key in str(raised.value)
+
+
+@pytest.mark.parametrize("key", [SHARE, CANARY])
+@pytest.mark.parametrize("place", ["repo-entry", "full-tier", "fast-tier"])
+def test_the_schema_rejects_a_project_setting_in_a_repo_entry_or_a_tier(tmp_path: Path, key: str, place: str) -> None:
+    value = "0.5" if key == SHARE else "5"
+    sections = {
+        "repo-entry": f"verification:\n  repos:\n    org/repo-a:\n      {key}: {value}\n",
+        "full-tier": f"verification:\n  tiers:\n    full:\n      commands: [make test]\n      {key}: {value}\n",
+        "fast-tier": f"verification:\n  tiers:\n    fast:\n      commands: [make lint]\n      {key}: {value}\n",
+    }
+
+    with pytest.raises(ValueError, match="failed schema validation"):
+        load(tmp_path, sections[place])
+
+
+@pytest.mark.parametrize(
+    "value", [".nan", ".inf", "-.inf"], ids=["share-nan", "share-infinity", "share-minus-infinity"]
+)
+def test_a_share_that_is_not_a_finite_number_is_refused_and_names_the_key(tmp_path: Path, value: str) -> None:
+    with pytest.raises(ValueError) as raised:
+        load(tmp_path, f"verification:\n  {SHARE}: {value}\n")
+
+    assert SHARE in str(raised.value)

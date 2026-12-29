@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields
@@ -30,6 +31,7 @@ from devbench.constants import (
     VERIFICATION_LOCK_FILE_NAME,
     VERIFICATION_LOG_SUFFIX,
     VERIFICATION_RECORD_FILE_MODE,
+    VERIFICATION_RECORD_READ_MAX_BYTES,
     VERIFICATION_RECORD_SUFFIX,
     VERIFICATION_RECORD_VERSION,
     VERIFICATION_RESULT_ABORTED,
@@ -46,6 +48,7 @@ _ATTEMPT_NAME = re.compile(
 )
 _TEMPORARY_PREFIX = ".record-"
 _TEMPORARY_SUFFIX = ".tmp"
+_KEY_DIRECTORY_NAME = re.compile(r"[0-9a-f]{64}")
 
 
 def _is_text(value: object) -> bool:
@@ -145,6 +148,18 @@ def _problems_of_kind(document: dict[str, Any], kinds: dict[str, tuple[Callable[
 
 class VerificationStoreError(RuntimeError):
     """A file in the store is corrupt or foreign, or a record could not be written."""
+
+
+# What reading a file or a line that a user of the machine can write may raise in a reader that must never end in a
+# traceback: a refused file or a file system error, text that is not JSON or not UTF-8, JSON nested deeper than the
+# interpreter reads, and a time or a number that no date or float can hold.
+UNTRUSTED_CONTENT_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    VerificationStoreError,
+)
 
 
 @dataclass(frozen=True)
@@ -258,6 +273,30 @@ class RunningMarker:
         return cls(**document)
 
 
+def read_bounded_text(path: Path) -> str:
+    """The text of the regular file at ``path``, read at most ``VERIFICATION_RECORD_READ_MAX_BYTES`` long.
+
+    The file is opened once, without blocking (a pipe with no writer is refused, not waited for) and without following
+    a link, and what is open must be a regular file, so a device, a pipe or a directory is never read.
+
+    Raises:
+        VerificationStoreError: The file cannot be opened, is not a regular file or is larger than the cap.
+        ValueError: The file is not UTF-8 text.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise VerificationStoreError(f"{path} could not be opened as a record file.") from exc
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise VerificationStoreError(f"{path} is not a regular file.")
+    with os.fdopen(descriptor, "rb") as handle:
+        data = handle.read(VERIFICATION_RECORD_READ_MAX_BYTES + 1)
+    if len(data) > VERIFICATION_RECORD_READ_MAX_BYTES:
+        raise VerificationStoreError(f"{path} is larger than {VERIFICATION_RECORD_READ_MAX_BYTES} bytes.")
+    return data.decode("utf-8")
+
+
 def decisive_record(records: Sequence[StoredRecord]) -> StoredRecord | None:
     """The newest record that passed or failed; an aborted record is never decisive and never overrides one."""
     for stored in reversed(records):
@@ -324,11 +363,35 @@ class RecordStore:
         numbers = [int(match[1]) for path in directory.iterdir() if (match := _ATTEMPT_NAME.fullmatch(path.name))]
         return max(numbers, default=0) + 1
 
-    def read_all(self, key: str) -> list[StoredRecord]:
-        """Every record of ``key``, oldest first.
+    def keys(self) -> list[str]:
+        """The names of the key directories of the records directory, sorted; every other entry is skipped.
+
+        A key directory is a directory (not a link to one) named by 64 lower-case hex digits, so the counter files of
+        the canary, temporary files and anything a user left there are never taken for one. A records directory that
+        does not exist holds none.
 
         Raises:
-            VerificationStoreError: A record file is corrupt or is not a record of this key.
+            OSError: The records directory exists but cannot be listed.
+        """
+        try:
+            with os.scandir(self._root) as entries:
+                return sorted(
+                    entry.name
+                    for entry in entries
+                    if _KEY_DIRECTORY_NAME.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+        except FileNotFoundError:
+            return []
+
+    def read_all(self, key: str, *, bounded: bool = False) -> list[StoredRecord]:
+        """Every record of ``key``, oldest first.
+
+        With ``bounded`` each record file is read as :func:`read_bounded_text` reads it, which is how a reader that must
+        never hang reads a directory that a user can write to.
+
+        Raises:
+            VerificationStoreError: A record file is corrupt or is not a record of this key, or with ``bounded`` it is
+                not a regular file or is larger than the cap.
         """
         directory = self.key_dir(key)
         if not directory.is_dir():
@@ -339,7 +402,7 @@ class RecordStore:
             if match is None:
                 continue
             try:
-                document = json.loads(path.read_text(encoding="utf-8"))
+                document = json.loads(read_bounded_text(path) if bounded else path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise VerificationStoreError(f"{path} could not be read as JSON: {exc}.") from exc
             sequence = int(match[1])

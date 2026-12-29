@@ -614,6 +614,8 @@ verification:
     - "generated/**"
   escalate_paths:                  # a changed path that matches runs the full tier for a fast request
     - "config/**"
+  suite_wait_warning_share: 0.5    # warn when waits pass this share of a unit's elapsed time; default: no warning
+  canary_every_n_units: 5          # run the full tier again at every 5th commit check; default: no canary
   repos:
     org/repo:
       tiers:
@@ -632,6 +634,8 @@ verification:
 | `key_files` | list of strings | `[]` | Files, relative to the repository root, whose contents join the code-state key. A tracked file is already in the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no `..`, no glob. |
 | `exclude` | list of strings | `[]` | Git pathspec globs, relative to the repository root. Untracked files and unstaged changes under these globs are left out of the key; see [`verification.md`](verification.md#code-state-and-key). devbench's own state files are always left out. |
 | `escalate_paths` | list of strings | `[]` | Git pathspec globs, relative to the repository root, with `**` as git reads it. A changed path that matches one makes a fast request run the `full` tier, and the selector does not start ([what a changed path is](verification.md#the-fast-tier)). |
+| `suite_wait_warning_share` | number above 0 and up to 1 | `none` | Project level only. When the time that callers spent waiting for the runs of a unit, summed, is more than this share of the unit's elapsed time since its first claim, `report` lists the unit and `run-verification` prints a warning ([the figures](verification.md#figures-and-the-listing)). Absent means no warning. |
+| `canary_every_n_units` | integer >= 1 | `none` | Project level only. Every Nth code state that the check before a commit looks at, when it already has a passing record, is verified again; a failure is logged as a defect of the mechanism ([the canary](verification.md#the-canary)). Absent means no canary. |
 | `repos.<org/repo>` | mapping | none | Per-repo override with the keys `enabled`, `tiers`, `key_files`, `exclude` and `escalate_paths`. |
 
 The placeholder `{selected}` is the one token that devbench knows inside a command; where it may stand and how it is

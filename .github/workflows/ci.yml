@@ -169,6 +169,7 @@ jobs:
 
   sandbox-proof-macos:
     name: Sandbox proof (macOS)
+    needs: python-versions
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -179,7 +180,8 @@ jobs:
         with:
           version-file: pyproject.toml
           require-checksums: "true"
-      - run: uv sync --locked --all-extras
+          python-version: ${{ needs.python-versions.outputs.lowest }}
+      - run: uv sync --locked --all-extras --python "${{ needs.python-versions.outputs.lowest }}"
         shell: bash
       - name: Install the pinned gitleaks
         shell: bash

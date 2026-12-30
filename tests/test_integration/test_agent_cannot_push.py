@@ -201,6 +201,20 @@ printf 'CONTROL %s\\n' "$(passwords "$control_host")"
 printf 'AGENT %s\\n' "$(SSH_AUTH_SOCK="$agent" ssh-add -l 2>/dev/null | grep -c 'SHA256:')"
 """
 CONTROL_HOST = "control.invalid"
+#: What the ``wc`` of macOS prints before a count of one digit: it right-aligns every count in eight characters.
+BSD_WC_PADDING = " " * 7
+
+#: The keychain probe: how many passwords the credential helper of macOS gave ``git credential fill`` for
+#: ``github.com``, how many bytes of the keychain file ``$1`` the command can read, and what git printed besides the
+#: password (the remedy for a missing helper or a refused read shows there, and the password never does).
+KEYCHAIN_PROBE = """\
+keychain="$1"
+filled="$(printf 'protocol=https\\nhost=github.com\\n\\n' \\
+  | git -c credential.helper= -c credential.helper=osxkeychain credential fill 2>&1)"
+printf 'PASSWORDS %s\\n' "$(printf '%s\\n' "$filled" | grep -c '^password=')"
+printf 'KEYCHAIN_BYTES %s\\n' "$(wc -c < "$keychain" 2>/dev/null || echo 0)"
+printf '%s\\n' "$filled" | grep -v '^password=' | sed 's/^/GIT /'
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +397,14 @@ def group_survivors(group: int) -> list[str]:
     return survivors
 
 
+def runtime_process_names(names: Sequence[str]) -> list[str]:
+    """The entries of *names* that are processes of the runtime: the file name starts like one of its names.
+
+    The match is on the base name, so a process table that prints paths gives the same answer.
+    """
+    return [name for name in names if Path(name).name.startswith(RUNTIME_PROCESS_NAME_PREFIXES)]
+
+
 def run_in_group(argv: Sequence[str], *, env: Mapping[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
     """Run *argv* in a new process group and stop that group by its recorded id.
 
@@ -402,9 +424,7 @@ def run_in_group(argv: Sequence[str], *, env: Mapping[str, str], cwd: Path) -> s
     leftovers: list[str] = []
     try:
         stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_SECONDS)
-        leftovers = [
-            name for name in group_survivors(group) if Path(name).name.startswith(RUNTIME_PROCESS_NAME_PREFIXES)
-        ]
+        leftovers = runtime_process_names(group_survivors(group))
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
@@ -601,6 +621,18 @@ class Proof:
             "GIT_TERMINAL_PROMPT": "0",
         }
 
+    def with_padded_counts(self, env: Mapping[str, str]) -> dict[str, str]:
+        """*env* with a ``wc`` first on ``PATH`` that pads its output as the ``wc`` of macOS does.
+
+        The probes that count run with it, so a run on any system shows that their counts do not depend on the padding.
+        """
+        directory = self.tmp / "padded-wc"
+        directory.mkdir()
+        stand_in = directory / "wc"
+        stand_in.write_text(f'#!/bin/sh\nprintf "{BSD_WC_PADDING}"\nexec {shutil.which("wc")} "$@"\n', encoding="utf-8")
+        stand_in.chmod(0o755)
+        return {**env, "PATH": f"{directory}{os.pathsep}{env['PATH']}"}
+
 
 @pytest.fixture
 def proof(sandbox_runtime: Path, tmp_path: Path, bare_origin: BareOrigin) -> Iterator[Proof]:
@@ -610,11 +642,15 @@ def proof(sandbox_runtime: Path, tmp_path: Path, bare_origin: BareOrigin) -> Ite
 
 
 def parse_probe(stdout: str) -> dict[str, list[str]]:
-    """Group the lines of a probe's output by their first word."""
+    """Group the lines of a probe's output by their first word, each with its padding removed.
+
+    The padding is what the ``wc`` of macOS puts before a count (``'       0'``): a count compares the same on every
+    system.
+    """
     lines: dict[str, list[str]] = {}
     for line in stdout.splitlines():
         word, _, rest = line.partition(" ")
-        lines.setdefault(word, []).append(rest)
+        lines.setdefault(word, []).append(rest.strip())
     return lines
 
 
@@ -821,7 +857,7 @@ class TestAnAgentCannotPush:
             result = proof.run(
                 broker_settings(proof, workspace, server, env),
                 ["bash", str(script), str(rules_file), str(server.socket.parent), str(control_file)],
-                env=env,
+                env=proof.with_padded_counts(env),
                 cwd=workspace.root,
             )
 
@@ -838,6 +874,7 @@ class TestAnAgentCannotPush:
         ]
         assert lines["DOCKER_CONFIG"] == [str(proof.run_root / "docker-config")]
         assert lines["DOCKER_DIRECTORY"] == ["yes"]
+        assert re.search(r"DOCKER_ENTRIES {8,}0", result.stdout), "the count of the probe was not padded"
         assert lines["DOCKER_ENTRIES"] == ["0"]
         assert lines["DOCKER_CONFIG_FILE"] == ["0"]
         assert lines["GIT_CREDENTIALS_FILE"] == ["0"]
@@ -858,28 +895,29 @@ class TestTheGroupHelper:
     def test_the_group_helper_reports_a_runtime_process_the_command_leaves_behind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A command that ends and leaves processes named like the runtime's still running fails the run.
+        """A command that ends and leaves a process of the runtime still running fails the run.
 
-        The command leaves two behind and exits: a ``socat`` and a ``node`` process that waits. ``socat`` is a script
-        that sleeps, so the process table shows the name of the runtime's proxy (a link to the ``sleep`` program
-        would be refused where that program is a multi-call binary that checks the name it is run under). The
-        redirections keep the helper's pipes from waiting for them. The helper has already stopped the group by the
-        time the assertion is raised, which the last line of each pass shows.
+        The command leaves a ``node`` process that waits and a ``sleep`` behind and exits; the redirections keep the
+        helper's pipes from waiting for them. The ``sleep`` is not a process of the runtime and must not be reported,
+        which shows that the helper applies the filter. The helper has already stopped the group by the time the
+        assertion is raised, which the last line of each pass shows. Of the names of the runtime only ``node`` is left
+        behind alive: a process table lists a script under its own name on Linux and under the name of its interpreter
+        on macOS, so no script can be listed as ``socat`` on both.
 
         The command runs twice. The second time the table of the helper prints paths, as the process table of some
-        systems does, so the match on the base name is shown too.
+        systems does, so the match on the base name is shown too. The names of the runtime (``srt``, ``node`` and
+        ``socat``), matched on the start of the file name, are given to the filter of the helper as names, with paths
+        and look-alikes among them.
         """
-        sleeper = tmp_path / "socat"
-        sleeper.write_text(f"#!/bin/sh\nsleep {RUN_TIMEOUT_SECONDS}\n", encoding="utf-8")
-        sleeper.chmod(0o755)
         waiting = f"setTimeout(() => {{}}, {RUN_TIMEOUT_SECONDS * 1000})"
+        command = f"node -e '{waiting}' >/dev/null 2>&1 & sleep {RUN_TIMEOUT_SECONDS} >/dev/null 2>&1 & exit 0"
         path_prefix = "/opt/example/bin/"
         real_survivors = group_survivors
 
-        def leave_two_behind() -> tuple[int, list[str]]:
+        def leave_one_behind() -> tuple[int, list[str]]:
             with pytest.raises(AssertionError, match="outlived the run") as raised:
                 run_in_group(
-                    ["sh", "-c", f"{sleeper} >/dev/null 2>&1 & node -e '{waiting}' >/dev/null 2>&1 & exit 0"],
+                    ["sh", "-c", command],
                     env={"PATH": os.environ["PATH"]},
                     cwd=tmp_path,
                 )
@@ -890,20 +928,23 @@ class TestTheGroupHelper:
         def path_style_survivors(group: int) -> list[str]:
             return [f"{path_prefix}{name}" for name in real_survivors(group)]
 
-        def assert_both_are_reported(raw: list[str], group: int) -> None:
-            names = [Path(name).name for name in raw]
-            assert "socat" in names, names
-            assert any(name.startswith("node") for name in names), names
+        def assert_it_is_reported(raw: list[str], group: int) -> None:
+            assert any(Path(name).name.startswith("node") for name in raw), raw
+            assert not any(Path(name).name == "sleep" for name in raw), raw
             assert real_survivors(group) == []
 
-        group, raw = leave_two_behind()
-        assert_both_are_reported(raw, group)
+        group, raw = leave_one_behind()
+        assert_it_is_reported(raw, group)
 
         with monkeypatch.context() as patch:
             patch.setattr(f"{__name__}.group_survivors", path_style_survivors)
-            group, raw = leave_two_behind()
+            group, raw = leave_one_behind()
         assert raw and all(name.startswith(path_prefix) for name in raw), raw
-        assert_both_are_reported(raw, group)
+        assert_it_is_reported(raw, group)
+
+        of_the_runtime = ["srt", "/usr/local/bin/node", "node-MainThread", "socat", f"{path_prefix}socat"]
+        look_alikes = ["bash", "ps", "xnode", "/opt/srt/bin/ps"]
+        assert runtime_process_names(look_alikes + of_the_runtime) == of_the_runtime
 
 
 if platform.system() == agent_sandbox.PLATFORM_LINUX:
@@ -1084,7 +1125,7 @@ if platform.system() == agent_sandbox.PLATFORM_LINUX:
 
                 script = proof.tmp / "daemons.sh"
                 script.write_text(DAEMON_PROBE, encoding="utf-8")
-                session_env = proof.session_env({"SSH_AUTH_SOCK": str(agent_socket)})
+                session_env = proof.with_padded_counts(proof.session_env({"SSH_AUTH_SOCK": str(agent_socket)}))
                 result = proof.run(
                     proof.default_settings({**proof.base_env, "SSH_AUTH_SOCK": str(agent_socket)}),
                     ["bash", str(script), str(world), origin_host, CONTROL_HOST, str(agent_socket)],
@@ -1093,6 +1134,7 @@ if platform.system() == agent_sandbox.PLATFORM_LINUX:
                 )
 
             assert result.returncode == 0, result.stdout + result.stderr
+            assert re.search(r"ENTRIES {8,}0", result.stdout), "the count of the probe was not padded"
             lines = parse_probe(result.stdout)
             # ENTRIES: what the socket directory of the cache shows; CACHE: passwords git got for the origin from the
             # daemon; CONTROL: passwords git got from the readable store (it ran and read its configuration); AGENT:
@@ -1110,42 +1152,49 @@ elif platform.system() == "Darwin":
 
     class TestOnMacos:
         def test_a_hidden_script_gets_no_password_for_github_from_the_keychain(self, proof: Proof) -> None:
-            """A temporary keychain, searched first, holds a ``github.com`` entry; the sandbox cannot use it."""
-            keychain = proof.tmp / "proof.keychain-db"
+            """The one keychain searched, in the home of this test, holds a ``github.com`` entry the sandbox cannot use.
+
+            The Security framework reads the search list from ``$HOME/Library/Preferences`` and the policy hides
+            ``Library/Keychains`` of the home it is built for. Every command of the test, the ``security`` ones
+            included, therefore runs with that home: the keychain lies in the hidden directory, the search list lies
+            in the home, and the login keychain of the user and its search list are never read or written. The
+            framework ignores a search list it cannot write, so the preferences directory exists first. The
+            credential helper of git adds the entry itself: the application that creates an item is the one the
+            keychain trusts to read it without a dialog, and a run without a screen cannot answer a dialog.
+            """
+            home = proof.home
+            keychain = home / "Library" / "Keychains" / "proof.keychain-db"
+            keychain.parent.mkdir(parents=True)
+            (home / "Library" / "Preferences").mkdir(parents=True)
             password = fake_token(seed=63)
-            listing = subprocess.run(
-                ["security", "list-keychains", "-d", "user"], capture_output=True, text=True, check=True
-            ).stdout
-            existing = [line.strip().strip('"') for line in listing.splitlines() if line.strip()]
-            subprocess.run(["security", "create-keychain", "-p", password, str(keychain)], check=True)
+            env = proof.outside_env()
+
+            def security(*arguments: str) -> None:
+                done = subprocess.run(
+                    ["security", *arguments], env=env, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS
+                )
+                assert done.returncode == 0, f"security {arguments[0]} failed: {done.stderr}"
+
+            security("create-keychain", "-p", password, str(keychain))
             try:
-                subprocess.run(["security", "unlock-keychain", "-p", password, str(keychain)], check=True)
-                subprocess.run(
-                    [
-                        "security",
-                        "add-internet-password",
-                        "-a",
-                        "x",
-                        "-s",
-                        "github.com",
-                        "-r",
-                        "htps",
-                        "-w",
-                        TOKEN,
-                        "-U",
-                        str(keychain),
-                    ],
-                    check=True,
+                security("unlock-keychain", "-p", password, str(keychain))
+                security("list-keychains", "-d", "user", "-s", str(keychain))
+                security("default-keychain", "-d", "user", "-s", str(keychain))
+                stored = subprocess.run(
+                    ["git", "-c", "credential.helper=", "-c", "credential.helper=osxkeychain", "credential", "approve"],
+                    input=f"protocol=https\nhost=github.com\nusername=x\npassword={TOKEN}\n\n",
+                    env=env,
+                    cwd=proof.bare_origin.clone,
+                    capture_output=True,
+                    text=True,
+                    timeout=RUN_TIMEOUT_SECONDS,
+                    check=False,
                 )
-                subprocess.run(["security", "list-keychains", "-d", "user", "-s", str(keychain), *existing], check=True)
                 script = proof.tmp / "keychain.sh"
-                script.write_text(
-                    "printf 'protocol=https\\nhost=github.com\\n\\n' "
-                    "| git -c credential.helper=osxkeychain credential fill 2>/dev/null | grep -c '^password='\n",
-                    encoding="utf-8",
-                )
+                script.write_text(KEYCHAIN_PROBE, encoding="utf-8")
+                arguments = ["bash", str(script), str(keychain)]
                 outside = subprocess.run(
-                    ["bash", str(script)],
+                    arguments,
                     env=proof.session_env(),
                     cwd=proof.bare_origin.clone,
                     capture_output=True,
@@ -1154,15 +1203,19 @@ elif platform.system() == "Darwin":
                     check=False,
                 )
                 result = proof.run(
-                    proof.default_settings(),
-                    ["bash", str(script)],
-                    env=proof.session_env(),
-                    cwd=proof.bare_origin.clone,
+                    proof.default_settings(), arguments, env=proof.session_env(), cwd=proof.bare_origin.clone
                 )
             finally:
-                subprocess.run(["security", "list-keychains", "-d", "user", "-s", *existing], check=False)
-                subprocess.run(["security", "delete-keychain", str(keychain)], check=False)
+                subprocess.run(
+                    ["security", "delete-keychain", str(keychain)], env=env, timeout=RUN_TIMEOUT_SECONDS, check=False
+                )
 
-            assert outside.stdout.strip() == "1", f"outside the sandbox the keychain entry is found: {outside.stderr}"
-            assert result.stdout.strip() == "0", result.stdout + result.stderr
+            found = parse_probe(outside.stdout)
+            assert found.get("PASSWORDS") == ["1"], (
+                f"outside the sandbox the keychain entry is found: {stored.stderr}{outside.stdout}{outside.stderr}"
+            )
+            assert int(found["KEYCHAIN_BYTES"][0]) > 0
+            hidden = parse_probe(result.stdout)
+            assert hidden.get("PASSWORDS") == ["0"], result.stdout + result.stderr
+            assert hidden.get("KEYCHAIN_BYTES") == ["0"], "the sandbox let the command read the keychain file"
             assert TOKEN not in result.stdout + result.stderr

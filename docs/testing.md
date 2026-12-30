@@ -85,7 +85,16 @@ A copy is not a fresh commit: it starts from the template's index. A test that d
 uv run --locked pytest -m integration tests/test_integration/test_agent_cannot_push.py -q
 ```
 
-The proof fails, and never skips, when the runtime or a tool is missing, and the message names the fix. A Linux machine also needs a kernel that lets an unprivileged user make a user namespace: [Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux) says how to set it and keep it across a reboot, and in a container the setting is the host's. devbench changes none of it, so one Linux machine may need a change to its host before the proof can run. The proof runs in every `Tests` leg of CI, which installs the packages and the runtime and lifts the restriction, and in a macOS job. On macOS the keychain case uses a temporary keychain that the test creates, adds to the search list and removes when it ends.
+The proof fails, and never skips, when the runtime or a tool is missing, and the message names the fix. A Linux machine
+also needs a kernel that lets an unprivileged user make a user namespace:
+[Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux) says how to set it and keep it across a reboot, and in
+a container the setting is the host's. devbench changes none of it, so one Linux machine may need a change to its host
+before the proof can run. The proof runs in every `Tests` leg of CI, which installs the packages and the runtime and
+lifts the restriction, and in a macOS job. The macOS job takes its interpreter from the `python-versions` job, as the
+`Tests` legs do: it runs on the lowest supported Python (`make print-lowest-python`), because a newer interpreter can
+lack a wheel for a locked dependency on macOS. On macOS the keychain case uses a temporary keychain in the home
+directory of the test, which the test creates, makes the only keychain searched and deletes when it ends. The login
+keychain of the person who runs the proof and its search list are never read or changed.
 
 ## Measuring the gate
 

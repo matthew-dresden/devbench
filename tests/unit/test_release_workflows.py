@@ -194,6 +194,9 @@ USER_NAMESPACES_COMMANDS = (
 )
 # The actions the macOS proof job may use: no setup action for a language or tool runtime.
 MACOS_JOB_ACTIONS = {"actions/checkout", "astral-sh/setup-uv"}
+# The interpreter of the macOS proof job: the lowest supported version, from the output of the `python-versions` job.
+MACOS_JOB_PYTHON = "${{ needs.python-versions.outputs.lowest }}"
+MACOS_JOB_SYNC = f'uv sync --locked --all-extras --python "{MACOS_JOB_PYTHON}"'
 
 # Section 4.5 item 9: every ci.yml job except the duplicate-file guard installs uv with setup-uv.
 SETUP_UV_JOBS = tuple(job_id for job_id in CI_JOB_NAMES if job_id != "lint-no-duplicates")
@@ -1328,16 +1331,27 @@ def test_the_macos_proof_job_runs_checkout_setup_uv_sync_and_the_named_steps_in_
     assert labels == [
         "actions/checkout",
         "astral-sh/setup-uv",
-        "uv sync --locked --all-extras",
+        MACOS_JOB_SYNC,
         *MACOS_JOB_NAMED_STEPS,
     ]
 
 
-def test_the_macos_proof_job_uses_only_checkout_and_setup_uv_and_sets_no_python_version() -> None:
+def test_the_macos_proof_job_uses_only_checkout_and_setup_uv() -> None:
     job = _ci_job("sandbox-proof-macos")
     used = {str(step["uses"]).split("@")[0] for step in _steps(job) if "uses" in step}
     assert used == MACOS_JOB_ACTIONS
-    assert all("python-version" not in (step.get("with") or {}) for step in _steps_using(job, "astral-sh/setup-uv"))
+
+
+def test_the_macos_proof_job_selects_the_lowest_supported_python_as_the_tests_job_selects_its_own() -> None:
+    """The interpreter comes from the `python-versions` job, so the workflow names no version and the sync cannot
+    build a locked dependency from source for a newer interpreter that has no wheel for it."""
+    job = _ci_job("sandbox-proof-macos")
+    assert _needs(job) == ["python-versions"]
+    setup = _steps_using(job, "astral-sh/setup-uv")
+    assert len(setup) == 1
+    assert _squash((setup[0].get("with") or {}).get("python-version", "")) == MACOS_JOB_PYTHON
+    syncs = _commands(_runs(job), r"\buv\s+sync\b")
+    assert [_squash(sync) for sync in syncs] == [MACOS_JOB_SYNC]
 
 
 def test_the_macos_proof_job_installs_gitleaks_exactly_as_the_tests_job_does() -> None:

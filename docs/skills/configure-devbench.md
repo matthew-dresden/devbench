@@ -121,7 +121,10 @@ The skill walks through these sections, validating each before moving to the nex
     `fast_mode_multiplier`, `recent_pace_tasks`). Every rate defaults to the
     cited value in `sample-config.yaml` (issue #260, spec FR-3.6).
 17. **verification section** (optional) -- asks first whether to run each declared verification tier once per code state; the default is no, and a no writes nothing. A yes collects the tiers, `key_files`, `exclude`, `escalate_paths`, the two project-level keys and any per-repo override ([the keys](../devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state), [the feature](../verification.md)).
-18. **Final validation and write** -- assembles the YAML (emitting every
+18. **agent_sandbox section** (optional) -- asks whether tests in the target repositories write outside the workspace,
+    the checkouts, the temp directory and the tool caches; the default is none, and a blank answer writes nothing. A
+    path that overlaps a hidden location is refused by the loader ([the key](../devbench-yaml-reference.md#agent_sandbox----extra-writable-paths-for-agent-sessions)).
+19. **Final validation and write** -- assembles the YAML (emitting every
     remaining `RuntimeConfig` section at its built-in default, see
     "Full-default emission" above), runs the full `RuntimeConfig` round-trip
     equivalence check, then writes `backlog/config/devbench.yaml`.

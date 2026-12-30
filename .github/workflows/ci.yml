@@ -145,6 +145,19 @@ jobs:
         run: |
           make install-gitleaks GITLEAKS_DEST="$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install the sandbox packages
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+      - name: Allow unprivileged user namespaces for the sandbox proof
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --user --map-root-user true
+      - name: Install the pinned sandbox runtime
+        shell: bash
+        run: make install-sandbox-runtime
       - name: Tests with the 98% coverage gate (lowest supported version)
         if: matrix.python == needs.python-versions.outputs.lowest
         run: make test-coverage
@@ -153,6 +166,32 @@ jobs:
         if: matrix.python != needs.python-versions.outputs.lowest
         run: make test-unit
         shell: bash
+
+  sandbox-proof-macos:
+    name: Sandbox proof (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: pyproject.toml
+          require-checksums: "true"
+      - run: uv sync --locked --all-extras
+        shell: bash
+      - name: Install the pinned gitleaks
+        shell: bash
+        run: |
+          make install-gitleaks GITLEAKS_DEST="$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install the pinned sandbox runtime
+        shell: bash
+        run: make install-sandbox-runtime
+      - name: Sandbox proof
+        shell: bash
+        run: uv run --locked pytest -m integration tests/test_integration/test_agent_cannot_push.py -q
 
   workflow-lint:
     name: Workflow lint

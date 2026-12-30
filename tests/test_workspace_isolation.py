@@ -212,6 +212,46 @@ class TestConftestIsolatesPushBrokerState:
 
 
 @pytest.mark.unit
+class TestConftestNeutralisesTheAgentSandboxPreflight:
+    """Every test runs with the sandbox preflight and the credential sweep replaced by seams that report nothing.
+
+    Without this an in-process ``check`` or ``start`` test would depend on the machine's sandbox support and on what
+    its home directory holds. ``TestAgentSandboxPreflightNeutraliser`` in ``tests/test_cli.py`` pins the other half:
+    that the real commands go through the seams.
+    """
+
+    def test_the_fixture_applies_to_every_test_without_being_requested(self, request: pytest.FixtureRequest) -> None:
+        assert "_neutralise_agent_sandbox_preflight" in request.fixturenames
+
+    def test_the_sandbox_preflight_reports_nothing_even_where_the_tools_are_missing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench import cli
+
+        monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+        monkeypatch.setenv("PATH", str(tmp_path))
+
+        assert cli._sandbox_preflight_errors() == []
+
+    def test_the_credential_sweep_reports_nothing_and_starts_no_scan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench import cli, secret_scan
+
+        def _no_scan(**kwargs: object) -> None:
+            raise AssertionError("the sweep scanned under the suite-wide fixture")
+
+        monkeypatch.setattr(secret_scan, "sweep_agent_readable", _no_scan)
+
+        assert cli._credential_sweep_errors(cli.RUNTIME_CONFIG) == []
+
+    def test_the_policy_preparation_hands_back_empty_settings_for_the_run_directory_it_is_given(
+        self, tmp_path: Path
+    ) -> None:
+        from devbench import cli
+
+        assert cli._prepare_agent_sandbox(None, tmp_path) == cli._AgentSandboxRun(settings="{}", run_root=tmp_path)
+
+
+@pytest.mark.unit
 class TestAmbientPushBrokerStateCannotSteerTheSuite:
     def test_inherited_broker_state_and_token_are_overridden_not_adopted(self, tmp_path: Path) -> None:
         """Re-run the isolation assertions in a child pytest with every hostile ambient value exported.

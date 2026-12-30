@@ -26,7 +26,7 @@ MAKEFLAGS += --output-sync=target
 endif
 endif
 
-.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage test-coverage-combine validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version install-gitleaks print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
+.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage test-coverage-combine validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version install-gitleaks install-sandbox-runtime print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
 
 ## help: Show available targets
 help:
@@ -213,6 +213,13 @@ GITLEAKS_DEST ?= $(HOME)/.local/bin
 ## install-gitleaks: Install the pinned gitleaks release into GITLEAKS_DEST (default ~/.local/bin) after verifying its SHA-256
 install-gitleaks:
 	GITLEAKS_DEST="$(GITLEAKS_DEST)" ./scripts/install-gitleaks.sh
+
+## install-sandbox-runtime: Install the pinned sandbox runtime into .sandbox-runtime with npm (needs node and npm, no sudo)
+install-sandbox-runtime:
+	@command -v node >/dev/null || { echo "install-sandbox-runtime: node is not on PATH; install Node.js and run this again" >&2; exit 1; }
+	@command -v npm >/dev/null || { echo "install-sandbox-runtime: npm is not on PATH; install npm with Node.js and run this again" >&2; exit 1; }
+	version="$$(uv run --locked --quiet python tools/read_constant.py SANDBOX_RUNTIME_VERSION)" || exit 1; \
+	npm install --no-save --ignore-scripts --no-audit --no-fund --prefix .sandbox-runtime @anthropic-ai/sandbox-runtime@"$$version"
 
 ## print-python-versions: Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)
 print-python-versions:

@@ -9,11 +9,14 @@ Config value precedence:
 - YAML values override code defaults.  Environment variable overrides are applied
   by ``config.py``, not by this module.
 
-This module is parse/validate only -- it does not read environment variables.
+This module is parse/validate only -- it reads no environment variable to set a value.
 All env-var-driven defaults for operational parameters (timeouts, limits, model
 identifiers, region) are applied by ``config.py``.  Optional fields in the
 dataclasses default to ``None``; callers are responsible for substituting
-environment-driven values when ``None`` is encountered.
+environment-driven values when ``None`` is encountered.  The ``env`` mapping that
+``load_runtime_config`` receives is read only to find the workspace root and, for the
+``agent_sandbox.allow_write`` refusal rule, the home directory, the state home, the
+runtime directory and the token file.
 
 YAML schema::
 
@@ -55,6 +58,9 @@ YAML schema::
     git_ops:                             # optional -- git workflow settings
       update_submodule: false            # set true only when repos are git submodules of a parent repo
 
+    agent_sandbox:                       # optional -- extra writable paths for agent sessions
+      allow_write: []                    # absolute paths; a path over a hidden location is refused at load
+
 Example config file (``backlog/config/devbench.yaml``)::
 
     repos:
@@ -77,6 +83,7 @@ from typing import Any
 import jsonschema
 import yaml
 
+from devbench import agent_sandbox
 from devbench.constants import (
     ALL_REQUIRED_JUDGE_NAMES,
     ALLOWED_AGENT_MODEL_SHORT_NAMES,
@@ -154,6 +161,9 @@ def _load_per_judge_retries(raw_value: object) -> dict[str, int]:
 
 # Relative path from WORKSPACE_ROOT to the default config file location.
 DEFAULT_CONFIG_SUBPATH: str = "backlog/config/devbench.yaml"
+
+# An `agent_sandbox.allow_write` entry names one path: the runtime takes a path with any of these as a pattern.
+_ALLOW_WRITE_WILDCARD_CHARACTERS: str = "*?[]"
 
 # Load the JSON Schema once at module import time.
 _SCHEMA_PATH: Path = Path(__file__).parent / "config-schema.json"
@@ -809,6 +819,21 @@ class EffectiveVerification:
     escalate_paths: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class AgentSandboxConfig:
+    """Loaded from the ``agent_sandbox:`` YAML section: extra writable paths for agent sessions.
+
+    ``devbench start`` runs every agent session in an operating system sandbox with a fixed policy. This section only
+    adds writable paths; no key turns the sandbox off, makes a path readable or adds a socket or a domain.
+
+    Attributes:
+        allow_write: Absolute paths agent commands may write, in addition to the workspace, each repository checkout,
+            the temp directory and the tool caches. Each was checked at load against the hidden locations.
+    """
+
+    allow_write: tuple[str, ...] = ()
+
+
 def _parse_model_rates(model_id: str, raw: object, source: str) -> ModelRates:
     """Parse one ``report.models.<id>`` entry into a ``ModelRates``.
 
@@ -1440,6 +1465,43 @@ def _parse_verification_config(
     return config
 
 
+def _parse_agent_sandbox_config(path: Path, raw: Mapping[str, Any], env: Mapping[str, str]) -> AgentSandboxConfig:
+    """Build the ``agent_sandbox`` section (already schema-validated) and refuse a path over a protected location.
+
+    The home directory, the state home, the runtime directory and the token file come from *env*, falling back to the
+    real home directory only when ``HOME`` is unset. Nothing is read when no path is listed.
+
+    Raises:
+        ValueError: An ``allow_write`` entry is not an absolute path, holds a wildcard character (``*``, ``?``, ``[``
+            or ``]``), or equals, contains or lies inside a hidden location, the broker's state directory, a git
+            configuration file (``~/.gitconfig``, ``~/.config/git/config`` and the file under ``$XDG_CONFIG_HOME``) or
+            ``~/.ssh``. The checks run in that order, and the comparison ignores case on macOS.
+    """
+    entries: list[str] = raw.get("allow_write") or []
+    if not entries:
+        return AgentSandboxConfig()
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    for entry in entries:
+        if not entry or entry.startswith("~") or not Path(entry).is_absolute():
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' must be an absolute path "
+                "(no '~', no relative path, not empty)."
+            )
+        if any(character in entry for character in _ALLOW_WRITE_WILDCARD_CHARACTERS):
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' must not hold a wildcard "
+                "character (*, ?, [ or ])."
+            )
+        protected = agent_sandbox.refused_overlap(Path(entry), home, env)
+        if protected is not None:
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' overlaps the protected path "
+                f"'{protected}'. Choose a path outside the credential locations, the broker state directory, "
+                "the git configuration files and ~/.ssh."
+            )
+    return AgentSandboxConfig(allow_write=tuple(entries))
+
+
 @dataclass
 class RepoConfig:
     """Per-repository configuration.
@@ -1679,6 +1741,8 @@ class RuntimeConfig:
         verification: Run-each-tier-once-per-code-state settings, the fast tier's
             selector and escalation paths included. Off by default;
             an absent YAML block yields the disabled default.
+        agent_sandbox: Extra writable paths for agent sessions; an absent
+            YAML block yields none.
         allowed_orgs: List of permitted GitHub organisations.
         use_bedrock: Whether to route LLM calls through AWS Bedrock.
         bedrock_region: AWS region for Bedrock API calls.
@@ -1724,6 +1788,7 @@ class RuntimeConfig:
     debug: DebugConfig = field(default_factory=DebugConfig)
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     verification: VerificationConfig = field(default_factory=VerificationConfig)
+    agent_sandbox: AgentSandboxConfig = field(default_factory=AgentSandboxConfig)
     allowed_orgs: list[str] = field(default_factory=list)
     use_bedrock: bool = False
     bedrock_region: str | None = None
@@ -2026,14 +2091,16 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     """Load YAML at *path*, validate against JSON Schema, and return a ``RuntimeConfig``.
 
     Value precedence: YAML values override code defaults.  The ``_env`` argument
-    is accepted for API compatibility; this function does not read env vars.
+    supplies the workspace root and, for ``agent_sandbox.allow_write``, the home
+    directory, state home, runtime directory and token file that the refusal rule
+    protects; no other value is read from it.
 
     Optional fields not present in YAML are set to ``None``.  ``config.py``
     applies environment-variable-driven defaults for any ``None`` field.
 
     Args:
         path: Path to the YAML config file.  Must exist.
-        _env: Environment variable mapping (accepted for API compatibility; not read).
+        _env: Environment variable mapping (normally ``os.environ``).
 
     Returns:
         ``RuntimeConfig`` populated from the YAML file.
@@ -2352,6 +2419,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     # checks every command line and key file, and that each repo with verification enabled has a full tier.
     verification = _parse_verification_config(path, raw.get("verification") or {}, repos)
 
+    # Populate AgentSandboxConfig; each listed path is refused when it overlaps a hidden location.
+    agent_sandbox_config = _parse_agent_sandbox_config(path, raw.get("agent_sandbox") or {}, _env)
+
     return RuntimeConfig(
         repos=repos,
         timeouts=timeouts,
@@ -2371,6 +2441,7 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         debug=debug,
         notifications=notifications,
         verification=verification,
+        agent_sandbox=agent_sandbox_config,
         allowed_orgs=allowed_orgs,
         use_bedrock=bool(raw.get("use_bedrock", False)),
         bedrock_region=raw.get("bedrock_region") or None,

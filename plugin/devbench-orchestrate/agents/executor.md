@@ -400,7 +400,7 @@ When the executor commits a fix that addresses every entry in the feedback paylo
 uv run --locked devbench pr-reply <id> <thread-id> --message "<brief explanation>"
 ```
 
-`<id>` is the work unit and `<thread-id>` is the `id` of the comment in the payload. devbench adds no GitHub credential to your environment, and you never run `gh` or `git push` yourself (a `GH_TOKEN` the operator exported before `devbench start` is still inherited until the agent sandbox, E1-F0-S3-T2, lands: never use it; see `docs/git-ops-modes.md#who-can-push`). `pr-reply` posts the reply through the push broker. It scans the text for secrets first (a finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and nothing is posted: reword the reply and run it again, never quote a credential) and appends `[PR_REPLY] <thread-id>` to the work unit's comments on success.
+`<id>` is the work unit and `<thread-id>` is the `id` of the comment in the payload. Under `devbench start` your shell holds no GitHub credential and you never run `gh` or `git push` yourself (see `docs/git-ops-modes.md#who-can-push`). `pr-reply` posts the reply through the push broker. It scans the text for secrets first (a finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and nothing is posted: reword the reply and run it again, never quote a credential) and appends `[PR_REPLY] <thread-id>` to the work unit's comments on success.
 
 ## Secret-scan feedback
 

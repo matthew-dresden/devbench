@@ -26,23 +26,36 @@ from __future__ import annotations
 import bisect
 import functools
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from devbench.config import WORKSPACE_ROOT
 from devbench.constants import (
+    AGENT_CREDENTIAL_FOUND_LOG_FORMAT,
+    AGENT_CREDENTIAL_FOUND_TEMPLATE,
+    AGENT_GITLEAKSIGNORE_HIDES_TEMPLATE,
+    AGENT_SWEEP_BLOCKING_RULE_PREFIX,
+    AGENT_SWEEP_CONFIG_DIR_NAME,
+    AGENT_SWEEP_ENV_LABEL_TEMPLATE,
+    AGENT_SWEEP_GITLEAKSIGNORE_RULE,
+    AGENT_SWEEP_MORE_TEMPLATE,
+    AGENT_SWEEP_RULES_FILE_NAME,
+    DEVBENCH_PROJECT_NAME,
     GITLEAKS_FINDINGS_EXIT_CODE,
     GITLEAKS_VERSION,
     GITLEAKS_VERSION_TIMEOUT_SECONDS,
+    GITLEAKSIGNORE_FILE_NAME,
     MIN_GIT_VERSION,
     OPERATOR_GITLEAKS_RULES_SUBPATH,
+    PROJECT_ROOT_ENV_VAR,
     RAW_RESPONSE_PREVIEW_CHARS,
     SECRET_FINDINGS_DISPLAY_LIMIT,
     SECRET_SCAN_TIMEOUT_SECONDS,
@@ -50,10 +63,13 @@ from devbench.constants import (
 )
 from devbench.utils.process import run_command
 
+_log = logging.getLogger(__name__)
+
 SOURCE_STAGED = "staged"
 SOURCE_PUSH_RANGE = "push-range"
 SOURCE_COMMIT_MESSAGE = "commit-message"
 SOURCE_PR_TEXT = "pr-text"
+SOURCE_AGENT_SWEEP = "agent-sweep"
 
 #: The rules devbench ships: the pinned version's built-in rules and nothing else.
 PACKAGED_RULES_PATH: Path = Path(__file__).resolve().parent / "gitleaks" / "devbench-gitleaks.toml"
@@ -167,9 +183,14 @@ def verify_scanner() -> Path:
 
 
 def _resolve_rules() -> Path:
-    """Return the rules file: the operator's when present and valid, else the packaged one."""
+    """Return the rules file: the operator's when present and valid, else the packaged one.
+
+    A zero-byte operator file counts as no file: on Linux the sandbox that keeps agents from writing that path binds an
+    empty placeholder over it while a session runs. A file that holds only blank lines or comments is refused like any
+    file without ``[extend] useDefault = true``.
+    """
     operator = WORKSPACE_ROOT / OPERATOR_GITLEAKS_RULES_SUBPATH
-    if operator.is_file():
+    if operator.is_file() and operator.stat().st_size > 0:
         _require_default_rules(operator)
         return operator
     if not PACKAGED_RULES_PATH.is_file():
@@ -259,16 +280,18 @@ def _execute(
     input_text: str | None,
     timeout: int | None,
     expected_commits: int | None,
+    rules_file: Path | None = None,
 ) -> list[_Entry]:
     """Run one gitleaks scan and return its validated report entries.
 
     The scan runs with an empty directory as its ignore path, a private report file and, for a
     repository scan, a neutral view of *source_repo* (see :func:`_neutral_source`), all removed
     afterwards. No ``GITLEAKS_*`` environment variable reaches the scanner. Standard output and
-    standard error are used only to read the commit count.
+    standard error are used only to read the commit count. The rules in force are used unless
+    *rules_file* names another file (the credential sweep passes one that extends them).
     """
     scanner = verify_scanner()
-    rules = _resolve_rules()
+    rules = _resolve_rules() if rules_file is None else rules_file
     effective_timeout = SECRET_SCAN_TIMEOUT_SECONDS if timeout is None else timeout
     with tempfile.TemporaryDirectory(prefix="devbench-gitleaks-") as scratch_name:
         scratch = Path(scratch_name)
@@ -476,3 +499,212 @@ def preflight_errors() -> list[str]:
     if git_error is not None:
         errors.append(git_error)
     return errors
+
+
+# ---------------------------------------------------------------------------
+# The credential sweep: a GitHub token an agent session could read (spec 2 FR-16)
+# ---------------------------------------------------------------------------
+
+
+def _is_inside(path: Path, parent: Path) -> bool:
+    """Return whether *path* equals *parent* or lies below it. Both must already be resolved."""
+    return path == parent or parent in path.parents
+
+
+def running_checkout(variables: Mapping[str, str], package_dir: Path) -> Path | None:
+    """Return the devbench checkout this process runs from, or ``None`` for an installed wheel.
+
+    ``DEVBENCH_PROJECT_ROOT`` in *variables* names it when set. Otherwise it is the nearest directory above
+    *package_dir* (the imported ``devbench`` package) that holds a ``pyproject.toml`` whose project is named
+    ``devbench``.
+
+    Raises:
+        SecretScanError: ``DEVBENCH_PROJECT_ROOT`` is set but is not a directory, so a typo cannot skip the scan.
+    """
+    configured = variables.get(PROJECT_ROOT_ENV_VAR, "")
+    if configured:
+        root = Path(configured)
+        if not root.is_dir():
+            raise SecretScanError(f"{PROJECT_ROOT_ENV_VAR} is set to '{configured}', which is not a directory")
+        return root
+    for parent in package_dir.resolve().parents:
+        try:
+            project = tomllib.loads((parent / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(project, dict) and project.get("name") == DEVBENCH_PROJECT_NAME:
+            return parent
+    return None
+
+
+class SweepTargets(NamedTuple):
+    """What the credential sweep scans: directories with ``gitleaks dir`` and single files one by one."""
+
+    directories: tuple[Path, ...]
+    files: tuple[Path, ...]
+
+
+def sweep_targets(roots: Sequence[Path], home: Path, hidden: Sequence[Path]) -> SweepTargets:
+    """Choose what an agent session can read that the sweep scans.
+
+    The directories are the existing *roots* and ``~/.config``, resolved, each scanned once (a directory inside another
+    is covered by it). The files are the regular files directly in *home* whose names start with a dot, by the file a
+    link points at. Anything equal to or inside a *hidden* location is dropped: agents cannot read it.
+    """
+    hidden_resolved = [path.resolve(strict=False) for path in hidden]
+
+    def readable(path: Path) -> bool:
+        return not any(_is_inside(path, location) for location in hidden_resolved)
+
+    wanted = {path.resolve(strict=False) for path in [*roots, home / AGENT_SWEEP_CONFIG_DIR_NAME]}
+    directories: list[Path] = []
+    for candidate in sorted(wanted, key=lambda path: (len(path.parts), str(path))):
+        if candidate.is_dir() and readable(candidate) and not any(_is_inside(candidate, kept) for kept in directories):
+            directories.append(candidate)
+    files: dict[Path, None] = {}
+    for entry in sorted(home.iterdir()) if home.is_dir() else []:
+        target = entry.resolve(strict=False)
+        covered = any(_is_inside(target, kept) for kept in directories)
+        if entry.name.startswith(".") and target.is_file() and readable(target) and not covered:
+            files.setdefault(target, None)
+    return SweepTargets(tuple(directories), tuple(files))
+
+
+def _write_exclusion_rules(base_rules: Path, excluded: Sequence[Path], destination: Path) -> Path:
+    """Write a rules file that extends *base_rules* and ignores every path equal to or below *excluded*.
+
+    The values are JSON strings, which are valid TOML basic strings, so no path can end the string early.
+    """
+    patterns = [json.dumps(f"^{re.escape(str(path))}(/|$)") for path in excluded]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        f"[extend]\npath = {json.dumps(str(base_rules))}\n\n"
+        f'[[allowlists]]\ndescription = "locations hidden from agent sessions"\npaths = [{", ".join(patterns)}]\n',
+        encoding="utf-8",
+    )
+    return destination
+
+
+def _hides_a_github_finding(candidate: Path) -> int | None:
+    """Return the line of the first ``.gitleaksignore`` entry of *candidate* that hides a GitHub finding, or ``None``.
+
+    gitleaks reads ``<source>/.gitleaksignore`` for a directory scan whatever ``-i`` says, so a scanned tree can silence
+    its own token. An entry of the directory form (``path:rule:line``) whose rule starts with ``github-`` does that;
+    the commit form (``commit:path:rule:line``, which starts with a commit id) and other rules cannot hide a GitHub
+    finding of a directory scan. The path may hold a colon, so the rule is the second field from the end.
+    """
+    ignore_file = candidate / GITLEAKSIGNORE_FILE_NAME
+    if not ignore_file.is_file():
+        return None
+    with ignore_file.open(encoding="utf-8", errors="replace") as handle:
+        for number, line in enumerate(handle, start=1):
+            fields = line.strip().split(":")
+            if line.lstrip().startswith("#") or len(fields) < 3:
+                continue
+            if len(fields) >= 4 and OBJECT_ID_RE.match(fields[0]):
+                continue
+            if fields[-2].startswith(AGENT_SWEEP_BLOCKING_RULE_PREFIX):
+                return number
+    return None
+
+
+def _blocking(entries: Sequence[_Entry], root: Path) -> list[Finding]:
+    """Keep the entries of a rule whose id starts with ``github-`` as findings with an absolute path."""
+    findings: list[Finding] = []
+    for entry in entries:
+        if entry.rule_id.startswith(AGENT_SWEEP_BLOCKING_RULE_PREFIX):
+            located = Path(entry.file) if entry.file else root
+            where = located if located.is_absolute() else root / located
+            findings.append(Finding(entry.rule_id, str(where), entry.line, None, SOURCE_AGENT_SWEEP))
+    return findings
+
+
+def _environment_findings(environment: Mapping[str, str]) -> list[Finding]:
+    """Scan the environment, one ``NAME=value`` line per variable in name order, and name each variable found.
+
+    A newline inside a value is replaced by a space so one variable stays one line and a finding maps back to its name.
+    """
+    names = sorted(environment)
+    text = "".join(f"{name}={environment[name].replace(chr(10), ' ')}\n" for name in names)
+    findings: list[Finding] = []
+    for entry in _execute("stdin", [], source_repo=None, input_text=text, timeout=None, expected_commits=None):
+        if not entry.rule_id.startswith(AGENT_SWEEP_BLOCKING_RULE_PREFIX):
+            continue
+        if not 1 <= entry.line <= len(names):
+            raise SecretScanError("a finding lies outside every environment variable")
+        label = AGENT_SWEEP_ENV_LABEL_TEMPLATE.format(name=names[entry.line - 1])
+        findings.append(Finding(entry.rule_id, label, entry.line, None, SOURCE_AGENT_SWEEP))
+    return findings
+
+
+def sweep_agent_readable(
+    *, roots: Sequence[Path], home: Path, hidden: Sequence[Path], environment: Mapping[str, str]
+) -> tuple[Finding, ...]:
+    """Return every GitHub credential finding in what an agent session can read.
+
+    Scans each directory of :func:`sweep_targets` with ``gitleaks dir``, each home dotfile with
+    ``gitleaks dir <file>`` and *environment* with ``gitleaks stdin``, all with the pinned scanner and the rules in
+    force. A directory scan skips the *hidden* locations inside it through a generated rules file; nothing the
+    scanned tree holds can add an exclusion. Only a rule id that starts with ``github-`` is returned, and a
+    ``.gitleaksignore`` entry that hides such a finding is returned as a finding of rule ``gitleaksignore``. A
+    finding carries a path or ``ENV:NAME``, a rule and a line, never the value.
+
+    Raises:
+        SecretScanUnavailable: the scanner or its rules cannot be used.
+        SecretScanError: a scan ran but its result cannot be trusted.
+    """
+    base_rules = _resolve_rules()
+    targets = sweep_targets(roots, home, hidden)
+    hidden_resolved = [path.resolve(strict=False) for path in hidden]
+    findings: list[Finding] = []
+    with tempfile.TemporaryDirectory(prefix="devbench-sweep-") as scratch_name:
+        scratch = Path(scratch_name)
+        for index, candidate in enumerate(targets.directories):
+            excluded = [path for path in hidden_resolved if path != candidate and candidate in path.parents]
+            rules = (
+                _write_exclusion_rules(base_rules, excluded, scratch / str(index) / AGENT_SWEEP_RULES_FILE_NAME)
+                if excluded
+                else None
+            )
+            entries = _execute(
+                "dir",
+                [str(candidate)],
+                source_repo=None,
+                input_text=None,
+                timeout=None,
+                expected_commits=None,
+                rules_file=rules,
+            )
+            findings.extend(_blocking(entries, candidate))
+            hiding_line = _hides_a_github_finding(candidate)
+            if hiding_line is not None:
+                ignore_path = str(candidate / GITLEAKSIGNORE_FILE_NAME)
+                findings.append(
+                    Finding(AGENT_SWEEP_GITLEAKSIGNORE_RULE, ignore_path, hiding_line, None, SOURCE_AGENT_SWEEP)
+                )
+        for file in targets.files:
+            entries = _execute(
+                "dir", [str(file)], source_repo=None, input_text=None, timeout=None, expected_commits=None
+            )
+            findings.extend(_blocking(entries, file.parent))
+    findings.extend(_environment_findings(environment))
+    return tuple(findings)
+
+
+def sweep_messages(findings: Sequence[Finding], limit: int = SECRET_FINDINGS_DISPLAY_LIMIT) -> list[str]:
+    """Return one message per finding, at most *limit* of them and then a count of the rest, and log every finding.
+
+    The log line carries the path or ``ENV:NAME`` and the rule, never a value (a :class:`Finding` holds none).
+    """
+    messages: list[str] = []
+    for finding in findings:
+        _log.error(AGENT_CREDENTIAL_FOUND_LOG_FORMAT, finding.file, finding.rule_id)
+    for finding in findings[:limit]:
+        if finding.rule_id == AGENT_SWEEP_GITLEAKSIGNORE_RULE:
+            messages.append(AGENT_GITLEAKSIGNORE_HIDES_TEMPLATE.format(path=finding.file))
+        else:
+            messages.append(AGENT_CREDENTIAL_FOUND_TEMPLATE.format(where=finding.file, rule=finding.rule_id))
+    remainder = len(findings) - limit
+    if remainder > 0:
+        messages.append(AGENT_SWEEP_MORE_TEMPLATE.format(count=remainder))
+    return messages

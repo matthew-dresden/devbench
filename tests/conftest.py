@@ -142,6 +142,40 @@ def _neutralise_start_token_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("devbench.cli._token_push_errors", lambda repo_names: [], raising=False)
 
 
+def _neutral_agent_sandbox_run(broker: object, run_root: Path) -> object:
+    """Stand in for ``cli._prepare_agent_sandbox``: empty settings, and the run directory ``start`` already made."""
+    from devbench import cli
+
+    return cli._AgentSandboxRun(settings="{}", run_root=run_root)
+
+
+@pytest.fixture(autouse=True)
+def _neutralise_agent_sandbox_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let an in-process ``check`` or ``start`` test try the real sandbox or scan the machine's credentials.
+
+    ``cli._sandbox_preflight_errors`` runs ``bwrap`` and looks for ``socat`` on Linux, ``cli._credential_sweep_errors``
+    scans the workspace, the checkouts, the home directory and the environment with the real scanner, and
+    ``cli._prepare_agent_sandbox`` builds the policy from the configured repositories and the state home. The in-process
+    ``cmd_check`` and ``cmd_start`` tests run on whatever machine the suite is on, against configurations that are often
+    partial stand-ins, so without this seam each of them would depend on that machine's sandbox support, on what its
+    home directory holds and on a complete configuration. The tests that are about the preflight, the sweep and the
+    policy override this fixture by name (or call the real functions in ``devbench.agent_sandbox`` and
+    ``devbench.secret_scan`` directly), and the subprocess tests of ``check`` and ``start`` run the real code against a
+    curated ``PATH``.
+
+    This is a test fixture only: no environment variable, key or flag of the product skips the preflight, the sweep
+    or the policy.
+
+    Targeted by dotted path so importing ``devbench.cli`` stays lazy, with ``raising=False`` for the reason the token
+    preflight fixture above gives. ``TestAgentSandboxPreflightNeutraliser`` in ``tests/test_cli.py`` fails if
+    ``cmd_check``, ``_start_preflight_errors`` or ``cmd_start`` stops going through the patched names, and
+    ``tests/test_workspace_isolation.py`` pins the fixture itself.
+    """
+    monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list, raising=False)
+    monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [], raising=False)
+    monkeypatch.setattr("devbench.cli._prepare_agent_sandbox", _neutral_agent_sandbox_run, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_push_broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Give every test a private push-broker state directory and a dummy GitHub token.

@@ -749,10 +749,6 @@ class Broker(BrokerOperations):
         """Return *text* with every occurrence of the token replaced."""
         return text.replace(self._token, BROKER_REDACTION_MARKER) if self._token else text
 
-    def holds_token(self, text: str) -> bool:
-        """Whether *text* contains the token. Lets a caller withhold a value without ever seeing the token."""
-        return bool(self._token) and self._token in text
-
     # -- request entry point ------------------------------------------------------------------
 
     def _call(self, op: str, request: dict[str, object], *, timeout: int | None = None) -> Any:
@@ -1323,9 +1319,9 @@ class BrokerServer:
     ``devbench start`` creates one before it launches the SDK and stops it on every exit path. The socket is
     owner-only (mode 0600) in a run directory created mode 0755 (narrowed by the umask), and every request must
     carry the per-run key.
-    Agents run as the same operating-system user until the agent sandbox (E1-F0-S3-T2) lands, so that
-    directory is separate from every checkout, not unwritable by an agent. See ``docs/git-ops-modes.md``,
-    "Who can push". A context manager: ``with BrokerServer(broker) as running: ...``.
+    Agents run as the same operating-system user, in a sandbox that hides every GitHub credential and cannot write the
+    socket's directory or the staging repositories; the directory is separate from every checkout. See
+    ``docs/git-ops-modes.md``, "Who can push". A context manager: ``with BrokerServer(broker) as running: ...``.
     """
 
     def __init__(self, broker: Broker, *, session: str | None = None) -> None:
@@ -1339,15 +1335,6 @@ class BrokerServer:
     def environment(self) -> dict[str, str]:
         """The variables an agent session needs to reach this broker: the socket and the key."""
         return {BROKER_SOCKET_ENV_VAR: str(self.socket), BROKER_KEY_ENV_VAR: self.key}
-
-    def withhold_token(self, environment: Mapping[str, str]) -> dict[str, str]:
-        """Return *environment* without any variable whose value contains the GitHub token the broker holds.
-
-        This keeps ``devbench start`` from adding the token to the environment it passes on. It does not remove a
-        variable the SDK inherits: the SDK builds the child environment from ``os.environ`` plus what is passed,
-        so an exported ``GH_TOKEN`` still reaches agents until the agent sandbox (E1-F0-S3-T2) removes it.
-        """
-        return {name: value for name, value in environment.items() if not self._broker.holds_token(value)}
 
     def __enter__(self) -> BrokerServer:
         self.start()
@@ -1524,10 +1511,10 @@ def client() -> BrokerOperations:
     an unreachable broker raises :class:`BrokerUnavailableError` on the first call and nothing falls back.
     Unset (the operator's own shell, ``devbench start`` itself, and ``make start-interactive``, which hosts no
     broker): the same operations run in process on a :class:`Broker` built from the configuration, with whatever
-    GitHub token the process can read (the token file, then ``GH_TOKEN``). devbench adds no credential to an
-    agent's environment, but it does not remove one: until the agent sandbox (E1-F0-S3-T2, FR-16) withholds an
-    inherited credential, an agent that unsets the variable can reach the in-process path with it. See
-    ``docs/git-ops-modes.md``, "Who can push".
+    GitHub token the process can read (the token file, then ``GH_TOKEN``). An agent session started by ``devbench
+    start`` holds no such token (its environment has none and the sandbox hides the token file), so an agent that
+    unsets the socket variable reaches the in-process path with nothing to read and fails before any remote
+    operation. See ``docs/git-ops-modes.md``, "Who can push".
 
     Raises:
         BrokerUnavailableError: The socket is set but ``DEVBENCH_BROKER_KEY`` is not.

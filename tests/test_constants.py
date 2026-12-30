@@ -1299,3 +1299,184 @@ class TestPushBrokerConstants:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
         ]
         assert len(assignments) == 1
+
+
+class TestAgentSandboxConstants:
+    """Spec 2 FR-16: the agent sandbox's settings are named constants, defined once in constants.py."""
+
+    @pytest.mark.unit
+    def test_the_runtime_version_is_an_exact_release_and_the_one_the_engine_matches(self) -> None:
+        import re
+
+        from devbench.constants import SANDBOX_RUNTIME_VERSION
+
+        assert isinstance(SANDBOX_RUNTIME_VERSION, str)
+        assert re.fullmatch(r"\d+\.\d+\.\d+", SANDBOX_RUNTIME_VERSION)
+        assert SANDBOX_RUNTIME_VERSION == "0.0.69"
+
+    @pytest.mark.unit
+    def test_the_credential_variables_are_the_broker_token_variables_then_the_other_seven_in_order(self) -> None:
+        from devbench.constants import AGENT_CREDENTIAL_ENV_VARS, BROKER_GITHUB_TOKEN_ENV_VARS
+
+        assert AGENT_CREDENTIAL_ENV_VARS == (
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "DEVBENCH_GH_TOKEN_FILE",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "SSH_AUTH_SOCK",
+            "GCM_CREDENTIAL_STORE",
+            "REMOTE_CONTAINERS_IPC",
+            "VSCODE_GIT_IPC_HANDLE",
+        )
+        head = AGENT_CREDENTIAL_ENV_VARS[: len(BROKER_GITHUB_TOKEN_ENV_VARS)]
+        assert all(name is broker_name for name, broker_name in zip(head, BROKER_GITHUB_TOKEN_ENV_VARS, strict=True))
+
+    @pytest.mark.unit
+    def test_the_credential_socket_variables_are_three_of_the_credential_variables(self) -> None:
+        from devbench.constants import AGENT_CREDENTIAL_ENV_VARS, AGENT_CREDENTIAL_SOCKET_ENV_VARS
+
+        assert AGENT_CREDENTIAL_SOCKET_ENV_VARS == ("SSH_AUTH_SOCK", "REMOTE_CONTAINERS_IPC", "VSCODE_GIT_IPC_HANDLE")
+        assert all(name in AGENT_CREDENTIAL_ENV_VARS for name in AGENT_CREDENTIAL_SOCKET_ENV_VARS)
+
+    @pytest.mark.unit
+    def test_the_askpass_prefix_is_the_only_credential_prefix(self) -> None:
+        from devbench.constants import AGENT_CREDENTIAL_ENV_PREFIXES
+
+        assert AGENT_CREDENTIAL_ENV_PREFIXES == ("VSCODE_GIT_ASKPASS_",)
+
+    @pytest.mark.unit
+    def test_the_token_file_default_name_is_defined_once_and_config_uses_it(self) -> None:
+        """``config.py`` reads the name from the constant, so the literal exists in one place."""
+        from pathlib import Path
+
+        import devbench.config as config_module
+        from devbench.constants import GH_TOKEN_FILE_DEFAULT_NAME
+
+        assert GH_TOKEN_FILE_DEFAULT_NAME == ".gh_token_env"
+        assert GH_TOKEN_FILE_DEFAULT_NAME not in Path(config_module.__file__).read_text(encoding="utf-8")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("AGENT_RUN_DIR_PREFIX", "devbench-run-"),
+            (
+                "AGENT_RUN_DIR_REMOVE_FAILED_LOG_FORMAT",
+                "[AGENT_SANDBOX] the run directory %s could not be removed: %s",
+            ),
+            ("AGENT_DOCKER_CONFIG_DIR_NAME", "docker-config"),
+            ("BROKER_DOCKER_SOCKET_FILE_NAME", "docker.sock"),
+            ("AGENT_SANDBOX_POLICY_HASH_LENGTH", 12),
+            ("AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS", 10),
+            ("AGENT_SANDBOX_DENIED_DOMAINS", ("api.github.com", "uploads.github.com")),
+            ("AGENT_SANDBOX_LOG_TAG", "[AGENT_SANDBOX]"),
+            ("AGENT_CREDENTIAL_FOUND_TAG", "[AGENT_CREDENTIAL_FOUND]"),
+            ("AGENT_SWEEP_BLOCKING_RULE_PREFIX", "github-"),
+            ("AGENT_SWEEP_GITLEAKSIGNORE_RULE", "gitleaksignore"),
+            ("GITLEAKSIGNORE_FILE_NAME", ".gitleaksignore"),
+            ("AGENT_SANDBOX_LINUX_DOC", "docs/zero-to-ready.md#agent-sandbox-on-linux"),
+            (
+                "AGENT_SANDBOX_TRIAL_ARGS",
+                (
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--unshare-net",
+                    "true",
+                ),
+            ),
+            ("AGENT_SANDBOX_LINUX_TOOLS", (("bwrap", "bubblewrap"), ("socat", "socat"))),
+            ("GIT_TERMINAL_PROMPT_ENV_VAR", "GIT_TERMINAL_PROMPT"),
+            ("DOCKER_CONFIG_ENV_VAR", "DOCKER_CONFIG"),
+            ("PROJECT_ROOT_ENV_VAR", "DEVBENCH_PROJECT_ROOT"),
+            ("DEVBENCH_PROJECT_NAME", "devbench"),
+            ("AGENT_SWEEP_CONFIG_DIR_NAME", ".config"),
+            ("AGENT_SWEEP_ENV_LABEL_TEMPLATE", "ENV:{name}"),
+            ("AGENT_SWEEP_RULES_FILE_NAME", "sweep-rules.toml"),
+            ("AGENT_SANDBOX_TRIAL_EXIT_TEMPLATE", "bwrap exited with code {code}"),
+            (
+                "AGENT_SWEEP_MORE_TEMPLATE",
+                "and {count} more GitHub credential findings readable by agent sessions.",
+            ),
+        ],
+    )
+    def test_the_values_of_the_sandbox_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "fragments"),
+        [
+            ("AGENT_SANDBOX_MISSING_TOOL_TEMPLATE", ("{tool}", "{package}", "not on PATH", "sudo apt-get install -y")),
+            ("AGENT_SANDBOX_TRIAL_FAILED_TEMPLATE", ("{reason}", "AppArmor", "{doc}")),
+            ("AGENT_SANDBOX_TRIAL_TIMEOUT_TEMPLATE", ("{seconds}", "did not finish", "{doc}")),
+            ("AGENT_CREDENTIAL_FOUND_TEMPLATE", ("{where}", "{rule}", "docs/git-ops-modes.md#who-can-push")),
+            ("AGENT_GITLEAKSIGNORE_HIDES_TEMPLATE", ("{path}", "a .gitleaksignore entry", "GH_TOKEN_FILE")),
+            ("AGENT_CREDENTIAL_FOUND_LOG_FORMAT", ("%s", "rule=%s")),
+            ("AGENT_SANDBOX_LOG_FORMAT", ("policy=%s", "deny_read=%d", "allow_write=%d")),
+            ("AGENT_SANDBOX_REFUSED_LOG_FORMAT", ("start refused", "%s")),
+        ],
+    )
+    def test_each_message_template_holds_its_fields(self, name: str, fragments: tuple[str, ...]) -> None:
+        import devbench.constants as constants_module
+
+        template = getattr(constants_module, name)
+        assert isinstance(template, str)
+        for fragment in fragments:
+            assert fragment in template
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "SANDBOX_RUNTIME_VERSION",
+            "AGENT_CREDENTIAL_ENV_VARS",
+            "AGENT_CREDENTIAL_ENV_PREFIXES",
+            "GH_TOKEN_FILE_DEFAULT_NAME",
+            "AGENT_RUN_DIR_PREFIX",
+            "AGENT_DOCKER_CONFIG_DIR_NAME",
+            "BROKER_DOCKER_SOCKET_FILE_NAME",
+            "AGENT_SANDBOX_POLICY_HASH_LENGTH",
+            "AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS",
+            "AGENT_SANDBOX_DENIED_DOMAINS",
+            "AGENT_SANDBOX_LOG_TAG",
+            "AGENT_CREDENTIAL_FOUND_TAG",
+            "AGENT_SWEEP_BLOCKING_RULE_PREFIX",
+            "AGENT_SWEEP_GITLEAKSIGNORE_RULE",
+            "GITLEAKSIGNORE_FILE_NAME",
+            "GIT_TERMINAL_PROMPT_ENV_VAR",
+            "DOCKER_CONFIG_ENV_VAR",
+            "PROJECT_ROOT_ENV_VAR",
+        ],
+    )
+    def test_each_sandbox_setting_is_defined_exactly_once(self, name: str) -> None:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1
+
+    @pytest.mark.unit
+    def test_the_probe_timeout_is_positive_and_the_hash_is_a_sha256_prefix(self) -> None:
+        from devbench.constants import AGENT_SANDBOX_POLICY_HASH_LENGTH, AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS
+
+        assert AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS > 0
+        assert 0 < AGENT_SANDBOX_POLICY_HASH_LENGTH <= 64

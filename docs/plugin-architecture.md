@@ -267,7 +267,7 @@ session entry point and, by default, which Claude Code settings sources the sess
 | Safety hooks | `hooks/hooks.json` fires automatically | Same file fires when plugin loaded | None |
 | CLAUDE.md standards | Loaded via `settingSources` | Not loaded by default: `devbench start` isolates the session (`setting_sources=[]`); `orchestrate.inherit_user_settings: true` loads user, project and local sources | Intentional isolation default, see [`devbench-yaml-reference.md`](devbench-yaml-reference.md) |
 | Target repo CLAUDE.md | Executor agent reads it explicitly via `repo_path` | Same | None |
-| Push broker | None: commands act in process with the token they read | Hosted by `devbench start`; commands in the session call it over a Unix socket | The broker is part of `devbench start` only; see [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) |
+| Push broker | None: no broker and no sandbox; commands act in process with the token they read | Hosted by `devbench start`; commands in the session call it over a Unix socket; agent commands run in the sandbox and hold no GitHub credential ([Who can push](git-ops-modes.md#who-can-push)) | The broker is part of `devbench start` only; see [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) |
 
 ---
 

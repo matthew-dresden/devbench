@@ -1775,3 +1775,128 @@ VERIFICATION_CANARY_NOTE_REASONS: tuple[str, ...] = (
     VERIFICATION_CANARY_NOTE_UNREADABLE,
     VERIFICATION_CANARY_NOTE_LOCKED,
 )
+
+# ---------------------------------------------------------------------------
+# Agent sandbox (spec 2 FR-16): every agent session runs in the operating system sandbox of Claude Code with a
+# policy that hides the GitHub credentials, and `check` and `start` refuse to run while one is readable.
+# ---------------------------------------------------------------------------
+
+# The exact `@anthropic-ai/sandbox-runtime` release the proof test runs and `make install-sandbox-runtime` installs.
+# Chosen by matching the sandbox engine inside the Claude Code release bundled with the pinned Agent SDK (2.1.228)
+# against the published runtime releases by string fingerprint of the binary: that leaves 0.0.69 and 0.0.70, published
+# the same day, which differ by one function name. The earlier one is used. The Makefile reads this line through
+# tools/read_constant.py.
+SANDBOX_RUNTIME_VERSION: str = "0.0.69"
+
+# The variables removed from every agent session: the four GitHub token variables of the broker, then the variables
+# that point at a token file, an askpass program, an ssh agent, a credential store or a forwarded editor credential.
+AGENT_CREDENTIAL_ENV_VARS: tuple[str, ...] = (
+    *BROKER_GITHUB_TOKEN_ENV_VARS,
+    "DEVBENCH_GH_TOKEN_FILE",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "GCM_CREDENTIAL_STORE",
+    "REMOTE_CONTAINERS_IPC",
+    "VSCODE_GIT_IPC_HANDLE",
+)
+
+# Of those, the variables that name a socket. The sandbox hides the socket as well, because removing a variable does not
+# stop a command that finds the path by listing a directory.
+AGENT_CREDENTIAL_SOCKET_ENV_VARS: tuple[str, ...] = ("SSH_AUTH_SOCK", "REMOTE_CONTAINERS_IPC", "VSCODE_GIT_IPC_HANDLE")
+
+# Variables removed by prefix: VS Code names its askpass helpers `VSCODE_GIT_ASKPASS_MAIN`, `_NODE` and so on.
+AGENT_CREDENTIAL_ENV_PREFIXES: tuple[str, ...] = ("VSCODE_GIT_ASKPASS_",)
+
+# The file name of the GitHub token file when `DEVBENCH_GH_TOKEN_FILE` is unset, in the home directory.
+GH_TOKEN_FILE_DEFAULT_NAME: str = ".gh_token_env"
+
+# The private directory `start` makes for one run, in the system temp directory, and the empty directory inside it
+# that `DOCKER_CONFIG` names so the Docker CLI reads none of the operator's registry logins.
+AGENT_RUN_DIR_PREFIX: str = "devbench-run-"
+AGENT_DOCKER_CONFIG_DIR_NAME: str = "docker-config"
+
+# The variables `start` sets for every agent session: git never prompts for a credential, and the Docker CLI reads
+# its configuration from the empty directory of the run.
+GIT_TERMINAL_PROMPT_ENV_VAR: str = "GIT_TERMINAL_PROMPT"
+DOCKER_CONFIG_ENV_VAR: str = "DOCKER_CONFIG"
+
+# The Docker proxy socket in the broker's run directory. The sandbox policy exposes it on macOS next to the broker
+# socket; the Docker unit creates the socket.
+BROKER_DOCKER_SOCKET_FILE_NAME: str = "docker.sock"
+
+# Hex characters of the SHA-256 digest of the policy that the `[AGENT_SANDBOX]` log line shows.
+AGENT_SANDBOX_POLICY_HASH_LENGTH: int = 12
+
+# Seconds the trial run of `bwrap` may take before the sandbox counts as unable to start.
+AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS: int = 10
+
+# The hosts of the GitHub API, which agent commands cannot reach. `github.com` itself stays reachable.
+AGENT_SANDBOX_DENIED_DOMAINS: tuple[str, ...] = ("api.github.com", "uploads.github.com")
+
+# The Linux tools the sandbox needs, as (executable, Debian package) pairs, and the trial run that shows `bwrap` can
+# make the user, process and network namespaces the sandbox is built from.
+AGENT_SANDBOX_LINUX_TOOLS: tuple[tuple[str, str], ...] = (("bwrap", "bubblewrap"), ("socat", "socat"))
+AGENT_SANDBOX_TRIAL_ARGS: tuple[str, ...] = (
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--unshare-user",
+    "--unshare-pid",
+    "--unshare-net",
+    "true",
+)
+AGENT_SANDBOX_LINUX_DOC: str = "docs/zero-to-ready.md#agent-sandbox-on-linux"
+
+# The messages of the preflight and the sweep, printed by `check` and `start`, and the log lines.
+AGENT_SANDBOX_MISSING_TOOL_TEMPLATE: str = (
+    "agent sessions need {tool} on Linux and it is not on PATH. Install it with: "
+    "sudo apt-get install -y {package} (Debian, Ubuntu), sudo dnf install -y {package} (Fedora) "
+    "or sudo pacman -S {package} (Arch)."
+)
+AGENT_SANDBOX_TRIAL_FAILED_TEMPLATE: str = (
+    "the agent sandbox cannot start on this machine: {reason}. On Ubuntu 24.04 and later AppArmor restricts "
+    "unprivileged user namespaces, and a container needs the setting of its host; see {doc}."
+)
+AGENT_SANDBOX_TRIAL_TIMEOUT_TEMPLATE: str = (
+    "the agent sandbox cannot start on this machine: the trial run of bwrap did not finish within {seconds} "
+    "seconds; see {doc}."
+)
+AGENT_SANDBOX_TRIAL_EXIT_TEMPLATE: str = "bwrap exited with code {code}"
+AGENT_CREDENTIAL_FOUND_TEMPLATE: str = (
+    "GitHub credential readable by agent sessions: {where} ({rule}). "
+    "Move it to GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push)."
+)
+AGENT_GITLEAKSIGNORE_HIDES_TEMPLATE: str = (
+    "a .gitleaksignore entry hides a GitHub credential finding from the sweep: {path}. "
+    "Remove the entry, or move the credential to GH_TOKEN_FILE or another hidden location "
+    "(docs/git-ops-modes.md#who-can-push)."
+)
+AGENT_SANDBOX_LOG_TAG: str = "[AGENT_SANDBOX]"
+AGENT_SANDBOX_LOG_FORMAT: str = AGENT_SANDBOX_LOG_TAG + " policy=%s deny_read=%d allow_write=%d"
+AGENT_SANDBOX_REFUSED_LOG_FORMAT: str = AGENT_SANDBOX_LOG_TAG + " start refused: %s"
+AGENT_RUN_DIR_REMOVE_FAILED_LOG_FORMAT: str = AGENT_SANDBOX_LOG_TAG + " the run directory %s could not be removed: %s"
+AGENT_CREDENTIAL_FOUND_TAG: str = "[AGENT_CREDENTIAL_FOUND]"
+AGENT_CREDENTIAL_FOUND_LOG_FORMAT: str = AGENT_CREDENTIAL_FOUND_TAG + " %s rule=%s"
+
+# The sweep fails the run only for a rule whose id starts with this prefix; the file gitleaks reads from a scanned
+# directory to silence findings, which the sweep refuses to honour for those rules; and the rule id the sweep reports
+# for such an entry.
+AGENT_SWEEP_BLOCKING_RULE_PREFIX: str = "github-"
+GITLEAKSIGNORE_FILE_NAME: str = ".gitleaksignore"
+AGENT_SWEEP_GITLEAKSIGNORE_RULE: str = "gitleaksignore"
+
+# What the sweep reads: the variable that names the running devbench checkout, the project name that identifies its
+# `pyproject.toml`, the home directory's configuration directory, the label of a finding in a variable, the name of the
+# generated rules file that hides the hidden locations from a scan, and the line that says how many findings are not
+# shown.
+PROJECT_ROOT_ENV_VAR: str = "DEVBENCH_PROJECT_ROOT"
+DEVBENCH_PROJECT_NAME: str = "devbench"
+AGENT_SWEEP_CONFIG_DIR_NAME: str = ".config"
+AGENT_SWEEP_ENV_LABEL_TEMPLATE: str = "ENV:{name}"
+AGENT_SWEEP_RULES_FILE_NAME: str = "sweep-rules.toml"
+AGENT_SWEEP_MORE_TEMPLATE: str = "and {count} more GitHub credential findings readable by agent sessions."

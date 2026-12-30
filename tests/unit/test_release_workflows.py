@@ -41,6 +41,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -138,6 +139,7 @@ CI_JOB_NAMES = {
     "typecheck": "Type check (mypy)",
     "python-versions": "Python versions",
     "tests": "Tests (Python ${{ matrix.python }})",
+    "sandbox-proof-macos": "Sandbox proof (macOS)",
     "workflow-lint": "Workflow lint",
     "release-tools-tests": "Release tools tests",
     "secret-scan": "Secret scan (gitleaks)",
@@ -154,11 +156,44 @@ CI_JOB_MAKE_TARGETS = {
     "workflow-lint": ("lint-workflows",),
     "release-tools-tests": ("test-release-tools",),
     "lockfile-check": ("lock-check",),
-    "tests": ("install-gitleaks", "test-coverage", "test-unit"),
+    "tests": ("install-gitleaks", "install-sandbox-runtime", "test-coverage", "test-unit"),
+    "sandbox-proof-macos": ("install-gitleaks", "install-sandbox-runtime"),
 }
 
 # Section 4.5 item 4 and the new jobs: the jobs that install the project with uv sync.
-SYNC_JOBS = ("lint-ruff", "lint-bandit", "format-check", "typecheck", "release-tools-tests", "tests")
+SYNC_JOBS = (
+    "lint-ruff",
+    "lint-bandit",
+    "format-check",
+    "typecheck",
+    "release-tools-tests",
+    "tests",
+    "sandbox-proof-macos",
+)
+
+# The agent sandbox proof: the make target that installs the pinned runtime, the folder it installs into, the name of
+# its pinned version constant, the package and the command the macOS job runs.
+SANDBOX_RUNTIME_TARGET = "install-sandbox-runtime"
+SANDBOX_RUNTIME_DIR = ".sandbox-runtime"
+SANDBOX_RUNTIME_VERSION_CONSTANT = "SANDBOX_RUNTIME_VERSION"
+SANDBOX_RUNTIME_PACKAGE = "@anthropic-ai/sandbox-runtime"
+SANDBOX_PROOF_COMMAND = "uv run --locked pytest -m integration tests/test_integration/test_agent_cannot_push.py -q"
+GITLEAKS_STEP = "Install the pinned gitleaks"
+SANDBOX_PACKAGES_STEP = "Install the sandbox packages"
+USER_NAMESPACES_STEP = "Allow unprivileged user namespaces for the sandbox proof"
+SANDBOX_RUNTIME_STEP = "Install the pinned sandbox runtime"
+SANDBOX_PROOF_STEP = "Sandbox proof"
+# The three steps the `tests` job gains, directly after the gitleaks install and before its test steps.
+TESTS_JOB_SANDBOX_STEPS = (SANDBOX_PACKAGES_STEP, USER_NAMESPACES_STEP, SANDBOX_RUNTIME_STEP)
+# The named steps of the macOS proof job, in order.
+MACOS_JOB_NAMED_STEPS = (GITLEAKS_STEP, SANDBOX_RUNTIME_STEP, SANDBOX_PROOF_STEP)
+SANDBOX_PACKAGES = ("bubblewrap", "socat", "ripgrep")
+USER_NAMESPACES_COMMANDS = (
+    "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+    "unshare --user --map-root-user true",
+)
+# The actions the macOS proof job may use: no setup action for a language or tool runtime.
+MACOS_JOB_ACTIONS = {"actions/checkout", "astral-sh/setup-uv"}
 
 # Section 4.5 item 9: every ci.yml job except the duplicate-file guard installs uv with setup-uv.
 SETUP_UV_JOBS = tuple(job_id for job_id in CI_JOB_NAMES if job_id != "lint-no-duplicates")
@@ -1094,6 +1129,22 @@ def test_ci_workflow_permissions_stay_read_only() -> None:
     assert _workflow("ci.yml")["permissions"] == {"contents": "read"}
 
 
+@pytest.mark.parametrize("job_id", list(CI_JOB_NAMES))
+def test_no_ci_job_holds_a_write_permission(job_id: str) -> None:
+    """A job that declares no permissions has the workflow's read-only ones; a job that declares some may not widen."""
+    permissions = _ci_job(job_id).get("permissions") or {}
+    values = list(permissions.values()) if isinstance(permissions, dict) else [permissions]
+    assert not [value for value in values if "write" in str(value)], f"job {job_id} holds {permissions}"
+
+
+def test_the_tests_job_runs_on_the_hosted_ubuntu_label() -> None:
+    """The job that holds the sandbox proof runs on a runner GitHub hosts: no self-hosted label, no expression."""
+    runs_on = _ci_job("tests")["runs-on"]
+    assert runs_on == "ubuntu-24.04"
+    assert "self-hosted" not in str(runs_on)
+    assert "${{" not in str(runs_on)
+
+
 @pytest.mark.parametrize(("job_id", "name"), list(CI_JOB_NAMES.items()))
 def test_ci_declares_job_with_its_check_name(job_id: str, name: str) -> None:
     assert _ci_job(job_id).get("name") == name
@@ -1182,6 +1233,122 @@ def test_tests_job_runs_coverage_only_on_the_lowest_version_and_plain_tests_else
     assert len(plain) == 1
     assert _condition(coverage[0].get("if", "")) == "matrix.python == needs.python-versions.outputs.lowest"
     assert _condition(plain[0].get("if", "")) == "matrix.python != needs.python-versions.outputs.lowest"
+
+
+# ===========================================================================
+# The agent sandbox proof: the sandbox steps of the tests job and the macOS proof job
+# ===========================================================================
+
+SANDBOX_STEPS_BY_JOB = {"tests": TESTS_JOB_SANDBOX_STEPS, "sandbox-proof-macos": MACOS_JOB_NAMED_STEPS}
+
+
+def _named_step(job: dict[str, Any], name: str) -> dict[str, Any]:
+    steps = [step for step in _steps(job) if step.get("name") == name]
+    assert len(steps) == 1, f"expected exactly one step named {name!r}, found {len(steps)}"
+    return steps[0]
+
+
+def test_tests_job_sandbox_steps_follow_the_gitleaks_install_and_precede_the_test_steps() -> None:
+    steps = _steps(_ci_job("tests"))
+    names = [step.get("name") for step in steps]
+    start = names.index(GITLEAKS_STEP)
+    assert names[start : start + 1 + len(TESTS_JOB_SANDBOX_STEPS)] == [GITLEAKS_STEP, *TESTS_JOB_SANDBOX_STEPS]
+    test_positions = [index for index, step in enumerate(steps) if "make test-" in str(step.get("run", ""))]
+    assert test_positions, "the tests job runs no make test step"
+    assert min(test_positions) > start + len(TESTS_JOB_SANDBOX_STEPS)
+
+
+@pytest.mark.parametrize("package", SANDBOX_PACKAGES)
+def test_tests_job_installs_each_sandbox_package_with_apt_after_an_update(package: str) -> None:
+    segments = _shell_segments(str(_named_step(_ci_job("tests"), SANDBOX_PACKAGES_STEP)["run"]))
+    installs = [index for index, segment in enumerate(segments) if segment.startswith("sudo apt-get install -y")]
+    assert segments.count("sudo apt-get update") == 1
+    assert len(installs) == 1
+    assert segments.index("sudo apt-get update") < installs[0]
+    assert package in segments[installs[0]].split()
+
+
+def test_tests_job_lifts_the_user_namespace_restriction_then_proves_a_namespace_can_be_made() -> None:
+    step = _named_step(_ci_job("tests"), USER_NAMESPACES_STEP)
+    assert tuple(_shell_segments(str(step["run"]))) == USER_NAMESPACES_COMMANDS
+
+
+@pytest.mark.parametrize("job_id", list(SANDBOX_STEPS_BY_JOB))
+def test_the_sandbox_runtime_is_installed_through_make_in_both_jobs(job_id: str) -> None:
+    step = _named_step(_ci_job(job_id), SANDBOX_RUNTIME_STEP)
+    assert _squash(step["run"]) == f"make {SANDBOX_RUNTIME_TARGET}"
+
+
+@pytest.mark.parametrize("job_id", list(SANDBOX_STEPS_BY_JOB))
+def test_the_sandbox_steps_run_under_bash_without_a_condition_and_without_a_failure_pass(job_id: str) -> None:
+    job = _ci_job(job_id)
+    offenders = [
+        name
+        for name in SANDBOX_STEPS_BY_JOB[job_id]
+        if (step := _named_step(job, name)).get("shell") != "bash" or "if" in step or "continue-on-error" in step
+    ]
+    assert not offenders, f"ci.yml job {job_id}: these sandbox steps are not unconditional bash steps: {offenders}"
+
+
+@pytest.mark.parametrize("job_id", list(SANDBOX_STEPS_BY_JOB))
+def test_the_sandbox_steps_hold_no_version_number(job_id: str) -> None:
+    job = _ci_job(job_id)
+    offenders = [
+        name
+        for name in SANDBOX_STEPS_BY_JOB[job_id]
+        if SEMVER.search(script := str(_named_step(job, name)["run"])) or PYTHON_VERSION_LITERAL.search(script)
+    ]
+    assert not offenders, f"ci.yml job {job_id}: these sandbox steps hold a version number: {offenders}"
+
+
+def test_dot_github_holds_no_sandbox_runtime_version_literal() -> None:
+    version = _string_constant(CONSTANTS_REL, SANDBOX_RUNTIME_VERSION_CONSTANT)
+    offenders = [
+        str(path.relative_to(REPO_ROOT))
+        for path in sorted((REPO_ROOT / ".github").rglob("*"))
+        if path.is_file() and version in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, f"the sandbox runtime version literal appears under .github/: {offenders}"
+
+
+def test_the_macos_proof_job_runs_on_macos_15_with_a_timeout_and_without_a_condition() -> None:
+    job = _ci_job("sandbox-proof-macos")
+    assert job["runs-on"] == "macos-15"
+    timeout = job.get("timeout-minutes")
+    assert isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0, f"timeout-minutes is {timeout!r}"
+    assert "if" not in job
+    assert "continue-on-error" not in job
+
+
+def test_the_macos_proof_job_runs_checkout_setup_uv_sync_and_the_named_steps_in_order() -> None:
+    job = _ci_job("sandbox-proof-macos")
+    labels = [
+        step.get("name") or str(step.get("uses", "")).split("@")[0] or _squash(step["run"]) for step in _steps(job)
+    ]
+    assert labels == [
+        "actions/checkout",
+        "astral-sh/setup-uv",
+        "uv sync --locked --all-extras",
+        *MACOS_JOB_NAMED_STEPS,
+    ]
+
+
+def test_the_macos_proof_job_uses_only_checkout_and_setup_uv_and_sets_no_python_version() -> None:
+    job = _ci_job("sandbox-proof-macos")
+    used = {str(step["uses"]).split("@")[0] for step in _steps(job) if "uses" in step}
+    assert used == MACOS_JOB_ACTIONS
+    assert all("python-version" not in (step.get("with") or {}) for step in _steps_using(job, "astral-sh/setup-uv"))
+
+
+def test_the_macos_proof_job_installs_gitleaks_exactly_as_the_tests_job_does() -> None:
+    macos = _named_step(_ci_job("sandbox-proof-macos"), GITLEAKS_STEP)
+    tests = _named_step(_ci_job("tests"), GITLEAKS_STEP)
+    assert macos["run"] == tests["run"]
+
+
+def test_the_macos_proof_job_runs_the_proof_file_through_the_locked_environment() -> None:
+    step = _named_step(_ci_job("sandbox-proof-macos"), SANDBOX_PROOF_STEP)
+    assert _squash(step["run"]) == SANDBOX_PROOF_COMMAND
 
 
 @pytest.mark.parametrize("workflow", WORKFLOW_NAMES)
@@ -2312,6 +2479,153 @@ def test_make_test_coverage_combine_combines_the_shard_files_and_enforces_the_fl
         "uv run --locked coverage combine --data-file=.coverage.main .coverage.shard.*",
         "uv run --locked coverage report --data-file=.coverage.main --fail-under=98 --precision=2",
     ]
+
+
+# ===========================================================================
+# The agent sandbox proof: `make install-sandbox-runtime` and the folder it installs into
+# ===========================================================================
+
+# The arguments npm gets, in order: the package comes last, at the version the constant pins.
+NPM_INSTALL_FLAGS = (
+    "install",
+    "--no-save",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--prefix",
+    SANDBOX_RUNTIME_DIR,
+)
+SANDBOX_RUNTIME_RECIPE_SNIPPETS = (
+    "--ignore-scripts",
+    f"--prefix {SANDBOX_RUNTIME_DIR}",
+    f"read_constant.py {SANDBOX_RUNTIME_VERSION_CONSTANT}",
+    "|| exit 1",
+)
+
+
+def _sandbox_runtime_recipe() -> str:
+    return " ".join(_strip_recipe_prefix(line) for line in _recipe(_makefile_text(), SANDBOX_RUNTIME_TARGET))
+
+
+def _tool_folder(tmp_path: Path, tools: dict[str, str | Path]) -> Path:
+    """A folder that holds only the named tools: a string is the body of a shell script, a path is linked."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name, content in tools.items():
+        tool = folder / name
+        if isinstance(content, Path):
+            tool.symlink_to(content)
+        else:
+            tool.write_text(f"#!/bin/sh\n{content}\n", encoding="utf-8")
+            tool.chmod(0o755)
+    return folder
+
+
+def _make_install_sandbox_runtime(folder: Path, *make_arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run the target with ``folder`` as the whole ``PATH``, so only the tools placed there exist.
+
+    *make_arguments* go to ``make`` before the target, for example a variable given on the command line.
+    """
+    make = shutil.which("make")
+    assert make, "make is not on PATH"
+    return _run_command(
+        [make, "--no-print-directory", *make_arguments, SANDBOX_RUNTIME_TARGET],
+        env={**_make_env(), "PATH": str(folder)},
+    )
+
+
+def _recording_npm(record: Path) -> str:
+    return f'printf "%s\\n" "$@" > "{record}"'
+
+
+def test_makefile_declares_the_sandbox_runtime_target_in_phony() -> None:
+    assert SANDBOX_RUNTIME_TARGET in _phony_targets(_makefile_text()), f".PHONY must list {SANDBOX_RUNTIME_TARGET}"
+
+
+def test_makefile_describes_the_sandbox_runtime_target_in_a_help_line() -> None:
+    assert _help_lines(_makefile_text()).get(SANDBOX_RUNTIME_TARGET), f"no `## {SANDBOX_RUNTIME_TARGET}:` help line"
+
+
+@pytest.mark.parametrize("snippet", SANDBOX_RUNTIME_RECIPE_SNIPPETS)
+def test_the_sandbox_runtime_recipe_holds(snippet: str) -> None:
+    assert snippet in _sandbox_runtime_recipe()
+
+
+def test_the_sandbox_runtime_recipe_reads_the_version_with_a_locked_uv_run() -> None:
+    runs = _commands(_recipe(_makefile_text(), SANDBOX_RUNTIME_TARGET), r"(?<![\w-])uv\s+run\b")
+    assert runs, "the recipe reads the version without uv run"
+    assert all("--locked" in cmd.split() for cmd in runs), runs
+
+
+def test_makefile_holds_no_sandbox_runtime_version_literal() -> None:
+    version = _string_constant(CONSTANTS_REL, SANDBOX_RUNTIME_VERSION_CONSTANT)
+    assert version not in _makefile_text(), "the Makefile must not copy the sandbox runtime version"
+    assert not SEMVER.search(_sandbox_runtime_recipe())
+
+
+def test_gitignore_ignores_the_sandbox_runtime_folder() -> None:
+    lines = [line.strip() for line in _read_text(".gitignore").splitlines()]
+    assert f"{SANDBOX_RUNTIME_DIR}/" in lines
+
+
+@pytest.mark.functional
+def test_make_install_sandbox_runtime_gives_npm_the_pinned_package_and_the_safe_flags(tmp_path: Path) -> None:
+    record = tmp_path / "npm-arguments"
+    uv = shutil.which("uv")
+    assert uv, "uv is not on PATH"
+    folder = _tool_folder(tmp_path, {"node": "exit 0", "npm": _recording_npm(record), "uv": Path(uv)})
+    result = _make_install_sandbox_runtime(folder)
+    assert result.returncode == 0, result.stdout + result.stderr
+    version = _string_constant(CONSTANTS_REL, SANDBOX_RUNTIME_VERSION_CONSTANT)
+    assert record.read_text(encoding="utf-8").splitlines() == [
+        *NPM_INSTALL_FLAGS,
+        f"{SANDBOX_RUNTIME_PACKAGE}@{version}",
+    ]
+
+
+@pytest.mark.functional
+def test_make_install_sandbox_runtime_stops_when_the_version_cannot_be_read_even_without_errexit(
+    tmp_path: Path,
+) -> None:
+    """GNU make 3.81 (macOS) does not read ``.SHELLFLAGS``, so its shell runs with ``-c`` alone: no ``-e``, and a failed
+    command substitution in the first statement would not stop the recipe, so ``npm`` would run with an empty version.
+    ``.SHELLFLAGS=-c`` on the command line is the same shell."""
+    record = tmp_path / "npm-arguments"
+    failing_uv = "echo 'uv failed on purpose' >&2\nexit 1"
+    folder = _tool_folder(tmp_path, {"node": "exit 0", "npm": _recording_npm(record), "uv": failing_uv})
+    result = _make_install_sandbox_runtime(folder, ".SHELLFLAGS=-c")
+    assert result.returncode != 0
+    assert "uv failed on purpose" in result.stderr, result.stderr
+    assert not record.exists(), f"npm ran with {record.read_text(encoding='utf-8')!r}"
+
+
+@pytest.mark.functional
+def test_make_install_sandbox_runtime_stops_with_the_reason_when_node_is_missing_and_never_calls_npm(
+    tmp_path: Path,
+) -> None:
+    record = tmp_path / "npm-arguments"
+    result = _make_install_sandbox_runtime(_tool_folder(tmp_path, {"npm": _recording_npm(record)}))
+    assert result.returncode != 0
+    assert "node is not on PATH" in result.stderr, result.stderr
+    assert not record.exists()
+
+
+@pytest.mark.functional
+def test_make_install_sandbox_runtime_stops_with_the_reason_when_npm_is_missing(tmp_path: Path) -> None:
+    result = _make_install_sandbox_runtime(_tool_folder(tmp_path, {"node": "exit 0"}))
+    assert result.returncode != 0
+    assert "npm is not on PATH" in result.stderr, result.stderr
+
+
+@pytest.mark.functional
+def test_make_install_sandbox_runtime_fails_and_shows_the_reason_when_the_install_fails(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    assert uv, "uv is not on PATH"
+    failing_npm = 'echo "the install failed for a reason of its own" >&2\nexit 7'
+    folder = _tool_folder(tmp_path, {"node": "exit 0", "npm": failing_npm, "uv": Path(uv)})
+    result = _make_install_sandbox_runtime(folder)
+    assert result.returncode != 0
+    assert "the install failed for a reason of its own" in result.stderr, result.stderr
 
 
 # The recipes must read on GNU make 3.81 (macOS) and 4.3 (CI) as well as on GNU make 4.4.

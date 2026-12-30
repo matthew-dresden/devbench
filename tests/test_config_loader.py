@@ -12,6 +12,7 @@ import json
 import re
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
@@ -4617,3 +4618,258 @@ class TestAutoMergeDescriptionsNameTheBrokerCommand:
         """Guard the extraction: each helper returns the whole description, not an empty or truncated slice."""
         for source in self.SOURCES:
             assert "post-E7 CI" in self._description(source), source
+
+
+# ---------------------------------------------------------------------------
+# agent_sandbox: extra writable paths for agent sessions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAgentSandboxConfig:
+    """``agent_sandbox.allow_write`` adds writable paths; nothing in the section can weaken the sandbox."""
+
+    @staticmethod
+    def _config(tmp_path: Path, entries: str | None) -> Path:
+        body = "repos:\n  org/repo:\n    default_branch: main\n"
+        if entries is not None:
+            body += f"agent_sandbox:\n  allow_write: {entries}\n"
+        path = tmp_path / "cfg.yaml"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+        return {"HOME": str(tmp_path / "home"), **extra}
+
+    def test_the_defaults_are_empty_at_every_level(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        assert AgentSandboxConfig().allow_write == ()
+        assert RuntimeConfig().agent_sandbox == AgentSandboxConfig()
+
+    def test_the_section_is_frozen(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        field_name = "allow_write"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(AgentSandboxConfig(), field_name, ("/x",))
+
+    def test_an_absent_key_gives_the_default_section(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        loaded = load_runtime_config(self._config(tmp_path, None), self._env(tmp_path))
+        assert loaded.agent_sandbox == AgentSandboxConfig()
+
+    def test_the_policy_after_a_fresh_import_of_the_config_holds_the_defaults_when_the_key_is_absent(
+        self, tmp_path: Path
+    ) -> None:
+        """Rule 3 of the spec's test section: the default is checked at the point of use, not only in the loader."""
+        import importlib
+
+        from devbench import agent_sandbox, config
+
+        importlib.reload(config)
+        try:
+            assert config.RUNTIME_CONFIG.agent_sandbox.allow_write == ()
+            home = tmp_path.resolve() / "home"
+            kwargs: dict[str, Any] = {
+                "system": "Linux",
+                "home": home,
+                "env": {},
+                "workspace_root": tmp_path.resolve() / "work",
+                "checkouts": [],
+                "temp_dir": tmp_path.resolve() / "tmp",
+                "staging_root": home / "staging",
+                "run_dir": home / "run",
+                "broker_socket": None,
+                "denied_env_names": [],
+            }
+            defaults = agent_sandbox.build_policy(allow_write=[], **kwargs)
+            used = agent_sandbox.build_policy(allow_write=config.RUNTIME_CONFIG.agent_sandbox.allow_write, **kwargs)
+            assert used["sandbox"]["filesystem"]["allowWrite"] == defaults["sandbox"]["filesystem"]["allowWrite"]
+            assert used["sandbox"]["filesystem"]["allowWrite"][-1] == str(home / ".cargo")
+        finally:
+            importlib.reload(config)
+
+    def test_a_listed_path_is_added_exactly_as_given(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._config(tmp_path, "[/opt/data]"), self._env(tmp_path))
+        assert loaded.agent_sandbox.allow_write == ("/opt/data",)
+
+    def test_a_listed_path_reaches_the_policy_last(self, tmp_path: Path) -> None:
+        from devbench import agent_sandbox
+
+        loaded = load_runtime_config(self._config(tmp_path, "[/opt/data, /opt/more]"), self._env(tmp_path))
+        home = tmp_path.resolve() / "home"
+        policy = agent_sandbox.build_policy(
+            system="Linux",
+            home=home,
+            env={},
+            workspace_root=tmp_path.resolve() / "work",
+            checkouts=[],
+            temp_dir=tmp_path.resolve() / "tmp",
+            allow_write=loaded.agent_sandbox.allow_write,
+            staging_root=home / "staging",
+            run_dir=home / "run",
+            broker_socket=None,
+            denied_env_names=[],
+        )
+        assert policy["sandbox"]["filesystem"]["allowWrite"][-2:] == ["/opt/data", "/opt/more"]
+
+    def test_writing_the_key_for_the_first_time_loads(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._config(tmp_path, "[]"), self._env(tmp_path))
+        assert loaded.agent_sandbox.allow_write == ()
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            ".config/gh",
+            ".config/gh/hosts.yml",
+            ".git-credentials",
+            ".netrc",
+            ".ssh",
+            ".ssh/id_x",
+            ".gcm/store",
+            ".docker/config.json",
+            ".local/share/gh/x",
+            ".colima",
+            ".local/state/devbench",
+            ".local/state/devbench/push-staging/abc/repo.git",
+            ".local/state/devbench/run/abc",
+            ".gitconfig",
+            ".config/git/config",
+            ".git-credential-cache",
+            ".cache/git/credential",
+            ".gh_token_env",
+        ],
+    )
+    def test_a_path_on_or_inside_a_protected_location_is_refused_and_named(self, tmp_path: Path, relative: str) -> None:
+        offender = str(tmp_path / "home" / relative)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), self._env(tmp_path))
+        assert offender in str(raised.value)
+        assert "overlaps the protected path" in str(raised.value)
+
+    def test_the_overlap_refusal_names_the_git_configuration_files(self, tmp_path: Path) -> None:
+        offender = str(tmp_path / "home" / ".ssh")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), self._env(tmp_path))
+        assert str(raised.value).endswith(
+            "Choose a path outside the credential locations, the broker state directory, the git configuration "
+            "files and ~/.ssh."
+        )
+
+    @pytest.mark.parametrize("entry", ["/opt/*", "/opt/?x", "/opt/[ab]", "/opt/a]"])
+    def test_an_entry_with_a_wildcard_character_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        config_path = self._config(tmp_path, f"['{entry}']")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_sandbox.allow_write path '{entry}' must not hold a wildcard "
+            "character (*, ?, [ or ])."
+        )
+
+    def test_the_checks_run_in_the_order_absolute_then_wildcard_then_overlap(self, tmp_path: Path) -> None:
+        relative = "relative/*"
+        with pytest.raises(ValueError, match="must be an absolute path"):
+            load_runtime_config(self._config(tmp_path, f"['{relative}']"), self._env(tmp_path))
+        protected_with_wildcard = str(tmp_path / "home" / ".ssh" / "*")
+        with pytest.raises(ValueError, match="must not hold a wildcard character"):
+            load_runtime_config(self._config(tmp_path, f"['{protected_with_wildcard}']"), self._env(tmp_path))
+
+    def test_the_parent_of_a_protected_location_is_refused(self, tmp_path: Path) -> None:
+        parent = str(tmp_path / "home")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{parent}']"), self._env(tmp_path))
+        assert parent in str(raised.value)
+
+    def test_the_token_file_of_the_environment_argument_is_protected(self, tmp_path: Path) -> None:
+        token = str(tmp_path / "secrets" / "gh-token")
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=token)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{token}']"), env)
+        assert token in str(raised.value)
+
+    def test_the_default_token_file_is_not_protected_when_another_file_is_named(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=str(tmp_path / "secrets" / "gh-token"))
+        default_token = str(tmp_path / "home" / ".gh_token_env")
+        loaded = load_runtime_config(self._config(tmp_path, f"['{default_token}']"), env)
+        assert loaded.agent_sandbox.allow_write == (default_token,)
+
+    def test_the_state_directory_follows_the_state_home_of_the_environment_argument(self, tmp_path: Path) -> None:
+        state = tmp_path / "custom-state"
+        env = self._env(tmp_path, XDG_STATE_HOME=str(state))
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{state}/devbench/run/x']"), env)
+        loaded = load_runtime_config(self._config(tmp_path, f"['{tmp_path}/home/.local/state/devbench']"), env)
+        assert loaded.agent_sandbox.allow_write == (f"{tmp_path}/home/.local/state/devbench",)
+
+    def test_the_runtime_directory_of_the_environment_argument_is_protected(self, tmp_path: Path) -> None:
+        runtime = tmp_path / "runtime"
+        env = self._env(tmp_path, XDG_RUNTIME_DIR=str(runtime))
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{runtime}/sock']"), env)
+
+    def test_a_path_without_a_home_variable_resolves_against_the_real_home_directory(self, tmp_path: Path) -> None:
+        offender = str(Path.home() / ".ssh")
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), {})
+
+    @pytest.mark.parametrize("entry", ["relative/dir", "~/data", "~", "./here", ""])
+    def test_a_relative_tilde_or_empty_path_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{entry}']"), self._env(tmp_path))
+        assert f"'{entry}'" in str(raised.value)
+        assert "absolute" in str(raised.value)
+
+    def test_a_relative_state_home_is_an_error_that_names_the_variable(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        with pytest.raises(ValueError, match="XDG_STATE_HOME"):
+            load_runtime_config(self._config(tmp_path, "[/opt/data]"), env)
+
+    def test_the_state_home_is_not_read_when_nothing_is_listed(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        assert load_runtime_config(self._config(tmp_path, None), env).agent_sandbox.allow_write == ()
+
+    @pytest.mark.parametrize(
+        "section",
+        ["{enabled: false}", "{allow_read: []}", "{allowed_domains: []}", "{allow_write: [/x], enabled: true}"],
+    )
+    def test_no_other_key_loads(self, tmp_path: Path, section: str) -> None:
+        path = tmp_path / "cfg.yaml"
+        path.write_text(f"repos:\n  org/repo:\n    default_branch: main\nagent_sandbox: {section}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="schema validation"):
+            load_runtime_config(path, self._env(tmp_path))
+
+    def test_the_schema_object_has_exactly_the_one_property_and_closes_the_rest(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        section = schema["properties"]["agent_sandbox"]
+        assert list(section["properties"]) == ["allow_write"]
+        assert section["additionalProperties"] is False
+        assert section["properties"]["allow_write"]["type"] == "array"
+        assert section["properties"]["allow_write"]["items"] == {"type": "string"}
+        assert section["properties"]["allow_write"]["default"] == []
+        assert section["description"] == (
+            "Agent sandbox settings. The sandbox itself cannot be turned off; this section only adds writable paths."
+        )
+        assert section["properties"]["allow_write"]["description"] == (
+            "Absolute paths agent commands may write, in addition to the workspace, each repository checkout, the "
+            "temp directory and the tool caches. A path that overlaps a hidden location is refused at load."
+        )
+
+    def test_the_schema_places_the_section_before_verification(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        names = list(json.loads(schema_path.read_text(encoding="utf-8"))["properties"])
+        assert names.index("agent_sandbox") == names.index("verification") - 1
+
+    def test_the_sample_config_loads_with_the_default_section(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        assert load_runtime_config(sample, {}).agent_sandbox == AgentSandboxConfig()
+
+    def test_the_sample_config_writes_the_key_as_an_active_empty_default(self) -> None:
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        loaded = yaml.safe_load(sample.read_text(encoding="utf-8"))
+        assert loaded["agent_sandbox"] == {"allow_write": []}

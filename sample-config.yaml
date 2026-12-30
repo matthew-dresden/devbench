@@ -654,6 +654,16 @@ skills:
 #   blocked_recovery_window_seconds: 1800
 
 # ---------------------------------------------------------------------------
+# Agent sandbox (devbench start runs every agent session in it; it cannot be turned off)
+# ---------------------------------------------------------------------------
+# allow_write adds absolute paths that agent commands may write, beyond the workspace, each repository
+# checkout, the temp directory and the tool caches. A path that overlaps a hidden location (a credential
+# location, the broker's state directory, ~/.gitconfig, ~/.config/git/config or ~/.ssh) or that holds a wildcard
+# character is refused when this file loads.
+agent_sandbox:
+  allow_write: []                # e.g. [/opt/data]
+
+# ---------------------------------------------------------------------------
 # Verification: run each declared tier once per code state (devbench run-verification).
 # ---------------------------------------------------------------------------
 # Off by default: with the section absent, or enabled: false, no command runs and no file is written; the few

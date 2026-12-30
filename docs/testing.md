@@ -77,6 +77,16 @@ A test that makes a commit pays for every commit hook installed on the machine, 
 
 A copy is not a fresh commit: it starts from the template's index. A test that depends on how git sees a clean tree builds its repository instead, as `tests/test_git_quarantine.py` does. A copy also leaves out one file, `objects/maintenance.lock` of a git directory. Git 2.55 and later hold that lock while the background maintenance that a commit, a fetch or the receiving end of a push starts keeps running, which can be after the command has returned, so a copy made right after a build could list the lock and find it gone.
 
+## The sandbox proof
+
+`tests/test_integration/test_agent_cannot_push.py` runs the sandbox runtime of Claude Code against planted fake credentials and a local origin that requires authentication, and shows that a hidden script reads no credential and cannot push. A Linux contributor needs node 20.11 or later with npm, `make install-sandbox-runtime` (it installs the pinned runtime under `.sandbox-runtime/`), and `bubblewrap`, `socat` and a `ripgrep` executable (`rg`) on `PATH`. Run it with:
+
+```bash
+uv run --locked pytest -m integration tests/test_integration/test_agent_cannot_push.py -q
+```
+
+The proof fails, and never skips, when the runtime or a tool is missing, and the message names the fix. A Linux machine also needs a kernel that lets an unprivileged user make a user namespace: [Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux) says how to set it and keep it across a reboot, and in a container the setting is the host's. devbench changes none of it, so one Linux machine may need a change to its host before the proof can run. The proof runs in every `Tests` leg of CI, which installs the packages and the runtime and lifts the restriction, and in a macOS job. On macOS the keychain case uses a temporary keychain that the test creates, adds to the search list and removes when it ends.
+
 ## Measuring the gate
 
 The target is `make validate` in under 5 minutes on at most 18 CPUs. Measure it like this, on a machine with no other pytest, mypy, ruff or gitleaks process running and a one-minute load average under 4:

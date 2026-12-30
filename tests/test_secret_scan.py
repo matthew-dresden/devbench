@@ -15,9 +15,10 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
+from test_integration.conftest import fake_token
 
 from devbench import secret_scan
 from devbench.constants import GITLEAKS_VERSION, MIN_GIT_VERSION, SECRET_SCAN_TIMEOUT_SECONDS
@@ -151,6 +152,25 @@ def _fresh_scanner_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     yield
     secret_scan.verify_scanner.cache_clear()
+
+
+class _WithoutAGitRepository:
+    """Base of the classes whose code never reads git state: the same fixture as the module's, without ``git init``.
+
+    The credential sweep scans directories, files and an environment with ``gitleaks dir`` and ``gitleaks stdin``, and
+    ``sweep_targets`` and ``running_checkout`` read paths and one TOML file, so a repository in the temporary
+    directory changes nothing for them. Nothing else of the fixture differs; the classes that scan a repository keep
+    the module's fixture.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fresh_scanner_cache(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+        secret_scan.verify_scanner.cache_clear()
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(secret_scan, "WORKSPACE_ROOT", workspace)
+        yield
+        secret_scan.verify_scanner.cache_clear()
 
 
 @pytest.fixture
@@ -433,6 +453,18 @@ class TestRules:
         (call,) = fake_gitleaks.scan_calls
         assert _flag_value(call["argv"], "--config") == str(operator)
 
+    def test_an_empty_operator_rules_file_is_the_sandbox_placeholder_and_the_packaged_rules_apply(
+        self, fake_gitleaks: FakeScanner, tmp_path: Path
+    ) -> None:
+        operator = secret_scan.WORKSPACE_ROOT / "backlog" / "config" / "gitleaks.toml"
+        operator.parent.mkdir(parents=True)
+        operator.write_bytes(b"")
+
+        secret_scan.scan_staged(tmp_path)
+
+        (call,) = fake_gitleaks.scan_calls
+        assert _flag_value(call["argv"], "--config") == str(secret_scan.PACKAGED_RULES_PATH)
+
     @pytest.mark.parametrize(
         "content",
         [
@@ -441,8 +473,18 @@ class TestRules:
             '[extend]\npath = "other.toml"\n',
             "useDefault = true\n",
             '[extend]\nuseDefault = "true"\n',
+            "# nothing here\n",
+            "\n",
         ],
-        ids=["no-extend", "use-default-false", "extend-without-use-default", "top-level-use-default", "string-value"],
+        ids=[
+            "no-extend",
+            "use-default-false",
+            "extend-without-use-default",
+            "top-level-use-default",
+            "string-value",
+            "comment-only",
+            "blank-line",
+        ],
     )
     def test_an_operator_rules_file_without_use_default_is_refused(
         self, fake_gitleaks: FakeScanner, tmp_path: Path, content: str
@@ -927,3 +969,488 @@ class TestScanTimeoutDefault:
         secret_scan.scan_staged(tmp_path)
 
         assert captured["timeout"] == SECRET_SCAN_TIMEOUT_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# The credential sweep (spec 2 FR-16): the real pinned scanner over synthetic trees
+# ---------------------------------------------------------------------------
+
+AWS_KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+def _aws_key() -> str:
+    """An AWS access key id shape, built at runtime so no token-shaped literal is committed."""
+    import random
+
+    rng = random.Random(5)
+    return "AKIA" + "".join(rng.choice(AWS_KEY_ALPHABET) for _ in range(16))
+
+
+class _Home:
+    """A temporary home directory and workspace for one sweep, with the hidden list of that home."""
+
+    def __init__(self, base: Path) -> None:
+        from devbench import agent_sandbox
+
+        self.home = base.resolve() / "home"
+        self.workspace = base.resolve() / "work"
+        self.checkout = base.resolve() / "checkout"
+        for directory in (self.home, self.workspace, self.checkout):
+            directory.mkdir(parents=True)
+        self.hidden = agent_sandbox.hidden_read_paths(self.home, {})
+
+    def sweep(
+        self, *, roots: list[Path] | None = None, environment: dict[str, str] | None = None
+    ) -> tuple[Finding, ...]:
+        return secret_scan.sweep_agent_readable(
+            roots=[self.workspace, self.checkout] if roots is None else roots,
+            home=self.home,
+            hidden=self.hidden,
+            environment=environment or {},
+        )
+
+    def write(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+
+@pytest.fixture
+def sandbox_home(tmp_path: Path) -> _Home:
+    return _Home(tmp_path)
+
+
+def _located(findings: tuple[Finding, ...]) -> list[tuple[str, str]]:
+    return [(finding.file or "", finding.rule_id) for finding in findings]
+
+
+@pytest.mark.unit
+class TestAgentCredentialSweep(_WithoutAGitRepository):
+    """A GitHub token anywhere an agent can read is a finding that names the path or variable, never the value."""
+
+    TOKEN = fake_token(seed=21)
+
+    def test_a_token_in_each_readable_place_is_found_by_its_absolute_path_and_rule_and_a_hidden_neighbour_is_not(
+        self, sandbox_home: _Home, tmp_path: Path
+    ) -> None:
+        """One sweep over every place an agent can read: an untracked file of a checkout (whose own ``.gitleaks.toml``
+        allows everything and changes nothing), an ignored file of the workspace, two dotfiles of the home directory,
+        a dotfile that is a link (found by the file it points at) and a file of ``~/.config``. A token beside them in
+        ``~/.config/gh`` is not reported."""
+        base = tmp_path.resolve()
+        planted = [
+            sandbox_home.write(base / "checkout/src/untracked.env", f"KEY={self.TOKEN}\n"),
+            sandbox_home.write(base / "work/ignored/secrets.env", f"KEY={self.TOKEN}\n"),
+            sandbox_home.write(base / "home/.npmrc", f"KEY={self.TOKEN}\n"),
+            sandbox_home.write(base / "home/.bashrc", f"KEY={self.TOKEN}\n"),
+            sandbox_home.write(base / "home/.config/tool/settings.toml", f"KEY={self.TOKEN}\n"),
+            sandbox_home.write(base / "dotfiles/profile", f"KEY={self.TOKEN}\n"),
+        ]
+        (sandbox_home.home / ".profile").symlink_to(planted[-1])
+        sandbox_home.write(sandbox_home.workspace / ".gitignore", "ignored/\n")
+        allow_everything = "[extend]\nuseDefault = true\n[[allowlists]]\npaths = ['''.*''']\n"
+        sandbox_home.write(sandbox_home.checkout / ".gitleaks.toml", allow_everything)
+        sandbox_home.write(base / "home/.config/gh/hosts.yml", f"KEY={self.TOKEN}\n")
+
+        findings = sandbox_home.sweep()
+
+        assert sorted(_located(findings)) == sorted((str(place), "github-pat") for place in planted)
+        assert {finding.line for finding in findings} == {1}
+        assert {finding.source for finding in findings} == {secret_scan.SOURCE_AGENT_SWEEP}
+        assert {finding.commit for finding in findings} == {None}
+        assert self.TOKEN not in repr(findings)
+
+    def test_a_token_in_an_environment_variable_is_found_by_its_name_and_a_newline_does_not_shift_it(
+        self, sandbox_home: _Home
+    ) -> None:
+        """The AWS-format key in ``AWS_KEY`` is a finding of the scanner (the control shows it), but it is not a GitHub
+        credential, so only the variable that holds the GitHub-shaped token is named."""
+        environment = {
+            "PATH": "/usr/bin",
+            "AAA": "first\nsecond\nthird",
+            "AWS_KEY": f"AWS_ACCESS_KEY_ID={_aws_key()}",
+            "MY_SERVICE_KEY": self.TOKEN,
+            "ZED": "z",
+        }
+        control = secret_scan._execute(
+            "stdin",
+            [],
+            source_repo=None,
+            input_text=f"AWS_KEY={environment['AWS_KEY']}\n",
+            timeout=None,
+            expected_commits=None,
+        )
+        assert [entry.rule_id for entry in control] == ["aws-access-token"], "the scanner does report the key"
+
+        findings = sandbox_home.sweep(roots=[], environment=environment)
+
+        assert _located(findings) == [("ENV:MY_SERVICE_KEY", "github-pat")]
+        assert self.TOKEN not in repr(findings)
+
+    def test_a_token_in_a_hidden_location_does_not_block(self, sandbox_home: _Home, tmp_path: Path) -> None:
+        for relative in (
+            "home/.gh_token_env",
+            "home/.config/gh/hosts.yml",
+            "home/.git-credentials",
+            "home/.netrc",
+            "home/.ssh/id_example",
+            "home/.docker/config.json",
+            "home/.local/share/gh/state",
+        ):
+            sandbox_home.write(tmp_path.resolve() / relative, f"KEY={self.TOKEN}\n")
+
+        assert sandbox_home.sweep(roots=[sandbox_home.home / ".local", sandbox_home.checkout]) == ()
+
+    def test_the_token_file_named_by_the_environment_is_not_scanned_when_it_is_hidden(
+        self, sandbox_home: _Home, tmp_path: Path
+    ) -> None:
+        from devbench import agent_sandbox
+
+        token_file = sandbox_home.write(tmp_path.resolve() / "secrets" / "gh_token", f"{self.TOKEN}\n")
+        hidden = agent_sandbox.hidden_read_paths(sandbox_home.home, {"DEVBENCH_GH_TOKEN_FILE": str(token_file)})
+
+        findings = secret_scan.sweep_agent_readable(
+            roots=[token_file.parent], home=sandbox_home.home, hidden=hidden, environment={}
+        )
+
+        assert findings == ()
+
+    def test_what_is_not_a_github_credential_or_not_readable_by_agents_does_not_block(
+        self, sandbox_home: _Home, tmp_path: Path
+    ) -> None:
+        """One sweep over a checkout holding an AWS key (the scanner does report it, but it is not a ``github-*`` rule),
+        a link to a folder outside the tree with a token (not followed), and a ``.gitleaksignore`` that is not UTF-8
+        (read without failing); a home with a token in a file whose name does not start with a dot; a root inside a
+        hidden location; and a root that does not exist."""
+        planted = sandbox_home.write(sandbox_home.checkout / "aws.env", f"AWS_ACCESS_KEY_ID={_aws_key()}\n")
+        control = secret_scan._execute(
+            "dir", [str(planted)], source_repo=None, input_text=None, timeout=None, expected_commits=None
+        )
+        assert [entry.rule_id for entry in control] == ["aws-access-token"], "the scanner does report the key"
+        outside = sandbox_home.write(tmp_path.resolve() / "outside" / "x.env", f"KEY={self.TOKEN}\n")
+        (sandbox_home.checkout / "link").symlink_to(outside.parent)
+        (sandbox_home.checkout / ".gitleaksignore").write_bytes(b"\xff\xfe\x00 not text\n")
+        sandbox_home.write(sandbox_home.home / "notes.txt", f"KEY={self.TOKEN}\n")
+        hidden_root = sandbox_home.home / ".config" / "gh"
+        sandbox_home.write(hidden_root / "x.env", f"KEY={self.TOKEN}\n")
+
+        findings = sandbox_home.sweep(roots=[sandbox_home.checkout, hidden_root, sandbox_home.home / "nowhere"])
+
+        assert findings == ()
+
+    def test_a_candidate_inside_another_is_scanned_once(self, sandbox_home: _Home) -> None:
+        nested = sandbox_home.workspace / "inner-checkout"
+        place = sandbox_home.write(nested / "x.env", f"KEY={self.TOKEN}\n")
+
+        findings = sandbox_home.sweep(roots=[sandbox_home.workspace, nested, sandbox_home.workspace])
+
+        assert _located(findings) == [(str(place), "github-pat")]
+
+    def test_a_gitleaksignore_entry_in_the_directory_form_is_itself_a_finding(self, sandbox_home: _Home) -> None:
+        place = sandbox_home.write(sandbox_home.checkout / "x.env", f"KEY={self.TOKEN}\n")
+        ignore = sandbox_home.write(sandbox_home.checkout / ".gitleaksignore", f"# note\n\n{place}:github-pat:1\n")
+
+        findings = sandbox_home.sweep(roots=[sandbox_home.checkout])
+
+        assert _located(findings) == [(str(ignore), "gitleaksignore")]
+        assert findings[0].line == 3
+
+    def test_a_gitleaksignore_entry_whose_path_holds_a_colon_is_a_finding(
+        self, sandbox_home: _Home, tmp_path: Path
+    ) -> None:
+        """The scanner honors an entry whose path holds a colon, so the entry hides the token and is itself reported."""
+        root = tmp_path.resolve() / "check:out"
+        place = sandbox_home.write(root / "x.env", f"KEY={self.TOKEN}\n")
+        ignore = sandbox_home.write(root / ".gitleaksignore", f"# note\n\n{place}:github-pat:1\n")
+
+        findings = sandbox_home.sweep(roots=[root])
+
+        assert _located(findings) == [(str(ignore), "gitleaksignore")]
+        assert findings[0].line == 3
+
+    def test_other_gitleaksignore_entries_do_not_hide_anything_and_are_not_findings(
+        self, sandbox_home: _Home, tmp_path: Path
+    ) -> None:
+        """Seven checkouts in one sweep, each with a token and a ``.gitleaksignore`` of another form: a commit entry,
+        an entry of another rule, an entry without a rule and a comment, and two commit entries (a 40 and a 64 digit
+        commit id) and an entry of another rule whose paths hold a colon."""
+        entries = [
+            ("checkout-0", "{sha}:src/x.env:github-pat:1"),
+            ("checkout-1", "{place}:aws-access-token:1"),
+            ("checkout-2", "{place}"),
+            ("checkout-3", "# {place}:github-pat:1"),
+            ("check:out-4", "{sha}:{place}:github-pat:1"),
+            ("check:out-5", "{place}:aws-access-token:1"),
+            ("check:out-6", "{long_sha}:{place}:github-pat:1"),
+        ]
+        places = []
+        for name, entry in entries:
+            root = tmp_path.resolve() / name
+            place = sandbox_home.write(root / "x.env", f"KEY={self.TOKEN}\n")
+            line = entry.format(sha="a" * 40, long_sha="b" * 64, place=place)
+            sandbox_home.write(root / ".gitleaksignore", line + "\n")
+            places.append(root)
+
+        findings = sandbox_home.sweep(roots=places)
+
+        assert sorted(_located(findings)) == sorted((str(root / "x.env"), "github-pat") for root in places)
+
+    def test_a_scanner_failure_fails_the_sweep_instead_of_reporting_no_finding(
+        self, sandbox_home: _Home, fake_gitleaks: FakeScanner
+    ) -> None:
+        fake_gitleaks.configure(scan_rc=2)
+
+        with pytest.raises(SecretScanError, match="unexpected code 2"):
+            sandbox_home.sweep()
+
+    def test_a_missing_report_fails_the_sweep(self, sandbox_home: _Home, fake_gitleaks: FakeScanner) -> None:
+        fake_gitleaks.configure(report_missing=True)
+
+        with pytest.raises(SecretScanError, match="report file is missing"):
+            sandbox_home.sweep()
+
+    def test_a_finding_that_maps_to_no_variable_fails_the_sweep(
+        self, sandbox_home: _Home, fake_gitleaks: FakeScanner
+    ) -> None:
+        fake_gitleaks.configure(report=[_entry(line=9)], scan_rc=3)
+
+        with pytest.raises(SecretScanError, match="outside every environment variable"):
+            secret_scan._environment_findings({"ONLY": "one"})
+
+    def test_the_scanner_is_the_pinned_one_with_the_fixed_flags_and_no_ignore_path_of_the_tree(
+        self, sandbox_home: _Home, fake_gitleaks: FakeScanner
+    ) -> None:
+        sandbox_home.write(sandbox_home.checkout / "x.txt", "plain\n")
+
+        sandbox_home.sweep(environment={"A": "1"})
+
+        calls = fake_gitleaks.scan_calls
+        assert [call["argv"][0] for call in calls] == ["dir", "dir", "stdin"]
+        for call in calls:
+            assert "--redact" in call["argv"]
+            assert "--ignore-gitleaks-allow" in call["argv"]
+            assert call["ignore_dir_is_empty_dir"] is True
+        assert [call["argv"][-1] for call in calls[:2]] == [str(sandbox_home.checkout), str(sandbox_home.workspace)]
+        assert calls[2]["stdin"] == "A=1\n"
+
+    def test_the_hidden_locations_inside_a_directory_become_a_generated_allowlist_that_extends_the_rules(
+        self, sandbox_home: _Home, fake_gitleaks: FakeScanner
+    ) -> None:
+        sandbox_home.write(sandbox_home.home / ".config" / "x" / "y.toml", "plain\n")
+        recorded: dict[str, str] = {}
+        real = secret_scan._execute
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            rules = kwargs.get("rules_file")
+            if rules is not None:
+                recorded["rules"] = Path(rules).read_text(encoding="utf-8")
+            return real(*args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(secret_scan, "_execute", spy)
+            sandbox_home.sweep(roots=[])
+
+        text = recorded["rules"]
+        assert f'path = "{secret_scan.PACKAGED_RULES_PATH}"' in text
+        assert f"{re.escape(str(sandbox_home.home / '.config' / 'gh'))}" in text.replace("\\\\", "\\")
+        assert "[[allowlists]]" in text
+
+
+@pytest.mark.unit
+class TestExclusionRulesFile(_WithoutAGitRepository):
+    """The generated rules file hides exactly the listed paths, whatever characters they hold."""
+
+    NAMES: ClassVar[tuple[str, ...]] = (
+        "plain",
+        "with space",
+        "quote'in",
+        'double"quote',
+        "back\\slash",
+        "brackets[1]",
+        "dots.and-dash",
+    )
+
+    def test_a_hidden_path_with_special_characters_is_excluded_and_a_sibling_is_not(self, tmp_path: Path) -> None:
+        """One scan of a tree holding, for each name, a hidden folder with a token and a sibling folder with a token."""
+        token = fake_token(seed=22)
+        root = tmp_path.resolve() / "tree"
+        hidden_paths = []
+        siblings = []
+        for name in self.NAMES:
+            hidden = root / name
+            hidden.mkdir(parents=True)
+            (hidden / "a.env").write_text(f"KEY={token}\n", encoding="utf-8")
+            sibling = root / f"{name}-sibling"
+            sibling.mkdir()
+            (sibling / "b.env").write_text(f"KEY={token}\n", encoding="utf-8")
+            hidden_paths.append(hidden)
+            siblings.append(str(sibling / "b.env"))
+        rules = secret_scan._write_exclusion_rules(
+            secret_scan.PACKAGED_RULES_PATH, hidden_paths, tmp_path / "rules" / "generated.toml"
+        )
+
+        entries = secret_scan._execute(
+            "dir", [str(root)], source_repo=None, input_text=None, timeout=None, expected_commits=None, rules_file=rules
+        )
+
+        assert sorted(str(entry.file) for entry in entries) == sorted(siblings)
+
+
+@pytest.mark.unit
+class TestBlockingEntries(_WithoutAGitRepository):
+    """The report entries of a sweep that block, as findings with an absolute path and no value."""
+
+    def test_only_a_github_rule_blocks_and_a_relative_or_missing_path_is_placed_under_the_scanned_root(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path.resolve() / "scanned"
+        absolute = root / "a" / "token.env"
+        entries = [
+            secret_scan._Entry("github-pat", str(absolute), 3, None),
+            secret_scan._Entry("github-app-token", "b/relative.env", 7, None),
+            secret_scan._Entry("github-oauth", None, 1, None),
+            secret_scan._Entry("aws-access-token", str(root / "other.env"), 2, None),
+        ]
+
+        findings = secret_scan._blocking(entries, root)
+
+        assert [(finding.rule_id, finding.file, finding.line) for finding in findings] == [
+            ("github-pat", str(absolute), 3),
+            ("github-app-token", str(root / "b" / "relative.env"), 7),
+            ("github-oauth", str(root), 1),
+        ]
+
+
+@pytest.mark.unit
+class TestSweepTargets(_WithoutAGitRepository):
+    def test_directories_are_resolved_once_each_and_the_config_directory_is_added(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        (home / ".config").mkdir(parents=True)
+        work = tmp_path.resolve() / "work"
+        (work / "repo").mkdir(parents=True)
+        link = tmp_path.resolve() / "link-to-work"
+        link.symlink_to(work)
+
+        targets = secret_scan.sweep_targets([work, link, work / "repo"], home, [])
+
+        expected = sorted([work, home / ".config"], key=lambda path: (len(path.parts), str(path)))
+        assert targets.directories == tuple(expected)
+        assert targets.files == ()
+
+    def test_regular_dotfiles_directly_in_home_are_the_files_and_hidden_ones_are_dropped(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        home.mkdir()
+        for name in (".profile", ".npmrc", ".netrc", "visible.txt"):
+            (home / name).write_text("x\n", encoding="utf-8")
+        (home / ".cache").mkdir()
+
+        targets = secret_scan.sweep_targets([], home, [home / ".netrc"])
+
+        assert targets.files == (home / ".npmrc", home / ".profile")
+
+    def test_a_home_directory_that_does_not_exist_has_no_dotfiles(self, tmp_path: Path) -> None:
+        assert secret_scan.sweep_targets([], tmp_path.resolve() / "no-home", []) == ((), ())
+
+    def test_a_dotfile_inside_a_scanned_directory_is_not_a_separate_file_target(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        home.mkdir()
+        (home / ".profile").write_text("x\n", encoding="utf-8")
+
+        targets = secret_scan.sweep_targets([home], home, [])
+
+        assert targets.directories == (home,)
+        assert targets.files == ()
+
+
+@pytest.mark.unit
+class TestRunningCheckout(_WithoutAGitRepository):
+    def _package(self, root: Path) -> Path:
+        package = root / "src" / "devbench"
+        package.mkdir(parents=True)
+        return package
+
+    def test_the_project_root_variable_names_the_checkout(self, tmp_path: Path) -> None:
+        root = tmp_path / "elsewhere"
+        root.mkdir()
+
+        found = secret_scan.running_checkout({"DEVBENCH_PROJECT_ROOT": str(root)}, tmp_path / "ignored")
+
+        assert found == root
+
+    def test_a_project_root_that_is_not_a_directory_is_an_error_naming_the_variable(self, tmp_path: Path) -> None:
+        with pytest.raises(SecretScanError, match="DEVBENCH_PROJECT_ROOT"):
+            secret_scan.running_checkout({"DEVBENCH_PROJECT_ROOT": str(tmp_path / "missing")}, tmp_path)
+
+    def test_without_the_variable_the_directory_holding_the_devbench_pyproject_is_found(self, tmp_path: Path) -> None:
+        root = tmp_path.resolve() / "checkout"
+        package = self._package(root)
+        (root / "pyproject.toml").write_text('[project]\nname = "devbench"\n', encoding="utf-8")
+
+        assert secret_scan.running_checkout({}, package) == root
+
+    def test_an_empty_project_root_variable_means_unset(self, tmp_path: Path) -> None:
+        root = tmp_path.resolve() / "checkout"
+        package = self._package(root)
+        (root / "pyproject.toml").write_text('[project]\nname = "devbench"\n', encoding="utf-8")
+
+        assert secret_scan.running_checkout({"DEVBENCH_PROJECT_ROOT": ""}, package) == root
+
+    @pytest.mark.parametrize(
+        "pyproject",
+        [None, '[project]\nname = "another"\n', "not = [valid", "[tool.x]\nname = 1\n", "project = 3\n"],
+    )
+    def test_a_wheel_layout_or_another_project_gives_no_checkout(self, tmp_path: Path, pyproject: str | None) -> None:
+        root = tmp_path.resolve() / "site"
+        package = self._package(root)
+        if pyproject is not None:
+            (root / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+
+        assert secret_scan.running_checkout({}, package) is None
+
+    def test_the_real_package_resolves_to_this_checkout(self) -> None:
+        package = Path(secret_scan.__file__).resolve().parent
+
+        assert secret_scan.running_checkout({}, package) == package.parent.parent
+
+
+@pytest.mark.unit
+class TestSweepMessages(_WithoutAGitRepository):
+    def test_each_finding_is_the_fr_16_message_with_its_place_and_rule(self) -> None:
+        findings = [
+            Finding("github-pat", "/home/u/.npmrc", 3, None, secret_scan.SOURCE_AGENT_SWEEP),
+            Finding("github-oauth", "ENV:SOME_KEY", 7, None, secret_scan.SOURCE_AGENT_SWEEP),
+        ]
+
+        assert secret_scan.sweep_messages(findings) == [
+            "GitHub credential readable by agent sessions: /home/u/.npmrc (github-pat). "
+            "Move it to GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push).",
+            "GitHub credential readable by agent sessions: ENV:SOME_KEY (github-oauth). "
+            "Move it to GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push).",
+        ]
+
+    def test_an_ignore_entry_is_reported_with_its_own_text(self) -> None:
+        finding = Finding("gitleaksignore", "/work/repo/.gitleaksignore", 2, None, secret_scan.SOURCE_AGENT_SWEEP)
+
+        assert secret_scan.sweep_messages([finding]) == [
+            "a .gitleaksignore entry hides a GitHub credential finding from the sweep: /work/repo/.gitleaksignore. "
+            "Remove the entry, or move the credential to GH_TOKEN_FILE or another hidden location "
+            "(docs/git-ops-modes.md#who-can-push)."
+        ]
+
+    def test_more_findings_than_the_limit_are_counted_not_listed_and_all_are_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        findings = [Finding("github-pat", f"/p/{index}", 1, None, secret_scan.SOURCE_AGENT_SWEEP) for index in range(5)]
+
+        with caplog.at_level("ERROR", logger="devbench.secret_scan"):
+            messages = secret_scan.sweep_messages(findings, limit=2)
+
+        assert len(messages) == 3
+        assert messages[2] == "and 3 more GitHub credential findings readable by agent sessions."
+        assert caplog.messages == [f"[AGENT_CREDENTIAL_FOUND] /p/{index} rule=github-pat" for index in range(5)]
+
+    def test_nothing_found_gives_no_message_and_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level("DEBUG", logger="devbench.secret_scan"):
+            assert secret_scan.sweep_messages([]) == []
+
+        assert caplog.messages == []

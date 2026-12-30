@@ -21,16 +21,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 import suite_support
 from git_identity import ensure_identity
-from test_integration.conftest import ScriptedBroker, install_scripted_broker, isolated_state_home
+from test_integration.conftest import ScriptedBroker, fake_token, install_scripted_broker, isolated_state_home
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
 
-from devbench import cli, push_broker
+from devbench import agent_sandbox, cli, push_broker
 from devbench.backlog.proposal import Proposal
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 from devbench.constants import (
     BACKLOG_SUBDIR,
+    GITLEAKS_FINDINGS_EXIT_CODE,
     SESSION_DEFAULT_NAME,
     SESSION_SESSIONS_BASE_DIR,
     TDD_ENTRY_TEMPLATE,
@@ -8047,20 +8048,49 @@ class TestAgentEnvironment:
         assert "VIRTUAL_ENV" not in result
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "DEVBENCH_GH_TOKEN_FILE",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "SSH_AUTH_SOCK",
+            "GCM_CREDENTIAL_STORE",
+            "REMOTE_CONTAINERS_IPC",
+            "VSCODE_GIT_IPC_HANDLE",
+            "VSCODE_GIT_ASKPASS_MAIN",
+            "VSCODE_GIT_ASKPASS_NODE",
+            "VSCODE_GIT_ASKPASS_EXTRA_ARGS",
+        ],
+    )
+    def test_every_credential_variable_is_removed(self, name: str) -> None:
+        result = cli._agent_environment({name: "synthetic", "PATH": "/usr/bin"})
+
+        assert result == {"PATH": "/usr/bin"}
+
+    @pytest.mark.unit
     def test_every_other_variable_is_preserved(self) -> None:
-        """Stripping must be surgical: agents need the rest of the environment,
-        notably GH_TOKEN and the devbench workspace vars."""
+        """Stripping must be surgical: agents need the rest of the environment, the devbench workspace vars and
+        the variables that merely look like credentials, such as ``GIT_SSH_COMMAND`` and ``GH_HOST``."""
         base = {
             "VIRTUAL_ENV": "/harness/.venv",
             "PATH": "/usr/bin",
-            "GH_TOKEN": "secret",
+            "GH_TOKEN": "synthetic",
             "DEVBENCH_WORKSPACE_ROOT": "/ws",
+            "DEVBENCH_BROKER_KEY": "key",
             "HOME": "/home/vscode",
+            "GH_HOST": "github.com",
+            "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+            "VSCODE_GIT_OTHER": "x",
         }
 
         result = cli._agent_environment(base)
 
-        assert result == {k: v for k, v in base.items() if k != "VIRTUAL_ENV"}
+        assert result == {k: v for k, v in base.items() if k not in {"VIRTUAL_ENV", "GH_TOKEN"}}
 
     @pytest.mark.unit
     def test_absent_virtual_env_is_not_an_error(self) -> None:
@@ -27543,8 +27573,12 @@ class _CliSandbox:
     """A seeded workspace, a target clone and a ``PATH`` of fake tools for subprocess runs of ``devbench``.
 
     The only directory on ``PATH`` holds a ``git`` wrapper (optionally reporting an older version),
-    a fake ``gh`` that answers the two ``gh api`` queries and ``pr list``, and optionally a fake
-    ``gitleaks`` that prints a chosen version. Nothing touches the network and no real token is read.
+    a fake ``gh`` that answers the two ``gh api`` queries and ``pr list``, optionally a fake
+    ``gitleaks`` that prints a chosen version and answers every scan with a canned report (empty unless a
+    test gives ``sweep_report`` or ``scan_exit_code``), or a link to the real pinned ``gitleaks`` when ``real_gitleaks``
+    is set, and the ``bwrap`` and ``socat`` shims the Linux sandbox preflight needs (the trial run of ``bwrap`` exits
+    0). ``DEVBENCH_PROJECT_ROOT`` names a small folder, so a sweep never walks the checkout the suite runs from.
+    Nothing touches the network and no real token is read.
     """
 
     def __init__(
@@ -27555,6 +27589,11 @@ class _CliSandbox:
         git_reports: str | None = None,
         local_only: bool = False,
         push: str = "true",
+        sweep_report: str = "[]",
+        sandbox_tools: bool = True,
+        bwrap_body: str = "exit 0\n",
+        real_gitleaks: bool = False,
+        scan_exit_code: int | None = None,
     ) -> None:
         real_git = shutil.which("git")
         assert real_git is not None
@@ -27592,13 +27631,40 @@ class _CliSandbox:
             '  *) echo "unexpected gh $*" >&2; exit 9;;\n'
             "esac\n",
         )
-        if gitleaks_prints is not None:
-            self._tool("gitleaks", f'echo "{gitleaks_prints}"\n')
+        if real_gitleaks:
+            installed = shutil.which("gitleaks")
+            assert installed is not None, "the pinned gitleaks must be on PATH to run the sweep tests"
+            (self.bin_dir / "gitleaks").symlink_to(installed)
+        elif gitleaks_prints is not None:
+            findings_exit_code = (
+                scan_exit_code
+                if scan_exit_code is not None
+                else (0 if sweep_report == "[]" else GITLEAKS_FINDINGS_EXIT_CODE)
+            )
+            self._tool(
+                "gitleaks",
+                f'if [ "$1" = "version" ]; then echo "{gitleaks_prints}"; exit 0; fi\n'
+                "while [ $# -gt 0 ]; do\n"
+                f'  if [ "$1" = "--report-path" ]; then printf \'%s\\n\' \'{sweep_report}\' > "$2"; fi\n'
+                "  shift\n"
+                "done\n"
+                f"exit {findings_exit_code}\n",
+            )
+        if sandbox_tools:
+            self._tool("bwrap", bwrap_body)
+            self._tool("socat", "exit 0\n")
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        # The devbench checkout the sweep scans is a small folder of the test, not the checkout the suite runs from.
+        self.devbench_checkout = tmp_path / "devbench-checkout"
+        self.devbench_checkout.mkdir()
+        self.clone = clone
         # The push broker `start` hosts binds a Unix socket under XDG_STATE_HOME; the suite-wide isolation
         # fixture already gives the test a state directory short enough for a socket path, and removes it.
         self.env = {
             "PATH": str(self.bin_dir),
-            "HOME": str(tmp_path / "home"),
+            "HOME": str(self.home),
+            "DEVBENCH_PROJECT_ROOT": str(self.devbench_checkout),
             "XDG_STATE_HOME": str(isolated_state_home()),
             "DEVBENCH_CONFIG_PATH": str(config),
             "DEVBENCH_WORKSPACE_ROOT": str(self.workspace),
@@ -27614,20 +27680,34 @@ class _CliSandbox:
         path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
+    def run_check(self, system: str | None = None) -> subprocess.CompletedProcess[str]:
+        """Run ``devbench check``; with *system*, in a process whose ``platform.system()`` answers it."""
         import sys
 
-        return subprocess.run(
-            [sys.executable, "-m", "devbench", "check"], capture_output=True, text=True, env=self.env, check=False
+        if system is None:
+            return subprocess.run(
+                [sys.executable, "-m", "devbench", "check"], capture_output=True, text=True, env=self.env, check=False
+            )
+        driver = (
+            "import platform, sys\n"
+            f"platform.system = lambda: {system!r}\n"
+            "from devbench.cli import main\n"
+            "sys.argv = ['devbench', 'check']\n"
+            "raise SystemExit(main())\n"
         )
+        return subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, env=self.env, check=False)
 
-    def run_start(self, marker: Path) -> subprocess.CompletedProcess[str]:
-        """Run ``devbench start`` with the SDK entry point replaced by one that records it was reached."""
+    def run_start(self, marker: Path, system: str | None = None) -> subprocess.CompletedProcess[str]:
+        """Run ``devbench start`` with the SDK entry point replaced by one that records it was reached.
+
+        With *system*, ``platform.system()`` answers it in the child process.
+        """
         import sys
 
         driver = (
-            "import sys\n"
-            "import claude_agent_sdk\n"
+            "import platform, sys\n"
+            + ("" if system is None else f"platform.system = lambda: {system!r}\n")
+            + "import claude_agent_sdk\n"
             "def reached(*args, **kwargs):\n"
             f"    open({str(marker)!r}, 'w').write('reached')\n"
             "    raise SystemExit(97)\n"
@@ -27676,6 +27756,7 @@ class TestScannerPreflightSubprocess:
         assert result.returncode == 1, result.stdout + result.stderr
         assert "ERROR: " in result.stdout
         assert message.format(pin=_pin()) in result.stdout
+        assert "Pre-flight check FAILED (1 error(s))" in result.stdout
 
     @pytest.mark.parametrize(("settings", "message"), SCENARIOS)
     def test_start_exits_1_with_the_same_message_before_the_sdk(
@@ -27687,6 +27768,9 @@ class TestScannerPreflightSubprocess:
 
         assert result.returncode == 1, result.stdout + result.stderr
         assert message.format(pin=_pin()) in result.stderr
+        error_lines = [line for line in result.stderr.splitlines() if line.startswith("ERROR:")]
+        assert len(error_lines) == 1
+        assert message.format(pin=_pin()) in error_lines[0]
         assert not marker.exists()
 
     def test_check_passes_with_the_pinned_scanner_and_a_new_enough_git(self, tmp_path: Path) -> None:
@@ -28645,8 +28729,8 @@ class TestCmdStartHostsTheBroker:
         assert "[BROKER_STOPPED]" in caplog.text
 
     def test_start_adds_no_token_to_the_environment_it_passes_to_the_agent_session(self, tmp_path: Path) -> None:
-        """What start passes holds the socket and the key. The SDK still builds the child environment from
-        ``os.environ`` plus this mapping, so an exported ``GH_TOKEN`` reaches agents until the agent sandbox lands."""
+        """What start passes holds the socket and the key, and the exported ``GH_TOKEN`` as an empty string: the SDK
+        builds the child environment from ``os.environ`` plus this mapping, so the empty value is what removes it."""
 
         async def mock_query(**kwargs: Any) -> Any:
             yield types.SimpleNamespace(result="")
@@ -28658,7 +28742,7 @@ class TestCmdStartHostsTheBroker:
         assert env["DEVBENCH_BROKER_SOCKET"].endswith("broker.sock")
         assert len(env["DEVBENCH_BROKER_KEY"]) >= 32
         assert not any(BROKER_TEST_TOKEN in value for value in env.values()), "the token reached the agent environment"
-        assert sorted(set(env) & {"GH_TOKEN"}) == []
+        assert env["GH_TOKEN"] == ""
 
     def test_the_token_is_in_no_log_record_and_no_file_the_broker_wrote(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, _broker_state: Path
@@ -28889,17 +28973,834 @@ class TestGhApiRepoValueNamesTheTokenSource:
         assert "gh auth status" not in error
 
 
+class TestCmdStartRunsAgentsInTheSandbox:
+    """``start`` builds the agent sandbox policy once, hands it to every session as the ``settings`` JSON, and removes
+    the run directory on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self, monkeypatch: pytest.MonkeyPatch, verified_scanner: MagicMock) -> Path:
+        """Override tests/conftest.py by name: the preflight and the sweep stay neutral (other classes pin them), but
+        the real ``_prepare_agent_sandbox`` builds the real policy. Also the token, a stub scanner and an empty list of
+        captured options, as in ``TestCmdStartHostsTheBroker``."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @pytest.fixture
+    def policies(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        """Every policy ``agent_sandbox.build_policy`` returned during the test."""
+        built: list[dict[str, Any]] = []
+        real = agent_sandbox.build_policy
+
+        def recording(**kwargs: Any) -> dict[str, Any]:
+            policy = real(**kwargs)
+            built.append(policy)
+            return policy
+
+        monkeypatch.setattr(agent_sandbox, "build_policy", recording)
+        return built
+
+    @pytest.fixture
+    def run_roots(self, monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        """Every per-run directory ``agent_sandbox.run_directory`` made during the test."""
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+        return roots
+
+    @staticmethod
+    def _sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    def _start(tmp_path: Path, sdk: Any, *, system: str | None = None, drive: Any = None) -> int:
+        import sys
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"claude_agent_sdk": sdk}))
+            stack.enter_context(patch("devbench.cli.WORKSPACE_ROOT", tmp_path))
+            stack.enter_context(
+                patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, []))
+            )
+            if system is not None:
+                stack.enter_context(patch.object(cli.platform, "system", return_value=system))
+            if drive is not None:
+                stack.enter_context(patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=drive))
+            return cli.cmd_start()
+
+    @staticmethod
+    async def _one_message(**_kwargs: Any) -> Any:
+        yield types.SimpleNamespace(result="")
+
+    @pytest.mark.parametrize("system", ["Linux", "Darwin"])
+    def test_every_session_gets_the_policy_as_settings_json_and_never_as_sandbox(
+        self, tmp_path: Path, policies: list[dict[str, Any]], system: str
+    ) -> None:
+        assert self._start(tmp_path, self._sdk(self._one_message), system=system) == 0
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        assert len(policies) == 1
+        assert kwargs["settings"] == json.dumps(policies[0])
+        assert "sandbox" not in kwargs
+
+    def test_the_policy_that_start_builds_cannot_be_switched_off(
+        self, tmp_path: Path, policies: list[dict[str, Any]]
+    ) -> None:
+        self._start(tmp_path, self._sdk(self._one_message))
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        assert sandbox["enabled"] is True
+        assert sandbox["failIfUnavailable"] is True
+        assert sandbox["allowUnsandboxedCommands"] is False
+        assert sandbox["excludedCommands"] == []
+        assert sandbox["network"]["deniedDomains"] == ["api.github.com", "uploads.github.com"]
+
+    def test_on_macos_the_policy_lists_the_broker_socket_and_the_docker_socket_of_the_run_directory(
+        self, tmp_path: Path
+    ) -> None:
+        self._start(tmp_path, self._sdk(self._one_message), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        broker_socket = Path(kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+        network = json.loads(kwargs["settings"])["sandbox"]["network"]
+        assert network["allowUnixSockets"] == [str(broker_socket), str(broker_socket.parent / "docker.sock")]
+        assert "allowAllUnixSockets" not in network
+
+    def test_on_linux_the_policy_allows_unix_sockets_without_listing_paths(self, tmp_path: Path) -> None:
+        self._start(tmp_path, self._sdk(self._one_message), system="Linux")
+
+        network = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]["network"]
+        assert network["allowAllUnixSockets"] is True
+        assert "allowUnixSockets" not in network
+
+    def test_under_local_only_there_is_no_broker_socket_and_the_sandbox_still_applies(self, tmp_path: Path) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            self._start(tmp_path, self._sdk(self._one_message), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        sandbox = json.loads(kwargs["settings"])["sandbox"]
+        assert "DEVBENCH_BROKER_SOCKET" not in kwargs["env"]
+        assert sandbox["network"]["allowUnixSockets"] == []
+        assert sandbox["enabled"] is True
+        assert sandbox["failIfUnavailable"] is True
+
+    def test_the_credential_variables_are_denied_to_every_sandboxed_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VSCODE_GIT_ASKPASS_MAIN", "/helper/main.js")
+
+        self._start(tmp_path, self._sdk(self._one_message))
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        denied = [entry["name"] for entry in sandbox["credentials"]["envVars"]]
+        assert {entry["mode"] for entry in sandbox["credentials"]["envVars"]} == {"deny"}
+        assert denied[:4] == ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+        assert {"DEVBENCH_GH_TOKEN_FILE", "GIT_ASKPASS", "SSH_AUTH_SOCK", "VIRTUAL_ENV"} <= set(denied)
+        assert "VSCODE_GIT_ASKPASS_MAIN" in denied
+
+    def test_a_quota_resume_reuses_the_policy_and_the_run_directory_and_logs_the_policy_once(
+        self,
+        tmp_path: Path,
+        policies: list[dict[str, Any]],
+        run_roots: list[Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def two_sessions(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+            asyncio.run(run())
+            return cli._OrchestrateLoopResult(terminal_rc=None, stop_reason="clean", quota_drain_requested=False)
+
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message), drive=two_sessions)
+
+        first, second = (instance.kwargs for instance in _CapturingOptions.instances)
+        assert len(policies) == 1
+        assert first["settings"] == second["settings"] == json.dumps(policies[0])
+        assert first["env"]["DOCKER_CONFIG"] == second["env"]["DOCKER_CONFIG"]
+        assert len(run_roots) == 1
+        assert caplog.text.count("[AGENT_SANDBOX] policy=") == 1
+
+    def test_the_log_line_names_the_policy_hash_and_the_path_counts(
+        self, tmp_path: Path, policies: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message))
+
+        filesystem = policies[0]["sandbox"]["filesystem"]
+        expected = (
+            f"[AGENT_SANDBOX] policy={agent_sandbox.policy_hash(policies[0])} "
+            f"deny_read={len(filesystem['denyRead'])} allow_write={len(filesystem['allowWrite'])}"
+        )
+        assert caplog.text.count(expected) == 1
+
+    def test_the_log_holds_no_path_and_no_token(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.DEBUG, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message))
+
+        line = next(record.getMessage() for record in caplog.records if "[AGENT_SANDBOX]" in record.getMessage())
+        assert "/" not in line
+        assert BROKER_TEST_TOKEN not in caplog.text
+
+    def test_the_run_directory_holds_an_empty_docker_config_while_the_session_runs_and_is_gone_after(
+        self, tmp_path: Path, run_roots: list[Path]
+    ) -> None:
+        seen: list[tuple[bool, list[str], int]] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            docker_config = Path(kwargs["options"].kwargs["env"]["DOCKER_CONFIG"])
+            names = sorted(entry.name for entry in docker_config.iterdir())
+            seen.append((docker_config.is_dir(), names, docker_config.stat().st_mode & 0o777))
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        assert seen == [(True, [], 0o700)]
+        assert len(run_roots) == 1
+        assert run_roots[0].name.startswith("devbench-run-")
+        assert not run_roots[0].exists()
+
+    def test_the_run_directory_is_removed_when_the_run_raises(self, tmp_path: Path, run_roots: list[Path]) -> None:
+        def explode(_run: Any, _name: str) -> Any:
+            assert run_roots[0].is_dir()
+            raise ValueError("the run failed")
+
+        with pytest.raises(ValueError, match="the run failed"):
+            self._start(tmp_path, self._sdk(self._one_message), drive=explode)
+
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_the_run_directory_is_removed_when_the_sdk_raises(self, tmp_path: Path, run_roots: list[Path]) -> None:
+        async def broken_query(**_kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+            raise ValueError("the sdk failed")
+
+        def drive_once(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+
+        with pytest.raises(cli._OrchestrateTransportError) as raised:
+            self._start(tmp_path, self._sdk(broken_query), drive=drive_once)
+
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_a_run_directory_that_cannot_be_removed_still_stops_the_orchestrator_cleanly(
+        self, tmp_path: Path, run_roots: list[Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.instances import pid_file_path
+
+        stops: list[str] = []
+        monkeypatch.setattr(cli, "_fire_orchestrator_stop_notification", stops.append)
+        during: list[bool] = []
+        pid_file = pid_file_path(tmp_path / "patched")
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            during.append(pid_file.is_file())
+            yield types.SimpleNamespace(result="")
+
+        for name in ("plain", "patched"):
+            (tmp_path / name).mkdir()
+        plain_rc = self._start(tmp_path / "plain", self._sdk(self._one_message))
+        plain_stops = list(stops)
+        stops.clear()
+
+        real_rmtree = shutil.rmtree
+
+        def refuse_the_run_directory(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path).name.startswith(agent_sandbox.AGENT_RUN_DIR_PREFIX):
+                raise OSError("device or resource busy")
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", refuse_the_run_directory)
+        patched_rc = self._start(tmp_path / "patched", self._sdk(mock_query))
+        monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+
+        assert patched_rc == plain_rc == 0
+        assert len(stops) == 1
+        assert stops == plain_stops
+        assert during == [True]
+        assert not pid_file.exists()
+        assert run_roots[-1].is_dir()
+        real_rmtree(run_roots[-1])
+
+    def test_no_run_directory_is_made_when_the_broker_cannot_start(
+        self, tmp_path: Path, run_roots: list[Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+        launched: list[bool] = []
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert run_roots == []
+
+    def test_a_policy_that_cannot_be_built_exits_1_names_the_reason_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        run_roots: list[Path],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        hidden = str(Path.home() / ".ssh")
+        launched: list[bool] = []
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch.object(cli.RUNTIME_CONFIG, "agent_sandbox", AgentSandboxConfig(allow_write=(hidden,))),
+            caplog.at_level(logging.ERROR, logger="devbench.cli"),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        reason = f"agent_sandbox.allow_write path '{hidden}' overlaps the protected path"
+        assert raised.value.code == 1
+        assert launched == []
+        assert f"[AGENT_SANDBOX] start refused: {reason}" in caplog.text
+        assert f"ERROR: {reason}" in capsys.readouterr().err
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_the_real_transport_removes_each_credential_from_the_child_process_and_passes_the_settings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policies: list[dict[str, Any]]
+    ) -> None:
+        """The SDK builds the child environment as ``os.environ`` plus ``options.env``. Feed the options ``start`` built
+        to the real transport and read what it would spawn: each credential is the empty string, git never prompts,
+        Docker reads the run directory, and the settings are the policy. A control with the names left out of
+        ``options.env`` (the plain ``_agent_environment``) shows the token still reaching the child, which is why
+        the empty strings are the removal."""
+        import dataclasses
+
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport import subprocess_cli
+
+        credentials = {
+            "GH_TOKEN": BROKER_TEST_TOKEN,
+            "GITHUB_TOKEN": BROKER_TEST_TOKEN,
+            "GH_ENTERPRISE_TOKEN": "synthetic-enterprise",
+            "GITHUB_ENTERPRISE_TOKEN": "synthetic-enterprise",
+            "DEVBENCH_GH_TOKEN_FILE": "/somewhere/token",
+            "GIT_ASKPASS": "/helper/askpass",
+            "SSH_ASKPASS": "/helper/askpass",
+            "SSH_AUTH_SOCK": "/agent.sock",
+            "GCM_CREDENTIAL_STORE": "cache",
+            "REMOTE_CONTAINERS_IPC": "/ipc",
+            "VSCODE_GIT_IPC_HANDLE": "/ipc",
+            "VSCODE_GIT_ASKPASS_MAIN": "/helper/main.js",
+            "VSCODE_GIT_ASKPASS_NODE": "/helper/node",
+            "VIRTUAL_ENV": "/harness/.venv",
+        }
+        for name, value in credentials.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("KEEP_ME", "kept")
+        monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+        monkeypatch.setenv("DOCKER_CONFIG", "/operator/.docker")
+        monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+        captured: list[Any] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            captured.append(kwargs["options"])
+            yield types.SimpleNamespace(result="")
+
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = ClaudeAgentOptions
+        sdk.query = mock_query
+        self._start(tmp_path, sdk)
+
+        spawned: list[dict[str, Any]] = []
+
+        async def open_process(cmd: list[str], **kwargs: Any) -> Any:
+            process = MagicMock(stdout=None, stdin=None, stderr=None)
+            spawned.append({"cmd": cmd, "process": process, **kwargs})
+            return process
+
+        monkeypatch.setattr(anyio, "open_process", open_process)
+
+        async def connect(options: Any) -> dict[str, Any]:
+            transport = subprocess_cli.SubprocessCLITransport(
+                prompt="p", options=dataclasses.replace(options, cli_path="/fake/claude")
+            )
+            await transport.connect()
+            subprocess_cli._ACTIVE_CHILDREN.discard(spawned[-1]["process"])
+            return spawned[-1]
+
+        child = asyncio.run(connect(captured[0]))
+        assert child["env"]["KEEP_ME"] == "kept"
+        assert {name: child["env"][name] for name in credentials} == dict.fromkeys(credentials, "")
+        assert child["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        assert child["env"]["DOCKER_CONFIG"] == captured[0].env["DOCKER_CONFIG"] != "/operator/.docker"
+        assert BROKER_TEST_TOKEN not in child["env"].values()
+        assert child["cmd"][child["cmd"].index("--settings") + 1] == json.dumps(policies[0])
+
+        without_names = {k: v for k, v in captured[0].env.items() if k not in credentials}
+        control = asyncio.run(connect(dataclasses.replace(captured[0], env=without_names)))
+        assert control["env"]["GH_TOKEN"] == BROKER_TEST_TOKEN
+
+
+def _sandbox_tool_shims(directory: Path) -> Path:
+    """A ``PATH`` folder holding ``bwrap`` and ``socat`` shims that exit 0, for the Linux sandbox preflight."""
+    import stat
+
+    directory.mkdir()
+    for tool in ("bwrap", "socat"):
+        shim = directory / tool
+        shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    return directory
+
+
+class TestAgentSandboxPreflight:
+    """``_sandbox_preflight_errors`` asks :func:`agent_sandbox.preflight_errors` about this platform and ``PATH``."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real preflight."""
+
+    def test_on_macos_nothing_is_asked_and_nothing_is_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PATH", "")
+
+        with (
+            patch.object(cli.platform, "system", return_value="Darwin"),
+            patch.object(agent_sandbox.subprocess, "run", side_effect=AssertionError("a command was run")),
+        ):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == []
+
+    def test_on_linux_each_missing_tool_is_one_message(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert len(errors) == 2
+        assert errors[0].startswith("agent sessions need bwrap on Linux and it is not on PATH. Install it with: ")
+        assert errors[1].startswith("agent sessions need socat on Linux and it is not on PATH. Install it with: ")
+
+    def test_on_linux_with_both_tools_and_a_working_trial_there_is_no_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", str(_sandbox_tool_shims(tmp_path / "bin")))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == []
+
+
+class TestTheRealCredentialSweepFunction:
+    """``_credential_sweep_errors`` is a stub in every other test of this file (tests/conftest.py). These run the real
+    function and replace only the scanner behind it."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @staticmethod
+    def _config(*repos: str, local_only: bool = False) -> Any:
+        from devbench.config_loader import GitOpsConfig, RepoConfig, RuntimeConfig
+
+        return RuntimeConfig(repos={repo: RepoConfig() for repo in repos}, git_ops=GitOpsConfig(local_only=local_only))
+
+    def test_the_real_sweep_function_reports_nothing_under_local_only_and_never_starts_the_scanner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _never(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the scanner was started under local_only")
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _never)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", _never)
+
+        assert cli._credential_sweep_errors(self._config("org/repo-a", local_only=True)) == []
+
+    def test_the_real_sweep_function_hands_the_roots_hidden_list_and_environment_to_the_sweep_and_returns_its_messages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.secret_scan import SOURCE_AGENT_SWEEP, Finding
+
+        workspace = tmp_path / "work"
+        checkout = tmp_path / "running-checkout"
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", workspace)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", "an-exported-value")
+        findings = (
+            Finding("github-pat", "/work/repo/.env", 1, None, SOURCE_AGENT_SWEEP),
+            Finding("github-pat", "ENV:MY_KEY", 1, None, SOURCE_AGENT_SWEEP),
+        )
+        recorded: dict[str, Any] = {}
+
+        def _sweep(**kwargs: Any) -> tuple[Any, ...]:
+            recorded.update(kwargs)
+            return findings
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _sweep)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", lambda _variables, _package_dir: checkout)
+
+        errors = cli._credential_sweep_errors(self._config("org/repo-b", "org/repo-a"))
+
+        home = Path.home()
+        assert home == tmp_path / "home"
+        assert recorded["roots"] == [workspace, workspace / "repo-b", workspace / "repo-a", checkout]
+        assert recorded["home"] == home
+        assert recorded["hidden"] == agent_sandbox.hidden_read_paths(home, os.environ)
+        assert recorded["environment"] == cli._agent_environment(os.environ)
+        assert "GH_TOKEN" not in recorded["environment"]
+        assert errors == cli.secret_scan.sweep_messages(findings)
+        assert len(errors) == 2
+        assert "/work/repo/.env" in errors[0]
+        assert "ENV:MY_KEY" in errors[1]
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            pytest.param("SecretScanError", id="the-scanner-failed"),
+            pytest.param("SecretScanUnavailable", id="the-scanner-is-not-there"),
+        ],
+    )
+    def test_the_real_sweep_function_turns_a_scanner_problem_into_its_message(
+        self, monkeypatch: pytest.MonkeyPatch, problem: str
+    ) -> None:
+        exc = getattr(cli.secret_scan, problem)(f"{problem} on purpose")
+
+        def _fail(**_kwargs: Any) -> None:
+            raise exc
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _fail)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", lambda _variables, _package_dir: None)
+
+        assert cli._credential_sweep_errors(self._config("org/repo-a")) == [str(exc)]
+
+
+class TestAgentSandboxPreflightSubprocess:
+    """``devbench check`` and ``devbench start`` print the sandbox messages and refuse before the SDK.
+
+    Run as subprocesses against a seeded workspace and fake tools. ``platform.system()`` answers ``Linux`` or
+    ``Darwin`` in the child so the result does not depend on the machine the suite runs on."""
+
+    BWRAP_FAILS: ClassVar[str] = 'echo "bwrap: No permissions to create new namespace" >&2\nexit 1\n'
+    MISSING_BWRAP: ClassVar[str] = (
+        "agent sessions need bwrap on Linux and it is not on PATH. Install it with: "
+        "sudo apt-get install -y bubblewrap (Debian, Ubuntu), sudo dnf install -y bubblewrap (Fedora) "
+        "or sudo pacman -S bubblewrap (Arch)."
+    )
+    MISSING_SOCAT: ClassVar[str] = (
+        "agent sessions need socat on Linux and it is not on PATH. Install it with: "
+        "sudo apt-get install -y socat (Debian, Ubuntu), sudo dnf install -y socat (Fedora) "
+        "or sudo pacman -S socat (Arch)."
+    )
+    TRIAL_FAILED: ClassVar[str] = (
+        "the agent sandbox cannot start on this machine: bwrap: No permissions to create new namespace. "
+        "On Ubuntu 24.04 and later AppArmor restricts unprivileged user namespaces, and a container needs the "
+        "setting of its host; see docs/zero-to-ready.md#agent-sandbox-on-linux."
+    )
+
+    def test_check_names_both_missing_tools_and_exits_1(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in result.stdout
+        assert f"ERROR: {self.MISSING_SOCAT}" in result.stdout
+
+    def test_start_names_both_missing_tools_and_exits_1_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False).run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in result.stderr
+        assert f"ERROR: {self.MISSING_SOCAT}" in result.stderr
+        assert not marker.exists()
+
+    def test_check_reports_a_trial_run_that_fails_with_the_first_line_of_its_error(self, tmp_path: Path) -> None:
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), bwrap_body=self.BWRAP_FAILS)
+
+        result = sandbox.run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.TRIAL_FAILED}" in result.stdout
+
+    def test_start_reports_a_trial_run_that_fails_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), bwrap_body=self.BWRAP_FAILS)
+
+        result = sandbox.run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.TRIAL_FAILED}" in result.stderr
+        assert not marker.exists()
+
+    def test_a_passing_trial_prints_no_sandbox_message(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_check("Linux")
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "agent sandbox" not in result.stdout
+        assert "agent sessions need" not in result.stdout
+
+    def test_on_macos_neither_tool_is_needed_and_start_reaches_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False)
+
+        checked = sandbox.run_check("Darwin")
+        started = sandbox.run_start(marker, "Darwin")
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "bwrap" not in started.stderr
+
+    def test_the_sandbox_is_checked_under_local_only_too(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, sandbox_tools=False)
+
+        checked = sandbox.run_check("Linux")
+        started = sandbox.run_start(marker, "Linux")
+
+        assert checked.returncode == 1, checked.stdout + checked.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in checked.stdout
+        assert started.returncode == 1, started.stdout + started.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in started.stderr
+        assert not marker.exists()
+
+
+class TestCredentialSweepSubprocess:
+    """``devbench check`` and ``devbench start`` run the pinned scanner over what agent sessions can read, as
+    subprocesses against a temporary home, workspace, checkout and devbench checkout. A message names a path or a
+    variable and never a value."""
+
+    TOKEN = fake_token(seed=31)
+    LOCATIONS: ClassVar[tuple[str, ...]] = (
+        "home/.npmrc",
+        "home/.bashrc",
+        "home/.config/tool/settings.toml",
+        "ws/notes.env",
+        "clone-a/src/local.env",
+        "devbench-checkout/settings.env",
+    )
+
+    @staticmethod
+    def _sandbox(tmp_path: Path, **kwargs: Any) -> _CliSandbox:
+        return _CliSandbox(tmp_path, gitleaks_prints=None, real_gitleaks=True, **kwargs)
+
+    @staticmethod
+    def _write(path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path.resolve()
+
+    @staticmethod
+    def _found(where: object, rule: str = "github-pat") -> str:
+        return (
+            f"GitHub credential readable by agent sessions: {where} ({rule}). "
+            "Move it to GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push)."
+        )
+
+    def test_check_names_each_place_a_token_is_readable_and_prints_no_value(self, tmp_path: Path) -> None:
+        """One ``check``: a token in six places, in a variable that follows a value holding newlines, and in a file the
+        workspace ``.gitleaksignore`` hides. Eight messages, each naming a path or a variable and a rule, no value."""
+        sandbox = self._sandbox(tmp_path)
+        places = [self._write(tmp_path / relative, f"KEY={self.TOKEN}\n") for relative in self.LOCATIONS]
+        hidden = self._write(sandbox.workspace / "hidden.env", f"KEY={self.TOKEN}\n")
+        ignore = self._write(sandbox.workspace / ".gitleaksignore", f"{hidden}:github-pat:1\n")
+        sandbox.env.update({"AAA_NOTE": "first\nsecond\nthird", "BBB_SERVICE_KEY": self.TOKEN, "CCC_NOTE": "x"})
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Pre-flight check FAILED (8 error(s))" in result.stdout
+        for place in places:
+            assert f"  ERROR: {self._found(place)}" in result.stdout
+        assert f"  ERROR: {self._found('ENV:BBB_SERVICE_KEY')}" in result.stdout
+        assert (
+            f"  ERROR: a .gitleaksignore entry hides a GitHub credential finding from the sweep: {ignore}. "
+            "Remove the entry, or move the credential to GH_TOKEN_FILE or another hidden location "
+            "(docs/git-ops-modes.md#who-can-push)."
+        ) in result.stdout
+        assert "Pre-flight check passed" not in result.stdout
+        assert self.TOKEN not in result.stdout + result.stderr
+
+    def test_start_refuses_before_the_sdk_with_the_same_message(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = self._sandbox(tmp_path)
+        place = self._write(sandbox.home / ".npmrc", f"KEY={self.TOKEN}\n")
+
+        result = sandbox.run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self._found(place)}" in result.stderr
+        assert not marker.exists()
+        assert self.TOKEN not in result.stdout + result.stderr
+
+    def test_the_locations_agents_cannot_read_the_exported_token_and_another_service_do_not_block(
+        self, tmp_path: Path
+    ) -> None:
+        from test_secret_scan import _aws_key
+
+        sandbox = self._sandbox(tmp_path)
+        sandbox.env["GH_TOKEN"] = self.TOKEN
+        sandbox.env["GITHUB_TOKEN"] = self.TOKEN
+        token_file = self._write(sandbox.workspace / "secrets" / "gh_token", f"{self.TOKEN}\n")
+        sandbox.env["DEVBENCH_GH_TOKEN_FILE"] = str(token_file)
+        self._write(sandbox.home / ".config" / "gh" / "hosts.yml", f"oauth_token: {self.TOKEN}\n")
+        self._write(sandbox.home / ".git-credentials", f"https://u:{self.TOKEN}@github.com\n")
+        self._write(sandbox.home / ".bashrc", f"export AWS_ACCESS_KEY_ID={_aws_key()}\n")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_a_checkout_inside_the_workspace_is_reported_once(self, tmp_path: Path) -> None:
+        sandbox = self._sandbox(tmp_path)
+        (sandbox.workspace / "repo-a").unlink()
+        sandbox.clone.rename(sandbox.workspace / "repo-a")
+        place = self._write(sandbox.workspace / "repo-a" / "src" / "local.env", f"KEY={self.TOKEN}\n")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stdout.count(self._found(place)) == 1
+        assert result.stdout.count("GitHub credential readable") == 1
+
+    def test_under_local_only_the_sweep_is_skipped_and_no_scanner_is_needed(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True)
+        self._write(sandbox.home / ".npmrc", f"KEY={self.TOKEN}\n")
+
+        checked = sandbox.run_check()
+        started = sandbox.run_start(marker)
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "GitHub credential readable" not in started.stderr
+
+    def test_a_scanner_that_fails_during_the_sweep_fails_the_check_and_the_start(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), scan_exit_code=2)
+
+        checked = sandbox.run_check()
+        started = sandbox.run_start(marker)
+
+        assert checked.returncode == 1, checked.stdout + checked.stderr
+        assert "Pre-flight check passed" not in checked.stdout
+        assert "  ERROR: " in checked.stdout
+        assert started.returncode == 1, started.stdout + started.stderr
+        assert "ERROR: " in started.stderr
+        assert not marker.exists()
+
+    def test_a_project_root_that_is_not_a_directory_is_an_error_not_a_skipped_scan(self, tmp_path: Path) -> None:
+        sandbox = self._sandbox(tmp_path)
+        sandbox.env["DEVBENCH_PROJECT_ROOT"] = str(tmp_path / "missing")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"DEVBENCH_PROJECT_ROOT is set to '{tmp_path / 'missing'}', which is not a directory" in result.stdout
+
+
+@pytest.mark.usefixtures("in_process_gh_broker")
+class TestAgentSandboxPreflightNeutraliser:
+    """Pin the suite-wide ``_neutralise_agent_sandbox_preflight`` fixture in ``tests/conftest.py``.
+
+    That fixture patches ``cli._sandbox_preflight_errors``, ``cli._credential_sweep_errors`` and
+    ``cli._prepare_agent_sandbox`` with ``raising=False`` so the TDD RED gate can run a test against the pre-change
+    source, where the seams do not exist yet. A tolerant patch on a renamed or removed seam would silently stop
+    neutralising it, and every in-process ``cmd_check`` and ``cmd_start`` test would then run ``bwrap`` and scan the
+    machine's home directory. These tests fail in that case: each makes the real work raise, then drives ``cmd_check``,
+    the start preflight and ``cmd_start`` through the patched names. They run under the fixture (no override by name).
+    """
+
+    @staticmethod
+    def _real_work_raises() -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            patch("devbench.agent_sandbox.preflight_errors", side_effect=AssertionError("the real preflight ran"))
+        )
+        stack.enter_context(
+            patch("devbench.secret_scan.sweep_agent_readable", side_effect=AssertionError("the real sweep ran"))
+        )
+        stack.enter_context(
+            patch("devbench.agent_sandbox.build_policy", side_effect=AssertionError("the real policy was built"))
+        )
+        return stack
+
+    def test_check_asks_the_sandbox_and_the_sweep_through_the_patched_names(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = TestCmdCheckSecretScanPreflight._workspace(tmp_path, monkeypatch)
+
+        with (
+            self._real_work_raises(),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=TestCmdCheckSecretScanPreflight._fake_run(clone)),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_the_start_preflight_asks_the_sandbox_and_the_sweep_through_the_patched_names(self) -> None:
+        from devbench.config_loader import RepoConfig
+
+        with (
+            self._real_work_raises(),
+            patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig()}),
+            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+        ):
+            errors = cli._start_preflight_errors(local_only=False)
+
+        assert errors == []
+
+    def test_start_builds_the_policy_through_the_patched_name(self, tmp_path: Path) -> None:
+        _CapturingOptions.instances.clear()
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            self._real_work_raises(),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+        ):
+            rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
+
+        assert rc == 0
+        assert _CapturingOptions.instances[0].kwargs["settings"] == "{}"
+
+
 class TestAgentSessionEnvironment:
-    """``_agent_session_environment`` adds the broker's variables and withholds any variable holding the token."""
+    """``_agent_session_environment`` blanks every credential variable, quietens git, empties the Docker config and
+    adds the broker's variables."""
 
-    def test_with_no_broker_the_environment_is_the_plain_agent_environment(self) -> None:
-        env = cli._agent_session_environment({"A": "1", "VIRTUAL_ENV": "/v"}, None)
-
-        assert env == {"A": "1"}
-
-    def test_a_variable_holding_the_token_is_withheld_and_the_broker_variables_are_added(self, tmp_path: Path) -> None:
-        from devbench import push_broker
-
+    @staticmethod
+    def _server(tmp_path: Path) -> push_broker.BrokerServer:
         broker = push_broker.Broker(
             repos={},
             token=BROKER_TEST_TOKEN,
@@ -28907,19 +29808,78 @@ class TestAgentSessionEnvironment:
             workspace_root=tmp_path,
             remote_url=lambda repo: repo,
         )
-        server = push_broker.BrokerServer(broker)
+        return push_broker.BrokerServer(broker)
 
+    def test_with_no_broker_there_are_no_broker_variables(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"A": "1", "VIRTUAL_ENV": "/v"}, None, tmp_path)
+
+        assert env == {
+            "A": "1",
+            "VIRTUAL_ENV": "",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+        }
+
+    def test_every_credential_variable_present_is_passed_as_an_empty_string(self, tmp_path: Path) -> None:
+        base = {
+            "KEEP": "value",
+            "GH_TOKEN": BROKER_TEST_TOKEN,
+            "GITHUB_TOKEN": BROKER_TEST_TOKEN,
+            "GH_ENTERPRISE_TOKEN": "synthetic",
+            "GITHUB_ENTERPRISE_TOKEN": "synthetic",
+            "DEVBENCH_GH_TOKEN_FILE": "/somewhere/token",
+            "GIT_ASKPASS": "/helper",
+            "SSH_ASKPASS": "/helper",
+            "SSH_AUTH_SOCK": "/agent.sock",
+            "GCM_CREDENTIAL_STORE": "cache",
+            "REMOTE_CONTAINERS_IPC": "/ipc",
+            "VSCODE_GIT_IPC_HANDLE": "/ipc",
+            "VSCODE_GIT_ASKPASS_MAIN": "/main.js",
+            "VSCODE_GIT_ASKPASS_NODE": "/node",
+            "VIRTUAL_ENV": "/v",
+        }
+
+        env = cli._agent_session_environment(base, None, tmp_path)
+
+        assert {name: value for name, value in env.items() if name in base and name != "KEEP"} == {
+            name: "" for name in base if name != "KEEP"
+        }
+        assert env["KEEP"] == "value"
+
+    def test_a_credential_variable_that_is_absent_is_not_added(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"PATH": "/usr/bin"}, None, tmp_path)
+
+        assert sorted(env) == ["DOCKER_CONFIG", "GIT_TERMINAL_PROMPT", "PATH"]
+
+    def test_the_token_value_is_in_no_value_of_the_environment(self, tmp_path: Path) -> None:
         env = cli._agent_session_environment(
-            {
-                "KEEP": "value",
-                "GH_TOKEN": BROKER_TEST_TOKEN,
-                "EMBEDDED": f"https://x:{BROKER_TEST_TOKEN}@github.com/o/r.git",
-                "VIRTUAL_ENV": "/v",
-            },
-            server,
+            {"GH_TOKEN": BROKER_TEST_TOKEN, "GITHUB_TOKEN": BROKER_TEST_TOKEN}, self._server(tmp_path), tmp_path
         )
 
-        assert env == {"KEEP": "value", **server.environment}
+        assert not any(BROKER_TEST_TOKEN in value for value in env.values())
+
+    def test_git_never_prompts_for_a_credential(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"GIT_TERMINAL_PROMPT": "1"}, None, tmp_path)
+
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    def test_the_docker_config_names_the_run_directory_and_not_the_operators_directory(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"DOCKER_CONFIG": "/operator/.docker"}, None, tmp_path)
+
+        assert env["DOCKER_CONFIG"] == str(tmp_path / "docker-config")
+
+    def test_the_broker_variables_are_added_to_the_blanked_environment(self, tmp_path: Path) -> None:
+        server = self._server(tmp_path)
+
+        env = cli._agent_session_environment({"KEEP": "value", "GH_TOKEN": BROKER_TEST_TOKEN}, server, tmp_path)
+
+        assert env == {
+            "KEEP": "value",
+            "GH_TOKEN": "",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+            **server.environment,
+        }
 
 
 # ---------------------------------------------------------------------------

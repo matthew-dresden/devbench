@@ -498,7 +498,27 @@ Validate with the validation protocol above, in a snippet that holds the `repos`
 
 ---
 
-## Step 18 -- Final validation and write
+## Step 18 -- agent_sandbox section (optional)
+
+`devbench start` runs every agent session in an operating system sandbox with a fixed policy. The `agent_sandbox:` section has one key, `allow_write`; no key turns the sandbox off, and none makes a path readable or adds a socket or a domain. See `docs/git-ops-modes.md#who-can-push` and `docs/devbench-yaml-reference.md`.
+
+Ask the operator:
+
+> "Section: agent_sandbox
+>
+>   Do tests in your target repositories write outside the workspace, the repository checkouts, the temp
+>   directory and the tool caches (~/.cache, ~/.npm, ~/.cargo, ~/go, ~/.asdf, ~/.local/share/uv)? If so, list the
+>   absolute paths they write.
+>   allow_write -- [list of absolute paths, default: none]"
+
+- The default is none. A blank answer, or an answer that names no path, writes nothing: leave the `agent_sandbox:` key out.
+- Each path must be absolute and hold no `*`, `?`, `[` or `]`. Reject a relative path, one that starts with `~` or one with a wildcard character and ask again.
+- Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of Step 2 and the `agent_sandbox:` block. If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location (a credential location, the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`). Ask for another path or none.
+- Never copy a path from `sample-config.yaml` into the assembled config; its `allow_write: []` is the default.
+
+---
+
+## Step 19 -- Final validation and write
 
 > **`orchestrate.*` transport-restart knobs -- what to tell the operator.**
 > These are emitted at their built-in defaults like every other FR-3.6 tuning

@@ -78,6 +78,7 @@ from devbench.constants import (
     DEFAULT_TEST_TIMEOUT,
     DEFAULT_TRANSPORT_RESTART_BACKOFF_BASE_SECONDS,
     DEFAULT_TRANSPORT_RESTART_BACKOFF_MAX_SECONDS,
+    GH_TOKEN_FILE_DEFAULT_NAME,
     VALID_ORCHESTRATE_EFFORTS,
     ModelRates,
 )
@@ -744,7 +745,7 @@ ORCHESTRATOR_POLL_INTERVAL: int = _resolve_int(
 # ---------------------------------------------------------------------------
 # Credentials
 # ---------------------------------------------------------------------------
-GH_TOKEN_FILE: Path = Path(_read_env("DEVBENCH_GH_TOKEN_FILE") or str(Path.home() / ".gh_token_env"))
+GH_TOKEN_FILE: Path = Path(_read_env("DEVBENCH_GH_TOKEN_FILE") or str(Path.home() / GH_TOKEN_FILE_DEFAULT_NAME))
 CLAUDE_CREDENTIALS_FILE: Path = Path(
     _read_env("DEVBENCH_CLAUDE_CREDENTIALS_FILE") or str(Path.home() / ".claude" / ".credentials.json")
 )

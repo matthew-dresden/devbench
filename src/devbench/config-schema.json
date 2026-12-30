@@ -883,6 +883,21 @@
         }
       }
     },
+    "agent_sandbox": {
+      "type": "object",
+      "description": "Agent sandbox settings. The sandbox itself cannot be turned off; this section only adds writable paths.",
+      "additionalProperties": false,
+      "properties": {
+        "allow_write": {
+          "type": "array",
+          "description": "Absolute paths agent commands may write, in addition to the workspace, each repository checkout, the temp directory and the tool caches. A path that overlaps a hidden location is refused at load.",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
     "verification": {
       "type": "object",
       "description": "Run each declared verification tier once per code state and keep the result as a record (devbench run-verification <unit-id> --tier fast|full). Off by default: with enabled false or the section absent no command runs and no file is written; the few differences that remain are listed in docs/verification.md. A record is audit evidence, not tamper-proof: see docs/verification.md. Commands run without a shell, each split by shell quoting rules; declare a pipeline as sh -c '...'.",

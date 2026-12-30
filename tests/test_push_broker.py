@@ -2012,17 +2012,6 @@ class TestTagChainWalk:
 
 @pytest.mark.unit
 class TestTokenHandling:
-    def test_holds_token_is_true_only_for_text_containing_it(self, broker: push_broker.Broker) -> None:
-        assert broker.holds_token(f"prefix {TOKEN} suffix")
-        assert not broker.holds_token("an ordinary value")
-
-    def test_withhold_token_drops_every_variable_holding_it(self, broker: push_broker.Broker) -> None:
-        server = push_broker.BrokerServer(broker)
-
-        kept = server.withhold_token({"A": "1", "GH_TOKEN": TOKEN, "URL": f"https://x:{TOKEN}@h/r"})
-
-        assert kept == {"A": "1"}
-
     def test_a_scanner_that_is_no_longer_the_verified_one_is_refused_before_text_is_scanned(
         self, broker: push_broker.Broker, verified_scanner: MagicMock, fake_gh: SimpleNamespace
     ) -> None:

@@ -165,7 +165,7 @@ claude run devbench:configure-devbench
 2. The skill walks through these sections in order: `repos`, top-level scalars, `timeouts`,
    `limits`, `agents`, `git_ops`, `task_factory`, `manifest_amendment`, `validate`,
    `stop_hook`, `hook_tail`, `debug`, `backlog`, `notifications`, `report`,
-   `verification` (optional: a no writes nothing), and a final write.
+   `verification` (optional: a no writes nothing), `agent_sandbox` (optional: a no writes nothing), and a final write.
 3. Each section validates against `RuntimeConfig` before moving to the next.
 4. The final write step emits every remaining `RuntimeConfig` section at its
    built-in default (with the annotated `sample-config.yaml` comment) so the
@@ -206,8 +206,9 @@ claude run devbench:bootstrap-environment
    failure it escalates with a clear diagnostic and asks whether to skip this repo.
 4. Verifies the secret scanner once every repo is processed, by running
    `uv run --locked devbench check` and reading its scanner and git lines (`check` also needs the
-   [GitHub token](cli-reference.md#github-token): a `GitHub token not found` line means the token source is missing). When gitleaks at
-   the pinned version is missing or git is older than 2.44, the skill reports `[SCANNER_MISSING]`
+   [GitHub token](cli-reference.md#github-token) unless `git_ops.local_only` is set: a `GitHub token not found` line
+   means the token source is missing). When gitleaks at the pinned version is missing or git is older than 2.44,
+   the skill reports `[SCANNER_MISSING]`
    with the fix, `make install-gitleaks` in the devbench checkout, and re-runs the check once after
    you install. Under `git_ops.local_only: true` the check skips the scanner.
 5. Prints a final summary table showing clone, toolchain, and validate status per repo.

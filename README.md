@@ -49,6 +49,8 @@ Going from a clean machine to a running orchestrator takes ten numbered steps. T
 
 **uv must be exactly `0.13.12`.** `pyproject.toml` pins it, and `uv run`, `uv sync` and `uv lock` refuse to run in this repository under any other version, which stops `make validate` and every other target that runs them (`uvx` and `uv self` ignore the pin). Install that version, not the latest: [Toolchain pins](docs/releasing.md#toolchain-pins) gives the installer and `uv self update` commands, and step G-20 in the same document names `brew pin uv`. In a VS Code devcontainer, pin it there too; the recipes are in the same section.
 
+**On Linux, set up the agent sandbox first:** [Agent sandbox on Linux](docs/zero-to-ready.md#agent-sandbox-on-linux).
+
 ### Where to go next
 
 Pick the doc closest to your role.

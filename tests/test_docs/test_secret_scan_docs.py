@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from devbench import cli, config, constants, push_broker
+from devbench import agent_sandbox, cli, config, constants, push_broker
 from devbench.github.git_ops import GitOpsService
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -306,9 +306,15 @@ class TestGitOpsModesDoc:
 
     def test_the_operator_rules_file_is_not_credited_to_a_hook_that_is_not_wired(self) -> None:
         section = _section(self.TEXT, "### What a repository cannot change")
+        flat = " ".join(section.split())
 
         assert "guard-backlog" not in self.TEXT
-        assert "does not prevent an agent from editing this file" in section
+        assert "A zero-byte file counts as no file" in flat
+        assert "A file that holds only blank lines or comments is still refused" in flat
+        assert "Under `devbench start` the sandbox denies writes to this file" in flat
+        assert "the work-unit write guard allows writes under `backlog/config/`" in flat
+        assert "does not prevent an agent from editing this file" not in flat
+        assert "An empty file counts as no file" not in flat
         assert "backlog/config/" in section
 
     def test_the_staged_scan_is_documented_as_skipped_under_local_only(self) -> None:
@@ -982,11 +988,10 @@ class TestExecutorRepliesThroughTheBroker:
 
         assert "uv run --locked devbench pr-reply <id> <thread-id> --message" in section
 
-    def test_the_section_says_devbench_adds_no_credential_and_the_executor_never_runs_gh(self) -> None:
+    def test_the_section_says_the_shell_holds_no_credential_and_the_executor_never_runs_gh(self) -> None:
         section = _executor_pr_bot_section()
 
-        assert "adds no GitHub credential" in section
-        assert "never run `gh`" in section
+        assert "Under `devbench start` your shell holds no GitHub credential and you never run `gh`" in section
         assert "docs/git-ops-modes.md#who-can-push" in section
 
     def test_the_thread_id_comes_from_the_comment_id_in_the_payload(self) -> None:
@@ -1008,57 +1013,132 @@ class TestExecutorRepliesThroughTheBroker:
 
 @pytest.mark.unit
 class TestAgentCredentialClaimsMatchWhatIsEnforced:
-    """Until the agent sandbox (E1-F0-S3-T2) lands, an exported ``GH_TOKEN`` is inherited by every agent, so no
-    prompt, doc or docstring says agents hold no credential, that the in-process path fails closed, or that agents
-    cannot write the broker's run directory. Each says what devbench does: it adds no credential."""
+    """The sandbox is delivered, so no page says an agent still inherits a token or that the sandbox is still to come,
+    and none names the unit that delivered it. The guarantee is for ``devbench start``: a block that says agent
+    sessions hold no credential says ``devbench start`` in the same block, and each page that says it links the one
+    place that states it."""
 
-    #: Claims the code does not enforce yet: an inherited ``GH_TOKEN`` is a credential, the in-process path uses
-    #: it, and the run directory (mode 0755, same operating-system user) is writable by an agent.
-    FLAT_CLAIMS = (
-        "hold no GitHub credential",
-        "holds no GitHub credential",
-        "hold no credential",
-        "fails closed (FR-16)",
-        "can read but not write",
+    #: What was true before the agent sandbox and is false now, or that names the unit that delivered it.
+    STALE_STATEMENTS = (
+        "still inherited",
+        "still reaches",
+        "until the agent sandbox",
+        "until agent sessions are sandboxed",
+        "agent sandbox lands",
+        "does not remove a `GH_TOKEN`",
+        "not yet isolated",
+        "E1-F0-S3-T2",
     )
-
-    CLAIM_FILES = (
-        "README.md",
-        "docs/architecture.md",
+    STALE_SCOPES = ("docs", "plugin", "plugin-authoring", "src", "README.md", "sample-config.yaml")
+    #: The ids of the rulings, amendments and questions of the delivery run. No page or prompt carries one; the
+    #: ``D-n`` ids of the older decision records are not among them.
+    ID_TOKEN = re.compile(r"\b(?:P[2-9]|OQ|R[1-4]|A)-\d+\b")
+    ID_SCOPES = ("docs", "plugin", "plugin-authoring", "README.md", "sample-config.yaml")
+    CLAIM = re.compile(r"hold(?:s)? no (?:GitHub |push )?credential")
+    #: Pages that state the claim of ``devbench start`` and link the place that holds it.
+    CLAIM_PAGES = (
         "docs/cli-reference.md",
+        "docs/execution-modes.md",
         "docs/git-ops-modes.md",
+        "docs/plugin-architecture.md",
+        "docs/zero-to-ready.md",
         "plugin/devbench-orchestrate/agents/executor.md",
         "plugin/devbench-orchestrate/skills/orchestrate/SKILL.md",
-        "src/devbench/cli.py",
-        "src/devbench/push_broker.py",
     )
+    VERIFICATION_TERMS = ("run-verification", "verification-records", "VERIFICATION_RUN")
 
-    @pytest.mark.parametrize("relative", CLAIM_FILES)
-    def test_no_file_makes_a_claim_the_code_does_not_enforce_yet(self, relative: str) -> None:
+    @staticmethod
+    def _stale_statements_in(path: Path) -> list[str]:
+        files = _files_under(path) if path.is_dir() else [path]
+        found: list[str] = []
+        for file in files:
+            try:
+                text = " ".join(file.read_text(encoding="utf-8").split())
+            except UnicodeDecodeError:
+                continue
+            found.extend(
+                f"{file.name}: {statement}"
+                for statement in TestAgentCredentialClaimsMatchWhatIsEnforced.STALE_STATEMENTS
+                if statement in text
+            )
+        return found
+
+    @pytest.mark.parametrize("scope", STALE_SCOPES)
+    def test_no_page_prompt_sample_or_docstring_says_the_sandbox_is_still_to_come(self, scope: str) -> None:
+        assert self._stale_statements_in(REPO_ROOT / scope) == [], scope
+
+    def test_the_check_reads_a_statement_that_wraps_across_lines(self, tmp_path: Path) -> None:
+        (tmp_path / "page.md").write_text("a token that is still\ninherited by every agent\n", encoding="utf-8")
+        (tmp_path / "fine.md").write_text("the sandbox hides it\n", encoding="utf-8")
+
+        assert self._stale_statements_in(tmp_path) == ["page.md: still inherited"]
+
+    @pytest.mark.parametrize("scope", ID_SCOPES)
+    def test_no_page_or_prompt_names_a_ruling_amendment_or_question_id(self, scope: str) -> None:
+        path = REPO_ROOT / scope
+        files = _files_under(path) if path.is_dir() else [path]
+        found: list[str] = []
+        for file in files:
+            try:
+                text = file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            found.extend(f"{file.name}: {token}" for token in self.ID_TOKEN.findall(text))
+
+        assert found == [], scope
+
+    @pytest.mark.parametrize(
+        ("text", "matches"),
+        [
+            pytest.param("see " + "P" + "9-39 and " + "R" + "2-20", 2, id="ruling-ids"),
+            pytest.param("note " + "A" + "-44, " + "OQ" + "-3", 2, id="amendment-and-question-ids"),
+            pytest.param("decision D-4, step G-18", 0, id="decision-ids-of-the-pages"),
+        ],
+    )
+    def test_the_id_pattern_catches_the_run_ids_and_leaves_the_decision_ids_of_the_pages(
+        self, text: str, matches: int
+    ) -> None:
+        """The samples are built from parts, so this file holds no such id itself."""
+        assert len(self.ID_TOKEN.findall(text)) == matches
+
+    @pytest.mark.parametrize("relative", [*CLAIM_PAGES, "README.md", "docs/architecture.md", "docs/secret-scanning.md"])
+    def test_a_block_that_says_agent_sessions_hold_no_credential_says_devbench_start_in_it(self, relative: str) -> None:
+        blocks = [" ".join(block.split()) for block in re.split(r"\n\n|\n(?=[-|])", _read(relative))]
+
+        unscoped = [block for block in blocks if self.CLAIM.search(block) and "devbench start" not in block]
+        assert unscoped == [], relative
+
+    @pytest.mark.parametrize("relative", CLAIM_PAGES)
+    def test_each_page_that_makes_the_claim_makes_it_and_links_the_one_statement(self, relative: str) -> None:
         text = _read(relative)
 
-        assert [claim for claim in self.FLAT_CLAIMS if claim in text] == [], relative
+        assert self.CLAIM.search(" ".join(text.split())), relative
+        assert "git-ops-modes.md#who-can-push" in text, relative
 
-    def test_the_orchestrate_step_says_devbench_adds_no_credential_and_links_who_can_push(self) -> None:
+    def test_the_orchestrate_step_says_agent_sessions_hold_no_credential_and_links_who_can_push(self) -> None:
         step = _skill_auto_merge_step()
 
-        assert "adds no GitHub credential" in step
-        assert "E1-F0-S3-T2" in step
-        assert "docs/git-ops-modes.md#who-can-push" in step
+        assert "under `devbench start` agent sessions hold no GitHub credential; see " in step
+        assert "`docs/git-ops-modes.md#who-can-push`)" in step
 
-    def test_the_merge_batch_pr_reference_says_an_exported_token_is_still_inherited(self) -> None:
-        reference = _cli_reference_command("merge-batch-pr")
+    @pytest.mark.parametrize("command", ["merge-batch-pr", "pr-reply"])
+    def test_the_command_reference_says_agent_sessions_started_by_start_hold_no_credential(self, command: str) -> None:
+        reference = _flat_section_text(_cli_reference_command(command))
 
-        assert "adds no GitHub credential" in reference
-        assert "still inherited" in reference
-        assert "E1-F0-S3-T2" in reference
-        assert "git-ops-modes.md#who-can-push" in reference
+        assert (
+            "(agent sessions started by `devbench start` hold no GitHub credential; see "
+            "[Who can push](git-ops-modes.md#who-can-push))"
+        ) in reference
 
-    def test_the_executor_section_says_an_exported_token_is_still_inherited(self) -> None:
-        section = _executor_pr_bot_section()
+    @pytest.mark.parametrize(
+        ("name", "read"),
+        [("executor", _executor_pr_bot_section), ("orchestrate", _skill_auto_merge_step)],
+    )
+    def test_the_prompt_sentence_names_no_verification_feature(self, name: str, read: Callable[[], str]) -> None:
+        sentences = _sentences_with(read(), "no GitHub credential")
 
-        assert "still inherited" in section
-        assert "E1-F0-S3-T2" in section
+        assert sentences, name
+        assert [term for sentence in sentences for term in self.VERIFICATION_TERMS if term in sentence] == [], name
 
     @pytest.mark.parametrize(
         "documented",
@@ -1069,11 +1149,10 @@ class TestAgentCredentialClaimsMatchWhatIsEnforced:
             pytest.param(lambda: push_broker.BrokerServer, id="BrokerServer"),
         ],
     )
-    def test_each_docstring_names_the_sandbox_task_and_who_can_push(self, documented: Callable[[], object]) -> None:
+    def test_each_docstring_names_who_can_push(self, documented: Callable[[], object]) -> None:
         docstring = inspect.getdoc(documented())
 
         assert docstring is not None
-        assert "E1-F0-S3-T2" in docstring
         assert "Who can push" in docstring
 
 
@@ -1148,8 +1227,8 @@ class TestArchitectureBrokerSection:
         section = _architecture_broker_section()
 
         assert "#### Why the broker holds the credential" in section
-        assert "devbench adds no GitHub credential to the agent environment" in section
-        assert "still inherited by agents until the agent sandbox lands" in section
+        assert "devbench adds no GitHub credential to the agent environment and removes any you exported" in section
+        assert "so the broker is the one holder of the token" in section
         assert "git-ops-modes.md#who-can-push" in section
         assert "fsmonitor" in section
         assert "insteadOf" in section
@@ -1233,12 +1312,18 @@ class TestCliReferenceBrokerCommands:
 class TestDocsMatchWhatTheBrokerEnforces:
     """The broker docs state what the code does: who holds the guarantee, what start adds, where the token is read."""
 
-    #: Docs that once said ``devbench start`` withholds the token from the agent environment.
+    #: Docs that once said ``devbench start`` withholds the token from the agent environment. The sandbox text says
+    #: "removes" and "hides", so the pages that state it are held to the same rule.
     TOKEN_ENVIRONMENT_DOCS = (
         "docs/architecture.md",
         "docs/cli-reference.md",
         "docs/devbench-yaml-reference.md",
+        "docs/execution-modes.md",
         "docs/git-ops-modes.md",
+        "docs/plugin-architecture.md",
+        "docs/secret-scanning.md",
+        "docs/testing.md",
+        "docs/zero-to-ready.md",
         "README.md",
     )
 
@@ -1269,28 +1354,30 @@ class TestDocsMatchWhatTheBrokerEnforces:
 
         assert claims == [], relative
 
-    def test_the_yaml_reference_says_an_exported_gh_token_still_reaches_agents(self) -> None:
+    def test_the_yaml_reference_says_an_exported_gh_token_does_not_reach_agents(self) -> None:
         text = _read("docs/devbench-yaml-reference.md")
 
-        paragraph = next(block for block in text.split("\n\n") if "DEVBENCH_BROKER_SOCKET" in block)
-        assert "GH_TOKEN" in paragraph
-        assert "still reaches" in paragraph
-        assert "git-ops-modes.md#who-can-push" in paragraph
+        paragraph = " ".join(next(block for block in text.split("\n\n") if "DEVBENCH_BROKER_SOCKET" in block).split())
+        assert (
+            "Every GitHub token variable is removed from the agent environment, so a `GH_TOKEN` you exported before "
+            "`start` does not reach agents (see [Who can push](git-ops-modes.md#who-can-push))."
+        ) in paragraph
 
-    def test_who_can_push_says_what_start_adds_and_that_an_exported_token_is_still_inherited(self) -> None:
-        section = _git_ops_modes_who_can_push()
+    def test_who_can_push_says_what_start_adds_and_that_an_exported_token_does_not_reach_agents(self) -> None:
+        adds = "adds `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY`"
+        paragraph = _block_with(_git_ops_modes_who_can_push(), adds)
 
-        paragraph = next(block for block in section.split("\n\n") if "adds only the socket and a per-run key" in block)
-        assert "GH_TOKEN" in paragraph
-        assert "still inherited" in paragraph
-        assert "E1-F0-S3-T2" in paragraph
+        assert "so a `GH_TOKEN` you exported before `start` does not reach agents" in paragraph
 
-    def test_the_cli_reference_says_start_does_not_remove_an_exported_token(self) -> None:
-        section = _cli_reference_section("GitHub token")
+    def test_the_cli_reference_says_start_removes_every_github_token_variable(self) -> None:
+        removes = "removes every GitHub token variable from the agent environment"
+        section = _flat_section_text(_cli_reference_section("GitHub token"))
 
-        assert "does not remove" in section
-        assert "git-ops-modes.md#who-can-push" in section
-        assert "does not remove" in _cli_reference_command("start")
+        assert (
+            f"`devbench start` {removes} (see [Who can push](git-ops-modes.md#who-can-push)); "
+            "the broker reads the token itself."
+        ) in section
+        assert removes in _flat_section_text(_cli_reference_command("start"))
 
     def test_the_cli_reference_says_the_broker_reads_the_token_once(self) -> None:
         section = _cli_reference_section("GitHub token")
@@ -1647,7 +1734,10 @@ class TestWalkthroughsThatEndAtMakeStartNameTheToken:
             _section(self.ONBOARDING, "## Step 4: bootstrap-environment -- clone repos and run make validate")
         )
 
-        assert f"(`check` also needs the [GitHub token]({self.LINK}): a `GitHub token not found` line" in step
+        assert (
+            f"(`check` also needs the [GitHub token]({self.LINK}) unless `git_ops.local_only` is set: "
+            "a `GitHub token not found` line"
+        ) in step
 
     def test_configure_devbench_tells_the_operator_about_the_token_next_to_the_scanner_prerequisite(self) -> None:
         skill = _read("plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md")
@@ -1772,7 +1862,12 @@ class TestWhoCanPushQualifiesWhatTheBrokerGuarantees:
     def test_one_sentence_says_what_an_agent_that_unsets_the_socket_variable_gets(self) -> None:
         block = _block_with(_git_ops_modes_who_can_push(), "unsets")
 
-        for needle in ("`DEVBENCH_BROKER_SOCKET`", "in-process path", "`PATH`", "`gitleaks`", "token", "E1-F0-S3-T2"):
+        for needle in (
+            "`DEVBENCH_BROKER_SOCKET`",
+            "in-process path",
+            "no token to read",
+            "before any remote operation",
+        ):
             assert needle in block, needle
 
 
@@ -1910,33 +2005,33 @@ def _flat_section_text(section: str) -> str:
     return " ".join(section.split())
 
 
+def _hidden_locations_paragraph() -> str:
+    """The text of ``Who can push`` from ``What agent commands and the file tools cannot read`` to the next lead-in."""
+    section = _git_ops_modes_who_can_push()
+    lead_in = "**What agent commands and the file tools cannot read.**"
+    start = section.index(lead_in)
+    following = re.search(r"\n\*\*", section[start + len(lead_in) :])
+    assert following is not None, "no bold lead-in follows the hidden locations"
+    return section[start : start + len(lead_in) + following.start()]
+
+
 @pytest.mark.unit
 class TestDocsDescribeTheTagMessageScanAndTheScannedObject:
     """An annotated tag's message, and that of every tag it points to, is scanned even when the commit at the end is
     published, and the broker pushes the object id it scanned (spec 2 FR-9, FR-15)."""
 
-    def test_the_broker_table_row_names_the_tag_messages_and_the_scanned_object_id(self) -> None:
-        (row,) = [line for line in _architecture_broker_section().splitlines() if line.startswith("| `push(repo")]
-
-        assert "the message of the annotated tag and of every tag it points to" in row
-        assert "even when the commit at the end is already published" in row
-        assert "the broker pushes the object id it scanned" in row
-
-    def test_git_ops_modes_says_the_same_in_the_tag_row_and_the_who_can_push_list(self) -> None:
+    def test_the_tag_row_of_what_is_scanned_holds_the_tag_chain_rule(self) -> None:
+        """The one place that states the rule: the other pages describe the operations and do not repeat it."""
         text = _read("docs/git-ops-modes.md")
 
         (row,) = [line for line in text.splitlines() if line.startswith("| An annotated tag |")]
         assert "message of every tag it points to" in row
         assert "a tag that ends at a tree or a blob is refused" in row
+
+    def test_who_can_push_says_the_broker_pushes_the_object_id_it_scanned(self) -> None:
         who_can_push = _flat_section_text(_git_ops_modes_who_can_push())
+
         assert "pushes the object id it scanned, not a ref name" in who_can_push
-        assert "the message of every tag it points to" in who_can_push
-
-    def test_the_runtime_layer_says_the_broker_scans_the_messages_of_a_tag_on_a_published_commit(self) -> None:
-        runtime = _flat_section_text(_section(_read("docs/secret-scanning.md"), "## The runtime layer"))
-
-        assert "message of every tag it points to" in runtime
-        assert "even when the tag points at a commit the server already holds" in runtime
 
 
 @pytest.mark.unit
@@ -1991,10 +2086,23 @@ class TestThePushBrokerIsListedWhereTheModesAndCommandsAre:
         assert "`merge-batch-pr`" in row
         assert "`pr-reply`" in row
 
-    def test_the_architecture_gaps_and_glossary_name_the_agent_credential_and_the_broker(self) -> None:
+    def test_the_architecture_gaps_name_each_remaining_limit_and_the_glossary_names_the_broker(self) -> None:
         text = _read("docs/architecture.md")
+        gaps = _section(text, "## 10. Current gaps (known limitations)")
 
-        assert "- **The agent credential is not yet isolated**" in text
+        assert "not yet isolated" not in gaps
+        for lead in (
+            "- **Same-user `PATH` lookup**",
+            "- **The file tools run outside the sandbox**",
+            "- **macOS process table**",
+            "- **Linux sockets**",
+            "- **`inherit_user_settings`**",
+        ):
+            assert lead in gaps, lead
+        flat_gaps = _flat_section_text(gaps)
+        assert "the git configuration files and the whole of `/proc`" in flat_gaps
+        assert "a sandboxed command can connect to any Unix socket whose path it can see" in flat_gaps
+        assert "Unix socket found by listing the temp directory (VS Code's forwarding sockets)" not in flat_gaps
         assert "- **Push broker** --" in text
 
 
@@ -2007,7 +2115,9 @@ class TestTheBrokerTableNamesItsCallersAndTheModuleNamesItsClients:
         assert "Replaces" not in section
 
     def test_no_client_list_credits_a_sigterm_handler_with_calling_the_broker(self) -> None:
-        for text in (_read("docs/architecture.md"), inspect.getsource(push_broker)):
+        clients = _block_with(_architecture_broker_section(), "**Clients.**")
+
+        for text in (clients, push_broker.__doc__ or "", push_broker.client.__doc__ or ""):
             assert "SIGTERM handler" not in text
 
     def test_architecture_says_local_git_runs_in_the_checkout_and_remote_work_in_staging(self) -> None:
@@ -2045,15 +2155,25 @@ class TestWhoCanPushStatesWhatAKeyHolderCanDoAndTheSameUserLimits:
     def test_there_are_three_merge_strategies(self) -> None:
         assert len(config.MergeStrategy) == 3
 
+    def test_the_limits_list_says_why_the_limits_remain(self) -> None:
+        text = _flat_section_text(_git_ops_modes_who_can_push())
+
+        assert "These limits remain, because agents and the broker run as the same operating-system user:" in text
+
     @pytest.mark.parametrize(
         "limit",
         [
-            "`git`, `gh` and the credential helper's `sh` are found through `PATH`.",
+            "`git`, `gh` and the credential helper's `sh` are found through the `PATH` of `devbench start`.",
             "The broker pins the scanner's path and version, not its bytes.",
             "The token is in the environment of the running `git` and `gh` children",
             "Stopping the broker does not cancel a request that is already running.",
-            "The [staging root](cli-reference.md#broker-state-directory) is created mode 0700"
-            " and the run directory mode 0755 (narrowed by the umask)",
+            "The file tools run outside the sandbox.",
+            "`orchestrate.inherit_user_settings: true` loads your settings, hooks and MCP servers",
+            "On Linux a sandboxed command can connect to any Unix socket whose path it can see.",
+            "A hidden location that does not exist when a command starts is not hidden from that command.",
+            "`agent_sandbox.allow_write` refuses a path over a credential location, the broker's directories",
+            "The sandbox runtime also refuses agent writes to shell startup files",
+            "A token kept outside the candidates of the sweep",
         ],
     )
     def test_each_same_user_limit_is_one_sentence_of_the_who_can_push_list(self, limit: str) -> None:
@@ -2095,7 +2215,7 @@ class TestBrokerStateDirectoryDocumentsTheHashTheCleanupAndTheModes:
         section = _flat_section_text(_cli_reference_section("Broker state directory"))
 
         assert (
-            "The staging root, `push-staging/<workspace-hash>` under that directory, is created mode"
+            "The staging root, `push-staging/<workspace-hash>` under `$XDG_STATE_HOME/devbench/`, is created mode"
             f" {constants.BROKER_STAGING_DIR_MODE:04o}, private to your user"
             " (the directories above it take the default)"
         ) in section
@@ -2230,10 +2350,7 @@ class TestTheBrokerWordingNamesWhoHoldsWhatAndWhereItRuns:
     def test_the_secret_scan_summary_names_a_tags_message_and_the_token_sentence_is_two_clauses(self) -> None:
         text = _flat("docs/cli-reference.md")
 
-        assert (
-            "the commits the server lacks and their messages, and a tag's message, before a branch push or a tag"
-            in text
-        )
+        assert "their messages before a branch push, those and a tag's message before a tag" in text
         assert "The push broker reads one GitHub token, and every remote `git` operation" in text
 
 
@@ -2290,3 +2407,548 @@ class TestTheDocsStateWhoReadsTheTokenAndWhichRemoteCallsUseIt:
         assert "same variables" not in example
         assert "with the token file or `GH_TOKEN` in place" in _flat("README.md")
         assert "the token file or `GH_TOKEN` in place" in _flat("docs/zero-to-ready.md")
+
+
+# ---------------------------------------------------------------------------
+# AC-71: the agent sandbox documentation (spec 2 FR-16, Section 8). ``Who can push`` holds each fact once; every
+# other page states its own part and links it.
+# ---------------------------------------------------------------------------
+
+AGENT_SANDBOX_HEADING = "## `agent_sandbox:` -- extra writable paths for agent sessions"
+AGENT_SANDBOX_LINK = f"devbench-yaml-reference.md#{_github_anchor(AGENT_SANDBOX_HEADING)}"
+WHO_CAN_PUSH_LINK = "git-ops-modes.md#who-can-push"
+#: The one variable that ``cli-reference.md`` alone documents: the sandbox text calls it "the token file variable".
+TOKEN_FILE_VARIABLE = "DEVBENCH_GH_TOKEN_FILE"
+CONFIGURE_SKILL = "plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md"
+AGENT_SANDBOX_STEP = "agent_sandbox section (optional)"
+FINAL_STEP = "Final validation and write"
+#: Names of a runner, a package manager or an application. The home-relative tool cache paths of the question are
+#: facts of the policy, not an instruction to run a tool, so the scan reads the prose without them.
+RUNNER_WORDS = re.compile(
+    r"\b(?:pytest|npm|pip|cargo|ruff|mypy|jest|gradle|uv)\b|\bmake\s+(?:test|lint|validate|check|build)\b"
+)
+HOME_PATH = re.compile(r"~/\S+")
+
+
+def _configure_skill_step(heading: str) -> str:
+    """The body of the configure skill's ``## Step N -- <heading>`` step, up to the next ``##`` heading."""
+    match = re.search(rf"^## Step \d+ -- {re.escape(heading)}\n(.*?)(?=^## )", _read(CONFIGURE_SKILL), re.M | re.S)
+    assert match is not None, f"the configure skill has no '## Step N -- {heading}' step"
+    return match.group(1)
+
+
+@pytest.mark.unit
+class TestWhoCanPushStatesTheAgentSandboxOnce:
+    """``### Who can push`` is the one home of the sandbox guarantee, the removed variables, the sweep, the limits."""
+
+    def test_the_guarantee_names_the_sandbox_what_it_hides_denies_and_allows(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "**Agent sessions hold no push credential.**")
+
+        for needle in (
+            "every agent tier (the orchestrator, the executor, the judges, the security reviewer and any subagent)",
+            "bubblewrap on Linux, Seatbelt on macOS",
+            "a policy that you cannot configure away",
+            "hidden from agent commands and from the file tools",
+            "`api.github.com` and `uploads.github.com` are denied",
+            "writes are limited to the workspace, each repository checkout, the temp directory, the tool caches",
+            f"[`agent_sandbox.allow_write`]({AGENT_SANDBOX_LINK})",
+            "`github.com` itself stays reachable, so public clones and release downloads work",
+            "GitHub refuses every unauthenticated push and the broker is the only holder of the token",
+            "a push hidden in a script fails with an authentication error",
+            "Under `git_ops.local_only: true` no broker starts and the sandbox still applies",
+        ):
+            assert needle in block, needle
+
+    def test_the_environment_paragraph_lists_every_variable_start_removes_and_what_it_adds(self) -> None:
+        paragraph = _block_with(_git_ops_modes_who_can_push(), "The agent environment carries no credential variable.")
+
+        for name in constants.AGENT_CREDENTIAL_ENV_VARS:
+            if name != TOKEN_FILE_VARIABLE:
+                assert f"`{name}`" in paragraph, name
+        for prefix in constants.AGENT_CREDENTIAL_ENV_PREFIXES:
+            assert f"every `{prefix}*` variable" in paragraph, prefix
+        for needle in (
+            "the token file variable ([GitHub token](cli-reference.md#github-token))",
+            "and it empties them in the agent process",
+            "(the broker still reads it)",
+            "`GIT_TERMINAL_PROMPT=0` makes a push without a credential fail at once",
+            "`DOCKER_CONFIG` names an empty directory made for the run",
+            "so the Docker CLI reads none of your registry logins",
+            "the key only unlocks the typed operations and is not a GitHub credential",
+        ):
+            assert needle in paragraph, needle
+
+    def test_the_guarantee_is_for_start_and_interactive_mode_has_no_sandbox(self) -> None:
+        text = _flat_section_text(_git_ops_modes_who_can_push())
+
+        assert (
+            "The guarantee is for `devbench start`; `make start-interactive` runs Claude Code with no sandbox"
+            " and no broker."
+        ) in text
+
+    def test_the_sweep_paragraph_states_what_is_scanned_what_blocks_and_what_each_message_says(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "**Before an agent starts.**")
+        found = constants.AGENT_CREDENTIAL_FOUND_TEMPLATE.format(where="<path or ENV:NAME>", rule="<rule_id>")
+        hidden = constants.AGENT_GITLEAKSIGNORE_HIDES_TEMPLATE.format(path="<path>")
+        found_log = constants.AGENT_CREDENTIAL_FOUND_LOG_FORMAT % ("<path or ENV:NAME>", "<rule_id>")
+        hidden_log = constants.AGENT_CREDENTIAL_FOUND_LOG_FORMAT % ("<path>", constants.AGENT_SWEEP_GITLEAKSIGNORE_RULE)
+
+        for needle in (
+            "`devbench check` and `devbench start` also scan what an agent session can read for a GitHub token",
+            "the workspace, each repository checkout",
+            "the devbench checkout itself (`DEVBENCH_PROJECT_ROOT` when set, otherwise the checkout the package",
+            "a wheel install has none to sweep",
+            "`~/.config`",
+            "the files directly in `$HOME` whose names start with a dot",
+            "the agent environment after the removal above",
+            "a repository cannot add an exclusion",
+            "a rule whose id starts with `github-`",
+            "an AWS key",
+            f"`{found}`",
+            f"`{found_log}`",
+            "the value is never printed",
+            "Move the token into the token file ([GitHub token](cli-reference.md#github-token)) or another hidden",
+            "A `.gitleaksignore` at the root of a candidate cannot hide a finding",
+            f"`{hidden}`",
+            f"`{hidden_log}`",
+            "Under `git_ops.local_only: true` the sweep does not run, and the hidden locations still apply",
+        ):
+            assert needle in block, needle
+
+    def test_the_dev_containers_paragraph_says_to_turn_the_credential_forwarding_off(self) -> None:
+        block = _block_with(_git_ops_modes_who_can_push(), "**Dev Containers.**")
+
+        for needle in (
+            "turn off the git credential forwarding of VS Code",
+            "set `chat.agentHost.devContainer.credentialForwarding.enabled` to false",
+            "no documentation this project knows says which setting, if any, stops that",
+            "`git config --show-origin --get-all credential.helper`",
+            "The sandbox hides the sockets that `REMOTE_CONTAINERS_IPC`, `VSCODE_GIT_IPC_HANDLE` and `SSH_AUTH_SOCK` "
+            "name",
+            "`check` cannot see any other forwarding socket",
+        ):
+            assert needle in block, needle
+        assert "gitCredentialHelperConfigLocation" not in block
+
+    def test_the_hidden_locations_of_the_page_are_the_hidden_list_of_the_code_in_both_directions(self) -> None:
+        home = Path("/sentinel/home")
+        environment = {
+            "XDG_RUNTIME_DIR": "/sentinel/runtime",
+            "XDG_CACHE_HOME": "/sentinel/cache",
+            "SSH_AUTH_SOCK": "/sentinel/sockets/ssh.sock",
+            "REMOTE_CONTAINERS_IPC": "/sentinel/sockets/remote.sock",
+            "VSCODE_GIT_IPC_HANDLE": "/sentinel/sockets/git.sock",
+            "DEVBENCH_GH_TOKEN_FILE": "/sentinel/token/gh",
+        }
+        listed = agent_sandbox.hidden_read_paths(home, environment)
+        page = _flat_section_text(_hidden_locations_paragraph())
+        # What the page calls each entry that is not under the home directory and is not a system socket.
+        named_by_the_page = {
+            Path(environment["DEVBENCH_GH_TOKEN_FILE"]): "token file",
+            Path(environment["XDG_RUNTIME_DIR"]): "`$XDG_RUNTIME_DIR`",
+            Path(environment["XDG_CACHE_HOME"]) / "git" / "credential": "`$XDG_CACHE_HOME/git/credential`",
+            **{Path(environment[name]): f"`{name}`" for name in constants.AGENT_CREDENTIAL_SOCKET_ENV_VARS},
+        }
+
+        for path in listed:
+            if path in named_by_the_page:
+                needle = named_by_the_page[path]
+            elif path.is_relative_to(home):
+                needle = f"`~/{path.relative_to(home)}`"
+            else:
+                needle = f"`{path}`"
+            assert needle in page, f"the page does not name {path}: {needle}"
+        for token in re.findall(r"`([^`]+)`", page):
+            if token.startswith("~/"):
+                assert home / token.removeprefix("~/") in listed, f"the page names {token}, the code hides no such path"
+            elif token.startswith("/"):
+                assert Path(token) in listed, f"the page names {token}, the code hides no such path"
+
+    def test_the_write_denied_locations_of_the_page_are_the_git_configuration_files_and_the_broker_paths(self) -> None:
+        home = Path("/sentinel/home")
+        files = agent_sandbox.git_config_files(home, {"XDG_CONFIG_HOME": "/sentinel/config"})
+        page = _block_with(_git_ops_modes_who_can_push(), "**What they cannot write**")
+
+        for path in files:
+            needle = "`$XDG_CONFIG_HOME/git/config`" if path == Path("/sentinel/config/git/config") else None
+            needle = needle or f"`~/{path.relative_to(home)}`"
+            assert needle in page, f"the page does not name {path}: {needle}"
+        for token in re.findall(r"`([^`]+)`", page):
+            if token.startswith("~/"):
+                assert home / token.removeprefix("~/") in files, (
+                    f"the page names {token}, the code protects no such file"
+                )
+        assert f"`{constants.OPERATOR_GITLEAKS_RULES_SUBPATH}`" in page
+        assert "the broker's [staging root](cli-reference.md#broker-state-directory) and run directory" in page
+        assert "`agent_sandbox.allow_write` refuses a path over any of these." in page
+
+    def test_the_link_to_the_yaml_reference_names_a_heading_that_exists(self) -> None:
+        assert AGENT_SANDBOX_HEADING in _read("docs/devbench-yaml-reference.md").splitlines()
+        assert AGENT_SANDBOX_LINK in _read("docs/git-ops-modes.md")
+
+
+@pytest.mark.unit
+class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
+    def test_the_architecture_enforced_paragraph_counts_the_sandbox_and_lists_what_is_not_enforced(self) -> None:
+        section = _architecture_broker_section()
+        (enforced,) = [
+            line for line in section.splitlines() if line.startswith("**What is enforced, and what is not.**")
+        ]
+        enforced_part, limits = enforced.split("Not enforced:", 1)
+
+        for needle in (
+            "runs every agent session in the operating system sandbox",
+            "removed from its environment",
+            "after a sweep for a readable token",
+            f"[Who can push]({WHO_CAN_PUSH_LINK})",
+            "[staging root](cli-reference.md#broker-state-directory)",
+        ):
+            assert needle in enforced_part, needle
+        for needle in (
+            "same operating-system user",
+            "`PATH` of `devbench start`",
+            "the file tools (Read, Edit, Write, Grep and Glob) that run outside the sandbox",
+            "other processes on macOS",
+            "a Unix socket whose path it can see on Linux",
+            "`orchestrate.inherit_user_settings: true`",
+            f"[Who can push]({WHO_CAN_PUSH_LINK})",
+            "[Current gaps](#10-current-gaps-known-limitations)",
+        ):
+            assert needle in limits, needle
+        assert "found by listing the temp directory" not in limits
+
+    def test_the_architecture_names_the_module_that_builds_the_policy_and_runs_the_preflight(self) -> None:
+        block = _block_with(_architecture_broker_section(), "**Agent sandbox.**")
+
+        assert (REPO_ROOT / "src/devbench/agent_sandbox.py").is_file()
+        assert "`src/devbench/agent_sandbox.py` builds the sandbox policy" in block
+        assert "the sweep with the pinned gitleaks" in block
+        assert f"[Who can push]({WHO_CAN_PUSH_LINK})" in block
+
+    def test_check_says_it_tries_the_sandbox_sweeps_for_a_token_and_what_local_only_skips(self) -> None:
+        check = _flat_section_text(_cli_reference_command("check"))
+
+        for needle in (
+            "On Linux it also checks that `bwrap` and `socat` are on `PATH` and runs a trial that starts the agent",
+            "[Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux)",
+            "It also sweeps what an agent session can read for a GitHub token and fails on a finding",
+            f"[Who can push]({WHO_CAN_PUSH_LINK})",
+            "under `git_ops.local_only: true` the sweep does not run",
+            "the credential sweep are skipped",
+            "the sandbox checks still run",
+        ):
+            assert needle in check, needle
+
+    def test_start_says_it_runs_the_same_sandbox_checks_and_logs_the_policy_once(self) -> None:
+        start = _flat_section_text(_cli_reference_command("start"))
+
+        for needle in (
+            "It runs the sandbox checks and the credential sweep of `check` too, with the same messages.",
+            "the sandbox checks still run",
+            "Every agent session runs in the operating system sandbox with a fixed policy",
+            f"`{constants.AGENT_SANDBOX_LOG_TAG} policy=<hash> deny_read=<n> allow_write=<n>` is logged once at start",
+        ):
+            assert needle in start, needle
+
+    def test_the_two_mode_tables_say_where_the_agent_commands_run_in_the_sandbox(self) -> None:
+        execution = next(
+            line for line in _read("docs/execution-modes.md").splitlines() if line.startswith("| Push broker |")
+        )
+        plugin = next(
+            line for line in _read("docs/plugin-architecture.md").splitlines() if line.startswith("| Push broker |")
+        )
+        sandboxed = "; agent commands run in the sandbox and hold no GitHub credential"
+        execution_cells = [cell.strip() for cell in execution.split("|")[1:-1]]
+        plugin_cells = [cell.strip() for cell in plugin.split("|")[1:-1]]
+
+        assert sandboxed in execution_cells[1]
+        assert execution_cells[2] == (
+            "None: no broker and no sandbox; the commands act in process with the token they read"
+        )
+        assert plugin_cells[1] == "None: no broker and no sandbox; commands act in process with the token they read"
+        assert sandboxed in plugin_cells[2]
+
+    def test_secret_scanning_says_check_and_start_scan_what_an_agent_can_read_before_it_starts(self) -> None:
+        text = _read("docs/secret-scanning.md")
+        block = _block_with(_section(text, "## The four layers"), "**Before an agent starts.**")
+
+        assert "`check` and `start` also scan what an agent session can read for a GitHub token" in block
+        assert "refuse to run on a finding" in block
+        assert WHO_CAN_PUSH_LINK in block
+        assert "what waits for the agent sandbox" not in text
+
+    def test_zero_to_ready_lists_the_linux_tools_and_says_agent_shells_hold_no_credential(self) -> None:
+        prerequisites = _section(_read("docs/zero-to-ready.md"), "## Prerequisites")
+        rows = [line for line in prerequisites.splitlines() if line.startswith("|")]
+        flat = _flat_section_text(prerequisites)
+
+        assert "| bubblewrap (Linux only) | any version that provides `bwrap` | `bwrap --version` |" in rows
+        assert "| socat (Linux only) | any version | `socat -V` |" in rows
+        assert (
+            "On Linux, `devbench check` and `devbench start` need `bwrap` and `socat` for the agent sandbox and a "
+            "kernel that lets an unprivileged user make a user namespace, and refuse to run without them: "
+            "[Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs neither."
+        ) in flat
+        assert (
+            "On `devbench start`, agent shells hold no GitHub credential: the sandbox hides the places a credential "
+            "lives and `start` removes every token variable from the agent environment "
+            f"([Who can push]({WHO_CAN_PUSH_LINK}))."
+        ) in flat
+
+    def test_zero_to_ready_has_the_agent_sandbox_on_linux_section_the_messages_link(self) -> None:
+        text = _read("docs/zero-to-ready.md")
+        heading = "### Agent sandbox on Linux"
+        section = _flat_section_text(_section(text, heading))
+
+        assert text.splitlines().count(heading) == 1
+        assert heading in _section(text, "## Step 2: Install dependencies")
+        assert f"docs/zero-to-ready.md#{_github_anchor(heading)}" == constants.AGENT_SANDBOX_LINUX_DOC
+        for needle in (
+            "sudo apt-get install -y bubblewrap socat",
+            "sudo dnf install -y bubblewrap socat",
+            "sudo pacman -S bubblewrap socat",
+            "Ubuntu 24.04 and later restrict unprivileged user namespaces",
+            "bubblewrap cannot start while the restriction is on",
+            "a narrow AppArmor profile for `bwrap`",
+            "the machine-wide `sysctl` setting",
+            "(https://code.claude.com/docs/en/sandbox-troubleshooting)",
+            "A container needs the same setting on its host",
+            "devbench changes none of it",
+            "`devbench check` runs a trial that starts the sandbox and names the reason when it cannot",
+        ):
+            assert needle in section, needle
+
+    def test_testing_has_the_sandbox_proof_section_for_a_contributor(self) -> None:
+        text = _read("docs/testing.md")
+        section = _flat_section_text(_section(text, "## The sandbox proof"))
+
+        assert text.splitlines().count("## The sandbox proof") == 1
+        for needle in (
+            "node 20.11 or later with npm",
+            "`make install-sandbox-runtime`",
+            "`bubblewrap`, `socat` and a `ripgrep` executable",
+            "uv run --locked pytest -m integration tests/test_integration/test_agent_cannot_push.py -q",
+            "fails, and never skips, when the runtime or a tool is missing",
+            "a kernel that lets an unprivileged user make a user namespace",
+            "[Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux) says how to set it and keep it across a "
+            "reboot",
+            "in a container the setting is the host's",
+            "devbench changes none of it, so one Linux machine may need a change to its host before the proof can run",
+            "every `Tests` leg",
+            "a macOS job",
+            "a temporary keychain",
+        ):
+            assert needle in section, needle
+        sentence = (
+            "devbench changes none of it, so one Linux machine may need a change to its host before the proof can run."
+        )
+        assert section.count(sentence) == 1, section.count(sentence)
+
+    def test_the_missing_tool_message_of_the_proof_points_at_the_section_that_names_the_three_tools(self) -> None:
+        text = _read("docs/testing.md")
+        heading = "## The sandbox proof"
+        section = _flat_section_text(_section(text, heading))
+
+        assert text.splitlines().count(heading) == 1
+        assert _github_anchor(heading) == "the-sandbox-proof"
+        assert "see docs/testing.md#the-sandbox-proof" in _read("tests/test_integration/test_agent_cannot_push.py")
+        for package in ("ripgrep", "bubblewrap", "socat"):
+            assert f"`{package}`" in section, package
+
+    def test_onboarding_lists_the_new_configure_section_by_name_and_without_a_count(self) -> None:
+        heading = "## Step 3: configure-devbench -- author backlog/config/devbench.yaml"
+        step = _flat_section_text(_section(_read("docs/onboarding.md"), heading))
+
+        assert (
+            "`verification` (optional: a no writes nothing), `agent_sandbox` (optional: a no writes nothing), "
+            "and a final write."
+        ) in step
+
+
+@pytest.mark.unit
+class TestTheSandboxConfigurationAndTheAuthoringSurfaces:
+    def test_the_yaml_reference_has_the_agent_sandbox_section_with_the_key_and_the_refusal_rule(self) -> None:
+        section = _section(_read("docs/devbench-yaml-reference.md"), AGENT_SANDBOX_HEADING)
+        flat = _flat_section_text(section)
+
+        for needle in (
+            "`devbench start` runs every agent session in an operating system sandbox with a fixed policy",
+            f"([Who can push]({WHO_CAN_PUSH_LINK}))",
+            "No key turns the sandbox off or makes a path readable, or adds a socket or a domain.",
+            "| `allow_write` | list of absolute paths | `[]` |",
+            "A path is refused when the file loads, with an error that names the key and the path",
+            "if it is relative, starts with `~`, holds a wildcard character (`*`, `?`, `[` or `]`), or equals, "
+            "contains or lies inside a protected location",
+            f"a hidden location ([Who can push]({WHO_CAN_PUSH_LINK}))",
+            "`$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison "
+            "ignores case.",
+        ):
+            assert needle in flat, needle
+
+    def test_the_sample_config_holds_the_agent_sandbox_block_above_the_verification_block(self) -> None:
+        text = _read("sample-config.yaml")
+
+        assert "\nagent_sandbox:\n  allow_write: []" in text
+        assert text.index("\nagent_sandbox:\n") < text.index("# Verification: run each declared tier")
+        assert yaml.safe_load(text)["agent_sandbox"] == {"allow_write": []}
+
+        lines = text.splitlines()
+        comment: list[str] = []
+        for line in reversed(lines[: lines.index("agent_sandbox:")]):
+            if not line.startswith("#"):
+                break
+            comment.insert(0, line)
+        explanation = " ".join(line.removeprefix("#").strip() for line in comment)
+        assert (
+            "allow_write adds absolute paths that agent commands may write, beyond the workspace, each repository "
+            "checkout, the temp directory and the tool caches."
+        ) in explanation
+        assert (
+            "A path that overlaps a hidden location (a credential location, the broker's state directory, "
+            "~/.gitconfig, ~/.config/git/config or ~/.ssh) or that holds a wildcard character is refused when this "
+            "file loads."
+        ) in explanation
+
+    def test_the_configure_skill_step_comes_before_the_final_step_and_the_numbers_stay_sequential(self) -> None:
+        content = _read(CONFIGURE_SKILL)
+        headings = re.findall(r"^## Step \d+ -- (.+)$", content, re.MULTILINE)
+        numbers = [int(number) for number in re.findall(r"^## Step (\d+) --", content, re.MULTILINE)]
+
+        assert headings.count(AGENT_SANDBOX_STEP) == 1
+        assert headings.index(AGENT_SANDBOX_STEP) == headings.index(FINAL_STEP) - 1
+        assert headings[-1] == FINAL_STEP
+        assert numbers == list(range(1, len(numbers) + 1))
+
+    def test_no_prose_of_the_skill_refers_to_the_new_or_the_final_step_by_number(self) -> None:
+        content = _read(CONFIGURE_SKILL)
+        body = re.sub(r"^## Step \d+ --.*$", "", content, flags=re.MULTILINE)
+        numbers = {
+            heading: number for number, heading in re.findall(r"^## Step (\d+) -- (.+)$", content, flags=re.MULTILINE)
+        }
+
+        for heading in (AGENT_SANDBOX_STEP, FINAL_STEP):
+            assert f"Step {numbers[heading]}" not in body, heading
+
+    def test_the_step_asks_whether_tests_write_outside_the_defaults_and_defaults_to_none(self) -> None:
+        step = _configure_skill_step(AGENT_SANDBOX_STEP)
+        flat = " ".join(step.split())
+
+        for needle in (
+            "`devbench start` runs every agent session in an operating system sandbox with a fixed policy.",
+            "The `agent_sandbox:` section has one key, `allow_write`; no key turns the sandbox off",
+            "`docs/git-ops-modes.md#who-can-push` and `docs/devbench-yaml-reference.md`",
+            '> "Section: agent_sandbox',
+            "Do tests in your target repositories write outside the workspace, the repository checkouts, the temp",
+            "allow_write -- [list of absolute paths, default: none]",
+            "A blank answer, or an answer that names no path, writes nothing: leave the `agent_sandbox:` key out.",
+            "Each path must be absolute and hold no `*`, `?`, `[` or `]`. Reject a relative path, one that starts with "
+            "`~` or one with a wildcard character and ask again.",
+        ):
+            assert needle in flat, needle
+        assert re.search(r"default:\s*(yes|true)", step, re.IGNORECASE) is None
+        assert "enabled: false" not in step
+
+    def test_the_step_validates_with_the_loader_and_names_the_refusal_rule_and_the_state_directory(self) -> None:
+        flat = " ".join(_configure_skill_step(AGENT_SANDBOX_STEP).split())
+
+        for needle in (
+            "Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of "
+            "Step 2 and the `agent_sandbox:` block.",
+            "If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location",
+            "the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or "
+            "`~/.ssh`",
+            "Never copy a path from `sample-config.yaml` into the assembled config; its `allow_write: []` is the",
+        ):
+            assert needle in flat, needle
+
+    def test_the_prose_of_the_step_names_no_runner_package_manager_or_application(self) -> None:
+        prose = re.sub(r"```.*?```", "", _configure_skill_step(AGENT_SANDBOX_STEP), flags=re.DOTALL)
+
+        assert RUNNER_WORDS.findall(HOME_PATH.sub("", prose)) == []
+
+    def test_the_final_step_keeps_the_four_name_dump_and_the_sample_trap_sentence(self) -> None:
+        pattern = rf"^## Step \d+ -- {FINAL_STEP}\n(.*?)(?=^## Self-critique loop)"
+        match = re.search(pattern, _read(CONFIGURE_SKILL), re.MULTILINE | re.DOTALL)
+        assert match is not None
+        final = match.group(1)
+
+        (loop,) = re.findall(r"^for name in \(([^)]*)\):$", final, re.MULTILINE)
+        assert re.findall(r"\\\"(\w+)\\\"", loop) == ["backlog", "validate", "skills", "verification"]
+        assert "never copy the commented `verification:` example of `sample-config.yaml`" in " ".join(final.split())
+
+    def test_the_quickstart_lists_the_step_before_the_final_one_by_name_and_states_no_count(self) -> None:
+        text = _read("docs/skills/configure-devbench.md")
+        steps = _section(text, "## What the skill does (step by step)")
+        names = re.findall(r"^\d+\. \*\*(.+?)\*\*", steps, re.MULTILINE)
+
+        assert names.count("agent_sandbox section") == 1
+        assert names.index("agent_sandbox section") == names.index("Final validation and write") - 1
+        assert names[-1] == "Final validation and write"
+        assert re.search(r"\b(?:all|every one of the) \d+ (?:steps|sections)\b", text) is None
+
+    def test_ci_installs_the_sandbox_packages_and_runtime_in_each_tests_leg_and_proves_it_on_macos(self) -> None:
+        jobs = yaml.safe_load(_read(".github/workflows/ci.yml"))["jobs"]
+        names = [step.get("name") for step in jobs["tests"]["steps"]]
+        ordered = [
+            "Install the pinned gitleaks",
+            "Install the sandbox packages",
+            "Allow unprivileged user namespaces for the sandbox proof",
+            "Install the pinned sandbox runtime",
+        ]
+
+        assert [names.index(name) for name in ordered] == sorted(names.index(name) for name in ordered)
+        assert all(names.count(name) == 1 for name in ordered)
+        assert jobs["sandbox-proof-macos"]["name"] == "Sandbox proof (macOS)"
+        assert jobs["sandbox-proof-macos"]["runs-on"] == "macos-15"
+
+
+@pytest.mark.unit
+class TestTheReadmeLinksTheLinuxSandboxPrerequisite:
+    """The README names the Linux sandbox packages as a prerequisite by linking the walkthrough section, and no more."""
+
+    HEADING = "### Agent sandbox on Linux"
+    ANCHOR = "agent-sandbox-on-linux"
+    LINK = f"[Agent sandbox on Linux](docs/zero-to-ready.md#{ANCHOR})"
+
+    def _section(self) -> str:
+        return " ".join(_section(_read("docs/zero-to-ready.md"), self.HEADING).split())
+
+    def test_the_readme_has_one_prerequisite_line_that_only_links_the_walkthrough_section(self) -> None:
+        lines = [line for line in _read("README.md").splitlines() if f"docs/zero-to-ready.md#{self.ANCHOR}" in line]
+
+        assert lines == [f"**On Linux, set up the agent sandbox first:** {self.LINK}."]
+
+    def test_the_anchor_is_the_slug_of_the_one_heading_of_that_name(self) -> None:
+        assert _read("docs/zero-to-ready.md").splitlines().count(self.HEADING) == 1
+        assert _github_anchor(self.HEADING) == self.ANCHOR
+
+    def test_the_preflight_message_points_at_the_same_anchor(self) -> None:
+        named_by_the_preflight = constants.AGENT_SANDBOX_LINUX_DOC
+
+        assert named_by_the_preflight == f"docs/zero-to-ready.md#{self.ANCHOR}"
+
+    def test_the_section_says_how_to_keep_the_setting_across_a_reboot_and_the_trade_off(self) -> None:
+        section = self._section()
+
+        for needle in (
+            "`kernel.apparmor_restrict_unprivileged_userns = 0`",
+            "`/etc/sysctl.d/",
+            "`sudo sysctl --system`",
+            "lifts the restriction for every program on the machine",
+            "grants user namespaces to `bwrap` alone",
+        ):
+            assert needle in section, needle
+
+    def test_the_section_gives_the_two_trials_of_the_preflight_to_run_after_a_reboot(self) -> None:
+        section = self._section()
+        trial = " ".join(["bwrap", *constants.AGENT_SANDBOX_TRIAL_ARGS])
+
+        assert "After a reboot" in section
+        assert "unshare --user --map-root-user true" in section
+        assert trial in section
+
+    def test_the_section_says_each_container_must_allow_user_namespaces_and_hold_both_packages(self) -> None:
+        section = self._section()
+
+        assert "Each container that runs `devbench` must permit user namespaces" in section
+        assert "The container image needs `bubblewrap` and `socat` installed" in section

@@ -191,6 +191,18 @@ git_ops:
 
 ---
 
+## `agent_sandbox:` -- extra writable paths for agent sessions
+
+`devbench start` runs every agent session in an operating system sandbox with a fixed policy ([Who can push](git-ops-modes.md#who-can-push)). No key turns the sandbox off or makes a path readable, or adds a socket or a domain.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `allow_write` | list of absolute paths | `[]` | Paths agent commands may write, in addition to the workspace, each repository checkout, the temp directory and the tool caches |
+
+A path is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, holds a wildcard character (`*`, `?`, `[` or `]`), or equals, contains or lies inside a protected location: a hidden location ([Who can push](git-ops-modes.md#who-can-push)), the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison ignores case. Add a path when a test of a target repository must write outside the defaults; the failure of that test names the path.
+
+---
+
 ## `stop_hook:` -- circuit breaker tuning
 
 ```yaml
@@ -288,10 +300,9 @@ was started with. The devbench plugin loads in both modes because it is passed
 through `plugins=`, which does not depend on settings sources. Sub-agents run
 inside the orchestrator's Claude Code process, so they follow the same sources.
 While the push broker runs, `devbench start` adds `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY` to the
-agent environment in both modes. It does not remove a `GH_TOKEN` you exported: agents inherit the environment
-`start` runs in, so that variable still reaches them until the agent sandbox lands (see
-[Who can push](git-ops-modes.md#who-can-push)). Under `git_ops.local_only: true` no broker runs and nothing is
-added. A variable that you set only in the
+agent environment in both modes. Every GitHub token variable is removed from the agent environment, so a `GH_TOKEN`
+you exported before `start` does not reach agents (see [Who can push](git-ops-modes.md#who-can-push)). Under
+`git_ops.local_only: true` no broker runs and nothing is added. A variable that you set only in the
 `env` block of a settings file (for example a model provider selection) is not
 loaded under isolation: export it in the environment that starts `devbench start`,
 or set `inherit_user_settings: true`.

@@ -50,9 +50,13 @@ Verify each tool is present before cloning.
 | Claude Code CLI | any | `claude --version` |
 | jq | 1.6+ | `jq --version` |
 | python3 (system) with PyYAML | 3.9+ | `python3 -c 'import yaml'` |
+| bubblewrap (Linux only) | any version that provides `bwrap` | `bwrap --version` |
+| socat (Linux only) | any version | `socat -V` |
 | GitHub token | with the scopes in [GitHub token](cli-reference.md#github-token) | `uv run --locked devbench check` after Step 7 confirms it can push |
 
 gitleaks is pinned to one exact version, like uv, and devbench scans every push with it ([Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push)). The pin and the installer live in the devbench checkout, so install it in [Step 2](#install-gitleaks), after cloning, not now. A workspace with `git_ops.local_only: true` pushes nothing and needs neither gitleaks nor git 2.44.
+
+On Linux, `devbench check` and `devbench start` need `bwrap` and `socat` for the agent sandbox and a kernel that lets an unprivileged user make a user namespace, and refuse to run without them: [Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs neither. On `devbench start`, agent shells hold no GitHub credential: the sandbox hides the places a credential lives and `start` removes every token variable from the agent environment ([Who can push](git-ops-modes.md#who-can-push)).
 
 `make start` also needs a [GitHub token](cli-reference.md#github-token), because every push, fetch and `gh` call is a request to the push broker that `devbench start` hosts ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)); `make start-interactive` hosts no broker; its commands read the same token when they push. Put the token in place before [Step 10](#step-10-launch). A `git_ops.local_only: true` workspace needs no token.
 
@@ -131,6 +135,36 @@ The installer (`scripts/install-gitleaks.sh`) needs `uv`, `curl`, `tar`, and eit
 | `GITLEAKS_DEST` | Directory the `gitleaks` binary is installed into | directory path | `make install-gitleaks` defaults it to `~/.local/bin`; required when you run the script directly |
 | `GITLEAKS_DOWNLOAD_BASE` | Where the release tarball is downloaded from | URL, or a `file://` directory | No; defaults to the gitleaks GitHub releases |
 | `GITLEAKS_CONSTANTS_FILE` | The constants module the version and checksums are read from | file path | No; defaults to `src/devbench/constants.py` in the checkout |
+
+### Agent sandbox on Linux
+
+On Linux, `devbench start` runs every agent session in a sandbox built on `bubblewrap`, with `socat` relaying its network traffic. Install both before the first `devbench check`:
+
+```bash
+sudo apt-get install -y bubblewrap socat   # Debian, Ubuntu
+sudo dnf install -y bubblewrap socat       # Fedora
+sudo pacman -S bubblewrap socat            # Arch
+```
+
+Ubuntu 24.04 and later restrict unprivileged user namespaces with AppArmor, and bubblewrap cannot start while the restriction is on. The [Claude Code sandbox troubleshooting page](https://code.claude.com/docs/en/sandbox-troubleshooting) describes the two fixes: a narrow AppArmor profile for `bwrap` that grants it user namespaces, or the machine-wide `sysctl` setting that lifts the restriction for every program. A container needs the same setting on its host. devbench changes none of it. `devbench check` runs a trial that starts the sandbox and names the reason when it cannot.
+
+A `sysctl -w` setting is gone after a reboot. To keep it, write the line
+`kernel.apparmor_restrict_unprivileged_userns = 0` to a drop-in file such as `/etc/sysctl.d/60-userns.conf` and run
+`sudo sysctl --system`. That lifts the restriction for every program on the machine. The narrower choice is an
+AppArmor profile that grants user namespaces to `bwrap` alone: the restriction stays on for everything else, at the
+price of writing and maintaining the profile.
+
+After a reboot, check that the setting held by running the two trials of the preflight and reading their exit codes
+(both must be `0`):
+
+```bash
+unshare --user --map-root-user true; echo $?
+bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-net true; echo $?
+```
+
+Each container that runs `devbench` must permit user namespaces for the programs inside it, and the host kernel setting
+above applies to it as well: the default security profile of a container runtime may refuse them. The container image
+needs `bubblewrap` and `socat` installed, because the packages of the host are not visible inside it.
 
 ---
 

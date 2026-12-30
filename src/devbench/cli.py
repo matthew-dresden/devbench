@@ -83,11 +83,13 @@ import io
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import ExitStack
@@ -119,7 +121,7 @@ def _pre_parse_config(argv: list[str]) -> None:
 
 _pre_parse_config(sys.argv)
 
-from devbench import push_broker, secret_scan
+from devbench import agent_sandbox, push_broker, secret_scan
 from devbench.backlog.amendment import (
     REVIEW_FAILURES_DIR_NAME,
     AmendmentError,
@@ -228,18 +230,26 @@ from devbench.config import (
 from devbench.config_loader import (
     QuotaHandlingConfig,
     RepoConfig,
+    RuntimeConfig,
     format_branch_name,
     format_single_branch_name,
     get_configured_default_branch,
     get_effective_branch_prefix,
     get_effective_verification,
+    get_repo_local_path,
 )
 from devbench.constants import (
+    AGENT_CREDENTIAL_ENV_PREFIXES,
+    AGENT_CREDENTIAL_ENV_VARS,
+    AGENT_DOCKER_CONFIG_DIR_NAME,
+    AGENT_SANDBOX_LOG_FORMAT,
+    AGENT_SANDBOX_REFUSED_LOG_FORMAT,
     AGENT_WRITABLE_TDD_PHASES,
     ALL_REQUIRED_JUDGE_NAMES,
     BACKLOG_LOCAL_PATH_RE,
     BACKLOG_REPO_RE,
     BACKLOG_STATUS_RE,
+    BROKER_SOCKET_ENV_VAR,
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
     COMMENTS_SECTION_HEADER,
@@ -250,6 +260,7 @@ from devbench.constants import (
     DEFAULT_MAX_QUOTA_RESUMES,
     DEFAULT_PLUGIN_SUBPATH,
     DISPLAY_STATUS_VALUES,
+    DOCKER_CONFIG_ENV_VAR,
     EM_DASH,
     EXPECTED_OUTPUT_NONE,
     FAILURE_DIGEST_MAX_LENGTH,
@@ -257,6 +268,7 @@ from devbench.constants import (
     FAILURE_DIGEST_RE,
     FINALIZE_COMMIT_TEMPLATE,
     FINALIZE_PR_TITLE_TEMPLATE,
+    GIT_TERMINAL_PROMPT_ENV_VAR,
     KNOWN_JUDGE_NAMES,
     OPERATOR_INPUT_REQUIRED_TAG,
     ORCHESTRATOR_AUTO_RESTART_AUDIT_PREFIX,
@@ -3753,16 +3765,62 @@ def _token_push_errors(repo_names: Iterable[str]) -> list[str]:
     return errors
 
 
-def _start_preflight_errors(*, local_only: bool) -> list[str]:
-    """Return every reason ``devbench start`` must not launch: the scanner, git and the token.
+def _sandbox_preflight_errors() -> list[str]:
+    """Return the reasons the agent sandbox cannot run on this machine, or nothing on macOS and where it can.
 
-    The scanner and git messages come from :func:`_secret_scan_preflight_errors`; the token
-    messages from :func:`_token_push_errors`. Under ``git_ops.local_only`` nothing is pushed and
-    there is no remote to ask, so the list is empty.
+    On Linux that is a missing ``bwrap`` or ``socat`` and a failed trial run of ``bwrap`` (see
+    :func:`devbench.agent_sandbox.preflight_errors`). Always asked, ``git_ops.local_only`` included: agents never
+    need push capability, so the sandbox applies in every mode. Shared by ``devbench check`` and ``devbench start``
+    so both print the same messages.
     """
-    errors = list(_secret_scan_preflight_errors(local_only=local_only))
+    return agent_sandbox.preflight_errors(platform.system(), os.environ.get("PATH"))
+
+
+def _credential_sweep_errors(config: RuntimeConfig) -> list[str]:
+    """Return one message per GitHub credential an agent session could read, or nothing under ``git_ops.local_only``.
+
+    Scans the workspace, each repository checkout, the running devbench checkout, ``~/.config``, the dotfiles of the
+    home directory and the agent environment with the pinned scanner
+    (:func:`devbench.secret_scan.sweep_agent_readable`). A local-only run pushes nothing, so, like the scanner
+    preflight, the sweep is skipped there; the hidden locations still apply. A scanner problem is the message, never
+    "no findings". Callers run it only when the scanner itself passed its preflight.
+    """
+    if config.git_ops.local_only:
+        return []
+    home = Path.home()
+    try:
+        checkout = secret_scan.running_checkout(os.environ, Path(__file__).resolve().parent)
+        roots = [
+            WORKSPACE_ROOT,
+            *(get_repo_local_path(repo, config, WORKSPACE_ROOT) for repo in config.repos),
+            *([] if checkout is None else [checkout]),
+        ]
+        findings = secret_scan.sweep_agent_readable(
+            roots=roots,
+            home=home,
+            hidden=agent_sandbox.hidden_read_paths(home, os.environ),
+            environment=_agent_environment(os.environ),
+        )
+    except secret_scan.SecretScanProblem as exc:
+        return [str(exc)]
+    return secret_scan.sweep_messages(findings)
+
+
+def _start_preflight_errors(*, local_only: bool) -> list[str]:
+    """Return every reason ``devbench start`` must not launch.
+
+    The reasons are the scanner, git, the sandbox, the token and a token an agent could read. The scanner and git
+    messages come from :func:`_secret_scan_preflight_errors`; the sandbox messages from
+    :func:`_sandbox_preflight_errors`; the token messages from :func:`_token_push_errors`; and the credential sweep
+    from :func:`_credential_sweep_errors`, which needs a working scanner and so runs only when the scanner passed.
+    Under ``git_ops.local_only`` nothing is pushed and there is no remote to ask, so only the sandbox messages remain.
+    """
+    scanner_errors = _secret_scan_preflight_errors(local_only=local_only)
+    errors = [*scanner_errors, *_sandbox_preflight_errors()]
     if not local_only:
         errors.extend(_token_push_errors(RUNTIME_CONFIG.repos))
+        if not scanner_errors:
+            errors.extend(_credential_sweep_errors(RUNTIME_CONFIG))
     return errors
 
 
@@ -3839,6 +3897,14 @@ def cmd_check() -> int:
     6. The secret scanner and git preflight (:func:`secret_scan.preflight_errors`):
        gitleaks at the pinned version on ``PATH`` and git 2.44 or later.
        Skipped under ``git_ops.local_only: true``.
+    7. The agent sandbox (:func:`_sandbox_preflight_errors`): on Linux ``bwrap`` and
+       ``socat`` on ``PATH`` and a trial run of ``bwrap`` that makes the user, process
+       and network namespaces. macOS needs neither. Applies under
+       ``git_ops.local_only: true`` too.
+    8. The credential sweep (:func:`_credential_sweep_errors`): no GitHub token is
+       readable by agent sessions in the workspace, a checkout, the devbench
+       checkout, ``~/.config``, a home dotfile or the agent environment. Skipped
+       under ``git_ops.local_only: true``, and when the scanner preflight failed.
 
     Exits 0 if every check passes; 1 with actionable per-repo error messages
     otherwise. ``DEVBENCH_CHECK_GH_API_TIMEOUT`` (seconds, default 30) bounds
@@ -3863,7 +3929,11 @@ def cmd_check() -> int:
     errors: list[str] = []
     for repo_name, repo_cfg in cfg.repos.items():
         errors.extend(_check_repo_preflight(repo_name, repo_cfg, single_branch, timeout, local_only=local_only))
-    errors.extend(_secret_scan_preflight_errors(local_only=local_only))
+    scanner_errors = _secret_scan_preflight_errors(local_only=local_only)
+    errors.extend(scanner_errors)
+    errors.extend(_sandbox_preflight_errors())
+    if not scanner_errors:
+        errors.extend(_credential_sweep_errors(cfg))
 
     if not errors:
         print(f"Pre-flight check passed for {len(cfg.repos)} target repo(s).")
@@ -8352,9 +8422,8 @@ def _find_batch_pr(ops: GitOpsService, repo_name: str) -> tuple[str, str, int]:
 def cmd_merge_batch_pr(repo_name: str) -> int:
     """Merge the open single-branch batch PR of *repo_name* through the push broker: ``merge-batch-pr <repo>``.
 
-    The orchestrate skill's auto-merge step calls it (spec 2 FR-15): devbench adds no GitHub credential to the agent
-    environment, so the merge is a broker request, not a ``gh`` call the agent makes itself (a ``GH_TOKEN`` exported
-    before ``devbench start`` is still inherited by agents until the agent sandbox, E1-F0-S3-T2, lands; see
+    The orchestrate skill's auto-merge step calls it (spec 2 FR-15): agent sessions started by ``devbench start`` hold
+    no GitHub credential, so the merge is a broker request, not a ``gh`` call the agent makes itself (see
     ``docs/git-ops-modes.md``, "Who can push"). Finds the open PR on the ``single_branch`` with
     :meth:`GitOpsService.find_open_pr` and merges it with the strategy :meth:`GitOpsService.merge_pr` resolves
     (``DEVBENCH_MERGE_STRATEGY``, then the per-repo and top-level ``merge_strategy``, then ``squash``).
@@ -8425,9 +8494,8 @@ def _parse_pr_reply_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
 def cmd_pr_reply(*argv: str) -> int:
     """Reply to a pull-request review thread through the push broker: ``pr-reply <id> <thread-id> --message <text>``.
 
-    The executor calls it to reply (spec 2 FR-15): devbench adds no GitHub credential to the agent environment, so
-    the reply is a broker request (a ``GH_TOKEN`` exported before ``devbench start`` is still inherited by agents
-    until the agent sandbox, E1-F0-S3-T2, lands; see ``docs/git-ops-modes.md``, "Who can push"). ``<id>`` is the
+    The executor calls it to reply (spec 2 FR-15): agent sessions started by ``devbench start`` hold no GitHub
+    credential, so the reply is a broker request (see ``docs/git-ops-modes.md``, "Who can push"). ``<id>`` is the
     work unit, whose open PR the reply goes to; ``<thread-id>`` is the numeric id of a review comment in the thread
     (the ``id`` of an entry in the ``pr-bot`` feedback file). The text is scanned for secrets first, here and again
     in the broker; a finding exits 1 with ``[SECRET_SCAN_BLOCKED] source=pr-text`` and nothing is posted.
@@ -10213,10 +10281,16 @@ def _assert_running_package_matches_its_venv() -> None:
         )
 
 
-#: Environment variables stripped from the environment handed to spawned agents.
-#: ``VIRTUAL_ENV`` is the load-bearing one -- see
-#: :func:`_agent_environment` for why it cannot be inherited.
-_AGENT_ENV_STRIPPED_VARS: tuple[str, ...] = ("VIRTUAL_ENV",)
+#: Environment variables stripped from the environment handed to spawned agents: every GitHub credential variable
+#: (see "Who can push" in ``docs/git-ops-modes.md``) and ``VIRTUAL_ENV``, which is load-bearing for another reason --
+#: see :func:`_agent_environment`. Variables that start with a name in :data:`_AGENT_ENV_STRIPPED_PREFIXES` go too.
+_AGENT_ENV_STRIPPED_VARS: tuple[str, ...] = (*AGENT_CREDENTIAL_ENV_VARS, "VIRTUAL_ENV")
+_AGENT_ENV_STRIPPED_PREFIXES: tuple[str, ...] = AGENT_CREDENTIAL_ENV_PREFIXES
+
+
+def _is_stripped_variable(name: str) -> bool:
+    """Return whether the variable *name* is removed from the agent environment."""
+    return name in _AGENT_ENV_STRIPPED_VARS or name.startswith(_AGENT_ENV_STRIPPED_PREFIXES)
 
 
 def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -10253,32 +10327,103 @@ def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
     work, and cannot be sidestepped by a command shape nobody enumerated
     (``pip install``, ``python -m pip``, ``uv pip --python``, and so on).
 
+    The same list carries every GitHub credential variable (the ``GH_TOKEN`` family, the token file, the askpass and
+    ssh agent variables and the editor's forwarded git credentials), so this view is also what the credential sweep
+    scans. Leaving a name out of a mapping handed to the SDK removes nothing, because the SDK builds the child
+    environment from ``os.environ`` plus that mapping; :func:`_agent_session_environment` therefore passes each
+    stripped name as an empty string, which does replace the inherited value. See "Who can push" in
+    ``docs/git-ops-modes.md``.
+
     Args:
         base_env: The environment to derive from, normally ``os.environ``.
 
     Returns:
-        A plain ``dict`` copy with :data:`_AGENT_ENV_STRIPPED_VARS` removed.
-        Absent names are not an error -- a directly-invoked interpreter never
-        sets ``VIRTUAL_ENV`` in the first place.
+        A plain ``dict`` copy with :data:`_AGENT_ENV_STRIPPED_VARS` and every name that starts with
+        :data:`_AGENT_ENV_STRIPPED_PREFIXES` removed. Absent names are not an error -- a directly-invoked
+        interpreter never sets ``VIRTUAL_ENV`` in the first place.
     """
-    return {key: value for key, value in base_env.items() if key not in _AGENT_ENV_STRIPPED_VARS}
+    return {key: value for key, value in base_env.items() if not _is_stripped_variable(key)}
 
 
-def _agent_session_environment(base_env: Mapping[str, str], broker: push_broker.BrokerServer | None) -> dict[str, str]:
-    """Return the environment of an agent session: the agent environment plus the broker's socket and key.
+def _sandbox_denied_env_names(base_env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the variable names Claude Code removes from every sandboxed command: the stripped list, then each
+    prefixed variable present in *base_env* (the setting takes exact names, not patterns)."""
+    prefixed = sorted(name for name in base_env if name.startswith(_AGENT_ENV_STRIPPED_PREFIXES))
+    return (*_AGENT_ENV_STRIPPED_VARS, *prefixed)
 
-    Agents reach every remote operation through the broker (spec 2 FR-15), so the session gets
-    ``DEVBENCH_BROKER_SOCKET`` and ``DEVBENCH_BROKER_KEY`` (the key is not a GitHub credential). Any variable
-    whose value holds the GitHub token the broker holds is left out of the returned mapping, whatever its name,
-    so ``start`` adds no token to the environment it passes on. That does not remove a variable the SDK
-    inherits: it builds the child environment from ``os.environ`` plus this mapping, so a ``GH_TOKEN`` exported
-    before ``start`` still reaches agents until the agent sandbox (E1-F0-S3-T2) lands. With no broker
-    (``git_ops.local_only``) the result is the plain agent environment.
+
+def _agent_session_environment(
+    base_env: Mapping[str, str], broker: push_broker.BrokerServer | None, run_root: Path
+) -> dict[str, str]:
+    """Return the environment of an agent session: no credential variable, a quiet git and an empty Docker config.
+
+    Every stripped name that is present in *base_env* is set to the empty string. The SDK builds the child
+    environment from ``os.environ`` plus this mapping, so an empty value is the only way to remove an inherited
+    variable from the Claude Code process (``gh``, ``git`` and ``ssh`` read an empty value as unset); sandboxed
+    commands lose the name altogether through ``sandbox.credentials.envVars`` in the policy. ``GIT_TERMINAL_PROMPT=0``
+    makes a push without a credential fail at once, and ``DOCKER_CONFIG`` names the empty directory in *run_root*, so
+    the Docker CLI reads none of the operator's registry logins. Agents reach every remote operation through the broker
+    (spec 2 FR-15), so a session with a broker also gets ``DEVBENCH_BROKER_SOCKET`` and ``DEVBENCH_BROKER_KEY`` (the
+    key is not a GitHub credential). With no broker (``git_ops.local_only``) there are no broker variables. See
+    "Who can push" in ``docs/git-ops-modes.md``.
     """
-    environment = _agent_environment(base_env)
+    environment = {
+        **_agent_environment(base_env),
+        **{name: "" for name in base_env if _is_stripped_variable(name)},
+        GIT_TERMINAL_PROMPT_ENV_VAR: "0",
+        DOCKER_CONFIG_ENV_VAR: str(run_root / AGENT_DOCKER_CONFIG_DIR_NAME),
+    }
     if broker is None:
         return environment
-    return {**broker.withhold_token(environment), **broker.environment}
+    return {**environment, **broker.environment}
+
+
+class _AgentSandboxRun(NamedTuple):
+    """What one ``start`` hands to every agent session: the sandbox settings and the private directory of the run."""
+
+    settings: str
+    run_root: Path
+
+
+def _prepare_agent_sandbox(broker: push_broker.BrokerServer | None, run_root: Path) -> _AgentSandboxRun:
+    """Build the sandbox policy once for this ``start``, log it and return it as the JSON Claude Code reads.
+
+    Built after the broker is up, because on macOS the policy lists the broker's socket. A quota resume reuses it.
+    Nothing here can switch the sandbox off: a policy that cannot be built stops the run.
+
+    Raises:
+        SystemExit: The policy cannot be built (a relative path, a writable path over a hidden location, a bad state
+            home); the reason is logged as ``[AGENT_SANDBOX] start refused`` and printed, and the SDK is never launched.
+    """
+    try:
+        state = push_broker.state_home()
+        policy = agent_sandbox.build_policy(
+            system=platform.system(),
+            home=Path.home(),
+            env=os.environ,
+            workspace_root=WORKSPACE_ROOT.resolve(),
+            checkouts=[
+                get_repo_local_path(repo, RUNTIME_CONFIG, WORKSPACE_ROOT).resolve() for repo in RUNTIME_CONFIG.repos
+            ],
+            temp_dir=Path(tempfile.gettempdir()).resolve(),
+            allow_write=RUNTIME_CONFIG.agent_sandbox.allow_write,
+            staging_root=push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            run_dir=push_broker.socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            broker_socket=None if broker is None else Path(broker.environment[BROKER_SOCKET_ENV_VAR]),
+            denied_env_names=_sandbox_denied_env_names(os.environ),
+        )
+    except (ValueError, RuntimeError) as exc:
+        logger.error(AGENT_SANDBOX_REFUSED_LOG_FORMAT, exc)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    filesystem = policy["sandbox"]["filesystem"]
+    logger.info(
+        AGENT_SANDBOX_LOG_FORMAT,
+        agent_sandbox.policy_hash(policy),
+        len(filesystem["denyRead"]),
+        len(filesystem["allowWrite"]),
+    )
+    return _AgentSandboxRun(settings=json.dumps(policy), run_root=run_root)
 
 
 def _start_broker(session_name: str, stack: ExitStack) -> push_broker.BrokerServer | None:
@@ -11052,11 +11197,19 @@ def cmd_start(*argv: str) -> int:
     **Push broker (spec 2 FR-15):** before the first SDK call ``start`` hosts the push broker
     (:class:`~devbench.push_broker.BrokerServer`): the push broker, the component that holds the GitHub token and
     performs every remote git and GitHub operation. The agent environment gets ``DEVBENCH_BROKER_SOCKET`` and
-    ``DEVBENCH_BROKER_KEY`` (:func:`_agent_session_environment`); ``start`` adds no token to it, though a
-    ``GH_TOKEN`` exported before ``start`` is still inherited by the agents. The broker stops on every
+    ``DEVBENCH_BROKER_KEY`` (:func:`_agent_session_environment`) and no credential variable: every GitHub token
+    variable is emptied in the agent process and removed from sandboxed commands (see "Who can push" in
+    ``docs/git-ops-modes.md``). The broker stops on every
     exit path (a normal end, an exception, SIGTERM): the ``ExitStack`` that :func:`_start_broker` enters it on is
     closed in the outermost ``finally``. Under ``git_ops.local_only`` no broker starts. A broker that cannot
     start exits 1 (``SystemExit``) before the SDK is launched.
+
+    **Agent sandbox (spec 2 FR-16):** once the broker is up, ``start`` makes the private directory of the run (it
+    holds the empty ``DOCKER_CONFIG`` and is removed on every exit path, on the same ``ExitStack``), builds the
+    sandbox policy once with :func:`_prepare_agent_sandbox` and passes it to every session, quota resumes included,
+    as ``ClaudeAgentOptions(settings=...)``. The policy hides the credential locations, denies the GitHub API hosts
+    and limits writes; no configuration turns it off. A policy that cannot be built exits 1 before the SDK is
+    launched, and ``[AGENT_SANDBOX]`` logs its hash and sizes.
 
     **Settings isolation and model pin (spec 2 FR-5):** every SDK session is
     started with ``model=DEVBENCH_CLAUDE_MODEL`` and, unless
@@ -11224,7 +11377,7 @@ def cmd_start(*argv: str) -> int:
     _broker_stack = ExitStack()
     _broker_server: push_broker.BrokerServer | None = None
 
-    async def _run() -> None:
+    async def _run(sandbox_run: _AgentSandboxRun) -> None:
         """Iterate SDK messages with an inactivity net and cooperative teardown.
 
         FR-17 (db-262 + db-325): rewritten as a ``try/finally`` around
@@ -11272,7 +11425,10 @@ def cmd_start(*argv: str) -> int:
         inactivity timeout -- not result-classification -- is the liveness
         lever (spec AC-40).
 
-        Args: (none -- captures local variables from ``cmd_start`` closure)
+        Args:
+            sandbox_run: The sandbox settings JSON and the private run directory, prepared once by
+                :func:`_prepare_agent_sandbox` and reused by every quota resume; the rest is captured
+                from the ``cmd_start`` closure.
 
         Raises:
             _QuotaDetected: A quota / rate-limit signal is observed in an SDK
@@ -11299,7 +11455,10 @@ def cmd_start(*argv: str) -> int:
                 options=ClaudeAgentOptions(
                     plugins=[{"type": "local", "path": str(plugin_path)}],
                     permission_mode="bypassPermissions",
-                    env=_agent_session_environment(os.environ, _broker_server),
+                    env=_agent_session_environment(os.environ, _broker_server, sandbox_run.run_root),
+                    # The agent sandbox policy as the JSON Claude Code reads (never ``sandbox=``, which the
+                    # transport merges over it), built once in _prepare_agent_sandbox.
+                    settings=sandbox_run.settings,
                     # Pinned rather than inherited. Without these the session
                     # picks up the ambient Claude Code effort, so an unattended
                     # run's cost profile depends on whatever the operator's
@@ -11382,7 +11541,10 @@ def cmd_start(*argv: str) -> int:
             # The broker starts before the first SDK call (spec 2 FR-15); the outermost finally stops it. It
             # starts inside this try so a start failure still restores the session name and the SIGTERM handler.
             _broker_server = _start_broker(parsed.name, _broker_stack)
-            _loop_result = _drive_orchestrate_with_quota_resume(_run, parsed.name)
+            _sandbox_run = _prepare_agent_sandbox(
+                _broker_server, _broker_stack.enter_context(agent_sandbox.run_directory())
+            )
+            _loop_result = _drive_orchestrate_with_quota_resume(lambda: _run(_sandbox_run), parsed.name)
             _quota_drain_requested = _loop_result.quota_drain_requested
             if _loop_result.terminal_rc is not None:
                 _stop_reason = _loop_result.stop_reason

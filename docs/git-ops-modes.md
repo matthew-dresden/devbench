@@ -366,7 +366,10 @@ and drops every `GITLEAKS_*` environment variable before the scanner starts.
 The packaged rules are the pinned version's built-in rules and nothing else. To add rules or allowlists,
 create the operator-owned file `<workspace>/backlog/config/gitleaks.toml`. It replaces the packaged rules,
 and devbench refuses it (`SecretScanUnavailable`) unless it sets `useDefault = true` under an `[extend]` table,
-so the built-in rules stay in force. A top-level `useDefault = true` is refused. Start the file with:
+so the built-in rules stay in force. A top-level `useDefault = true` is refused. A zero-byte file counts as no file: on
+Linux the sandbox that keeps agents from writing this path binds an empty placeholder over it while a session runs,
+the runtime removes the placeholder when the commands end, and one that a killed session leaves behind changes
+nothing. A file that holds only blank lines or comments is still refused. Start the file with:
 
 ```toml
 [extend]
@@ -374,8 +377,9 @@ useDefault = true
 ```
 
 and add your own `[[rules]]` or allowlists after it.
-devbench does not prevent an agent from editing this file: the work-unit write guard
-allows writes under `backlog/config/`. Review a change to it as you would a change to any security policy.
+Under `devbench start` the sandbox denies writes to this file by agent commands and by the file tools; under
+`make start-interactive` nothing does, and the work-unit write guard allows writes under `backlog/config/`. Review a
+change to it as you would a change to any security policy.
 
 ### When the scan stops a push
 
@@ -515,29 +519,112 @@ A push is safe against what an agent can plant in the checkout it writes:
 Inside an agent session `DEVBENCH_BROKER_SOCKET` is set, and a command that cannot reach the broker exits 1
 with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. Outside a
 session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
-same operations run in process with your token. An agent
-that unsets `DEVBENCH_BROKER_SOCKET` gets that in-process path too: its own `PATH` decides which `gitleaks`
-runs and the token it reads (the token file, then an inherited `GH_TOKEN`) does the pushing, until agent
-sessions are sandboxed (E1-F0-S3-T2). Under `git_ops.local_only: true` there is no remote, so no broker starts.
+same operations run in process with your token.
 
-`devbench start` adds only the socket and a per-run key to the agent environment; the key only unlocks the typed
-operations and is not a GitHub credential. It cannot take anything out of the environment it runs in: the SDK
-builds each agent's environment from the one `devbench start` runs in plus those two variables, so a
-`GH_TOKEN` you exported before `start` is still inherited by every agent. Until agent sessions are sandboxed
-(E1-F0-S3-T2), the broker keeps the push path and the token out of the typed operations agents run, and it
-cannot hide a token an agent can read from its environment, from disk or from a credential helper, so keep
-the token out of agent reach where you can.
+**Agent sessions hold no push credential.** `devbench start` runs every agent tier (the orchestrator, the executor,
+the judges, the security reviewer and any subagent) in the operating system sandbox of Claude Code (bubblewrap on
+Linux, Seatbelt on macOS) with a policy that you cannot configure away: the locations where a GitHub credential
+lives are hidden from agent commands and from the file tools, `api.github.com` and `uploads.github.com` are denied,
+and writes are limited to the workspace, each repository checkout, the temp directory, the tool caches and the paths
+in [`agent_sandbox.allow_write`](devbench-yaml-reference.md#agent_sandbox----extra-writable-paths-for-agent-sessions).
+`github.com` itself stays reachable, so public clones and release downloads work. GitHub refuses every
+unauthenticated push and the broker is the only holder of the token, so a push hidden in a script fails with an
+authentication error. An agent that unsets `DEVBENCH_BROKER_SOCKET` gets the in-process path, which has no token to
+read and no route to the GitHub API in an agent session, so it fails before any remote operation. Under
+`git_ops.local_only: true` no broker starts and the sandbox still applies.
 
-These limits hold until the agent sandbox and the broker hardening follow-up, because agents and the broker
-run as the same operating-system user:
+The agent environment carries no credential variable. `devbench start` asks Claude Code to remove `GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, the token file variable
+([GitHub token](cli-reference.md#github-token)), `GIT_ASKPASS`, `SSH_ASKPASS`, `SSH_AUTH_SOCK`,
+`GCM_CREDENTIAL_STORE`, `REMOTE_CONTAINERS_IPC`, `VSCODE_GIT_IPC_HANDLE` and every `VSCODE_GIT_ASKPASS_*` variable
+from the commands agents run, and it empties them in the agent process, so a `GH_TOKEN` you exported before `start`
+does not reach agents (the broker still reads it). `GIT_TERMINAL_PROMPT=0` makes a push without a credential fail at
+once, and `DOCKER_CONFIG` names an empty directory made for the run, so the Docker CLI reads none of your registry
+logins. `start` adds `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY`; the key only unlocks the typed operations
+and is not a GitHub credential.
 
-- `git`, `gh` and the credential helper's `sh` are found through `PATH`.
+**What agent commands and the file tools cannot read.** These locations are hidden: an agent command sees an empty
+directory or no file there, and the file tools have a deny rule for each.
+
+- The token file ([GitHub token](cli-reference.md#github-token)).
+- `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, `~/.ssh`, `~/.gcm`,
+  `~/.docker/config.json`, `~/.local/share/gh` and `~/Library/Keychains`.
+- `$XDG_RUNTIME_DIR` (when it is set to an absolute path), `/var/run/docker.sock` and `/run/docker.sock`.
+- The daemon directories of the other Docker runtimes: `~/.docker/run`, `~/.colima`, `~/.orbstack/run` and `~/.rd`.
+- The socket directories of git's credential cache: `~/.git-credential-cache`, `~/.cache/git/credential` and
+  `$XDG_CACHE_HOME/git/credential` (when that variable is set to an absolute path).
+- The sockets that `SSH_AUTH_SOCK`, `REMOTE_CONTAINERS_IPC` and `VSCODE_GIT_IPC_HANDLE` name in the environment of
+  `devbench start` (each when it is set to an absolute path).
+
+**What they cannot write**, besides everything outside the writable paths above: the broker's
+[staging root](cli-reference.md#broker-state-directory) and run directory, `backlog/config/gitleaks.toml`,
+`~/.gitconfig` and `~/.config/git/config` (`$XDG_CONFIG_HOME/git/config` when that variable is set to an absolute
+path). `agent_sandbox.allow_write` refuses a path over any of these.
+
+The guarantee is for `devbench start`; `make start-interactive` runs Claude Code with no sandbox and no broker.
+
+**Before an agent starts.** `devbench check` and `devbench start` also scan what an agent session can read for a
+GitHub token with the pinned gitleaks, and refuse to run when they find one. The candidates are the workspace, each
+repository checkout, the devbench checkout itself (`DEVBENCH_PROJECT_ROOT` when set, otherwise the checkout the
+package runs from; a wheel install has none to sweep), `~/.config`, the files directly in `$HOME` whose names start
+with a dot, and the agent environment after the removal above. The hidden locations are left out, and a repository
+cannot add an exclusion. Only a rule whose id starts with `github-` stops the run; another rule, such as an AWS key,
+does not. A finding prints `GitHub credential readable by agent sessions: <path or ENV:NAME> (<rule_id>). Move it to
+GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push).` with the absolute path, and logs
+`[AGENT_CREDENTIAL_FOUND] <path or ENV:NAME> rule=<rule_id>`; the value is never printed. Move the token into the
+token file ([GitHub token](cli-reference.md#github-token)) or another hidden location to clear a finding. A
+`.gitleaksignore` at the root of a candidate cannot hide a finding: an entry of the directory form (no commit) for a
+`github-*` rule is itself a finding, `a .gitleaksignore entry hides a GitHub credential finding from the sweep:
+<path>. Remove the entry, or move the credential to GH_TOKEN_FILE or another hidden location
+(docs/git-ops-modes.md#who-can-push).`, logged as `[AGENT_CREDENTIAL_FOUND] <path> rule=gitleaksignore`; entries in
+the commit form and entries for other rules are left alone. Under `git_ops.local_only: true` the sweep does not run,
+and the hidden locations still apply.
+
+**Dev Containers.** Before you run `devbench start` in a Dev Container, turn off the git credential forwarding of VS
+Code: set `chat.agentHost.devContainer.credentialForwarding.enabled` to false. VS Code documents that setting, and
+with it off the container keeps only your git user name and email. The Dev Containers extension also writes a
+credential helper into the git configuration of the container, and no documentation this project knows says which
+setting, if any, stops that: run `git config --show-origin --get-all credential.helper` in the container and remove
+any helper that is not yours. The sandbox hides the sockets that `REMOTE_CONTAINERS_IPC`, `VSCODE_GIT_IPC_HANDLE` and
+`SSH_AUTH_SOCK` name from agent commands, but `check` cannot see any other forwarding socket (see the limits below).
+
+These limits remain, because agents and the broker run as the same operating-system user:
+
+- `git`, `gh` and the credential helper's `sh` are found through the `PATH` of `devbench start`. An agent that can
+  write a directory on it can run its own `git` with the token: the Edit and Write tools reach any directory your
+  user can write, and Bash reaches every writable directory that can hold an executable you run later: the tool
+  caches the sandbox allows (`~/.cache`, `~/.local/share/uv`, `~/.npm`, `~/.cargo`, `~/go`, `~/.asdf`) and the temp
+  directory. Keep those directories off that `PATH` until the broker resolves the executables when it starts.
 - The broker pins the scanner's path and version, not its bytes.
-- The token is in the environment of the running `git` and `gh` children, so same-user processes can see it for
-  the life of each request.
+- The token is in the environment of the running `git` and `gh` children, so a same-user process outside the sandbox
+  can see it for the life of each request. On Linux a sandboxed command sees no other process; on macOS the sandbox is
+  not shown to hide them.
 - Stopping the broker does not cancel a request that is already running.
 - The [staging root](cli-reference.md#broker-state-directory) is created mode 0700 and the run directory mode 0755 (narrowed by the umask); a directory
   that already exists is left as found.
+- The file tools run outside the sandbox. Deny rules cover the hidden locations, the broker's directories, the git
+  configuration files and the whole of `/proc` (where the environment of every process of yours can be read); Grep
+  and Glob apply `Read` rules on a best-effort basis, and any other path is as writable to Edit and Write as it is to
+  you.
+- `orchestrate.inherit_user_settings: true` loads your settings, hooks and MCP servers, which run outside the
+  sandbox, so the guarantee does not hold under it.
+- On Linux a sandboxed command can connect to any Unix socket whose path it can see. The hidden locations name the
+  sockets of Docker, of git's credential cache and of `$XDG_RUNTIME_DIR`, and the sockets that the three variables
+  above name. The socket of any other agent or credential forwarder at a path the list does not name, such as one
+  found by listing the temp directory or one that a credential helper is told to use with `--socket`, can be reached,
+  and `check` does not refuse a run that has one.
+- A hidden location that does not exist when a command starts is not hidden from that command. A credential daemon
+  that you start while an agent command is running, such as git's credential cache the first time you use it, can be
+  reached by that command, and a command can create the missing directory and listen there to see what a later git
+  credential request sends it. Every command that starts after the location exists has it hidden.
+- `agent_sandbox.allow_write` refuses a path over a credential location, the broker's directories and the git
+  configuration files, and nothing else: a directory on your `PATH`, a shell startup file or an autostart directory
+  is accepted. An agent can edit `backlog/config/devbench.yaml`, which holds the key, so review a change to it.
+- The sandbox runtime also refuses agent writes to shell startup files, the project settings of Claude Code,
+  `.mcp.json`, `.vscode` and the `.git/config` and `.git/hooks` of a checkout, but only under the directory
+  `devbench start` was run from. Run it from the workspace root, or treat those files as writable.
+- A token kept outside the candidates of the sweep (`/etc`, other directories under `~/.local`, a mounted volume) is
+  not found.
 
 ## See also
 

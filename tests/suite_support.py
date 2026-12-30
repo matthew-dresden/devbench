@@ -298,14 +298,20 @@ def _logging_a_test_configured_does_not_outlive_it() -> Iterator[None]:
     printed a "Logging error" traceback into the stderr of whichever test ran next. Which test ran first depends on
     the order of the run, so a worker, a shard or a shuffle seed could expose it. Only the exact handler types that
     ``setup_logging`` adds are removed; pytest's own capture handlers are subclasses and stay.
+
+    ``setup_logging`` also sets the level of the root logger. Left at DEBUG, it made ``caplog`` capture the DEBUG
+    records of the code under test in the next test on the worker, so the level the root logger had before the test
+    is put back.
     """
     root = logging.getLogger()
-    before = list(root.handlers)
+    handlers_before = list(root.handlers)
+    level_before = root.level
     yield
     for handler in list(root.handlers):
-        if handler not in before and type(handler) in (logging.StreamHandler, logging.FileHandler):
+        if handler not in handlers_before and type(handler) in (logging.StreamHandler, logging.FileHandler):
             root.removeHandler(handler)
             handler.close()
+    root.setLevel(level_before)
     log_setup = sys.modules.get("devbench.log_setup")
     if log_setup is not None:
         log_setup._state[0] = False

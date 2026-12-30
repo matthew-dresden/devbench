@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ import sys
 import textwrap
 import types
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1834,11 +1835,26 @@ def _logging_sample(pytester: pytest.Pytester, source: str) -> pytest.RunResult:
     return pytester.runpytest("-p", "suite_support", "-p", "no:cacheprovider")
 
 
+@contextlib.contextmanager
+def _root_logger_at(level: int) -> Iterator[None]:
+    """Hold the root logger at ``level`` for the block, so a sample run starts from a known level, then undo it."""
+    root = logging.getLogger()
+    original = root.level
+    root.setLevel(level)
+    try:
+        yield
+    finally:
+        root.setLevel(original)
+
+
 class TestLoggingATestConfiguredDoesNotOutliveIt:
     """``setup_logging`` binds a handler to the ``sys.stderr`` of the test that first calls it.
 
     That stream is closed when the test ends, so every later log record in the worker printed a "Logging error"
     traceback into the stderr of whichever test ran next, and a test that asserts a clean stderr failed.
+
+    It also sets the level of the root logger. At DEBUG that level made ``caplog`` capture the DEBUG records of the
+    code under test in the next test on the worker, so a test that asserts a value is absent from the log failed.
     """
 
     def test_a_handler_on_a_stream_that_has_closed_is_gone_for_the_next_test(self, pytester: pytest.Pytester) -> None:
@@ -1938,3 +1954,35 @@ class TestLoggingATestConfiguredDoesNotOutliveIt:
 
         result.assert_outcomes(passed=1)
         assert stub._state == [False]
+
+    @pytest.mark.parametrize(
+        ("level_before", "level_configured"),
+        [(logging.WARNING, "DEBUG"), (logging.DEBUG, "ERROR")],
+        ids=["lowered-from-warning", "raised-from-debug"],
+    )
+    def test_the_root_level_a_test_configured_is_put_back_for_the_next_test(
+        self, pytester: pytest.Pytester, level_before: int, level_configured: str
+    ) -> None:
+        with _root_logger_at(level_before):
+            result = _logging_sample(
+                pytester,
+                f"""
+                import logging
+
+                from devbench import log_setup
+
+                BEFORE = []
+
+                def test_first(monkeypatch, tmp_path):
+                    BEFORE.append(logging.getLogger().level)
+                    monkeypatch.setenv("DEVBENCH_LOG_FILE", str(tmp_path / "x.log"))
+                    monkeypatch.setenv("DEVBENCH_LOG_LEVEL", "{level_configured}")
+                    log_setup.setup_logging()
+                    assert logging.getLogger().level != BEFORE[0]
+
+                def test_second():
+                    assert logging.getLogger().level == BEFORE[0]
+                """,
+            )
+
+        result.assert_outcomes(passed=2)

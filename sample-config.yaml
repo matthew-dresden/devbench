@@ -115,9 +115,15 @@ git_ops:
   # per-repo by repos.<org/repo>.branch_prefix above. Unset = no prefix
   # (original behaviour).
   # branch_prefix: wg_004
-  # Defer-PR mode: commits stay local until `devbench git-ops-finalize` runs.
+  # Defer-PR mode: defers only the PR to `devbench git-ops-finalize`; the
+  # branch is pushed after each commit unless push_after_commit is false.
   # Requires single_branch to be set.
   defer_pr: false
+  # Push the shared branch after each deferred commit (defer_pr mode). false
+  # keeps it local until git-ops-finalize. Resolves to false under
+  # local_only; true with local_only is a load error. No environment
+  # override.
+  push_after_commit: true
   # Issue #101: when true, cmd_git_ops pushes the PR + waits for green CI,
   # then transitions the work unit to in-review instead of merging. The
   # orchestrator's loop reconciles in-review tasks via cmd_check_merge.

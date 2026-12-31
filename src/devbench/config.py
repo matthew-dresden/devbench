@@ -423,6 +423,7 @@ def resolve_merge_strategy(repo: str) -> MergeStrategy:
 UPDATE_SUBMODULE: bool = RUNTIME_CONFIG.git_ops.update_submodule
 SINGLE_BRANCH: str | None = RUNTIME_CONFIG.git_ops.single_branch
 DEFER_PR: bool = RUNTIME_CONFIG.git_ops.defer_pr
+PUSH_AFTER_COMMIT: bool = RUNTIME_CONFIG.git_ops.push_after_commit and not RUNTIME_CONFIG.git_ops.local_only
 AUTO_FINALIZE: bool = RUNTIME_CONFIG.git_ops.auto_finalize
 AUTO_MERGE: bool = RUNTIME_CONFIG.git_ops.auto_merge
 MANIFEST_AMENDMENT_CONFIG = RUNTIME_CONFIG.manifest_amendment

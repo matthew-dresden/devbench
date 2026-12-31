@@ -7,9 +7,9 @@ devbench runs so the forbidden forms (``--force``, ``--amend``, ``-i``, ``reset 
 ``filter-branch``) can be shown absent. Tokens are built at runtime from a seeded generator and every
 test proves through ``assert_secret_absent`` that the value reached no comment, stdout, stderr or file.
 
-The first run of each scenario is standard (multi-PR) mode: a range finding needs a push, and
-``defer_pr`` mode does not push until the branch-durability Task (E1-F1-S1-T1) lands, so no first ``git-ops``
-run in deferred mode can reach the range scan yet. The fold is mode-independent and wired into both paths:
+The first run of most scenarios is standard (multi-PR) mode, where a range finding needs a push. ``defer_pr``
+mode pushes the shared branch after each commit, so a first deferred run reaches the range scan too: one test
+shows it (``TestADeferredFirstRunReachesTheRangeScan``). The fold is mode-independent and wired into both paths:
 one test re-runs the fix in ``defer_pr`` mode on the same branch, after a real exit 4 from the standard run.
 """
 
@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 from test_integration.conftest import (
+    SUBPROCESS_TIMEOUT_SECONDS,
     UNIT_ID,
     BareOrigin,
     SeededWorkspace,
@@ -303,6 +304,42 @@ class TestTheFixIsFoldedIntoUnpushedHistory:
         comments = loop.ws.comments
         assert comments.index("[SECRET_HISTORY_REWRITTEN]") < comments.index("attempt=2/3")
         assert remote_refs(loop.ws.bare) == refs_before
+        assert_secret_absent(token, caplog, loop.ws.comments, result.stdout, result.stderr, loop.ws.findings_dir)
+
+
+@pytest.mark.integration
+class TestADeferredFirstRunReachesTheRangeScan:
+    """AC-51: the push after a deferred commit scans the whole unpushed range and exits 4, not a warning."""
+
+    def test_a_secret_in_an_earlier_unpushed_commit_exits_4_and_nothing_is_pushed_or_marked_deferred(
+        self, loop: LoopWorkspace, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        token = fake_token()
+        config = loop.ws.root / "backlog" / "config" / "devbench.yaml"
+        standard = "git_ops:\n  defer_pr: false\n"
+        assert standard in config.read_text(encoding="utf-8")
+        config.write_text(
+            config.read_text(encoding="utf-8").replace(
+                standard, f"git_ops:\n  single_branch: {loop.ws.branch}\n  defer_pr: true\n"
+            ),
+            encoding="utf-8",
+        )
+        older = commit_file(loop.ws.clone, OTHER_FILE, f'TOKEN = "{token}"\n', FIRST_SUBJECT)
+        loop.ws.stage(APP_FILE, "VALUE = 1\n")
+        refs_before = remote_refs(loop.ws.bare)
+
+        result = loop.ws.run("git-ops", UNIT_ID, env=loop.env, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+
+        assert result.returncode == 4, result.stdout + result.stderr
+        findings_path = Path(str(loop.payload(result)["findings_path"]))
+        document = json.loads(findings_path.read_text(encoding="utf-8"))
+        assert document["source"] == "push-range"
+        assert document["findings"] == [{"rule_id": "github-pat", "file": OTHER_FILE, "line": 1, "commit": older}]
+        assert remote_refs(loop.ws.bare) == refs_before
+        assert f"refs/heads/{loop.ws.branch}" not in remote_refs(loop.ws.bare)
+        assert "[COMMIT_DEFERRED]" not in loop.ws.comments
+        assert "[PUSH_AFTER_COMMIT_FAILED]" not in loop.ws.comments
+        assert git(loop.ws.clone, "log", "-1", "--format=%s") == f"{UNIT_ID}: Sample Task"
         assert_secret_absent(token, caplog, loop.ws.comments, result.stdout, result.stderr, loop.ws.findings_dir)
 
 

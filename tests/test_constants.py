@@ -1975,3 +1975,112 @@ class TestDockerWiringConstants:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
         ]
         assert len(assignments) == 1
+
+
+PUSH_AFTER_COMMIT_NAMES_AND_VALUES = [
+    ("BRANCH_PUSHED_TAG", "[BRANCH_PUSHED]"),
+    ("PUSH_AFTER_COMMIT_FAILED_TAG", "[PUSH_AFTER_COMMIT_FAILED]"),
+    ("GIT_FAILURE_REASON_MARKER_PATTERN", r" failed \(exit \d+\): "),
+    ("GIT_TIMEOUT_REASON_PATTERN", r": timed out after (\d+)s$"),
+    ("DURABILITY_NOTIFY_THROTTLE_SECONDS", 1800),
+    ("DURABILITY_THROTTLE_DIR_NAME", "notify-throttle"),
+    ("DURABILITY_EVENT_PATTERN", r"[a-z][a-z0-9-]*"),
+    ("DURABILITY_EVENT_BRANCH_PUSH_FAILED", "branch-push-failed"),
+]
+
+
+class TestPushAfterCommitConstants:
+    """The tags, the git-failure marker and the durability-warning settings are named constants, defined once."""
+
+    @staticmethod
+    def _definitions(name: str) -> list[object]:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        return [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), PUSH_AFTER_COMMIT_NAMES_AND_VALUES)
+    def test_the_values_of_the_push_after_commit_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in PUSH_AFTER_COMMIT_NAMES_AND_VALUES])
+    def test_each_push_after_commit_setting_is_defined_exactly_once_as_an_annotated_assignment(self, name: str) -> None:
+        assert len(self._definitions(name)) == 1
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), PUSH_AFTER_COMMIT_NAMES_AND_VALUES)
+    def test_each_value_has_the_type_its_annotation_names(self, name: str, value: object) -> None:
+        import ast
+
+        (definition,) = self._definitions(name)
+        assert isinstance(definition, ast.AnnAssign)
+        assert ast.unparse(definition.annotation) == type(value).__name__
+
+    @pytest.mark.unit
+    def test_the_throttle_window_is_thirty_minutes_as_an_int(self) -> None:
+        from devbench.constants import DURABILITY_NOTIFY_THROTTLE_SECONDS
+
+        assert type(DURABILITY_NOTIFY_THROTTLE_SECONDS) is int
+        assert DURABILITY_NOTIFY_THROTTLE_SECONDS == 30 * 60
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("event", ["branch-push-failed", "checkpoint-mirror-failed", "a", "a1-b2"])
+    def test_the_event_pattern_accepts_a_lower_case_hyphenated_name(self, event: str) -> None:
+        import re
+
+        from devbench.constants import DURABILITY_EVENT_PATTERN
+
+        assert re.fullmatch(DURABILITY_EVENT_PATTERN, event) is not None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("event", ["Branch", "a/b", "..", "a b", "", "x\n", "1x", "-a"])
+    def test_the_event_pattern_refuses_anything_that_could_leave_the_marker_directory(self, event: str) -> None:
+        import re
+
+        from devbench.constants import DURABILITY_EVENT_PATTERN
+
+        assert re.fullmatch(DURABILITY_EVENT_PATTERN, event) is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("text", [" failed (exit 1): ", " failed (exit 127): "])
+    def test_the_marker_pattern_matches_the_text_the_broker_puts_before_gits_words(self, text: str) -> None:
+        import re
+
+        from devbench.constants import GIT_FAILURE_REASON_MARKER_PATTERN
+
+        assert re.search(GIT_FAILURE_REASON_MARKER_PATTERN, text) is not None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("text", [" failed: ", " failed (exit x): ", "failed (exit 1):", " failed (exit 1):"])
+    def test_the_marker_pattern_does_not_match_text_without_an_exit_status_and_its_separator(self, text: str) -> None:
+        import re
+
+        from devbench.constants import GIT_FAILURE_REASON_MARKER_PATTERN
+
+        assert re.search(GIT_FAILURE_REASON_MARKER_PATTERN, text) is None
+
+    @pytest.mark.unit
+    def test_the_branch_pushed_tag_is_one_of_the_tags_that_resolve_a_secret_finding(self) -> None:
+        from devbench.constants import BRANCH_PUSHED_TAG, SECRET_FINDING_RESOLVED_BY_TAGS
+
+        assert BRANCH_PUSHED_TAG in SECRET_FINDING_RESOLVED_BY_TAGS
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", ["BRANCH_PUSHED_TAG", "PUSH_AFTER_COMMIT_FAILED_TAG"])
+    def test_each_tag_is_wrapped_in_square_brackets(self, name: str) -> None:
+        import devbench.constants as constants_module
+
+        tag = getattr(constants_module, name)
+        assert tag.startswith("[")
+        assert tag.endswith("]")

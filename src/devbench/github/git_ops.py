@@ -301,11 +301,11 @@ class GitOpsService:
 
         Defense-in-depth guard for methods that touch the git ``origin``
         remote (push, fetch from origin, force-push).  Local-only mode
-        should never reach these paths -- ``cli._git_ops_deferred`` routes
-        every commit through :meth:`commit_local`, finalize/tag/rebase are
-        not called when ``defer_pr: true`` -- so this guard exists to
-        protect against future refactors that silently re-enter a remote
-        path.
+        should never reach these paths: ``cli._git_ops_deferred`` commits
+        through :meth:`commit_local` and pushes only when the effective
+        ``git_ops.push_after_commit`` is true, which it never is under
+        ``local_only``.  This guard exists to protect against future
+        refactors that silently re-enter a remote path.
         """
         if RUNTIME_CONFIG.git_ops.local_only:
             raise RuntimeError(
@@ -639,7 +639,10 @@ class GitOpsService:
         """Stage and commit locally without pushing.
 
         Used in single-branch / defer-PR mode.  Commits are accumulated
-        on the branch and pushed later by ``git-ops-finalize``.
+        on the branch.  The caller decides about the push:
+        ``cli._git_ops_deferred`` pushes through :meth:`push_branch` unless
+        ``git_ops.push_after_commit`` is false, and ``git-ops-finalize``
+        pushes anything the remote still lacks.
 
         Args:
             repo: GitHub repository in ``owner/name`` format.
@@ -670,7 +673,7 @@ class GitOpsService:
 
         self._refuse_staged_secrets(repo_path)
         self._git(["commit", "-m", message], repo_path)
-        self.logger.info("Committed locally to %s on %s (push deferred)", branch, repo)
+        self.logger.info("Committed locally to %s on %s", branch, repo)
 
     def find_open_pr(self, repo: str, branch: str) -> str | None:
         """Return the URL of an open PR on ``branch``, or ``None`` if none exists.

@@ -1440,7 +1440,7 @@ Under `git_ops.local_only: true`, branch creation skips `git fetch origin` entir
 uv run devbench git-ops <id>
 ```
 
-Commit, push, create PR, wait for CI, merge. The full git-ops sequence runs after every review judge passes and before `mark-done`. In single-branch + `defer_pr: true` mode, commits locally only (no push, no PR); the shared branch is pushed by `git-ops-finalize` after every unit is done. Under `git_ops.local_only: true` (which requires `defer_pr: true`), git-ops also commits locally only -- and `git-ops-finalize` is **never** run, since there is no remote to push to.
+Commit, push, create PR, wait for CI, merge. The full git-ops sequence runs after every review judge passes and before `mark-done`. In single-branch + `defer_pr: true` mode, commits and pushes the shared branch (no PR; the JSON line carries `"push": "ok" | "failed" | "off"`, see [git-ops-modes.md](git-ops-modes.md#branch-pushes-in-deferred-mode)); `git-ops-finalize` creates the PR after every unit is done. Under `git_ops.local_only: true` (which requires `defer_pr: true`), git-ops also commits locally only -- and `git-ops-finalize` is **never** run, since there is no remote to push to.
 
 Enforces three deterministic safety rails:
 - **Manifest-scope:** staged files must exactly match the work unit's Changes Manifest (AC-FINAL-015). `git-ops` stages only the paths the work unit's own Changes Manifest declares -- it no longer runs a whole-tree `git add -A`. A caller that cannot resolve a Manifest for the unit, or whose Manifest holds only execution-time sentinels, is refused (exit 1) rather than silently given a whole-tree commit; previously this case warned and committed anyway. `git-ops-finalize`, which batches many units and legitimately has no single Manifest, opts into whole-tree staging explicitly via its `stage_all` behaviour -- this is the one intentional exception to Manifest-scoped staging.
@@ -1459,7 +1459,7 @@ The orchestrator skill ([`plugin/devbench-orchestrate/skills/orchestrate/SKILL.m
 
 | rc | Meaning |
 |----|---------|
-| 0 | PR merged (or commit landed locally in deferred mode). |
+| 0 | PR merged (or commit landed in deferred mode: pushed unless the push failed or is off). |
 | 1 | Hard failure -- block the task with a `[BLOCKED]` audit comment. |
 | 2 | CI failed; executor retry budget not exhausted. Audit comment `[CI_FAIL]` names the trimmed log under `.devbench/ci-failures/<id>-<n>.log`. Re-invoke the executor with `ci-fail` feedback, then re-run git-ops. (Issue #115; **default on**. Disable via `git_ops.ci_failure_retry: false` in `devbench.yaml` or env `DEVBENCH_CI_FAILURE_RETRY_ENABLED=0`.) |
 | 3 | PR has unresolved review feedback; executor retry budget not exhausted. Audit comment `[PR_BOT_FAIL]` names the JSON feedback file under `.devbench/pr-bot-feedback/<id>-<n>.json`. Re-invoke the executor with `pr-bot` feedback, then re-run git-ops. (Issue #116; opt-in. Enable via `git_ops.pr_review_resolution.enabled: true` in `devbench.yaml` or env `DEVBENCH_PR_REVIEW_RESOLUTION_ENABLED=1`.) |
@@ -1467,7 +1467,7 @@ The orchestrator skill ([`plugin/devbench-orchestrate/skills/orchestrate/SKILL.m
 
 The retry budget for rc=2 / rc=3 is shared with the existing review-judge retry budget (`MAX_RETRY_ATTEMPTS`); when exhausted, git-ops returns rc=1 instead of 2/3 and writes a `[CI_FAIL_BLOCKED]` / `[PR_BOT_FAIL_BLOCKED]` marker so the operator sees the full failure surface. rc=4 has its own budget, `SECRET_FIX_MAX_ATTEMPTS` (three attempts); when exhausted, git-ops returns rc=1 and appends `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]`. `git-ops-finalize` never returns 4.
 
-Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`.
+Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`. `git_ops.push_after_commit` has no environment override (YAML > default).
 
 #### CI-failure retry (issue #115, default on)
 
@@ -1527,7 +1527,7 @@ Both knobs resolve with the standard **env > default** precedence (`devbench.con
 uv run devbench git-ops-finalize <repo>
 ```
 
-Single-branch mode only: push the shared branch and create one PR for every accumulated commit. Use once, after every work unit targeting this repo is done. See [architecture.md §6](architecture.md#6-multi-pr-vs-single-pr-mode) for the full single-branch mode reference.
+Single-branch mode only: create one PR for every accumulated commit, pushing anything `origin` still lacks (usually nothing, when the per-unit pushes succeeded). Use once, after every work unit targeting this repo is done. See [architecture.md §6](architecture.md#6-multi-pr-vs-single-pr-mode) for the full single-branch mode reference.
 
 Not applicable under `git_ops.local_only: true` -- the target repo has no remote to push to. The local single branch is the deliverable; running `git-ops-finalize` against a local-only workspace is an error.
 

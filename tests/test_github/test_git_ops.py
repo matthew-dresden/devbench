@@ -4301,3 +4301,105 @@ class TestReplyReviewThread:
             GitOpsService().reply_review_thread("evil/repo", 12, "345", "hi")
 
         assert recorded_broker.calls == []
+
+
+@pytest.mark.unit
+class TestCommitLocalLogLine:
+    """``commit_local`` says what it did and no longer says the push is deferred: the caller decides about the push."""
+
+    def test_the_log_line_names_the_branch_and_the_repo_and_does_not_mention_a_deferred_push(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        judge = GitOpsService()
+
+        def stub(args: list[str], _path: Path) -> tuple[int, str, str]:
+            if args == ["status", "--porcelain"]:
+                return (0, "M src/foo.py\n", "")
+            if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                return (0, "feature/x", "")
+            return (0, "", "")
+
+        with caplog.at_level(logging.INFO, logger="devbench.git_ops"), patch.object(judge, "_git", side_effect=stub):
+            judge.commit_local("example-org/git-repo", tmp_path, "feature/x", "local commit", stage_all=True)
+
+        messages = [record.getMessage() for record in caplog.records if record.name == "devbench.git_ops"]
+        assert "Committed locally to feature/x on example-org/git-repo" in messages
+        assert not any("push deferred" in message for message in messages)
+
+
+@pytest.mark.unit
+class TestPushPathsDoNotDependOnThePushAfterCommitToggle:
+    """``git_ops.push_after_commit`` gates only the deferred path in ``cli``: PR-per-unit modes push regardless."""
+
+    @pytest.fixture(params=[True, False], ids=["toggle-on", "toggle-off"])
+    def toggle(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bool:
+        monkeypatch.setattr("devbench.config.PUSH_AFTER_COMMIT", request.param)
+        return bool(request.param)
+
+    @pytest.mark.parametrize(
+        ("status", "verify_rc", "remote_sha"),
+        [
+            pytest.param("M a.py\n", 0, None, id="commit-then-push"),
+            pytest.param("", 1, None, id="clean-and-remote-branch-absent"),
+            pytest.param("", 0, "older-sha", id="clean-and-local-ahead"),
+        ],
+    )
+    def test_each_commit_and_push_site_scans_then_pushes_once_at_either_value(
+        self, tmp_path: Path, toggle: bool, status: str, verify_rc: int, remote_sha: str | None
+    ) -> None:
+        judge = GitOpsService()
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=1)
+        git_calls, stub = TestCommitAndPushRoutesEveryPushThroughTheGate._stub(status, remote_sha=remote_sha)
+        order = MagicMock()
+        order.scan.return_value = receipt
+
+        with (
+            patch.object(judge, "_git", side_effect=stub),
+            patch("devbench.github.git_ops.run_command", return_value=(verify_rc, "", "")),
+            patch.object(judge, "scan_before_push", order.scan),
+            patch.object(judge, "_push", order.push),
+        ):
+            judge.commit_and_push("example-org/git-repo", tmp_path, "feature/x", "msg", stage_all=True)
+
+        assert order.mock_calls == [
+            call.scan("example-org/git-repo", tmp_path, "feature/x"),
+            call.push("example-org/git-repo", "branch", "feature/x", receipt),
+        ]
+        assert not any("force" in word for argv in git_calls for word in argv)
+
+    def test_a_branch_push_goes_scan_then_push_at_either_value(self, tmp_path: Path, toggle: bool) -> None:
+        judge = GitOpsService()
+        receipt = ScanReceipt(repo_path=tmp_path, src_sha=SHA_1, commits=2)
+        order = MagicMock()
+        order.scan.return_value = receipt
+
+        with patch.object(judge, "scan_before_push", order.scan), patch.object(judge, "_push", order.push):
+            judge.push_branch("example-org/git-repo", tmp_path, "feature/x")
+
+        assert order.mock_calls == [
+            call.scan("example-org/git-repo", tmp_path, "feature/x"),
+            call.push("example-org/git-repo", "branch", "feature/x", receipt),
+        ]
+
+    def test_a_real_branch_push_asks_the_broker_for_a_plain_branch_and_runs_no_forcing_git_command(
+        self, remote: SimpleNamespace, toggle: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        git(remote.clone, "checkout", "-q", "-b", "feature/x")
+        tip = commit_file(remote.clone, "one.txt", "content\n", "mine")
+        judge = GitOpsService()
+        broker_push = MagicMock(wraps=remote.broker.push)
+        monkeypatch.setattr(remote.broker, "push", broker_push)
+        git_calls: list[list[str]] = []
+        real_git = judge._git
+
+        def recording_git(args: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str, str]:
+            git_calls.append(list(args))
+            return real_git(args, cwd, **kwargs)
+
+        monkeypatch.setattr(judge, "_git", recording_git)
+
+        judge.push_branch(REMOTE_OPERATIONS_REPO, remote.clone, "feature/x")
+
+        assert broker_push.call_args_list == [call(REMOTE_OPERATIONS_REPO, "branch", "feature/x", tip)]
+        assert not any("force" in word for argv in git_calls for word in argv)
+        assert git(remote.bare, "rev-parse", "refs/heads/feature/x") == tip

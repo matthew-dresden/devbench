@@ -88,9 +88,9 @@ Both modes execute the same logical steps in the same order.
     [devbench:executor AGENT RESPONSIBILITY for per-task; orchestrate finalizes]
     ├── ensure-branch creates/checks out the shared branch (same for every task)
     ├── Stage files
-    ├── Commit locally: "<unit-id>: <title>" (no push, no PR, no merge)
-    └── After ALL tasks are done: `devbench git-ops-finalize <repo>` pushes the
-        accumulated commits and creates one PR for the batch
+    ├── Commit and push the shared branch (no PR, no merge; see git-ops-modes.md)
+    └── After ALL tasks are done: `devbench git-ops-finalize <repo>`
+        creates one PR for the batch
 
     Note: In this mode `devbench get-diff` returns the current task's
     commit-local scope only (staged + unstaged + untracked, or `git show

@@ -48,6 +48,10 @@ UNIT_ID = "EX-F1-S1-T1"
 REPO = "org/repo-a"
 SINGLE_BRANCH = "feat/combined"
 
+#: The bound, in seconds, that a test passes to ``SeededWorkspace.run`` when the command it runs pushes: a hung push
+#: fails the test instead of hanging the suite. Generous, because a run starts git, the scanner and the broker.
+SUBPROCESS_TIMEOUT_SECONDS: int = 120
+
 
 def fake_token(seed: int = 7) -> str:
     """A GitHub-token-shaped string built at runtime from a seeded generator; never a real credential."""
@@ -194,8 +198,10 @@ class SeededWorkspace:
     branch: str
     findings_dir: Path
 
-    def run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        """Run ``python -m devbench <args>`` in the workspace."""
+    def run(
+        self, *args: str, env: dict[str, str] | None = None, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``python -m devbench <args>`` in the workspace; an expired ``timeout`` kills it and raises."""
         return subprocess.run(
             [sys.executable, "-m", "devbench", *args],
             capture_output=True,
@@ -203,6 +209,7 @@ class SeededWorkspace:
             env=env if env is not None else self.env,
             cwd=self.root,
             check=False,
+            timeout=timeout,
         )
 
     @property
@@ -252,6 +259,12 @@ def seed_workspace(
     ``defer_pr`` on, for ``git-ops-finalize``). ``status`` is the unit's status in the index and file.
     The clone is checked out on the branch the chosen mode commits to.
 
+    Four keyword arguments change one thing each and default to the behavior above: ``git_ops_extra`` is
+    appended to the ``git_ops:`` block of ``devbench.yaml`` (for example ``"  push_after_commit: false\n"``);
+    ``no_output`` makes the unit declare ``## Expected Output: none`` with a no-output sentinel as its only
+    Manifest row; ``token`` is the token the broker holds and redacts; ``remote_url`` maps the canonical repo to
+    the remote the broker pushes to (default: the bare origin's path).
+
     Every remote operation of a command run in the workspace goes through a push broker, as it does in an
     agent session: the factory hosts one in the test process and puts its socket and key in the workspace
     environment. The broker's remote is the bare origin, handed to it as its own ``remote_url`` and never
@@ -265,17 +278,27 @@ def seed_workspace(
     servers: list[push_broker.BrokerServer] = []
     broker_state_home = isolated_state_home()
 
-    def seed(*, mode: str = "multi-pr", status: str = "in-progress") -> SeededWorkspace:
+    def seed(
+        *,
+        mode: str = "multi-pr",
+        status: str = "in-progress",
+        git_ops_extra: str = "",
+        no_output: bool = False,
+        token: str = "dummy-token",
+        remote_url: Callable[[str], str] | None = None,
+    ) -> SeededWorkspace:
         root = tmp_path / "ws"
         (root / "backlog" / "config").mkdir(parents=True)
         (root / "repo-a").symlink_to(bare_origin.clone)
         unit_file = root / "backlog" / f"{UNIT_ID}.md"
+        expected_output = "## Expected Output: none\n\n" if no_output else ""
+        manifest_row = "| `<verification-only>` | modify |" if no_output else "| `src/app.py` | add |"
         unit_file.write_text(
-            f"# {UNIT_ID}: Sample Task\n\n## Status: {status}\n\n"
+            f"# {UNIT_ID}: Sample Task\n\n## Status: {status}\n\n{expected_output}"
             f"## Target Repository\n\n- **Repo:** `{REPO}`\n\n"
             "## Description\n\nSeeded for the secret-scan tests.\n\n"
             "## Dependencies\n\n| ID | Title | Status |\n|----|-------|--------|\n| none | | |\n\n"
-            "## Changes Manifest\n\n| File | Change |\n|------|--------|\n| `src/app.py` | add |\n\n## Comments\n",
+            f"## Changes Manifest\n\n| File | Change |\n|------|--------|\n{manifest_row}\n\n## Comments\n",
             encoding="utf-8",
         )
         (root / "BACKLOG.md").write_text(
@@ -289,7 +312,7 @@ def seed_workspace(
             f"git_ops:\n  single_branch: {SINGLE_BRANCH}\n  defer_pr: true\n"
             if mode == "single-branch"
             else "git_ops:\n  defer_pr: false\n"
-        )
+        ) + git_ops_extra
         (root / "backlog" / "config" / "devbench.yaml").write_text(
             f"repos:\n  {REPO}:\n    checkout_directory: repo-a\n    default_branch: main\n{git_ops}",
             encoding="utf-8",
@@ -299,10 +322,10 @@ def seed_workspace(
         monkeypatch.setattr(secret_scan, "WORKSPACE_ROOT", root)
         broker = push_broker.Broker(
             repos={REPO: bare_origin.clone},
-            token="dummy-token",
+            token=token,
             state_home=broker_state_home,
             workspace_root=root,
-            remote_url=lambda _repo: str(bare_origin.bare),
+            remote_url=remote_url if remote_url is not None else (lambda _repo: str(bare_origin.bare)),
         )
         server = push_broker.BrokerServer(broker)
         server.start()

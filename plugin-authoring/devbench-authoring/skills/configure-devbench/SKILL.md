@@ -209,8 +209,11 @@ Ask the operator:
 >
 >   single_branch      -- Use one branch for all work units (blank = per-unit backlog/<id> branches).
 >                         Example: feat/my-feature
->   defer_pr           -- When true, git-ops commits locally only; PR opens via git-ops-finalize.
->                         Required when single_branch is set. [true/false, default: false]
+>   defer_pr           -- When true, git-ops defers only the PR to git-ops-finalize; the branch is still
+>                         pushed after each commit. Required when single_branch is set. [true/false, default: false]
+>   push_after_commit  -- When true, git-ops pushes the branch after each commit in defer_pr mode, so only
+>                         the PR waits for git-ops-finalize. Set false to keep the branch local until
+>                         finalize. Resolves to false under local_only. [true/false, default: true]
 >   auto_finalize      -- When true, orchestrate skill pushes the branch + opens PR automatically
 >                         once all work units are terminal. Requires defer_pr: true. [true/false, default: false]
 >   auto_merge         -- When true, orchestrate skill merges the PR once CI is green.
@@ -242,6 +245,8 @@ Validate incompatible combinations:
   > "[INVALID] auto_merge: true requires auto_finalize: true AND defer_pr: true. Re-enter."
 - `local_only: true` requires `defer_pr: true`. Reject with:
   > "[INVALID] local_only: true requires defer_pr: true. Re-enter."
+- `push_after_commit: true` (written explicitly) is incompatible with `local_only: true`. Reject with:
+  > "[INVALID] push_after_commit: true is incompatible with local_only: true. Re-enter."
 
 ---
 
@@ -726,7 +731,7 @@ Report:
 >   repos:              <N repos configured>
 >   merge_strategy:     <value>
 >   use_bedrock:        <value>
->   git_ops:            single_branch=<value>, defer_pr=<value>, auto_finalize=<value>, auto_merge=<value>
+>   git_ops:            single_branch=<value>, defer_pr=<value>, push_after_commit=<value>, auto_finalize=<value>, auto_merge=<value>
 >   task_factory:       enabled=<value>, auto_accept_proposals=<value>
 >   manifest_amendment: enabled=<value>
 >   backlog:            default_status_for_new_work_units=<value>

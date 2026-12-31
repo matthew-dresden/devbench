@@ -2289,3 +2289,38 @@ SANDBOX_CANARY_CONTROL_FAILED_TEMPLATE: str = "the control '{name}' failed insid
 SANDBOX_CANARY_CONTROL_UNSEEN_TEMPLATE: str = "the control connection to {path} never reached its listener"
 SANDBOX_CANARY_TOLD_TO_GO_REASON: str = "the canary child ended before it was told to go"
 SANDBOX_CANARY_DETAIL_TEMPLATE: str = "{reason}: {detail}"
+
+# ---------------------------------------------------------------------------
+# Branch push after a deferred commit, and the durability warning it can send
+# ---------------------------------------------------------------------------
+
+# The log tag of a branch push after a deferred commit. SECRET_FINDING_RESOLVED_BY_TAGS names the same text as one of
+# the tags that resolve a secret finding, and a test keeps the two in step.
+BRANCH_PUSHED_TAG: str = "[BRANCH_PUSHED]"
+
+# The tag of the warning, and of the audit comment, that a branch push after a deferred commit failed. The commit is
+# safe in the local clone, and the next push or git-ops-finalize carries it.
+PUSH_AFTER_COMMIT_FAILED_TAG: str = "[PUSH_AFTER_COMMIT_FAILED]"
+
+# The text the push broker puts between the git command line and git's own words when a git command fails. The reason
+# of a failed push is what follows its first occurrence.
+GIT_FAILURE_REASON_MARKER_PATTERN: str = r" failed \(exit \d+\): "
+
+# The end of the text the push broker gives for a git command that ran out of time: the whole command line, then this
+# phrase with the number of seconds. The reason of a failed push keeps only the number, so the credential helper script
+# and the remote do not reach the log, the audit comment or Slack.
+GIT_TIMEOUT_REASON_PATTERN: str = r": timed out after (\d+)s$"
+
+# Seconds in which at most one durability warning is sent for one event kind (30 minutes), so a remote that stays down
+# cannot turn every work unit into a message.
+DURABILITY_NOTIFY_THROTTLE_SECONDS: int = 1800
+
+# The directory, under the workspace state directory, that holds one throttle marker file per event kind.
+DURABILITY_THROTTLE_DIR_NAME: str = "notify-throttle"
+
+# What an event kind may look like. It becomes a file name, so it is lower case words joined by hyphens and nothing
+# else; matched with re.fullmatch, which refuses a trailing line break.
+DURABILITY_EVENT_PATTERN: str = r"[a-z][a-z0-9-]*"
+
+# The event kind of a failed branch push after a deferred commit.
+DURABILITY_EVENT_BRANCH_PUSH_FAILED: str = "branch-push-failed"

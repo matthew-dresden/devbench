@@ -97,7 +97,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, cast
 
 # Resolved once at import time so each watch tick doesn't re-PATH-search.
 # Used by `cmd_report --watch` to clear both the viewport AND the scrollback
@@ -255,6 +255,8 @@ from devbench.constants import (
     BACKLOG_LOCAL_PATH_RE,
     BACKLOG_REPO_RE,
     BACKLOG_STATUS_RE,
+    BRANCH_PUSHED_TAG,
+    BROKER_REDACTION_MARKER,
     BROKER_SOCKET_ENV_VAR,
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
@@ -273,6 +275,7 @@ from devbench.constants import (
     DOCKER_HOST_URL_TEMPLATE,
     DOCKER_PROXY_START_FAILED_LOG_FORMAT,
     DOCKER_PROXY_START_FAILED_TEMPLATE,
+    DURABILITY_EVENT_BRANCH_PUSH_FAILED,
     EM_DASH,
     EXPECTED_OUTPUT_NONE,
     FAILURE_DIGEST_MAX_LENGTH,
@@ -280,7 +283,9 @@ from devbench.constants import (
     FAILURE_DIGEST_RE,
     FINALIZE_COMMIT_TEMPLATE,
     FINALIZE_PR_TITLE_TEMPLATE,
+    GIT_FAILURE_REASON_MARKER_PATTERN,
     GIT_TERMINAL_PROMPT_ENV_VAR,
+    GIT_TIMEOUT_REASON_PATTERN,
     KNOWN_JUDGE_NAMES,
     OPERATOR_GITLEAKS_RULES_SUBPATH,
     OPERATOR_INPUT_REQUIRED_TAG,
@@ -291,6 +296,8 @@ from devbench.constants import (
     ORCHESTRATOR_QUOTA_RESUMES_EXHAUSTED_AUDIT_PREFIX,
     ORCHESTRATOR_RESTART_EXIT_CODE,
     ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG,
+    PUSH_AFTER_COMMIT_FAILED_TAG,
+    RAW_RESPONSE_PREVIEW_CHARS,
     RECOVERY_PROBE_REQUEST_SIZE_TOKENS,
     RECOVERY_PROBE_TIMEOUT_SECONDS,
     RED_OBSERVED_FIELD_EXIT_CODE,
@@ -6272,8 +6279,99 @@ def _resolve_git_ops_context(unit_id: str) -> tuple[WorkUnit, str, Path]:
     return unit, canonical_repo, repo_path
 
 
+# The failures of the push that follows a deferred commit which are only warnings: git's own refusal of the push,
+# which the broker reports as a RuntimeError (a rejected update, a git timeout, a missing token), and a broker
+# that cannot be reached or answered.  The commit is already safe in the local clone, so none of these may block
+# the unit.  Every other exception, a secret outcome and a refused request included, propagates.
+_BRANCH_PUSH_FAILURES: tuple[type[Exception], ...] = (RuntimeError, push_broker.BrokerUnavailableError)
+
+
+def _branch_push_failure_reason(exc: Exception) -> str:
+    """Return the one-line reason of a failed branch push: git's own words, bounded, never the socket path.
+
+    An unavailable broker gives ``[BROKER_UNAVAILABLE] <reason>``.  Any other failure gives the text after the first
+    `` failed (exit N): `` marker of ``str(exc)`` (the whole text when there is no marker, or nothing after it), with
+    the path of the token file shown as ``[redacted]`` and every run of whitespace and line breaks collapsed to one
+    space.  When that text ends in ``: timed out after <N>s`` (the broker's text for a git command that ran out of
+    time, which holds the whole command line, the credential helper script included), the reason is
+    ``git timed out after <N>s`` and nothing else.  Otherwise the text is cut to ``RAW_RESPONSE_PREVIEW_CHARS``
+    characters and stripped of trailing spaces and full stops.  The first line of a rejected push is only
+    ``To <remote>``; git's reason is on a later line, so the text is joined rather than cut at the first line.
+    """
+    if isinstance(exc, push_broker.BrokerUnavailableError):
+        return f"[BROKER_UNAVAILABLE] {exc.reason}"
+    from devbench.config import GH_TOKEN_FILE
+
+    text = str(exc)
+    marker = re.search(GIT_FAILURE_REASON_MARKER_PATTERN, text)
+    detail = text[marker.end() :] if marker else text
+    if not detail.strip():
+        detail = text
+    detail = " ".join(detail.replace(str(GH_TOKEN_FILE), BROKER_REDACTION_MARKER).split())
+    timeout = re.search(GIT_TIMEOUT_REASON_PATTERN, detail)
+    if timeout:
+        return f"git timed out after {timeout.group(1)}s"
+    return detail[:RAW_RESPONSE_PREVIEW_CHARS].rstrip(" .")
+
+
+def _branch_push_failure_text(branch: str, reason: str) -> str:
+    """Return the text of a failed branch push, shared by the warning log line and the audit comment."""
+    return f"branch={branch}: {reason}. The commit is safe locally; the next push or git-ops-finalize carries it."
+
+
+def _push_after_deferred_commit(
+    ops: GitOpsService,
+    unit_id: str,
+    canonical_repo: str,
+    repo_path: Path,
+    branch: str,
+    wu_file: Path,
+) -> Literal["ok", "failed", "off"]:
+    """Push the shared branch after a deferred commit, unless ``git_ops.push_after_commit`` is off.
+
+    Returns ``"off"`` before it calls anything when the toggle is off.  Otherwise it calls
+    :meth:`~devbench.github.git_ops.GitOpsService.push_branch`, which scans every unpushed commit for secrets and
+    then asks the broker to push, and returns ``"ok"`` after logging ``[BRANCH_PUSHED]``.
+
+    A failure listed in ``_BRANCH_PUSH_FAILURES`` is a warning, not an error: the commit is safe locally, and the
+    next push or ``git-ops-finalize`` carries it.  The helper logs the warning, appends the same text as one
+    ``[PUSH_AFTER_COMMIT_FAILED]`` audit comment (the caller appends ``[COMMIT_DEFERRED]`` after it), sends the
+    throttled durability notification, and returns ``"failed"``.  Every other exception propagates: a secret
+    finding or an untrustworthy scan keeps its exit code, a refused broker request is a defect, and the
+    commit is not reported as deferred.
+    """
+    from devbench import notifications
+    from devbench.config import PUSH_AFTER_COMMIT
+
+    if not PUSH_AFTER_COMMIT:
+        return "off"
+    try:
+        ops.push_branch(canonical_repo, repo_path, branch)
+    except _BRANCH_PUSH_FAILURES as exc:
+        reason = _branch_push_failure_reason(exc)
+        text = _branch_push_failure_text(branch, reason)
+        logger.warning("%s %s %s", PUSH_AFTER_COMMIT_FAILED_TAG, unit_id, text)
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", f"{PUSH_AFTER_COMMIT_FAILED_TAG} {text}")
+        notifications.notify_durability_degraded(unit_id, DURABILITY_EVENT_BRANCH_PUSH_FAILED, reason)
+        return "failed"
+    logger.info("%s %s %s -> origin", BRANCH_PUSHED_TAG, unit_id, branch)
+    return "ok"
+
+
 def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path, branch: str) -> int:
-    """Commit locally only (no push/PR/merge) for single-branch deferred mode."""
+    """Commit on the shared branch and push it, opening no PR and merging nothing (single-branch deferred mode).
+
+    The push follows the commit and comes before the ``[COMMIT_DEFERRED]`` comment, so that comment is still the
+    last ``git_ops`` comment of a run that ends in exit 0.  It does not run when ``git_ops.push_after_commit`` is
+    false or ``local_only`` is on, and a failed push is a warning (see :func:`_push_after_deferred_commit`).  A
+    secret finding raised by the push keeps its exit code and the commit is not reported as deferred.
+
+    A unit declaring ``## Expected Output: none`` makes no commit of its own, but a pending push still runs, so a
+    cleanup commit made earlier in the same call and any earlier unpushed commit reach the remote.
+
+    On the commit path one JSON line is printed with ``unit_id``, ``mode``, ``branch`` and ``push`` (``ok``,
+    ``failed`` or ``off``); the no-output path prints none.
+    """
     from devbench.backlog.manifest import assert_staged_matches_manifest, parse_manifest
     from devbench.github.git_ops import GitOpsService
 
@@ -6313,8 +6411,13 @@ def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_pa
 
     # A unit declaring '## Expected Output: none' produces no commit; skip the
     # whole commit/PR/CI/merge sequence rather than failing to stage nothing.
+    # The push still runs once the unit completes: an orphan-cleanup commit made
+    # earlier in this call, or any earlier unpushed commit, must reach the remote.
     if _unit_expects_no_output(wu_file, manifest_files):
-        return _complete_no_output_unit(unit_id, wu_file, repo_path, manifest_files)
+        rc = _complete_no_output_unit(unit_id, wu_file, repo_path, manifest_files)
+        if rc == 0:
+            _push_after_deferred_commit(ops, unit_id, canonical_repo, repo_path, branch, wu_file)
+        return rc
 
     assert_staged_matches_manifest(repo_path, manifest_files)
 
@@ -6324,9 +6427,10 @@ def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_pa
 
     ops.commit_local(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed locally (deferred PR): %s on %s", unit_id, branch)
+    push = _push_after_deferred_commit(ops, unit_id, canonical_repo, repo_path, branch, wu_file)
     if wu_file is not None:
         mgr._append_agent_comment(wu_file, "git_ops", f"[COMMIT_DEFERRED] {commit_message}")
-    print(json.dumps({"unit_id": unit_id, "mode": "deferred", "branch": branch}))
+    print(json.dumps({"unit_id": unit_id, "mode": "deferred", "branch": branch, "push": push}))
     return 0
 
 
@@ -7242,7 +7346,10 @@ def _complete_no_output_unit(unit_id: str, wu_file: Path | None, repo_path: Path
 
     A verification / decision / no-op unit declares that it modifies no source
     file and records its evidence in ``## Comments``. There is nothing to stage,
-    so commit, push, PR, CI and merge are all skipped and the unit completes.
+    so the unit makes no commit, PR, CI wait or merge of its own and completes.
+    This function pushes nothing: in deferred mode the caller
+    (:func:`_git_ops_deferred`) still runs a pending branch push once this
+    returns 0, and standard mode pushes nothing here.
 
     One refusal guards the dangerous direction: if anything is already STAGED,
     the unit contradicts its own declaration and completing would silently
@@ -8292,7 +8399,9 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     """Push the single branch and create a PR after all deferred commits.
 
     Used after all work units are complete in single-branch / defer-PR mode.
-    Pushes the accumulated commits to the remote and creates a pull request.
+    Pushes whatever commits the remote still lacks (``git-ops`` has usually pushed
+    them already, unless ``git_ops.push_after_commit`` is false or a push failed)
+    and creates a pull request.
     After the PR is created, waits for CI checks via
     :meth:`~devbench.github.git_ops.GitOpsService.wait_for_checks_and_classify`
     and resolves the four CIResult branches:

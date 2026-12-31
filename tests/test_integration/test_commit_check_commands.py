@@ -115,8 +115,12 @@ class TestTheCommandsEnforceTheRecord:
         result = run(seeded, "git-ops", UNIT_ID)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert json.loads(result.stdout) == DEFERRED_JSON
-        assert result.stdout.strip() in (GOLDENS_DIR / "git-ops-deferred.txt").read_text(encoding="utf-8")
+        printed = json.loads(result.stdout)
+        assert printed.pop("push") == "ok"
+        assert printed == DEFERRED_JSON
+        golden = (GOLDENS_DIR / "git-ops-deferred.txt").read_text(encoding="utf-8")
+        golden_lines = [json.loads(line) for line in golden.splitlines() if line.startswith("{")]
+        assert [{key: value for key, value in line.items() if key != "push"} for line in golden_lines] == [printed]
         assert git(seeded.clone, "rev-parse", "HEAD") != head
         assert git(seeded.clone, "log", "-1", "--format=%s") == f"{UNIT_ID}: Sample Task"
         assert executions(counter) == 1

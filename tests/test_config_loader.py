@@ -7,17 +7,21 @@ configured branch lookup, and PR base-branch wiring.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import inspect
 import json
+import os
 import re
 import textwrap
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import jsonschema
 import pytest
 import yaml
 
+from devbench import config
 from devbench.config_loader import (
     DEFAULT_CONFIG_SUBPATH,
     BacklogConfig,
@@ -5304,3 +5308,153 @@ class TestAgentDockerConfig:
         verification = text.index("# Verification: run each declared tier once per code state")
         assert sandbox < docker < verification
         assert text.index("# Agent Docker (devbench start lets agent sessions use Docker") > sandbox
+
+
+# ---------------------------------------------------------------------------
+# git_ops.push_after_commit: the key, its resolution and its schema entry
+# ---------------------------------------------------------------------------
+
+PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION = (
+    "When true (the default), the defer_pr commit path pushes the branch to origin right after each work-unit commit, "
+    "so git-ops defers only the PR. Modes that open a PR per unit push regardless. A failed push logs "
+    "[PUSH_AFTER_COMMIT_FAILED] and the unit still completes. Resolves to false under local_only: true; setting it "
+    "true alongside local_only is a load error. No environment override. Default: true."
+)
+DEFER_PR_SCHEMA_DESCRIPTION = (
+    "When true, git-ops commits on the shared branch and defers the PR to git-ops-finalize, which creates the PR after "
+    "all work units are complete. The branch itself is pushed after each commit unless push_after_commit is false. "
+    "Only meaningful when single_branch is set."
+)
+PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE = (
+    "Config file '{path}': git_ops.push_after_commit: true is incompatible with git_ops.local_only: true. "
+    "Local-only repos have no origin remote to push to. Remove git_ops.push_after_commit "
+    "(it resolves to false under local_only) or set it to false."
+)
+_DEFER_PR_BLOCK = "git_ops:\n  single_branch: feat/batch\n  defer_pr: true\n"
+_LOCAL_ONLY_BLOCK = f"{_DEFER_PR_BLOCK}  local_only: true\n"
+_REPOS_BLOCK = "repos:\n  org/repo:\n    default_branch: main\n"
+
+
+@pytest.mark.unit
+class TestPushAfterCommitConfig:
+    """``git_ops.push_after_commit``: the field, what an absent key resolves to, and the schema entry."""
+
+    @staticmethod
+    def _write(tmp_path: Path, git_ops: str) -> Path:
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text(f"{_REPOS_BLOCK}{git_ops}", encoding="utf-8")
+        return cfg
+
+    def test_the_dataclass_default_is_true(self) -> None:
+        assert GitOpsConfig().push_after_commit is True
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param("", True, id="no-git_ops-section"),
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-in-defer-pr-mode"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", False, id="explicit-false"),
+            pytest.param("git_ops:\n  push_after_commit: true\n", True, id="true-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  push_after_commit: false\n", False, id="false-as-the-only-git_ops-key"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-key-absent"),
+            pytest.param(f"{_LOCAL_ONLY_BLOCK}  push_after_commit: false\n", False, id="local-only-explicit-false"),
+        ],
+    )
+    def test_the_loaded_value_follows_the_file(self, tmp_path: Path, git_ops: str, expected: bool) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, git_ops), {})
+
+        assert loaded.git_ops.push_after_commit is expected
+
+    def test_explicit_true_with_local_only_fails_naming_both_keys_and_the_remedy(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_after_commit: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=cfg)
+        assert "git_ops.push_after_commit" in str(raised.value)
+        assert "git_ops.local_only" in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("local_only", "raw", "resolved"),
+        [
+            pytest.param(False, None, True, id="open-absent"),
+            pytest.param(False, True, True, id="open-true"),
+            pytest.param(False, False, False, id="open-false"),
+            pytest.param(True, None, False, id="local-only-absent"),
+            pytest.param(True, False, False, id="local-only-false"),
+        ],
+    )
+    def test_the_validator_resolves_each_row_of_the_table(
+        self, local_only: bool, raw: bool | None, resolved: bool
+    ) -> None:
+        from devbench.config_loader import _validate_push_toggles
+
+        assert _validate_push_toggles(Path("cfg.yaml"), local_only, raw) is resolved
+
+    def test_the_validator_refuses_true_under_local_only_with_the_exact_text(self) -> None:
+        from devbench.config_loader import _validate_push_toggles
+
+        path = Path("cfg.yaml")
+        with pytest.raises(ValueError) as raised:
+            _validate_push_toggles(path, True, True)
+
+        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=path)
+
+    def test_a_non_boolean_value_fails_the_schema_check_naming_the_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f'{_DEFER_PR_BLOCK}  push_after_commit: "yes"\n')
+
+        with pytest.raises(ValueError, match=r"git_ops\.push_after_commit: 'yes' is not of type 'boolean'"):
+            load_runtime_config(cfg, {})
+
+    @staticmethod
+    def _constant_after_a_fresh_import(cfg: Path) -> bool:
+        """``config.PUSH_AFTER_COMMIT`` as the code reads it after ``devbench.config`` is imported again on *cfg*."""
+        try:
+            with patch.dict(os.environ, {"DEVBENCH_CONFIG_PATH": str(cfg)}):
+                importlib.reload(config)
+                return config.PUSH_AFTER_COMMIT
+        finally:
+            importlib.reload(config)
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-is-the-documented-default"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", False, id="explicit-false-takes-effect"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-forces-false-when-absent"),
+        ],
+    )
+    def test_the_constant_the_code_reads_follows_the_file_at_the_point_of_use(
+        self, tmp_path: Path, git_ops: str, expected: bool
+    ) -> None:
+        assert self._constant_after_a_fresh_import(self._write(tmp_path, git_ops)) is expected
+
+    def test_a_hand_built_local_only_config_still_resolves_to_false(self) -> None:
+        """The ``and not local_only`` term of the constant: a built ``GitOpsConfig`` bypasses the loader."""
+        built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=GitOpsConfig(local_only=True))
+        assert built.git_ops.push_after_commit is True
+        try:
+            with patch("devbench.config_loader.load_runtime_config", return_value=built):
+                importlib.reload(config)
+                assert config.PUSH_AFTER_COMMIT is False
+        finally:
+            importlib.reload(config)
+
+    @staticmethod
+    def _git_ops_schema() -> dict[str, Any]:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        properties: dict[str, Any] = schema["properties"]["git_ops"]["properties"]
+        return properties
+
+    def test_the_schema_entry_is_a_boolean_with_the_spec_text(self) -> None:
+        entry = self._git_ops_schema()["push_after_commit"]
+
+        assert entry == {"type": "boolean", "description": PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION}
+
+    def test_the_defer_pr_description_says_it_defers_only_the_pr(self) -> None:
+        assert self._git_ops_schema()["defer_pr"]["description"] == DEFER_PR_SCHEMA_DESCRIPTION

@@ -183,7 +183,11 @@
         },
         "defer_pr": {
           "type": "boolean",
-          "description": "When true, git-ops commits locally only (no push, no PR, no merge). Use git-ops-finalize to push and create the PR after all work units are complete. Only meaningful when single_branch is set."
+          "description": "When true, git-ops commits on the shared branch and defers the PR to git-ops-finalize, which creates the PR after all work units are complete. The branch itself is pushed after each commit unless push_after_commit is false. Only meaningful when single_branch is set."
+        },
+        "push_after_commit": {
+          "type": "boolean",
+          "description": "When true (the default), the defer_pr commit path pushes the branch to origin right after each work-unit commit, so git-ops defers only the PR. Modes that open a PR per unit push regardless. A failed push logs [PUSH_AFTER_COMMIT_FAILED] and the unit still completes. Resolves to false under local_only: true; setting it true alongside local_only is a load error. No environment override. Default: true."
         },
         "pause_before_merge": {
           "type": "boolean",

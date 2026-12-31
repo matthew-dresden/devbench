@@ -121,7 +121,7 @@ git_ops:
   # Single-branch mode: every work unit commits to this branch.
   single_branch: feat/examplepm-deps-work-2026-05
 
-  # Defer-PR: commits stay local until git-ops-finalize creates the PR.
+  # Defer-PR: the branch is pushed after each commit; git-ops-finalize creates the PR.
   defer_pr: true
 
   # Pause-before-merge is incompatible with defer_pr. EXPLICITLY off.

@@ -189,11 +189,23 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _drop_field(plain: dict[str, Any], name: str) -> None:
+    """Remove the field ``name`` from ``plain``: a dotted name (``git_ops.push_after_commit``) removes that nested key
+    only, and a name that is absent is ignored."""
+    head, _, rest = name.partition(".")
+    if not rest:
+        plain.pop(head, None)
+        return
+    child = plain.get(head)
+    if isinstance(child, dict):
+        _drop_field(child, rest)
+
+
 def render_config(config: object, *, ignore: Sequence[str] = ()) -> str:
-    """A config object as sorted JSON, without the top-level fields named in ``ignore``."""
+    """A config object as sorted JSON, without the fields named in ``ignore``; a dotted name names a nested field."""
     plain = _plain(config)
     for name in ignore:
-        plain.pop(name, None)
+        _drop_field(plain, name)
     return json.dumps(plain, indent=2, sort_keys=True) + "\n"
 
 
@@ -402,7 +414,7 @@ def render_deferred_git_ops() -> str:
         (pair.clone / GIT_OPS_MANIFEST_PATH).parent.mkdir()
         (pair.clone / GIT_OPS_MANIFEST_PATH).write_text("first\n", encoding="utf-8")
         git(pair.clone, "add", GIT_OPS_MANIFEST_PATH)
-        shared = f"git_ops:\n  single_branch: {GIT_OPS_SHARED_BRANCH}\n  defer_pr: true\n"
+        shared = f"git_ops:\n  single_branch: {GIT_OPS_SHARED_BRANCH}\n  defer_pr: true\n  push_after_commit: false\n"
         workspace = build_workspace(root / "workspace", checkout_source=pair.clone, extra_config=shared)
         scanner_dir = root / "scanner"
         scanner_dir.mkdir()

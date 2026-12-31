@@ -395,7 +395,7 @@ DevBench supports several git workflow patterns. They share the same review pipe
 | --- | --- | --- | --- |
 | Branch per work unit | `backlog/<id>` (one branch each) | one shared branch from `git_ops.single_branch` | one shared branch from `git_ops.single_branch` |
 | Commit cadence | Per work unit | Per work unit | Per work unit |
-| Push cadence | Per work unit, immediately after commit | Deferred until `git-ops-finalize` | Never (no remote) |
+| Push cadence | Per work unit, immediately after commit | Per work unit, after the deferred commit (unless `push_after_commit: false`) | Never (no remote) |
 | PR creation | After each unit's review passes | Once via `git-ops-finalize` after all units done | Never |
 | CI checks | One CI run per PR | One CI run on the whole batch | None |
 | Merge | Auto-merge each PR after CI passes | No auto-merge by default; opt-in via `git_ops.auto_merge: true` (requires `auto_finalize: true`; fires after CI watcher reports GREEN) | N/A -- local commit history is the deliverable |
@@ -422,9 +422,9 @@ git_ops:
 ```
 
 - Every work unit's `ensure-branch` checks out `feat/embed-repo-tool` instead of `backlog/<id>`.
-- Every work unit's `git-ops` runs `commit_local()` only -- no push, no PR.
+- Every work unit's `git-ops` commits and pushes the shared branch (no PR); see [git-ops-modes.md](git-ops-modes.md#branch-pushes-in-deferred-mode).
 - A `[COMMIT_DEFERRED]` comment is appended to each work unit so the audit trail shows what was committed.
-- After all work units are complete (or any time you want to flush the batch), run `devbench git-ops-finalize <repo>`. This pushes the accumulated commits, creates the single PR, and waits for CI. The PR is left open for human merge by default; set `git_ops.auto_merge: true` (requires `git_ops.auto_finalize: true`) to have the orchestrator run `devbench merge-batch-pr <repo>` (a merge through the [push broker](#push-broker-and-agent-isolation)) automatically once the CI watcher reports GREEN.
+- After all work units are complete (or any time you want to flush the batch), run `devbench git-ops-finalize <repo>`. This pushes anything `origin` still lacks, creates the single PR, and waits for CI. The PR is left open for human merge by default; set `git_ops.auto_merge: true` (requires `git_ops.auto_finalize: true`) to have the orchestrator run `devbench merge-batch-pr <repo>` (a merge through the [push broker](#push-broker-and-agent-isolation)) automatically once the CI watcher reports GREEN.
 
 ### Validation rule
 

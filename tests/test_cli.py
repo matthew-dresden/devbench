@@ -27,7 +27,7 @@ from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
 
-from devbench import agent_sandbox, cli, push_broker
+from devbench import agent_sandbox, cli, push_broker, secret_scan
 from devbench.backlog.proposal import Proposal
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 from devbench.constants import (
@@ -27486,6 +27486,560 @@ class TestReportSecretScanOutcome:
         cli._report_secret_scan_outcome(exc, None)
 
         assert "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat line 7" in capsys.readouterr().err
+
+
+PUSH_FAILURE_TAIL = "The commit is safe locally; the next push or git-ops-finalize carries it."
+GIT_TIMEOUT_TEXT = (
+    "git ls-remote /srv/origin.git failed (exit 127): git -c credential.helper= "
+    '-c credential.https://github.com.helper=!f() { test "$1" = get && printf '
+    '"username=x-access-token\\npassword=%s\\n" "$GH_TOKEN"; }; f ls-remote /srv/origin.git: timed out after 2s'
+)
+GIT_TIMEOUT_TEXT_OF_A_LONG_REMOTE = GIT_TIMEOUT_TEXT.replace("/srv/origin.git", "/srv/" + "r" * 600 + ".git").replace(
+    "after 2s", "after 598s"
+)
+PUSH_FAILURES = [
+    pytest.param(RuntimeError("boom"), "boom", id="plain-runtime-error"),
+    pytest.param(
+        RuntimeError("git push failed (exit 1): To x\n ! [rejected] b -> b (fetch first)"),
+        "To x ! [rejected] b -> b (fetch first)",
+        id="rejected-non-fast-forward",
+    ),
+    pytest.param(RuntimeError(GIT_TIMEOUT_TEXT), "git timed out after 2s", id="git-timeout"),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+]
+
+
+def _failure_warning(unit_id: str, branch: str, reason: str) -> str:
+    return f"[PUSH_AFTER_COMMIT_FAILED] {unit_id} branch={branch}: {reason}. {PUSH_FAILURE_TAIL}"
+
+
+def _failure_comment(branch: str, reason: str) -> str:
+    return f"[PUSH_AFTER_COMMIT_FAILED] branch={branch}: {reason}. {PUSH_FAILURE_TAIL}"
+
+
+@pytest.fixture
+def notify_durability() -> Iterator[MagicMock]:
+    """Stand in for the durability notification so a test sees every call and none reaches a webhook."""
+    with patch("devbench.notifications.notify_durability_degraded") as notify:
+        yield notify
+
+
+def _warnings_of_the_cli(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "devbench.cli" and r.levelno == logging.WARNING]
+
+
+def _infos_of_the_cli(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "devbench.cli" and r.levelno == logging.INFO]
+
+
+@pytest.mark.unit
+class TestPushAfterDeferredCommitHelper:
+    """The one call that follows a deferred commit: ``push_branch`` when the toggle is on, a warning when it fails."""
+
+    @staticmethod
+    def _push(tmp_path: Path, ops: MagicMock, wu: Path) -> str:
+        return cli._push_after_deferred_commit(ops, FIX_LOOP_UNIT, FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH, wu)
+
+    def test_with_the_toggle_off_nothing_is_called_logged_written_or_sent(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", False):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "off"
+        assert ops.mock_calls == []
+        assert [r for r in caplog.records if r.name == "devbench.cli"] == []
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+    def test_a_successful_push_is_logged_and_returns_ok_without_a_comment(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "ok"
+        ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+        assert _infos_of_the_cli(caplog) == [f"[BRANCH_PUSHED] {FIX_LOOP_UNIT} {FIX_LOOP_BRANCH} -> origin"]
+        assert _warnings_of_the_cli(caplog) == []
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), PUSH_FAILURES)
+    def test_a_git_or_transport_failure_warns_comments_notifies_and_returns_failed(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = failure
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "failed"
+        assert _warnings_of_the_cli(caplog) == [_failure_warning(FIX_LOOP_UNIT, FIX_LOOP_BRANCH, reason)]
+        assert _infos_of_the_cli(caplog) == []
+        assert _comment_messages(wu) == [_failure_comment(FIX_LOOP_BRANCH, reason)]
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", reason)
+
+    def test_the_comment_is_one_line_even_when_gits_words_span_several(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = RuntimeError("git push failed (exit 1): To x\n\n ! [rejected]\n\tb -> b")
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", True),
+            patch("devbench.notifications.notify_durability_degraded"),
+        ):
+            self._push(tmp_path, ops, wu)
+
+        (comment,) = [
+            line for line in wu.read_text(encoding="utf-8").splitlines() if "PUSH_AFTER_COMMIT_FAILED" in line
+        ]
+        assert comment.endswith(_failure_comment(FIX_LOOP_BRANCH, "To x ! [rejected] b -> b"))
+
+    def test_the_comment_is_already_written_when_the_notification_is_sent(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = RuntimeError("boom")
+        comments_seen_by_the_notification: list[list[str]] = []
+        notify_durability.side_effect = lambda *_a, **_k: comments_seen_by_the_notification.append(
+            _comment_messages(wu)
+        )
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            self._push(tmp_path, ops, wu)
+
+        assert comments_seen_by_the_notification == [[_failure_comment(FIX_LOOP_BRANCH, "boom")]]
+
+    @pytest.mark.parametrize(
+        "make_failure",
+        [
+            pytest.param(
+                lambda: push_broker.BrokerRefusedError("push", "the request is not valid"), id="broker-refused"
+            ),
+            pytest.param(lambda: _fix_loop_findings("push-range", commit=SHA_FLAGGED), id="secret-findings"),
+            pytest.param(lambda: secret_scan.SecretScanUnavailable("no scanner"), id="scanner-unavailable"),
+            pytest.param(lambda: secret_scan.SecretScanError("untrusted result"), id="scanner-error"),
+            pytest.param(lambda: ValueError("Invalid branch name"), id="value-error"),
+        ],
+    )
+    def test_anything_else_leaves_the_helper_without_a_comment_or_a_notification(
+        self, tmp_path: Path, notify_durability: MagicMock, make_failure: Callable[[], Exception]
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        failure = make_failure()
+        ops.push_branch.side_effect = failure
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True), pytest.raises(type(failure)):
+            self._push(tmp_path, ops, wu)
+
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+
+@pytest.mark.unit
+class TestBranchPushFailureReason:
+    """The ``<reason>`` of a failed push: git's own words, on one line, bounded, never the socket path."""
+
+    @pytest.mark.parametrize(
+        ("failure", "expected"),
+        [
+            pytest.param(RuntimeError("git push failed (exit 1): fatal: boom"), "fatal: boom", id="after-the-marker"),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): inner failed (exit 2): deeper"),
+                "inner failed (exit 2): deeper",
+                id="only-the-first-marker-counts",
+            ),
+            pytest.param(
+                RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="no-marker"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): To x\n\n  ! [rejected]\tb -> b"),
+                "To x ! [rejected] b -> b",
+                id="line-breaks-and-tabs-collapse",
+            ),
+            pytest.param(RuntimeError("git push failed (exit 1): " + "a" * 600), "a" * 500, id="cut-to-500-characters"),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): " + "a" * 499 + " " + "b" * 20),
+                "a" * 499,
+                id="cut-then-the-trailing-space-is-stripped",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: boom.  "),
+                "fatal: boom",
+                id="trailing-full-stop-and-spaces",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: boom..."), "fatal: boom", id="several-full-stops"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): "),
+                "git push failed (exit 1):",
+                id="empty-after-the-marker-falls-back-to-the-whole-text",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: caf\u00e9 \u00fcber rejected"),
+                "fatal: caf\u00e9 \u00fcber rejected",
+                id="unicode-is-kept",
+            ),
+            pytest.param(
+                push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+                "[BROKER_UNAVAILABLE] connection refused",
+                id="broker-unavailable-without-the-socket-path",
+            ),
+            pytest.param(
+                RuntimeError(GIT_TIMEOUT_TEXT), "git timed out after 2s", id="a-git-timeout-hides-the-command-line"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): remote: timed out after 5s of silence"),
+                "remote: timed out after 5s of silence",
+                id="a-timeout-phrase-inside-gits-words-is-kept",
+            ),
+            pytest.param(
+                RuntimeError(GIT_TIMEOUT_TEXT_OF_A_LONG_REMOTE),
+                "git timed out after 598s",
+                id="a-long-command-line-keeps-the-number-of-seconds",
+            ),
+        ],
+    )
+    def test_the_reason_is_a_function_of_the_exception(self, failure: Exception, expected: str) -> None:
+        assert cli._branch_push_failure_reason(failure) == expected
+
+    def test_the_socket_path_of_the_unavailable_broker_never_reaches_the_reason(self) -> None:
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        assert "/run/user" not in cli._branch_push_failure_reason(failure)
+        assert "/run/user" in str(failure)
+
+    def test_the_failure_tuple_names_exactly_the_runtime_error_and_the_unavailable_broker(self) -> None:
+        expected = (RuntimeError, push_broker.BrokerUnavailableError)
+
+        assert expected == cli._BRANCH_PUSH_FAILURES
+
+    def test_the_path_of_the_token_file_never_reaches_the_reason_of_a_missing_token(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench import config
+        from devbench.constants import BROKER_REDACTION_MARKER
+
+        token_file = tmp_path / "an-operators-home" / ".gh_token_env"
+        monkeypatch.setattr(config, "GH_TOKEN_FILE", token_file)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        with pytest.raises(RuntimeError) as raised:
+            config.get_gh_token()
+        assert str(token_file) in str(raised.value)
+
+        reason = cli._branch_push_failure_reason(raised.value)
+
+        assert str(token_file) not in reason
+        assert reason == (
+            f"GitHub token not found. Provide it via the file at '{BROKER_REDACTION_MARKER}' "
+            "or the GH_TOKEN environment variable"
+        )
+
+
+def _deferred_unit_run(
+    tmp_path: Path, mock_ops: MagicMock, *, push_after_commit: bool = True, wu: Path | None = None
+) -> tuple[int, Path]:
+    """Run ``cmd_git_ops`` in deferred mode against ``mock_ops`` with the push toggle at ``push_after_commit``."""
+    wu = wu or _seed_wu_file(tmp_path)
+    with patch("devbench.config.PUSH_AFTER_COMMIT", push_after_commit):
+        return _run_git_ops_command(tmp_path, mock_ops, wu, defer=True), wu
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestGitOpsDeferredPushesAfterTheCommit:
+    """``git-ops`` in deferred mode: commit, push, then ``[COMMIT_DEFERRED]`` and a JSON line carrying ``push``."""
+
+    @staticmethod
+    def _payload(captured_out: str) -> dict[str, object]:
+        lines = captured_out.strip().splitlines()
+        assert len(lines) == 1
+        payload: dict[str, object] = json.loads(lines[0])
+        return payload
+
+    def test_a_pushed_commit_prints_ok_and_ends_with_the_deferred_comment(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        order: list[str] = []
+        mock_ops.ensure_branch.side_effect = lambda *_a, **_k: order.append("ensure_branch")
+        mock_ops.commit_local.side_effect = lambda *_a, **_k: order.append("commit_local")
+        mock_ops.push_branch.side_effect = lambda *_a, **_k: order.append(f"push_branch:{len(_comment_messages(wu))}")
+
+        rc, _ = _deferred_unit_run(tmp_path, mock_ops, wu=wu)
+
+        assert rc == 0
+        assert order == ["ensure_branch", "commit_local", "push_branch:0"]
+        out = capsys.readouterr().out
+        assert list(self._payload(out)) == ["unit_id", "mode", "branch", "push"]
+        assert self._payload(out) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "mode": "deferred",
+            "branch": FIX_LOOP_BRANCH,
+            "push": "ok",
+        }
+        assert _comment_messages(wu) == [f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task"]
+        mock_ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+
+    def test_with_the_toggle_off_the_commit_is_not_pushed_and_the_line_says_off(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops, push_after_commit=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+        assert self._payload(capsys.readouterr().out)["push"] == "off"
+        assert _comment_messages(wu) == [f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task"]
+
+    @pytest.mark.parametrize(("failure", "reason"), PUSH_FAILURES)
+    def test_a_failed_push_still_exits_0_and_the_failure_comment_precedes_the_deferred_one(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = failure
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        assert rc == 0
+        mock_ops.commit_local.assert_called_once()
+        assert self._payload(capsys.readouterr().out)["push"] == "failed"
+        assert _comment_messages(wu) == [
+            _failure_comment(FIX_LOOP_BRANCH, reason),
+            f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task",
+        ]
+        assert _warnings_of_the_cli(caplog) == [_failure_warning(FIX_LOOP_UNIT, FIX_LOOP_BRANCH, reason)]
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", reason)
+
+    def test_a_secret_found_by_the_push_exits_4_and_neither_comment_is_written(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = _fix_loop_findings("push-range", commit=SHA_FLAGGED)
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["secret_scan_retry"] is True
+        assert "push" not in json.loads(captured.out)
+        messages = _comment_messages(wu)
+        assert messages[-1].startswith("[SECRET_SCAN_FAIL] attempt=1/3 source=push-range")
+        assert not any(m.startswith(("[COMMIT_DEFERRED]", "[PUSH_AFTER_COMMIT_FAILED]")) for m in messages)
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        notify_durability.assert_not_called()
+
+    def test_a_scanner_problem_found_by_the_push_exits_1_with_the_error_tag_and_no_deferred_comment(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], notify_durability: MagicMock
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        assert rc == 1
+        assert capsys.readouterr().out == ""
+        messages = _comment_messages(wu)
+        assert messages[-1].startswith("[SECRET_SCAN_ERROR]")
+        assert not any(m.startswith(("[COMMIT_DEFERRED]", "[PUSH_AFTER_COMMIT_FAILED]")) for m in messages)
+        notify_durability.assert_not_called()
+
+
+def _no_output_commands(*, staged: str = "") -> Callable[..., tuple[int, str, str]]:
+    """A ``run_command`` for the no-output path: ``staged`` is what ``git diff --cached`` lists, the tree is clean."""
+
+    def fake(cmd: list[str], **_: Any) -> tuple[int, str, str]:
+        return (0, staged if cmd[:3] == ["git", "diff", "--cached"] else "", "")
+
+    return fake
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestGitOpsDeferredNoOutputUnitPushes:
+    """A unit that declares no output makes no commit, but in deferred mode the pending branch push still runs."""
+
+    def _run(
+        self, tmp_path: Path, mock_ops: MagicMock, *, staged: str = "", defer: bool = True, push: bool = True
+    ) -> tuple[int, Path]:
+        wu = _seed_no_output_wu(tmp_path, unit_id=FIX_LOOP_UNIT)
+        with (
+            patch("devbench.cli.run_command", side_effect=_no_output_commands(staged=staged)),
+            patch("devbench.config.PUSH_AFTER_COMMIT", push),
+        ):
+            return _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer), wu
+
+    def test_the_push_runs_once_after_the_unit_completes_and_no_json_line_is_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+        mock_ops.commit_local.assert_not_called()
+        assert capsys.readouterr().out == ""
+        assert [m.split(" ", 1)[0] for m in _comment_messages(wu)] == ["[GIT_OPS_NO_OUTPUT]"]
+
+    def test_a_failed_push_leaves_the_failure_comment_last_and_still_exits_0(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], notify_durability: MagicMock
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = RuntimeError("git push failed (exit 1): fatal: boom")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 0
+        assert capsys.readouterr().out == ""
+        messages = _comment_messages(wu)
+        assert messages[0].startswith("[GIT_OPS_NO_OUTPUT]")
+        assert messages[-1] == _failure_comment(FIX_LOOP_BRANCH, "fatal: boom")
+        assert len(messages) == 2
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", "fatal: boom")
+
+    def test_a_unit_that_cannot_complete_because_something_is_staged_pushes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, staged="scripts/foo.py\n")
+
+        assert rc == 1
+        mock_ops.push_branch.assert_not_called()
+        assert "has staged changes" in capsys.readouterr().err
+
+    def test_with_the_toggle_off_the_no_output_unit_pushes_nothing(self, tmp_path: Path) -> None:
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, push=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+
+    def test_standard_mode_never_pushes_for_a_no_output_unit_here(self, tmp_path: Path) -> None:
+        """The shared no-output completion does not push: only the deferred caller does."""
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, defer=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+        mock_ops.commit_and_push.assert_not_called()
+
+
+@contextlib.contextmanager
+def _config_read_from(git_ops: Any) -> Iterator[None]:
+    """Import ``devbench.config`` again over a runtime config built with ``git_ops``; restore it on the way out."""
+    import importlib
+
+    from devbench import config
+
+    built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=git_ops)
+    try:
+        with patch("devbench.config_loader.load_runtime_config", return_value=built):
+            importlib.reload(config)
+            yield
+    finally:
+        importlib.reload(config)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestPushToggleScope:
+    """The toggle is for the deferred path only: ``local_only`` turns it off and PR-per-unit modes ignore it."""
+
+    def test_a_hand_built_local_only_config_never_pushes_and_the_line_says_off(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.config_loader import GitOpsConfig
+
+        mock_ops = MagicMock()
+        wu = _seed_wu_file(tmp_path)
+
+        with _config_read_from(GitOpsConfig(local_only=True)):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=True)
+
+        assert rc == 0
+        mock_ops.commit_local.assert_called_once()
+        mock_ops.push_branch.assert_not_called()
+        assert json.loads(capsys.readouterr().out)["push"] == "off"
+
+    @pytest.mark.parametrize("toggle", [True, False])
+    def test_a_pr_per_unit_run_pushes_with_commit_and_push_at_either_value(self, tmp_path: Path, toggle: bool) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+        wu = _seed_wu_file(tmp_path)
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", toggle),
+            patch("devbench.cli._handle_pr_review_resolution", return_value=0),
+        ):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
+        mock_ops.push_branch.assert_not_called()
+
+    @pytest.mark.parametrize("toggle", [True, False])
+    def test_finalize_pushes_what_origin_lacks_at_either_value(self, tmp_path: Path, toggle: bool) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/99"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", toggle),
+            patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
+            patch("devbench.config.DEFER_PR", True),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {FIX_LOOP_REPO: tmp_path}),
+            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+            patch("devbench.cli._handle_finalize_ci_result", return_value=0),
+        ):
+            rc = cli.cmd_git_ops_finalize(FIX_LOOP_REPO)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
 
 
 class TestGitOpsFinalizeSecretScanOutcomes:

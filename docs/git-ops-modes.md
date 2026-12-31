@@ -13,7 +13,7 @@ specifically about the per-task git workflow after reviews pass.
 | Mode | YAML knobs | Per-task PR? | Auto-merge? | Use when... |
 |------|------------|--------------|-------------|-------------|
 | Multi-PR (default) | _none_ | Yes | Yes (on green CI) | You trust judges + CI to gate; no human review needed per PR. |
-| Single-branch + defer-PR | `git_ops.single_branch: <branch>` + `git_ops.defer_pr: true` | No (one batch PR) | No by default; opt-in via `git_ops.auto_merge: true` (requires `auto_finalize: true`; CI watcher must report GREEN before merge fires) | You want one PR for the whole batch (e.g., dependent tasks must land atomically). |
+| Single-branch + defer-PR | `git_ops.single_branch: <branch>` + `git_ops.defer_pr: true` | No (one batch PR; the branch is pushed after each commit) | No by default; opt-in via `git_ops.auto_merge: true` (requires `auto_finalize: true`; CI watcher must report GREEN before merge fires) | You want one PR for the whole batch (e.g., dependent tasks must land atomically). |
 | Pause-before-merge (#101) | `git_ops.pause_before_merge: true` | Yes | No -- waits for human merge | You want per-task granularity AND per-PR human gating without blocking the orchestrator. |
 | Local-only | `git_ops.single_branch: <branch>` + `git_ops.defer_pr: true` + `git_ops.local_only: true` | No (no PR ever) | N/A (no remote) | Operational workflows -- AWS teardowns, evidence capture, scheduled audits -- where devbench drives work but the target "repo" has no GitHub remote and never pushes. See [`operational-work.md`](operational-work.md). |
 
@@ -108,16 +108,69 @@ git_ops:
   defer_pr: true
 ```
 
-Every work unit commits to the same branch via `commit_local()` (no push,
-no PR). After the last work unit completes, run
-`devbench git-ops-finalize <repo>` to push the branch and create the
-single batch PR for review.
+Every work unit commits to the same branch via `commit_local()` and pushes it
+(no PR). After the last work unit completes, run
+`devbench git-ops-finalize <repo>` to create the single batch PR for review;
+it pushes anything the remote still lacks. See
+[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode).
 
 Use when:
 - The whole batch must land atomically (interlocking changes).
 - One review for the whole epic / feature is more efficient than per-task
   review.
 - Per-PR review noise is not worth the bookkeeping cost.
+
+### Branch pushes in deferred mode
+
+In single-branch + defer-PR mode `defer_pr` defers only the PR. After each work-unit commit `devbench git-ops` pushes
+the shared branch to `origin` through the push broker, after the same secret scan as every other push, so the work is
+on `origin` while the batch runs and not only on the machine that did it. With verification on for the repo, the
+commit check still runs before the commit, so before any push.
+
+`devbench git-ops` then prints one JSON line:
+
+```json
+{"unit_id": "E1-F1-S1-T1", "mode": "deferred", "branch": "feat/batch", "push": "ok"}
+```
+
+`push` is `ok` (pushed, or already up to date), `failed` (see below) or `off` (`git_ops.push_after_commit` is `false`,
+which is also what it resolves to under `local_only: true`). A work unit that declares `## Expected Output: none`
+makes no commit and prints no JSON line, and its run pushes too, so an orphan-cleanup commit made earlier in the same
+run and any earlier unpushed commit reach `origin`. The push is never forced. A branch that is not yet on `origin` is
+created there, with no upstream set.
+
+A re-run after a crash between the commit and the push finds nothing to commit and still pushes, so the earlier commit
+arrives.
+
+**When the push fails.** The commit is already safe in the local clone, so `git-ops` warns and continues: it logs
+`[PUSH_AFTER_COMMIT_FAILED]` with the unit, the branch and git's reason (never the token), appends the same words as an
+audit comment before `[COMMIT_DEFERRED]`, prints `"push": "failed"` and exits 0. If Slack notifications are configured
+it also sends one warning per 30 minutes (see [Durability warnings](slack-notifications.md#durability-warnings)). The
+next unit's push, or `git-ops-finalize`, carries the commit; `git-ops-finalize` fails loudly if `origin` is still
+unreachable. A failure here is an unreachable or rejecting `origin`, a missing token, a timeout, no `origin` remote, or
+a broker that cannot be reached. This is the one place where a command that cannot reach the broker does not exit 1.
+These are not push failures and keep their own routes: a secret found by the push (exit 4, or 1 when the fix budget is
+spent; nothing is pushed and `[COMMIT_DEFERRED]` is not written), a scanner problem (exit 1, `[SECRET_SCAN_ERROR]`) and
+a refused request (exit 1, `[BROKER_REFUSED]`). A unit with no output that fails to push ends with
+`[PUSH_AFTER_COMMIT_FAILED]` as its last `git_ops` comment, so the orchestrator's stop hook treats it as any other
+comment that names neither the executor nor a review verdict.
+
+A secret found in an earlier unpushed commit is found by the push's range scan, not by the staged scan. On a unit with
+no output the executor cannot fix it (the unit has no files of its own), so the attempts run out and the unit is
+blocked for a person; the findings name the commit.
+
+**When `origin` has diverged.** If `origin/<branch>` already holds commits the workspace lacks, the push is rejected
+(never forced), every unit warns, and `git-ops-finalize` fails the same way until you reconcile: fetch the branch, put
+the local commits on top of it, and run `git-ops` again. Automatic recovery is not built.
+
+**Keeping the branch local.** Set `git_ops.push_after_commit: false` and the branch first reaches `origin` at
+`git-ops-finalize`, as before. The key has no environment override and no per-repo override. Modes that open a PR per
+unit push regardless of it, because the PR needs the branch. `git-ops-finalize` is unchanged: it scans and asks the
+broker to push anything `origin` lacks, and git uploads nothing new when the per-unit pushes succeeded.
+
+**Outside an agent session.** `make start-interactive` and your own shell host no broker, so the push is made by the
+same process with your own GitHub token, as every other remote operation is there (see [Who can push](#who-can-push)).
+Without a token, each unit's push fails and warns; set `git_ops.push_after_commit: false` there to stop the attempts.
 
 ### Post-finalize CI watching and failure resolution
 
@@ -269,8 +322,8 @@ What changes vs. single-branch + defer-PR mode:
 - `ensure-branch` does **not** call `git fetch origin`. The work-unit
   branch is created off the **local** default branch
   (`refs/heads/<default_branch>`).
-- `git-ops` commits locally only -- no push, no PR, no CI wait, no
-  `git-ops-finalize` step.
+- `git-ops` commits locally only -- no push (`push_after_commit` resolves to
+  `false` under `local_only`), no PR, no CI wait, no `git-ops-finalize` step.
 - `commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`,
   and `rebase_and_force_push` are guarded -- calling any of them under
   `local_only: true` raises a clear `RuntimeError`. Defense-in-depth
@@ -517,7 +570,9 @@ A push is safe against what an agent can plant in the checkout it writes:
   nothing. For an annotated tag it also scans the tag's message and the message of every tag it points to.
 
 Inside an agent session `DEVBENCH_BROKER_SOCKET` is set, and a command that cannot reach the broker exits 1
-with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. Outside a
+with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. The one
+exception is the branch push after a deferred commit, which warns instead (see
+[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)). Outside a
 session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
 same operations run in process with your token.
 

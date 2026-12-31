@@ -15,6 +15,7 @@ text, and a child process, a lock, a record or a changed byte under the checkout
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 from collections.abc import Callable
@@ -67,6 +68,7 @@ EXACT_GOLDENS = tuple(
     if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS, *HEAD_GOLDENS)
 )
 NEW_CONFIG_FIELDS = ("verification", "agent_sandbox", "agent_docker")
+NEW_NESTED_CONFIG_FIELDS = ("git_ops.push_after_commit",)
 COMMIT_GOLDENS = (
     "git-ops-commit-local-staged.txt",
     "git-ops-commit-local-clean.txt",
@@ -175,7 +177,38 @@ def test_each_new_command_is_listed(command: str) -> None:
 def test_the_config_snapshots_equal_the_baseline_apart_from_the_new_field(
     name: str, render: Callable[..., str], golden: Callable[[str], str]
 ) -> None:
-    assert render(ignore=NEW_CONFIG_FIELDS) == golden(name)
+    assert render(ignore=(*NEW_CONFIG_FIELDS, *NEW_NESTED_CONFIG_FIELDS)) == golden(name)
+
+
+@dataclasses.dataclass
+class _Nested:
+    kept: int = 1
+    dropped: int = 2
+
+
+@dataclasses.dataclass
+class _Small:
+    nested: _Nested = dataclasses.field(default_factory=_Nested)
+    top: int = 3
+
+
+def test_a_dotted_name_removes_only_that_nested_key() -> None:
+    rendered = json.loads(surfaces.render_config(_Small(), ignore=("nested.dropped",)))
+
+    assert rendered == {"nested": {"kept": 1}, "top": 3}
+
+
+def test_a_name_without_a_dot_removes_the_whole_top_level_field_as_before() -> None:
+    rendered = json.loads(surfaces.render_config(_Small(), ignore=("nested",)))
+
+    assert rendered == {"top": 3}
+
+
+def test_a_name_that_is_absent_is_ignored_dotted_or_not() -> None:
+    everything = json.loads(surfaces.render_config(_Small()))
+    absent = ("missing", "nested.missing", "missing.deeper", "top.deeper")
+
+    assert json.loads(surfaces.render_config(_Small(), ignore=absent)) == everything
 
 
 def test_the_sample_config_leaves_verification_off() -> None:

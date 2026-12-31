@@ -29,7 +29,7 @@ so readers can see at a glance:
 | Capability | How it shows up here |
 |---|---|
 | **Multi-repo orchestration** | `before/backlog/config/devbench.yaml` declares three repos: `example-org/examplepm`, `example-org/example-private-examplepm`, `example-org/examplepm-claude-marketplaces`. Every work unit declares which repo it targets. |
-| **Single PR per repo** | `git_ops.single_branch: feat/examplepm-deps-work-2026-05` -- every task commits to the shared branch. `defer_pr: true` keeps commits local until `git-ops-finalize`. |
+| **Single PR per repo** | `git_ops.single_branch: feat/examplepm-deps-work-2026-05` -- every task commits to the shared branch. `defer_pr: true` defers only the PR to `git-ops-finalize`; the branch is pushed after each commit. |
 | **No manual merge gate** | `auto_finalize: true` + `auto_merge: true` + `pause_before_merge: false`. The orchestrator pushes, opens PRs, watches CI, and then runs `devbench merge-batch-pr`, which squash-merges through the push broker once CI is green and review-bot decisions settle. The operator never touches `gh pr merge`. |
 | **CI-failure retry** | `ci_failure_retry: true`. When CI fails, the failing-job log is fed back to the executor as feedback for the next retry inside the executor retry budget (`max_executor_retries: 10`). |
 | **PR review-comment polling** | `pr_review_resolution.enabled: true` + `decision_blocks: true`. The orchestrator polls `gh pr view` between CI-pass and merge for review-bot comments (Copilot, Amazon Q, internal services); `reviewDecision == CHANGES_REQUESTED` is a hard merge-block regardless of bot allowlist. |

@@ -16,9 +16,28 @@ enforces unknown-key rejection at load time.
 
 For every configurable parameter:
 
-1. Environment variable override (applied by `src/devbench/config.py`, not by this module).
+1. Environment variable override, for the keys that have one (applied by `src/devbench/config.py`, not by this module).
 2. Value in `devbench.yaml` (applied by `config_loader.py`).
 3. Code default in the relevant dataclass field.
+
+The environment layer applies only where a key has an override. Each key's description says whether one exists.
+
+---
+
+## Default semantics for new and changed keys
+
+**An operator who has never heard of a key gets its documented default. An operator who sets it gets what they set.**
+
+| Case | Required behavior |
+|---|---|
+| Key absent | the documented default applies, with no behavioral difference from writing the default explicitly |
+| Key present | honored |
+| An environment override exists for the key | env > YAML > default. Each key's description says whether an override exists; most `git_ops` keys have none |
+| A per-repo override exists for the key | `repos.<org/repo>.<key>` > top-level > default |
+| Another key forces the value (for example `local_only: true`) | absent resolves to the forced value; an explicit contradicting value fails the load with a message naming both keys |
+| Operator writes the key for the first time | never a load error. The schema sets `additionalProperties: false` at the root and in `git_ops`, so the schema entry lands in the same change as the dataclass field |
+
+**Tests owed by every new key and every changed shipped default:** one test with the key absent that asserts the effective value at the point of use equals the documented default, and one with the key set to a non-default value that asserts the override takes effect there. "Point of use" means the value the code actually reads, through whichever resolution path it uses (env, per-repo, top-level, default), not the dataclass default in isolation.
 
 ---
 
@@ -171,7 +190,10 @@ git_ops:
   update_submodule: false       # set true only for git-submodule repos
   # single_branch: feat/batch  # one branch for all WUs (single-PR mode)
   # branch_prefix: wg_004      # namespaces per-unit branches: backlog/<prefix>/<id-lower>
-  defer_pr: false               # requires single_branch; commits stay local until git-ops-finalize
+  defer_pr: false               # requires single_branch; defers only the PR to git-ops-finalize (the branch is pushed after each commit)
+  push_after_commit: true       # push the shared branch after each deferred commit; false keeps it local until finalize; false under local_only
+  local_only: false             # no origin remote: nothing is pushed, no PR (requires single_branch and defer_pr)
+  isolate_worktrees: false      # one git worktree per work unit (exclusive with single_branch)
   pause_before_merge: false     # push + wait for CI, then transition to in-review
   inline_orphan_cleanup: true   # chore commit before task commit when orphans detected
   ci_failure_retry: true        # rc=2 on CI failure triggers executor retry with log feedback
@@ -188,6 +210,8 @@ git_ops:
     settle_seconds: 60
     poll_interval: 5
 ```
+
+`push_after_commit` has no environment override and no per-repo override. It applies only to the defer-PR commit path; modes that open a PR per unit push regardless. See [Branch pushes in deferred mode](git-ops-modes.md#branch-pushes-in-deferred-mode).
 
 ---
 
@@ -572,6 +596,8 @@ notifications:
     quota_waiting: false                 # orchestrator hit a quota and started waiting; see `quota_handling:` above.
     quota_resumed: false                 # quota recovered and the run resumed; see `quota_handling:` above.
 ```
+
+The `git-ops` branch-push warning is not an event and has no key under `events:`; it is sent when `enabled` is true and a Slack webhook is set. See [Durability warnings](slack-notifications.md#durability-warnings).
 
 ---
 

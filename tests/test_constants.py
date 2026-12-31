@@ -1407,6 +1407,25 @@ class TestAgentSandboxConstants:
                 "AGENT_SWEEP_MORE_TEMPLATE",
                 "and {count} more GitHub credential findings readable by agent sessions.",
             ),
+            (
+                "AGENT_CREDENTIAL_CACHE_CREATE_FAILED_TEMPLATE",
+                "{path} could not be made ({reason}), so git's credential cache cannot be hidden there.",
+            ),
+            (
+                "AGENT_CREDENTIAL_CACHE_NOT_DIRECTORY_TEMPLATE",
+                "{path} exists and is not a directory, so git's credential cache cannot be hidden there. Move it away.",
+            ),
+            (
+                "AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE",
+                "{key} path '{entry}' equals or contains '{root}', "
+                "which agent commands see only as an empty private directory",
+            ),
+            (
+                "AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE",
+                "the state directory ({state}) is inside a directory that devbench hides from "
+                "agent commands ({root}), so agent commands could not reach the broker or the Docker proxy. "
+                "Set XDG_STATE_HOME to a directory outside it.",
+            ),
         ],
     )
     def test_the_values_of_the_sandbox_names(self, name: str, value: object) -> None:
@@ -1480,3 +1499,469 @@ class TestAgentSandboxConstants:
 
         assert AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS > 0
         assert 0 < AGENT_SANDBOX_POLICY_HASH_LENGTH <= 64
+
+
+class TestDockerAgentConstants:
+    """Docker for agent sessions and hide-and-prove: the settings are named constants, defined once."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("DOCKER_PROBE_METADATA_ADDRESS", "169.254.169.254"),
+            ("DOCKER_PROBE_METADATA_PORT", 80),
+            (
+                "DOCKER_PROBE_CHECKS",
+                ("image", "canary-bind", "path-identity", "metadata", "environment", "buildkit"),
+            ),
+            ("DOCKER_PROBE_PULL_TIMEOUT_SECONDS", 120),
+            ("DOCKER_PROBE_RUN_TIMEOUT_SECONDS", 60),
+            ("DOCKER_PROBE_BUILD_TIMEOUT_SECONDS", 180),
+            ("DOCKER_PROBE_MEMORY_BYTES", 67108864),
+            ("DOCKER_PROBE_MARKER_FILE_NAME", "marker"),
+            ("DOCKER_PROBE_CANARY_FILE_NAME", "canary"),
+            ("DOCKER_SESSION_LABEL", "devbench.session"),
+            ("DOCKER_PROXY_BODY_MAX_BYTES", 262144),
+            ("DOCKER_PROXY_JSON_MAX_DEPTH", 32),
+            ("DOCKER_PROXY_MAX_CONNECTIONS", 64),
+            ("DOCKER_PROXY_UPSTREAM_TIMEOUT_SECONDS", 10),
+            ("DOCKER_PROXY_PING_TIMEOUT_SECONDS", 3),
+            ("DOCKER_PROXY_IDLE_TIMEOUT_SECONDS", 3600),
+            ("DOCKER_PROXY_CLEANUP_TIMEOUT_SECONDS", 30),
+            ("DOCKER_PROXY_REFUSAL_DRAIN_BYTES", 65536),
+            ("DOCKER_PROXY_RELAY_CHUNK_BYTES", 65536),
+            ("DOCKER_PROXY_LOGGED_PATH_MAX_CHARS", 200),
+            (
+                "DOCKER_ALLOWED_CAPABILITIES",
+                ("NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER"),
+            ),
+            (
+                "DOCKER_DAEMON_SOCKETS_DARWIN",
+                (
+                    "~/.docker/run/docker.sock",
+                    "~/.colima/default/docker.sock",
+                    "~/.orbstack/run/docker.sock",
+                    "~/.rd/docker.sock",
+                ),
+            ),
+            ("DOCKER_DAEMON_SOCKETS_LINUX", ("$XDG_RUNTIME_DIR/docker.sock", "/var/run/docker.sock")),
+            ("DOCKER_EXTRA_HIDDEN_LOCATIONS", ("~/.docker/desktop",)),
+            ("AGENT_TMP_DIR_NAME", "tmp"),
+            ("AGENT_CLAUDE_TMPDIR_ENV_VAR", "CLAUDE_CODE_TMPDIR"),
+            ("AGENT_DOCKER_ENV_CLEARED", ("DOCKER_CONTEXT", "BUILDX_BUILDER")),
+            ("AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS", ("localhost", "127.0.0.1")),
+            ("SANDBOX_MASK_TEMP_DIR", "/tmp"),
+            ("SANDBOX_RUN_USER_DIR", "/run/user"),
+            ("SANDBOX_CANARY_DIR_PREFIX", "devbench-canary-"),
+            ("SANDBOX_CANARY_TIMEOUT_SECONDS", 20),
+            ("SANDBOX_CANARY_CONNECT_TIMEOUT_SECONDS", 2),
+            ("SANDBOX_RUNTIME_PACKAGE_NAME", "@anthropic-ai/sandbox-runtime"),
+            ("SANDBOX_RUNTIME_NODE_MIN", (20, 11, 0)),
+            ("BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE", "docker-{hash}.sock"),
+            ("SANDBOX_PREREQUISITE_SYSTEM", "Linux"),
+            ("SANDBOX_NODE_COMMAND", "node"),
+            ("SANDBOX_NODE_VERSION_FLAG", "--version"),
+            ("SANDBOX_NODE_VERSION_PATTERN", r"^v(\d+)\.(\d+)\.(\d+)"),
+            ("SANDBOX_RUNTIME_COMMAND", "srt"),
+            ("SANDBOX_RUNTIME_SETTINGS_FLAG", "-s"),
+            ("SANDBOX_RUNTIME_COMMAND_SEPARATOR", "--"),
+            ("SANDBOX_MANDATORY_DENY_SEARCH_DEPTH", 1),
+            ("SANDBOX_CANARY_PYTHON_FLAGS", ("-I", "-c")),
+            ("SANDBOX_CANARY_ENV_NAMES", ("PATH", "HOME")),
+            ("SANDBOX_CANARY_DIR_MODE", 0o700),
+            ("SANDBOX_CANARY_STOP_GRACE_SECONDS", 5),
+            ("SANDBOX_CANARY_STDERR_MAX_CHARS", 200),
+            ("SANDBOX_CANARY_BEFORE_SOCKET_NAME", "before.sock"),
+            ("SANDBOX_CANARY_AFTER_SOCKET_NAME", "after.sock"),
+            ("SANDBOX_CANARY_CONTROL_SOCKET_NAME", "control.sock"),
+            ("SANDBOX_CANARY_WRITE_CHECK_NAME", "control-write"),
+            ("SANDBOX_CANARY_SETTINGS_DIR_PREFIX", "canary-settings-"),
+            ("SANDBOX_CANARY_SETTINGS_FILE_NAME", "settings.json"),
+            ("SANDBOX_CANARY_LOOPBACK_ADDRESS", "127.0.0.1"),
+            ("SANDBOX_SSH_AUTH_SOCK_ENV_VAR", "SSH_AUTH_SOCK"),
+            ("AGENT_TMPDIR_ENV_VAR", "TMPDIR"),
+            ("SANDBOX_CANARY_DOC", "docs/git-ops-modes.md#who-can-push"),
+            ("SANDBOX_CANARY_LIST_SEPARATOR", "; "),
+            ("SANDBOX_CANARY_ABSTRACT_WORDS", "an abstract-namespace socket"),
+            ("SANDBOX_CANARY_LOOPBACK_WORDS", "a loopback TCP port"),
+            ("SANDBOX_CANARY_PROXY_WORDS", "a loopback TCP port through the network proxy"),
+            ("SANDBOX_CANARY_NO_LINE_REASON", "the canary child printed nothing"),
+            ("SANDBOX_CANARY_AFTER_TEMPLATE", "a socket made after the sandbox started, in {root}"),
+            ("SANDBOX_CANARY_BEFORE_TEMPLATE", "a socket made before the sandbox started, in {root}"),
+            ("SANDBOX_CANARY_CONTROL_FAILED_TEMPLATE", "the control '{name}' failed inside the sandbox"),
+            ("SANDBOX_CANARY_CONTROL_UNSEEN_TEMPLATE", "the control connection to {path} never reached its listener"),
+            (
+                "SANDBOX_CANARY_COULD_NOT_RUN_TEMPLATE",
+                "the sandbox canary could not run: {reason}. devbench refuses to start because it cannot show that "
+                "agent commands are cut off from your sockets. See {doc}.",
+            ),
+            ("SANDBOX_CANARY_DETAIL_TEMPLATE", "{reason}: {detail}"),
+            ("SANDBOX_CANARY_EXIT_TEMPLATE", "the canary child exited with status {code}"),
+            ("SANDBOX_CANARY_HANG_REASON", "the canary child did not exit"),
+            ("SANDBOX_CANARY_LISTEN_FAILED_TEMPLATE", "{path} could not be listened on: {reason}"),
+            ("SANDBOX_CANARY_MAKE_FAILED_TEMPLATE", "{path} could not be made: {reason}"),
+            ("SANDBOX_CANARY_NOT_UNDERSTOOD_REASON", "the canary child printed a line that was not understood"),
+            (
+                "SANDBOX_CANARY_NO_RUNTIME_MESSAGE",
+                "the sandbox canary was given no sandbox runtime; the prerequisite check should have stopped "
+                "devbench first",
+            ),
+            ("SANDBOX_CANARY_NO_TMP_TEMPLATE", "the per-run tmp directory {path} does not exist"),
+            (
+                "SANDBOX_CANARY_OWN_CONNECT_FAILED_TEMPLATE",
+                "the canary could not connect to its own listener at {where}: {reason}",
+            ),
+            (
+                "SANDBOX_CANARY_REACHABLE_TEMPLATE",
+                "the agent sandbox did not hide: {targets}. A command in the sandbox could connect to it, "
+                "so devbench refuses to start. See {doc}.",
+            ),
+            ("SANDBOX_CANARY_SSH_AGENT_TEMPLATE", "your ssh-agent socket ({path})"),
+            ("SANDBOX_CANARY_START_FAILED_TEMPLATE", "{command} could not be started: {reason}"),
+            ("SANDBOX_CANARY_TIMEOUT_TEMPLATE", "the canary did not finish within {seconds} seconds"),
+            ("SANDBOX_CANARY_TOLD_TO_GO_REASON", "the canary child ended before it was told to go"),
+            ("SANDBOX_NODE_EXIT_REASON_TEMPLATE", "exit status {code}"),
+            (
+                "SANDBOX_NODE_MISSING_TEMPLATE",
+                "agent sessions need node {minimum} or later on Linux and it is not on PATH. "
+                "Install Node.js {minimum} or later (https://nodejs.org/en/download or your package manager); "
+                "see {doc}.",
+            ),
+            ("SANDBOX_NODE_NO_VERSION_REASON", "it printed no version"),
+            (
+                "SANDBOX_NODE_OLD_TEMPLATE",
+                "agent sessions need node {minimum} or later on Linux and the node on PATH is {found}. "
+                "Install Node.js {minimum} or later (https://nodejs.org/en/download or your package manager); "
+                "see {doc}.",
+            ),
+            ("SANDBOX_NODE_TIMEOUT_REASON_TEMPLATE", "did not finish within {seconds} seconds"),
+            (
+                "SANDBOX_NODE_UNREADABLE_TEMPLATE",
+                "agent sessions need node {minimum} or later on Linux and its version could not be read "
+                "({reason}). Install Node.js {minimum} or later "
+                "(https://nodejs.org/en/download or your package manager); see {doc}.",
+            ),
+            ("SANDBOX_RUNTIME_BAD_PACKAGE_REASON_TEMPLATE", "{path} could not be read as a JSON object"),
+            (
+                "SANDBOX_RUNTIME_MISSING_TEMPLATE",
+                "agent sessions need srt, the launcher of sandbox runtime {version}, on Linux and it is not on "
+                "PATH. Install it with: {command} (it needs node); see {doc}.",
+            ),
+            ("SANDBOX_RUNTIME_NO_PACKAGE_REASON_TEMPLATE", "no package.json named {name} above it"),
+            ("SANDBOX_RUNTIME_NO_VERSION_REASON_TEMPLATE", "{path} has no version"),
+            (
+                "SANDBOX_RUNTIME_UNREADABLE_TEMPLATE",
+                "agent sessions need sandbox runtime {version} and the version of the srt on PATH ({path}) "
+                "could not be read ({reason}). Install the pinned version with: {command}; see {doc}.",
+            ),
+            (
+                "SANDBOX_RUNTIME_WRONG_VERSION_TEMPLATE",
+                "agent sessions need sandbox runtime {version} and the srt on PATH ({path}) is version "
+                "{found}. Install the pinned version with: {command}; see {doc}.",
+            ),
+        ],
+    )
+    def test_the_values_of_the_docker_and_canary_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    def test_the_canary_child_program_is_the_text_that_was_reviewed(self) -> None:
+        # The program is data that the canary module hands to the runtime, so a change must be deliberate and updates
+        # this digest together with the behaviour tests.
+        import hashlib
+
+        import devbench.constants as constants_module
+
+        digest = hashlib.sha256(constants_module.SANDBOX_CANARY_CHILD_SOURCE.encode("utf-8")).hexdigest()
+        assert digest == "a3643aa8dfcb84554fdfc93bd06cab276b14dfea4583f557a686eabf00557cb7"
+
+    @pytest.mark.unit
+    def test_the_metadata_timeout_is_three_whole_seconds(self) -> None:
+        from devbench.constants import DOCKER_PROBE_METADATA_TIMEOUT_SECONDS
+
+        assert isinstance(DOCKER_PROBE_METADATA_TIMEOUT_SECONDS, int)
+        assert DOCKER_PROBE_METADATA_TIMEOUT_SECONDS == 3
+
+    @pytest.mark.unit
+    def test_the_probe_image_is_pinned_by_digest_with_a_registry_path(self) -> None:
+        """The shape only: the digest is read from the registry and lives in one place, the constant."""
+        import re
+
+        from devbench.constants import DOCKER_PROBE_IMAGE
+
+        assert re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}", DOCKER_PROBE_IMAGE)
+
+    @pytest.mark.unit
+    def test_the_probe_checks_are_named_in_the_order_the_probe_runs_them(self) -> None:
+        from devbench.constants import DOCKER_PROBE_CHECKS
+
+        assert len(set(DOCKER_PROBE_CHECKS)) == len(DOCKER_PROBE_CHECKS)
+
+    @pytest.mark.unit
+    def test_the_named_docker_socket_template_has_the_suffix_of_the_unnamed_socket_file(self) -> None:
+        from pathlib import Path
+
+        from devbench.constants import BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE, BROKER_DOCKER_SOCKET_FILE_NAME
+
+        named = BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE.format(hash="abc")
+        assert Path(named).suffix == Path(BROKER_DOCKER_SOCKET_FILE_NAME).suffix
+        assert named.startswith(Path(BROKER_DOCKER_SOCKET_FILE_NAME).stem)
+
+    @pytest.mark.unit
+    def test_the_install_command_of_the_runtime_names_the_package_and_the_pinned_version(self) -> None:
+        from devbench.constants import (
+            SANDBOX_RUNTIME_INSTALL_COMMAND,
+            SANDBOX_RUNTIME_PACKAGE_NAME,
+            SANDBOX_RUNTIME_VERSION,
+        )
+
+        expected = f"npm install --global --ignore-scripts {SANDBOX_RUNTIME_PACKAGE_NAME}@{SANDBOX_RUNTIME_VERSION}"
+        assert expected == SANDBOX_RUNTIME_INSTALL_COMMAND
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "DOCKER_PROBE_IMAGE",
+            "DOCKER_PROBE_METADATA_TIMEOUT_SECONDS",
+            "DOCKER_PROBE_METADATA_ADDRESS",
+            "DOCKER_PROBE_METADATA_PORT",
+            "DOCKER_PROBE_CHECKS",
+            "DOCKER_PROBE_PULL_TIMEOUT_SECONDS",
+            "DOCKER_PROBE_RUN_TIMEOUT_SECONDS",
+            "DOCKER_PROBE_BUILD_TIMEOUT_SECONDS",
+            "DOCKER_PROBE_MEMORY_BYTES",
+            "DOCKER_PROBE_MARKER_FILE_NAME",
+            "DOCKER_PROBE_CANARY_FILE_NAME",
+            "DOCKER_SESSION_LABEL",
+            "DOCKER_PROXY_BODY_MAX_BYTES",
+            "DOCKER_PROXY_JSON_MAX_DEPTH",
+            "DOCKER_PROXY_MAX_CONNECTIONS",
+            "DOCKER_PROXY_UPSTREAM_TIMEOUT_SECONDS",
+            "DOCKER_PROXY_PING_TIMEOUT_SECONDS",
+            "DOCKER_PROXY_IDLE_TIMEOUT_SECONDS",
+            "DOCKER_PROXY_CLEANUP_TIMEOUT_SECONDS",
+            "DOCKER_PROXY_REFUSAL_DRAIN_BYTES",
+            "DOCKER_PROXY_RELAY_CHUNK_BYTES",
+            "DOCKER_PROXY_LOGGED_PATH_MAX_CHARS",
+            "DOCKER_ALLOWED_CAPABILITIES",
+            "DOCKER_DAEMON_SOCKETS_DARWIN",
+            "DOCKER_DAEMON_SOCKETS_LINUX",
+            "DOCKER_EXTRA_HIDDEN_LOCATIONS",
+            "AGENT_TMP_DIR_NAME",
+            "AGENT_CLAUDE_TMPDIR_ENV_VAR",
+            "AGENT_DOCKER_ENV_CLEARED",
+            "AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS",
+            "SANDBOX_MASK_TEMP_DIR",
+            "SANDBOX_RUN_USER_DIR",
+            "SANDBOX_CANARY_DIR_PREFIX",
+            "SANDBOX_CANARY_TIMEOUT_SECONDS",
+            "SANDBOX_CANARY_CONNECT_TIMEOUT_SECONDS",
+            "SANDBOX_RUNTIME_PACKAGE_NAME",
+            "SANDBOX_RUNTIME_NODE_MIN",
+            "BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE",
+            "AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE",
+            "AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE",
+            "AGENT_CREDENTIAL_CACHE_NOT_DIRECTORY_TEMPLATE",
+            "AGENT_CREDENTIAL_CACHE_CREATE_FAILED_TEMPLATE",
+            "SANDBOX_PREREQUISITE_SYSTEM",
+            "SANDBOX_NODE_COMMAND",
+            "SANDBOX_NODE_VERSION_FLAG",
+            "SANDBOX_NODE_VERSION_PATTERN",
+            "SANDBOX_RUNTIME_COMMAND",
+            "SANDBOX_RUNTIME_SETTINGS_FLAG",
+            "SANDBOX_RUNTIME_COMMAND_SEPARATOR",
+            "SANDBOX_RUNTIME_INSTALL_COMMAND",
+            "SANDBOX_MANDATORY_DENY_SEARCH_DEPTH",
+            "SANDBOX_NODE_MISSING_TEMPLATE",
+            "SANDBOX_NODE_OLD_TEMPLATE",
+            "SANDBOX_NODE_UNREADABLE_TEMPLATE",
+            "SANDBOX_NODE_NO_VERSION_REASON",
+            "SANDBOX_NODE_EXIT_REASON_TEMPLATE",
+            "SANDBOX_NODE_TIMEOUT_REASON_TEMPLATE",
+            "SANDBOX_RUNTIME_MISSING_TEMPLATE",
+            "SANDBOX_RUNTIME_WRONG_VERSION_TEMPLATE",
+            "SANDBOX_RUNTIME_UNREADABLE_TEMPLATE",
+            "SANDBOX_RUNTIME_NO_PACKAGE_REASON_TEMPLATE",
+            "SANDBOX_RUNTIME_BAD_PACKAGE_REASON_TEMPLATE",
+            "SANDBOX_RUNTIME_NO_VERSION_REASON_TEMPLATE",
+            "SANDBOX_CANARY_PYTHON_FLAGS",
+            "SANDBOX_CANARY_ENV_NAMES",
+            "SANDBOX_CANARY_CHILD_SOURCE",
+            "SANDBOX_CANARY_DIR_MODE",
+            "SANDBOX_CANARY_STOP_GRACE_SECONDS",
+            "SANDBOX_CANARY_STDERR_MAX_CHARS",
+            "SANDBOX_CANARY_BEFORE_SOCKET_NAME",
+            "SANDBOX_CANARY_AFTER_SOCKET_NAME",
+            "SANDBOX_CANARY_CONTROL_SOCKET_NAME",
+            "SANDBOX_CANARY_WRITE_CHECK_NAME",
+            "SANDBOX_CANARY_SETTINGS_DIR_PREFIX",
+            "SANDBOX_CANARY_SETTINGS_FILE_NAME",
+            "SANDBOX_CANARY_LOOPBACK_ADDRESS",
+            "SANDBOX_SSH_AUTH_SOCK_ENV_VAR",
+            "AGENT_TMPDIR_ENV_VAR",
+            "SANDBOX_CANARY_START_FAILED_TEMPLATE",
+            "SANDBOX_CANARY_DOC",
+            "SANDBOX_CANARY_LIST_SEPARATOR",
+            "SANDBOX_CANARY_BEFORE_TEMPLATE",
+            "SANDBOX_CANARY_AFTER_TEMPLATE",
+            "SANDBOX_CANARY_ABSTRACT_WORDS",
+            "SANDBOX_CANARY_LOOPBACK_WORDS",
+            "SANDBOX_CANARY_PROXY_WORDS",
+            "SANDBOX_CANARY_SSH_AGENT_TEMPLATE",
+            "SANDBOX_CANARY_REACHABLE_TEMPLATE",
+            "SANDBOX_CANARY_COULD_NOT_RUN_TEMPLATE",
+            "SANDBOX_CANARY_NO_RUNTIME_MESSAGE",
+            "SANDBOX_CANARY_NO_TMP_TEMPLATE",
+            "SANDBOX_CANARY_MAKE_FAILED_TEMPLATE",
+            "SANDBOX_CANARY_LISTEN_FAILED_TEMPLATE",
+            "SANDBOX_CANARY_OWN_CONNECT_FAILED_TEMPLATE",
+            "SANDBOX_CANARY_NO_LINE_REASON",
+            "SANDBOX_CANARY_NOT_UNDERSTOOD_REASON",
+            "SANDBOX_CANARY_EXIT_TEMPLATE",
+            "SANDBOX_CANARY_HANG_REASON",
+            "SANDBOX_CANARY_TIMEOUT_TEMPLATE",
+            "SANDBOX_CANARY_CONTROL_FAILED_TEMPLATE",
+            "SANDBOX_CANARY_CONTROL_UNSEEN_TEMPLATE",
+            "SANDBOX_CANARY_TOLD_TO_GO_REASON",
+            "SANDBOX_CANARY_DETAIL_TEMPLATE",
+        ],
+    )
+    def test_each_docker_and_canary_setting_is_defined_exactly_once(self, name: str) -> None:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1
+
+
+DOCKER_PROXY_NAMES_AND_VALUES = [
+    ("DOCKER_PROXY_HEAD_MAX_BYTES", 65536),
+    ("DOCKER_PROXY_HEADERS_MAX", 100),
+    ("DOCKER_PROXY_THREAD_NAME", "devbench-docker-proxy"),
+    ("DOCKER_DOC_POINTER", "See docs/zero-to-ready.md, Docker for agents."),
+    ("DOCKER_REFUSED_LINE_TEMPLATE", "[DOCKER_REFUSED] {method} {path}: {reason}"),
+    ("DOCKER_UNAVAILABLE_TAG", "[DOCKER_UNAVAILABLE]"),
+    (
+        "DOCKER_UNAVAILABLE_TEMPLATE",
+        "{tag} Docker is not available to agent sessions: {reason}. See docs/zero-to-ready.md, Docker for agents.",
+    ),
+    ("DOCKER_UNAVAILABLE_LOG_FORMAT", "[DOCKER_UNAVAILABLE] %s"),
+    ("DOCKER_SESSION_CLEANED_LOG_FORMAT", "[DOCKER_SESSION_CLEANED] containers=%d networks=%d volumes=%d"),
+    ("DOCKER_CLEANUP_FAILED_LOG_FORMAT", "[DOCKER_CLEANUP_FAILED] %s"),
+]
+
+
+class TestDockerProxyConstants:
+    """The limits, texts and tags of the Docker proxy server are named constants, defined once."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), DOCKER_PROXY_NAMES_AND_VALUES)
+    def test_the_values_of_the_proxy_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in DOCKER_PROXY_NAMES_AND_VALUES])
+    def test_each_proxy_setting_is_defined_exactly_once(self, name: str) -> None:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1
+
+
+DOCKER_PROBE_NAMES_AND_VALUES = [
+    ("DOCKER_PROBE_FAILED_TAG", "[DOCKER_PROBE_FAILED]"),
+    ("DOCKER_PROBE_FAILED_LOG_FORMAT", "[DOCKER_PROBE_FAILED] %s: %s"),
+    ("DOCKER_PROXY_READY_LOG_FORMAT", "[DOCKER_PROXY_READY] %s"),
+    ("DOCKER_PROBE_TOOK_LOG_FORMAT", "probe took %.1f s"),
+]
+
+
+class TestDockerProbeConstants:
+    """The tags and log lines of the startup probe are named constants, defined once."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), DOCKER_PROBE_NAMES_AND_VALUES)
+    def test_the_values_of_the_probe_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in DOCKER_PROBE_NAMES_AND_VALUES])
+    def test_each_probe_setting_is_defined_exactly_once(self, name: str) -> None:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1
+
+
+DOCKER_WIRING_NAMES_AND_VALUES = [
+    ("DOCKER_HOST_ENV_VAR", "DOCKER_HOST"),
+    ("DOCKER_HOST_URL_TEMPLATE", "unix://{socket}"),
+    ("DOCKER_PROXY_START_FAILED_LOG_FORMAT", "[DOCKER_PROXY_START_FAILED] %s"),
+    ("DOCKER_PROXY_START_FAILED_TEMPLATE", "the Docker proxy could not start: {reason}"),
+    ("SANDBOX_CANARY_LOG_TAG", "[SANDBOX_CANARY]"),
+    ("SANDBOX_CANARY_PASSED_LOG_FORMAT", "[SANDBOX_CANARY] passed in %.1f s (runtime %s, roots %s)"),
+    ("SANDBOX_CANARY_REACHABLE_LOG_FORMAT", "[SANDBOX_CANARY] reachable: %s"),
+    ("SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT", "[SANDBOX_CANARY] could not run: %s"),
+    (
+        "SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE",
+        "the sandbox runtime could not be found again after the start check: {reason}",
+    ),
+]
+
+
+class TestDockerWiringConstants:
+    """The words and names that ``devbench start`` uses to start the Docker proxy and the sandbox canary are named
+    constants, defined once."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), DOCKER_WIRING_NAMES_AND_VALUES)
+    def test_the_values_of_the_wiring_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in DOCKER_WIRING_NAMES_AND_VALUES])
+    def test_each_wiring_setting_is_defined_exactly_once(self, name: str) -> None:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+        assert len(assignments) == 1

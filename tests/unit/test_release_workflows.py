@@ -1314,6 +1314,83 @@ def test_dot_github_holds_no_sandbox_runtime_version_literal() -> None:
     assert not offenders, f"the sandbox runtime version literal appears under .github/: {offenders}"
 
 
+# ===========================================================================
+# Docker for agents: the `tests` job blocks the cloud metadata address, for containers and for the daemon
+# ===========================================================================
+
+# The step comes directly after the three sandbox steps and before the test steps. It reads the address from the same
+# constant the startup probe uses, so the workflow and the probe cannot drift apart.
+METADATA_STEP = "Block the cloud metadata address for containers and the Docker daemon"
+METADATA_ADDRESS_CONSTANT = "DOCKER_PROBE_METADATA_ADDRESS"
+METADATA_CHAINS = ("DOCKER-USER", "OUTPUT")
+TESTS_JOB_TIMEOUT_MINUTES = 30
+
+
+def _metadata_commands() -> tuple[str, ...]:
+    """The five commands of the step, built from the address the startup probe uses (asserted present)."""
+    address = _string_constant(CONSTANTS_REL, METADATA_ADDRESS_CONSTANT)
+    assert address, f"{METADATA_ADDRESS_CONSTANT} is empty"
+    rule = f"-d {address} -j DROP"
+    return (
+        f"sudo iptables -L {METADATA_CHAINS[0]} -n",
+        *(f"sudo iptables -I {chain} {rule}" for chain in METADATA_CHAINS),
+        *(f"sudo iptables -C {chain} {rule}" for chain in METADATA_CHAINS),
+    )
+
+
+def test_the_metadata_step_follows_the_three_sandbox_steps_and_precedes_the_test_steps() -> None:
+    steps = _steps(_ci_job("tests"))
+    names = [step.get("name") for step in steps]
+    start = names.index(GITLEAKS_STEP)
+    assert names[start : start + 2 + len(TESTS_JOB_SANDBOX_STEPS)] == [
+        GITLEAKS_STEP,
+        *TESTS_JOB_SANDBOX_STEPS,
+        METADATA_STEP,
+    ]
+    test_positions = [index for index, step in enumerate(steps) if "make test-" in str(step.get("run", ""))]
+    assert min(test_positions) > start + 1 + len(TESTS_JOB_SANDBOX_STEPS)
+
+
+def test_the_metadata_step_is_an_unconditional_bash_step_that_uses_no_action() -> None:
+    step = _named_step(_ci_job("tests"), METADATA_STEP)
+    assert step.get("shell") == "bash"
+    assert not {"if", "uses", "continue-on-error"} & set(step)
+
+
+def test_the_metadata_step_lists_the_chain_inserts_the_two_rules_and_checks_both() -> None:
+    step = _named_step(_ci_job("tests"), METADATA_STEP)
+    assert tuple(_shell_segments(str(step["run"]))) == _metadata_commands()
+
+
+def test_the_metadata_step_names_the_probe_address_and_no_other_address() -> None:
+    address = _string_constant(CONSTANTS_REL, METADATA_ADDRESS_CONSTANT)
+    script = str(_named_step(_ci_job("tests"), METADATA_STEP)["run"])
+    assert script.count(address) == 4
+    assert not re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", script.replace(address, ""))
+
+
+def test_the_metadata_step_holds_no_python_or_tool_version_literal() -> None:
+    address = _string_constant(CONSTANTS_REL, METADATA_ADDRESS_CONSTANT)
+    script = str(_named_step(_ci_job("tests"), METADATA_STEP)["run"]).replace(address, "")
+    assert not SEMVER.search(script)
+    assert not PYTHON_VERSION_LITERAL.search(script)
+
+
+def test_no_other_job_holds_the_metadata_rules() -> None:
+    offenders = [
+        job_id
+        for job_id, job in _jobs(_workflow("ci.yml")).items()
+        if job_id != "tests" and any("iptables" in run for run in _runs(job))
+    ]
+    assert not offenders, f"ci.yml jobs other than `tests` change the firewall: {offenders}"
+
+
+def test_the_tests_job_has_an_integer_timeout_equal_to_the_macos_jobs() -> None:
+    timeout = _ci_job("tests").get("timeout-minutes")
+    assert isinstance(timeout, int) and not isinstance(timeout, bool), f"timeout-minutes is {timeout!r}"
+    assert timeout == TESTS_JOB_TIMEOUT_MINUTES == _ci_job("sandbox-proof-macos")["timeout-minutes"]
+
+
 def test_the_macos_proof_job_runs_on_macos_15_with_a_timeout_and_without_a_condition() -> None:
     job = _ci_job("sandbox-proof-macos")
     assert job["runs-on"] == "macos-15"

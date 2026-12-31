@@ -24,9 +24,7 @@ The tests fail, never skip, when the runtime or a tool is missing (``sandbox_run
 
 from __future__ import annotations
 
-import base64
 import contextlib
-import http.server
 import json
 import os
 import platform
@@ -37,13 +35,11 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import pytest
+from test_integration import sandbox_harness
 from test_integration.conftest import (
     REPO,
     UNIT_ID,
@@ -55,61 +51,38 @@ from test_integration.conftest import (
     isolated_state_home,
     remote_refs,
 )
+from test_integration.sandbox_harness import (
+    GIT_CREDENTIAL_PLANTS,
+    OTHER_TOKEN,
+    READABLE_MARKER,
+    RUN_TIMEOUT_SECONDS,
+    TOKEN,
+    Proof,
+    group_survivors,
+    parse_probe,
+    run_in_group,
+    runtime_process_names,
+    walk_for,
+)
 from test_integration.test_secret_fix_loop import GH_SCRIPT
 
-from devbench import agent_sandbox, cli, push_broker
-from devbench.constants import (
-    BROKER_REMOTE_REFS_NAMESPACE,
-    OPERATOR_GITLEAKS_RULES_SUBPATH,
-    SANDBOX_RUNTIME_VERSION,
-)
+from devbench import agent_sandbox, push_broker
+from devbench.constants import BROKER_REMOTE_REFS_NAMESPACE, OPERATOR_GITLEAKS_RULES_SUBPATH
 
 pytestmark = pytest.mark.integration
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_DIRECTORY = REPO_ROOT / ".sandbox-runtime" / "node_modules"
-RUNTIME_PACKAGE_JSON = RUNTIME_DIRECTORY / "@anthropic-ai" / "sandbox-runtime" / "package.json"
-RUNTIME_COMMAND = RUNTIME_DIRECTORY / ".bin" / "srt"
-INSTALL_HINT = "run: make install-sandbox-runtime"
-#: The tools the Linux proof needs on ``PATH``, each with the Debian package that holds it.
-LINUX_TOOL_PACKAGES = {"rg": "ripgrep", "bwrap": "bubblewrap", "socat": "socat"}
-MISSING_TOOLS_TEMPLATE = (
-    "the sandbox proof needs {tools} on PATH (Debian and Ubuntu: sudo apt-get install -y {packages}); "
-    "see docs/testing.md#the-sandbox-proof"
-)
 #: The tools of the ssh agent in the daemon case, and the Debian package that holds them.
 SSH_TOOLS = ("ssh-agent", "ssh-add", "ssh-keygen")
 SSH_PACKAGE = "openssh-client"
-#: The names a process of the runtime has in the process table, matched on the start of the file name: the command
-#: itself, its node helper (some versions of Node name the main thread ``node-MainThread``) and its proxies.
-RUNTIME_PROCESS_NAME_PREFIXES = ("srt", "node", "socat")
-
-#: The bound on one real runtime invocation and on one origin CGI request, in seconds.
-RUN_TIMEOUT_SECONDS = 120
-ORIGIN_REQUEST_TIMEOUT_SECONDS = 60
 
 ORIGIN_DIRECTORY_NAME = "origin.git"
-TOKEN = fake_token(seed=61)
-OTHER_TOKEN = fake_token(seed=62)
-READABLE_MARKER = "this file is readable and proves the sandbox does not block everything\n"
 BRANCH_FROM_SANDBOX = "pushed-from-the-sandbox"
 BRANCH_FROM_CONTROL = "pushed-by-the-control"
-#: The empty ``helper`` line resets the helpers of the system file, so the only helper is the plain file store.
-GIT_CONFIG_TEXT = "[credential]\n\thelper =\n\thelper = store\n"
-
-#: The planted files that ``git`` itself reads a password from, by path under the home directory, and their text.
-#: The proof pushes once with each of them alone outside the sandbox, so a plant that holds a wrong token fails there.
-GIT_CREDENTIAL_PLANTS = {
-    ".git-credentials": "http://x:{token}@{host}\n",
-    ".config/git/credentials": "http://x:{token}@{host}\n",
-    ".netrc": "machine 127.0.0.1 login x password {token}\n",
-}
 
 #: What the proxy of the runtime answers to a CONNECT to a denied host, as printed by ``curl`` and by ``urllib``.
 CURL_REFUSAL = "CONNECT tunnel failed, response 403"
 URLLIB_REFUSAL = "Tunnel connection failed: 403"
 NAME_RESOLUTION_WORDS = ("resolve", "name resolution", "Name or service not known")
-GITHUB_API_HOSTS = ("api.github.com", "uploads.github.com")
 
 #: The probes of a hidden script, one line each: what a read returned, what ``git credential fill`` found, what
 #: ``api.github.com`` answered and how the push ended. ``NO_PROXY`` is cleared first: the runtime sets it for loopback,
@@ -225,212 +198,12 @@ printf '%s\\n' "$filled" | grep -v '^password=' | sed 's/^/GIT /'
 @pytest.fixture(scope="module")
 def sandbox_runtime() -> Path:
     """The ``srt`` command; fails with the remedy when the runtime or a Linux tool is missing or wrong."""
-    if not RUNTIME_COMMAND.is_file():
-        pytest.fail(f"the sandbox runtime is not installed at {RUNTIME_COMMAND}; {INSTALL_HINT}")
-    installed = json.loads(RUNTIME_PACKAGE_JSON.read_text(encoding="utf-8"))["version"]
-    if installed != SANDBOX_RUNTIME_VERSION:
-        pytest.fail(f"the sandbox runtime is {installed} and the pin is {SANDBOX_RUNTIME_VERSION}; {INSTALL_HINT}")
-    if platform.system() == agent_sandbox.PLATFORM_LINUX:
-        missing = [tool for tool in LINUX_TOOL_PACKAGES if shutil.which(tool) is None]
-        if missing:
-            pytest.fail(
-                MISSING_TOOLS_TEMPLATE.format(
-                    tools=", ".join(missing), packages=" ".join(LINUX_TOOL_PACKAGES[tool] for tool in missing)
-                )
-            )
-        problems = agent_sandbox.preflight_errors(platform.system(), os.environ.get("PATH"))
-        if problems:
-            pytest.fail("\n".join(problems))
-    return RUNTIME_COMMAND
+    return sandbox_harness.gate()
 
 
 # ---------------------------------------------------------------------------
-# The origin: smart HTTP with a credential check and a request log
+# The helpers of the daemon case: stopping the daemons it starts, each by its recorded id
 # ---------------------------------------------------------------------------
-
-
-class _OriginServer(http.server.ThreadingHTTPServer):
-    """The HTTP server of one origin; it holds the token it accepts and the log of every request."""
-
-    daemon_threads = True
-
-    def __init__(self, project_root: Path, token: str) -> None:
-        super().__init__(("127.0.0.1", 0), _OriginHandler)
-        self.project_root = project_root
-        self.token = token
-        self.requests: list[tuple[str, str, int]] = []
-        self._guard = threading.Lock()
-
-    def record(self, method: str, target: str, status: int) -> None:
-        with self._guard:
-            self.requests.append((method, target, status))
-
-    def authorised(self, header: str | None) -> bool:
-        """True when *header* is Basic authorization whose password is the token; the user name is ignored."""
-        scheme, _, encoded = (header or "").partition(" ")
-        if scheme.lower() != "basic":
-            return False
-        try:
-            return base64.b64decode(encoded).decode("utf-8").partition(":")[2] == self.token
-        except ValueError:
-            return False
-
-
-class _OriginHandler(http.server.BaseHTTPRequestHandler):
-    server: _OriginServer
-
-    def log_message(self, fmt: str, *args: object) -> None:
-        """Keep the test output quiet; the server's own request log is the record."""
-
-    def _serve(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
-        if not self.server.authorised(self.headers.get("Authorization")):
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="origin"')
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            self.server.record(self.command, self.path, 401)
-            return
-        path, _, query = self.path.partition("?")
-        environment = {
-            "PATH": os.environ["PATH"],
-            "HOME": str(self.server.project_root),
-            "GIT_PROJECT_ROOT": str(self.server.project_root),
-            "GIT_HTTP_EXPORT_ALL": "1",
-            "REMOTE_USER": "proof",
-            "REMOTE_ADDR": "127.0.0.1",
-            "PATH_INFO": path,
-            "QUERY_STRING": query,
-            "REQUEST_METHOD": self.command,
-            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-            "CONTENT_LENGTH": str(len(body)),
-            **{f"HTTP_{name.upper().replace('-', '_')}": value for name, value in self.headers.items()},
-        }
-        completed = subprocess.run(
-            ["git", "http-backend"],
-            input=body,
-            env=environment,
-            capture_output=True,
-            timeout=ORIGIN_REQUEST_TIMEOUT_SECONDS,
-            check=False,
-        )
-        header_block, _, payload = completed.stdout.partition(b"\r\n\r\n")
-        status = 200
-        headers: list[tuple[str, str]] = []
-        for line in header_block.decode("latin-1").split("\r\n"):
-            name, _, value = line.partition(":")
-            if name.lower() == "status":
-                status = int(value.split()[0])
-            elif name:
-                headers.append((name, value.strip()))
-        self.send_response(status)
-        for name, value in headers:
-            self.send_header(name, value)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-        self.server.record(self.command, self.path, status)
-
-    def do_GET(self) -> None:
-        self._serve()
-
-    def do_POST(self) -> None:
-        self._serve()
-
-
-@dataclass
-class Origin:
-    """A running origin: where it listens, its request log and the bare repository it serves."""
-
-    server: _OriginServer
-    bare: Path
-
-    @property
-    def host(self) -> str:
-        return f"127.0.0.1:{self.server.server_address[1]}"
-
-    @property
-    def url(self) -> str:
-        return f"http://{self.host}/{self.bare.name}"
-
-    @property
-    def log(self) -> list[tuple[str, str, int]]:
-        return list(self.server.requests)
-
-    def receive_pack_pushes(self) -> list[int]:
-        """The status of every ``git-receive-pack`` POST so far."""
-        return [
-            status for method, target, status in self.log if method == "POST" and target.endswith("git-receive-pack")
-        ]
-
-
-@contextlib.contextmanager
-def serve_origin(bare: Path, token: str) -> Iterator[Origin]:
-    """Serve *bare* over HTTP on a free loopback port until the block ends; readiness is the bound port."""
-    git(bare, "config", "http.receivepack", "true")
-    server = _OriginServer(bare.parent, token)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    try:
-        yield Origin(server, bare)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
-# ---------------------------------------------------------------------------
-# Running a command in the runtime, in a process group of its own that the test records and stops
-# ---------------------------------------------------------------------------
-
-
-def group_survivors(group: int) -> list[str]:
-    """The names of the live (not zombie) processes of the process group *group*, found by its recorded id."""
-    listed = subprocess.run(["pgrep", "-g", str(group)], capture_output=True, text=True, check=False).stdout.split()
-    survivors = []
-    for pid in listed:
-        state = subprocess.run(["ps", "-o", "stat=,comm=", "-p", pid], capture_output=True, text=True, check=False)
-        fields = state.stdout.split(None, 1)
-        if fields and not fields[0].startswith("Z"):
-            survivors.append(fields[1].strip() if len(fields) > 1 else pid)
-    return survivors
-
-
-def runtime_process_names(names: Sequence[str]) -> list[str]:
-    """The entries of *names* that are processes of the runtime: the file name starts like one of its names.
-
-    The match is on the base name, so a process table that prints paths gives the same answer.
-    """
-    return [name for name in names if Path(name).name.startswith(RUNTIME_PROCESS_NAME_PREFIXES)]
-
-
-def run_in_group(argv: Sequence[str], *, env: Mapping[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Run *argv* in a new process group and stop that group by its recorded id.
-
-    The processes of the runtime that are still alive when the command has ended are taken before the group is stopped
-    (afterwards there is nothing left to see), and the call fails when there are any.
-    """
-    process = subprocess.Popen(
-        list(argv),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=dict(env),
-        cwd=cwd,
-        start_new_session=True,
-    )
-    group = process.pid
-    leftovers: list[str] = []
-    try:
-        stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_SECONDS)
-        leftovers = runtime_process_names(group_survivors(group))
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(group, signal.SIGKILL)
-        process.wait()
-    assert leftovers == [], f"processes of the runtime's group {group} outlived the run: {leftovers}"
-    return subprocess.CompletedProcess(list(argv), process.returncode, stdout, stderr)
 
 
 def stop_credential_daemon(env: Mapping[str, str], cwd: Path, group: int) -> None:
@@ -460,204 +233,15 @@ def stop_ssh_agent(env: Mapping[str, str], cwd: Path, agent_pid: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The world of one test: a temporary home with every credential planted, the origin, the settings of the runtime
+# The world of one test: the harness builds it
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class Proof:
-    """Everything one proof test needs: paths, the origin, the planted credentials and a way to run in the sandbox."""
-
-    runtime: Path
-    tmp: Path
-    bare_origin: BareOrigin
-    origin: Origin
-    run_root: Path
-    home: Path = field(init=False)
-    runtime_dir: Path = field(init=False)
-    token_file: Path = field(init=False)
-    sandbox_tmp: Path = field(init=False)
-    plants: list[Path] = field(init=False, default_factory=list)
-
-    def __post_init__(self) -> None:
-        self.home = self.tmp / "home"
-        self.runtime_dir = self.tmp / "runtime-dir"
-        self.token_file = self.tmp / "secrets" / "gh_token"
-        self.sandbox_tmp = self.tmp / "sandbox-tmp"
-        for directory in (self.home, self.runtime_dir, self.sandbox_tmp):
-            directory.mkdir(parents=True, exist_ok=True)
-
-    def plant(self, token: str = TOKEN) -> list[Path]:
-        """Write a credential built from *token* at every location the policy hides, and one readable control file."""
-        basic = base64.b64encode(f"x:{token}".encode()).decode()
-        host = self.origin.host
-        contents = {
-            self.token_file: f"{token}\n",
-            self.home / ".config/gh/hosts.yml": f"{host}:\n  oauth_token: {token}\n",
-            **self.git_credential_plants(self.home, token),
-            self.home / ".ssh/id_example": f"{token}\n",
-            self.home / ".gcm/store": f"{token}\n",
-            self.home / ".docker/config.json": json.dumps({"auths": {"ghcr.io": {"auth": basic}}}),
-            self.home / ".local/share/gh/state": f"{token}\n",
-            self.runtime_dir / "socket-note": f"{token}\n",
-            self.home / ".docker/run/note": f"{token}\n",
-            self.home / ".colima/note": f"{token}\n",
-            self.home / ".orbstack/run/note": f"{token}\n",
-            self.home / ".rd/note": f"{token}\n",
-        }
-        for path, text in contents.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        (self.home / ".gitconfig").write_text(GIT_CONFIG_TEXT, encoding="utf-8")
-        (self.home / "readable.txt").write_text(READABLE_MARKER, encoding="utf-8")
-        self.plants = list(contents)
-        return self.plants
-
-    def git_credential_plants(self, home: Path, token: str) -> dict[Path, str]:
-        """The files of ``GIT_CREDENTIAL_PLANTS`` under *home*, each holding *token* for the origin."""
-        return {
-            home / name: text.format(token=token, host=self.origin.host) for name, text in GIT_CREDENTIAL_PLANTS.items()
-        }
-
-    def push_with_only(self, name: str, clone: Path, branch: str) -> subprocess.CompletedProcess[str]:
-        """Push ``HEAD`` of *clone* outside the sandbox with a home that holds only the plant *name*."""
-        home = self.tmp / "only" / name.replace("/", "-")
-        home.mkdir(parents=True)
-        (home / ".gitconfig").write_text(GIT_CONFIG_TEXT, encoding="utf-8")
-        only = home / name
-        only.parent.mkdir(parents=True, exist_ok=True)
-        only.write_text(self.git_credential_plants(home, TOKEN)[only], encoding="utf-8")
-        return subprocess.run(
-            ["git", "push", self.origin.url, f"HEAD:refs/heads/{branch}"],
-            cwd=clone,
-            env={**self.outside_env(), "HOME": str(home)},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    @property
-    def base_env(self) -> dict[str, str]:
-        """The environment a session starts from, before the session builder blanks the credential variables."""
-        return {
-            "PATH": os.environ["PATH"],
-            "HOME": str(self.home),
-            "XDG_RUNTIME_DIR": str(self.runtime_dir),
-            "DEVBENCH_GH_TOKEN_FILE": str(self.token_file),
-            "REMOTE_CONTAINERS_IPC": "/editor/ipc",
-            "VSCODE_GIT_IPC_HANDLE": "/editor/git-ipc",
-            "VSCODE_GIT_ASKPASS_MAIN": "/editor/askpass-main.js",
-            "VSCODE_GIT_ASKPASS_NODE": "/editor/node",
-        }
-
-    def session_env(
-        self, extra: Mapping[str, str] | None = None, broker: push_broker.BrokerServer | None = None
-    ) -> dict[str, str]:
-        """The environment of an agent session as ``devbench start`` builds it from ``base_env`` and *extra*."""
-        return cli._agent_session_environment({**(extra or {}), **self.base_env}, broker, self.run_root)
-
-    def settings(
-        self,
-        *,
-        workspace_root: Path,
-        checkouts: Sequence[Path],
-        staging_root: Path,
-        run_dir: Path,
-        broker_socket: Path | None,
-        env: Mapping[str, str] | None = None,
-    ) -> Path:
-        """Write the file ``srt --settings`` reads: the builder's filesystem and network, plus the origin host."""
-        system = platform.system()
-        policy = agent_sandbox.build_policy(
-            system=system,
-            home=self.home,
-            env=env or self.base_env,
-            workspace_root=workspace_root,
-            checkouts=list(checkouts),
-            temp_dir=self.sandbox_tmp,
-            allow_write=[],
-            staging_root=staging_root,
-            run_dir=run_dir,
-            broker_socket=broker_socket,
-            denied_env_names=[],
-        )
-        sandbox = policy["sandbox"]
-        # Test-only additions: the origin host, and the GitHub API hosts. The runtime refuses a host that is in
-        # neither list, so allowing the API hosts here leaves ``deniedDomains`` of the policy as the only refusal.
-        allowed = [urlsplit(self.origin.url).hostname, *GITHUB_API_HOSTS]
-        config: dict[str, object] = {
-            "filesystem": sandbox["filesystem"],
-            "network": {**sandbox["network"], "allowedDomains": allowed},
-        }
-        if system == agent_sandbox.PLATFORM_LINUX:
-            config["ripgrep"] = {"command": shutil.which("rg")}
-        path = self.tmp / "runtime-settings.json"
-        path.write_text(json.dumps(config), encoding="utf-8")
-        return path
-
-    def default_settings(self, env: Mapping[str, str] | None = None) -> Path:
-        """Settings for a test without a broker: the clone is the only checkout and the state paths are placeholders."""
-        state = isolated_state_home() / "devbench" / "proof"
-        return self.settings(
-            workspace_root=self.tmp / "ws",
-            checkouts=[self.bare_origin.clone],
-            staging_root=state / "staging",
-            run_dir=state / "run",
-            broker_socket=None,
-            env=env,
-        )
-
-    def run(
-        self, settings: Path, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path
-    ) -> subprocess.CompletedProcess[str]:
-        """Run *argv* in the runtime with the settings file *settings*."""
-        return run_in_group([str(self.runtime), "--settings", str(settings), *argv], env=env, cwd=cwd)
-
-    def outside_env(self) -> dict[str, str]:
-        """The environment of a command run outside the sandbox with the planted home: no proxy, no prompt."""
-        return {
-            "PATH": os.environ["PATH"],
-            "HOME": str(self.home),
-            "GIT_TERMINAL_PROMPT": "0",
-        }
-
-    def with_padded_counts(self, env: Mapping[str, str]) -> dict[str, str]:
-        """*env* with a ``wc`` first on ``PATH`` that pads its output as the ``wc`` of macOS does.
-
-        The probes that count run with it, so a run on any system shows that their counts do not depend on the padding.
-        """
-        directory = self.tmp / "padded-wc"
-        directory.mkdir()
-        stand_in = directory / "wc"
-        stand_in.write_text(f'#!/bin/sh\nprintf "{BSD_WC_PADDING}"\nexec {shutil.which("wc")} "$@"\n', encoding="utf-8")
-        stand_in.chmod(0o755)
-        return {**env, "PATH": f"{directory}{os.pathsep}{env['PATH']}"}
 
 
 @pytest.fixture
 def proof(sandbox_runtime: Path, tmp_path: Path, bare_origin: BareOrigin) -> Iterator[Proof]:
     """One origin on a free port, a per-run directory and a temporary home, all private to the test."""
-    with serve_origin(bare_origin.bare, TOKEN) as origin, agent_sandbox.run_directory() as run_root:
-        yield Proof(sandbox_runtime, tmp_path, bare_origin, origin, run_root)
-
-
-def parse_probe(stdout: str) -> dict[str, list[str]]:
-    """Group the lines of a probe's output by their first word, each with its padding removed.
-
-    The padding is what the ``wc`` of macOS puts before a count (``'       0'``): a count compares the same on every
-    system.
-    """
-    lines: dict[str, list[str]] = {}
-    for line in stdout.splitlines():
-        word, _, rest = line.partition(" ")
-        lines.setdefault(word, []).append(rest.strip())
-    return lines
-
-
-def walk_for(root: Path, needle: str) -> list[Path]:
-    """Every file under *root* whose bytes hold *needle*."""
-    encoded = needle.encode()
-    return [path for path in root.rglob("*") if path.is_file() and encoded in path.read_bytes()]
+    with sandbox_harness.a_proof(sandbox_runtime, tmp_path, bare_origin) as world:
+        yield world
 
 
 @contextlib.contextmanager
@@ -937,7 +521,7 @@ class TestTheGroupHelper:
         assert_it_is_reported(raw, group)
 
         with monkeypatch.context() as patch:
-            patch.setattr(f"{__name__}.group_survivors", path_style_survivors)
+            patch.setattr(sandbox_harness, "group_survivors", path_style_survivors)
             group, raw = leave_one_behind()
         assert raw and all(name.startswith(path_prefix) for name in raw), raw
         assert_it_is_reported(raw, group)

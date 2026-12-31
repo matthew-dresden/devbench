@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 from devbench.constants import (
     BACKLOG_SUBDIR,
     GITLEAKS_FINDINGS_EXIT_CODE,
+    OPERATOR_GITLEAKS_RULES_SUBPATH,
     SESSION_DEFAULT_NAME,
     SESSION_SESSIONS_BASE_DIR,
     TDD_ENTRY_TEMPLATE,
@@ -27569,6 +27571,10 @@ class TestGitOpsFinalizeSecretScanOutcomes:
         assert "[SECRET_SCAN_BLOCKED] source=staged" in capsys.readouterr().err
 
 
+#: The bound, in seconds, on one subprocess run of ``devbench`` by ``_CliSandbox``.
+_CLI_RUN_TIMEOUT_SECONDS = 120
+
+
 class _CliSandbox:
     """A seeded workspace, a target clone and a ``PATH`` of fake tools for subprocess runs of ``devbench``.
 
@@ -27576,9 +27582,12 @@ class _CliSandbox:
     a fake ``gh`` that answers the two ``gh api`` queries and ``pr list``, optionally a fake
     ``gitleaks`` that prints a chosen version and answers every scan with a canned report (empty unless a
     test gives ``sweep_report`` or ``scan_exit_code``), or a link to the real pinned ``gitleaks`` when ``real_gitleaks``
-    is set, and the ``bwrap`` and ``socat`` shims the Linux sandbox preflight needs (the trial run of ``bwrap`` exits
-    0). ``DEVBENCH_PROJECT_ROOT`` names a small folder, so a sweep never walks the checkout the suite runs from.
-    Nothing touches the network and no real token is read.
+    is set, and the ``bwrap``, ``socat``, ``node`` and ``srt`` shims the Linux sandbox preflight needs (the trial run of
+    ``bwrap`` exits 0, ``node`` reports 20.11.1 and ``srt`` is a link into a package of the pinned runtime).
+    ``DEVBENCH_PROJECT_ROOT`` names a small folder, so a sweep never walks the checkout the suite runs from.
+    Nothing touches the network and no real token is read. ``run_start`` runs the real ``start`` except for three
+    replacements in the child: the Docker proxy, the proof that the sockets are hidden and the list of masked
+    directories (the child's state home is under the system temp directory, which that list holds).
     """
 
     def __init__(
@@ -27594,6 +27603,8 @@ class _CliSandbox:
         bwrap_body: str = "exit 0\n",
         real_gitleaks: bool = False,
         scan_exit_code: int | None = None,
+        node: bool = True,
+        runtime: bool = True,
     ) -> None:
         real_git = shutil.which("git")
         assert real_git is not None
@@ -27653,6 +27664,7 @@ class _CliSandbox:
         if sandbox_tools:
             self._tool("bwrap", bwrap_body)
             self._tool("socat", "exit 0\n")
+            _node_and_runtime_shims(self.bin_dir, node=node, runtime=runtime)
         self.home = tmp_path / "home"
         self.home.mkdir()
         # The devbench checkout the sweep scans is a small folder of the test, not the checkout the suite runs from.
@@ -27686,7 +27698,12 @@ class _CliSandbox:
 
         if system is None:
             return subprocess.run(
-                [sys.executable, "-m", "devbench", "check"], capture_output=True, text=True, env=self.env, check=False
+                [sys.executable, "-m", "devbench", "check"],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                check=False,
+                timeout=_CLI_RUN_TIMEOUT_SECONDS,
             )
         driver = (
             "import platform, sys\n"
@@ -27695,7 +27712,14 @@ class _CliSandbox:
             "sys.argv = ['devbench', 'check']\n"
             "raise SystemExit(main())\n"
         )
-        return subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, env=self.env, check=False)
+        return subprocess.run(
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=False,
+            timeout=_CLI_RUN_TIMEOUT_SECONDS,
+        )
 
     def run_start(self, marker: Path, system: str | None = None) -> subprocess.CompletedProcess[str]:
         """Run ``devbench start`` with the SDK entry point replaced by one that records it was reached.
@@ -27712,11 +27736,22 @@ class _CliSandbox:
             f"    open({str(marker)!r}, 'w').write('reached')\n"
             "    raise SystemExit(97)\n"
             "claude_agent_sdk.query = reached\n"
+            "import devbench.agent_sandbox, devbench.cli\n"
+            "devbench.cli._start_docker_proxy = lambda *args, **kwargs: None\n"
+            "devbench.cli._prove_sockets_hidden = lambda *args, **kwargs: None\n"
+            "devbench.agent_sandbox.mask_roots = lambda *args, **kwargs: []\n"
             "from devbench.cli import main\n"
             "sys.argv = ['devbench', 'start']\n"
             "raise SystemExit(main())\n"
         )
-        return subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, env=self.env, check=False)
+        return subprocess.run(
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=False,
+            timeout=_CLI_RUN_TIMEOUT_SECONDS,
+        )
 
 
 def _pin() -> str:
@@ -28988,6 +29023,13 @@ class TestCmdStartRunsAgentsInTheSandbox:
         _CapturingOptions.instances.clear()
         return isolated_state_home()
 
+    @pytest.fixture(autouse=True)
+    def _home_and_masked_directories_of_the_test(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """The real ``_prepare_agent_sandbox`` makes git's credential cache directories in the home directory and
+        refuses a state directory inside a masked one: give it a home of this test and no masked directory."""
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+
     @pytest.fixture
     def policies(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         """Every policy ``agent_sandbox.build_policy`` returned during the test."""
@@ -29058,14 +29100,14 @@ class TestCmdStartRunsAgentsInTheSandbox:
     def test_the_policy_that_start_builds_cannot_be_switched_off(
         self, tmp_path: Path, policies: list[dict[str, Any]]
     ) -> None:
-        self._start(tmp_path, self._sdk(self._one_message))
+        self._start(tmp_path, self._sdk(self._one_message), system="Linux")
 
         sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
         assert sandbox["enabled"] is True
         assert sandbox["failIfUnavailable"] is True
         assert sandbox["allowUnsandboxedCommands"] is False
         assert sandbox["excludedCommands"] == []
-        assert sandbox["network"]["deniedDomains"] == ["api.github.com", "uploads.github.com"]
+        assert sandbox["network"]["deniedDomains"] == ["api.github.com", "uploads.github.com", "localhost", "127.0.0.1"]
 
     def test_on_macos_the_policy_lists_the_broker_socket_and_the_docker_socket_of_the_run_directory(
         self, tmp_path: Path
@@ -29092,7 +29134,9 @@ class TestCmdStartRunsAgentsInTheSandbox:
         kwargs = _CapturingOptions.instances[0].kwargs
         sandbox = json.loads(kwargs["settings"])["sandbox"]
         assert "DEVBENCH_BROKER_SOCKET" not in kwargs["env"]
-        assert sandbox["network"]["allowUnixSockets"] == []
+        assert sandbox["network"]["allowUnixSockets"] == [
+            str(push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT))
+        ]
         assert sandbox["enabled"] is True
         assert sandbox["failIfUnavailable"] is True
 
@@ -29364,7 +29408,8 @@ class TestCmdStartRunsAgentsInTheSandbox:
 
 
 def _sandbox_tool_shims(directory: Path) -> Path:
-    """A ``PATH`` folder holding ``bwrap`` and ``socat`` shims that exit 0, for the Linux sandbox preflight."""
+    """A ``PATH`` folder holding ``bwrap`` and ``socat`` shims that exit 0, a ``node`` shim and an ``srt`` link into a
+    package of the pinned runtime, for the Linux sandbox preflight."""
     import stat
 
     directory.mkdir()
@@ -29372,6 +29417,7 @@ def _sandbox_tool_shims(directory: Path) -> Path:
         shim = directory / tool
         shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    _node_and_runtime_shims(directory)
     return directory
 
 
@@ -29401,9 +29447,11 @@ class TestAgentSandboxPreflight:
         with patch.object(cli.platform, "system", return_value="Linux"):
             errors = cli._sandbox_preflight_errors()
 
-        assert len(errors) == 2
+        assert len(errors) == 4
         assert errors[0].startswith("agent sessions need bwrap on Linux and it is not on PATH. Install it with: ")
         assert errors[1].startswith("agent sessions need socat on Linux and it is not on PATH. Install it with: ")
+        assert errors[2].startswith("agent sessions need node 20.11 or later on Linux and it is not on PATH. ")
+        assert errors[3].startswith("agent sessions need srt, the launcher of sandbox runtime 0.0.69, on Linux")
 
     def test_on_linux_with_both_tools_and_a_working_trial_there_is_no_message(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -30217,3 +30265,1364 @@ class TestEmitPrBotFeedbackCarriesTheCommentId:
         assert payload["unresolved_comments"] == [
             {"id": 555, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"}
         ]
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-17: Docker for agent sessions, and the proof that the sandbox hides the operator's sockets
+# ---------------------------------------------------------------------------
+
+
+def _node_and_runtime_shims(directory: Path, *, node: bool = True, runtime: bool = True) -> None:
+    """Put a ``node`` shim that reports 20.11.1 and an ``srt`` link into a package of the pinned runtime on ``PATH``.
+
+    The package sits beside *directory*, as an npm global install lays it out: the link in ``directory`` points at a
+    launcher inside the package, and the package file names the pinned version.
+    """
+    import stat
+
+    from devbench.constants import SANDBOX_RUNTIME_PACKAGE_NAME, SANDBOX_RUNTIME_VERSION
+
+    def executable(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    if node:
+        executable(directory / "node", 'if [ "$1" = "--version" ]; then echo v20.11.1; fi\nexit 0\n')
+    if runtime:
+        package = directory.parent / "srt-package"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": SANDBOX_RUNTIME_PACKAGE_NAME, "version": SANDBOX_RUNTIME_VERSION}), encoding="utf-8"
+        )
+        executable(package / "bin" / "srt", "exit 0\n")
+        (directory / "srt").symlink_to(package / "bin" / "srt")
+
+
+class _StartHarness:
+    """The in-process ``start`` that the Docker and canary tests share: a captured SDK, the real policy and nothing of
+    the operator's home, mask roots or scanner."""
+
+    @staticmethod
+    def sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    async def one_message(**_kwargs: Any) -> Any:
+        yield types.SimpleNamespace(result="")
+
+    @staticmethod
+    def start(tmp_path: Path, sdk: Any, *argv: str, system: str | None = None, drive: Any = None) -> int:
+        import sys
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"claude_agent_sdk": sdk}))
+            stack.enter_context(patch("devbench.cli.WORKSPACE_ROOT", tmp_path))
+            stack.enter_context(
+                patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, []))
+            )
+            if system is not None:
+                stack.enter_context(patch.object(cli.platform, "system", return_value=system))
+            if drive is not None:
+                stack.enter_context(patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=drive))
+            return cli.cmd_start(*argv)
+
+
+class TestTheSandboxPreflightHoldsThePrerequisites:
+    """``_sandbox_preflight_errors`` is the earlier unit's messages and then the messages about Node.js and the
+    sandbox runtime."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    def test_the_two_parts_are_asked_about_this_platform_and_path_and_joined_in_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[tuple[str, str, str | None]] = []
+
+        def sandbox_part(system: str, path: str | None) -> list[str]:
+            asked.append(("sandbox", system, path))
+            return ["first"]
+
+        def prerequisite_part(system: str, path: str | None) -> list[str]:
+            asked.append(("prerequisites", system, path))
+            return ["second", "third"]
+
+        monkeypatch.setattr(agent_sandbox, "preflight_errors", sandbox_part)
+        monkeypatch.setattr(cli.sandbox_canary, "prerequisite_errors", prerequisite_part)
+        monkeypatch.setenv("PATH", "/some/bin")
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == ["first", "second", "third"]
+        assert asked == [("sandbox", "Linux", "/some/bin"), ("prerequisites", "Linux", "/some/bin")]
+
+    def test_on_linux_with_nothing_on_the_path_all_four_tools_are_named_in_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert [error.split(" on Linux")[0] for error in errors] == [
+            "agent sessions need bwrap",
+            "agent sessions need socat",
+            "agent sessions need node 20.11 or later",
+            "agent sessions need srt, the launcher of sandbox runtime 0.0.69,",
+        ]
+
+    def test_on_macos_nothing_is_asked_of_node_or_the_runtime(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PATH", "")
+
+        with patch.object(cli.platform, "system", return_value="Darwin"):
+            assert cli._sandbox_preflight_errors() == []
+
+
+class TestThePrerequisitesInTheSubprocess:
+    """``devbench check`` and ``devbench start`` print the Node.js and runtime messages and refuse before anything
+    starts. Run against a curated ``PATH`` whose shims stand in for the tools."""
+
+    NODE = "agent sessions need node 20.11 or later on Linux and it is not on PATH."
+    RUNTIME = "agent sessions need srt, the launcher of sandbox runtime 0.0.69, on Linux and it is not on PATH."
+
+    @pytest.mark.parametrize(
+        ("node", "runtime", "named", "absent"),
+        [
+            pytest.param(False, True, "NODE", "RUNTIME", id="no-node"),
+            pytest.param(True, False, "RUNTIME", "NODE", id="no-runtime"),
+        ],
+    )
+    def test_check_names_the_missing_tool_and_only_that_one(
+        self, tmp_path: Path, node: bool, runtime: bool, named: str, absent: str
+    ) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=node, runtime=runtime).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {getattr(self, named)}" in result.stdout
+        assert getattr(self, absent) not in result.stdout
+
+    def test_check_names_both_when_both_are_missing_node_first(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=False, runtime=False).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stdout.index(self.NODE) < result.stdout.index(self.RUNTIME)
+
+    def test_start_names_the_missing_tool_and_exits_1_before_the_broker_serves_and_the_sdk_is_reached(
+        self, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), runtime=False)
+
+        result = sandbox.run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.RUNTIME}" in result.stderr
+        assert not marker.exists()
+        assert not list(Path(sandbox.env["XDG_STATE_HOME"]).rglob("*.sock"))
+        assert "[BROKER_STARTED]" not in result.stderr
+
+    def test_a_node_that_is_too_old_is_named_with_the_version_found(self, tmp_path: Path) -> None:
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin())
+        (sandbox.bin_dir / "node").write_text("#!/bin/sh\necho v18.19.1\n", encoding="utf-8")
+
+        result = sandbox.run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "agent sessions need node 20.11 or later on Linux and the node on PATH is v18.19.1." in result.stdout
+
+    def test_the_prerequisites_are_checked_under_local_only_too(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, node=False)
+
+        checked = sandbox.run_check("Linux")
+        started = sandbox.run_start(marker, "Linux")
+
+        assert checked.returncode == started.returncode == 1, checked.stdout + started.stderr
+        assert f"ERROR: {self.NODE}" in checked.stdout
+        assert f"ERROR: {self.NODE}" in started.stderr
+        assert not marker.exists()
+
+    def test_on_macos_neither_is_needed(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=False, runtime=False, sandbox_tools=False)
+
+        checked = sandbox.run_check("Darwin")
+        started = sandbox.run_start(marker, "Darwin")
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+
+    def test_a_socket_that_exists_and_an_ssh_agent_variable_are_no_reason_to_refuse(self, tmp_path: Path) -> None:
+        import socket as socket_module
+
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin())
+        listener = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        agent = Path(sandbox.env["HOME"]) / "a"
+        listener.bind(str(agent))
+        sandbox.env["SSH_AUTH_SOCK"] = str(agent)
+        try:
+            checked = sandbox.run_check("Linux")
+            started = sandbox.run_start(marker, "Linux")
+        finally:
+            listener.close()
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "ERROR" not in checked.stdout + started.stderr
+        assert "agent sandbox did not hide" not in started.stderr
+
+
+class TestTheSessionEnvironmentNamesDocker:
+    """Given the proxy's socket, the environment of an agent session points Docker at it and gives it a private temp
+    directory; without one it is the environment of the sandbox unit."""
+
+    SOCKET = Path("/state/devbench/run/abc/docker.sock")
+
+    def test_the_proxy_socket_the_per_run_tmp_and_the_emptied_selectors_are_added(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"A": "1"}, None, tmp_path, docker_socket=self.SOCKET)
+
+        assert env == {
+            "A": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+            "DOCKER_HOST": f"unix://{self.SOCKET}",
+            "DOCKER_CONTEXT": "",
+            "BUILDX_BUILDER": "",
+            "TMPDIR": str(tmp_path / "tmp"),
+            "CLAUDE_CODE_TMPDIR": str(tmp_path / "tmp"),
+        }
+
+    def test_without_a_socket_the_environment_is_what_it_was(self, tmp_path: Path) -> None:
+        base = {"A": "1", "VIRTUAL_ENV": "/v", "DOCKER_HOST": "tcp://operator.invalid:2375"}
+
+        plain = cli._agent_session_environment(base, None, tmp_path)
+
+        assert plain == cli._agent_session_environment(base, None, tmp_path, docker_socket=None)
+        assert plain == {
+            "A": "1",
+            "VIRTUAL_ENV": "",
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+        }
+
+    def test_an_operators_docker_variables_and_temp_directory_are_replaced(self, tmp_path: Path) -> None:
+        base = {
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "DOCKER_CONTEXT": "operator",
+            "BUILDX_BUILDER": "operator",
+            "TMPDIR": "/operator/tmp",
+            "CLAUDE_CODE_TMPDIR": "/operator/tmp",
+        }
+
+        env = cli._agent_session_environment(base, None, tmp_path, docker_socket=self.SOCKET)
+
+        assert env["DOCKER_HOST"] == f"unix://{self.SOCKET}"
+        assert (env["DOCKER_CONTEXT"], env["BUILDX_BUILDER"]) == ("", "")
+        assert env["TMPDIR"] == env["CLAUDE_CODE_TMPDIR"] == str(tmp_path / "tmp")
+
+    def test_the_broker_variables_are_kept_next_to_the_docker_ones(self, tmp_path: Path) -> None:
+        server = TestAgentSessionEnvironment._server(tmp_path)
+
+        env = cli._agent_session_environment({}, server, tmp_path, docker_socket=self.SOCKET)
+
+        assert {**server.environment}.items() <= env.items()
+        assert env["DOCKER_HOST"] == f"unix://{self.SOCKET}"
+
+
+class _StartDockerProxyRig:
+    """What ``cli._start_docker_proxy`` needs: a run directory, an exit stack, a workspace and a home."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.workspace = tmp_path / "ws"
+        self.workspace.mkdir()
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        self.run_root = tmp_path / "devbench-run-abc123"
+        (self.run_root / "docker-config").mkdir(parents=True)
+        (self.run_root / "tmp").mkdir()
+        self.stack = contextlib.ExitStack()
+        self.asked: list[Path] = []
+        self.answering: set[Path] = set()
+        self.probes: list[dict[str, Any]] = []
+        self.probe_sees: list[tuple[bool, str | None]] = []
+        monkeypatch.setenv("HOME", str(self.home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run-user"))
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", self.workspace)
+        monkeypatch.setattr("devbench.docker_probe.ping_daemon", self._ping)
+        monkeypatch.setattr("devbench.docker_probe.run_startup_probe", self._probe)
+
+    def _ping(self, socket_file: Path) -> bool:
+        self.asked.append(socket_file)
+        return socket_file in self.answering
+
+    def _probe(self, proxy: Any, **kwargs: Any) -> None:
+        self.probes.append({"proxy": proxy, **kwargs})
+        self.probe_sees.append((proxy.socket.is_socket(), proxy.unavailable))
+
+    def start(self, session: str = "default") -> Any:
+        return cli._start_docker_proxy(session, self.run_root, self.stack)
+
+
+class TestStartDockerProxy:
+    """``_start_docker_proxy`` finds the daemon, starts the proxy on the run's exit stack and proves it."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_docker_proxy(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture
+    def rig(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_StartDockerProxyRig]:
+        rig = _StartDockerProxyRig(tmp_path, monkeypatch)
+        monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+        yield rig
+        rig.stack.close()
+
+    def test_on_linux_the_candidates_are_the_runtime_directory_socket_then_the_system_socket_in_that_order(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        rig.start()
+
+        assert rig.asked == [tmp_path / "run-user" / "docker.sock", Path("/var/run/docker.sock")]
+
+    def test_on_linux_an_unset_runtime_directory_drops_its_candidate(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR")
+
+        rig.start()
+
+        assert rig.asked == [Path("/var/run/docker.sock")]
+
+    def test_on_macos_the_candidates_are_the_four_desktop_sockets_under_the_home_in_order(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+
+        rig.start()
+
+        assert rig.asked == [
+            rig.home / ".docker/run/docker.sock",
+            rig.home / ".colima/default/docker.sock",
+            rig.home / ".orbstack/run/docker.sock",
+            rig.home / ".rd/docker.sock",
+        ]
+
+    def test_the_first_candidate_that_answers_is_the_daemon_and_later_ones_are_not_asked(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock", Path("/var/run/docker.sock")}
+
+        proxy = rig.start()
+
+        assert rig.asked == [tmp_path / "run-user" / "docker.sock"]
+        assert proxy.upstream == tmp_path / "run-user" / "docker.sock"
+        assert proxy.unavailable is None
+
+    def test_a_configured_socket_is_the_only_one_asked_and_is_never_replaced_by_a_default(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+        rig.answering = {Path("/var/run/docker.sock")}
+
+        proxy = rig.start()
+
+        assert rig.asked == [Path("/dev/ctr.sock")]
+        assert proxy.upstream is None
+        assert proxy.unavailable is not None
+        assert "the configured socket /dev/ctr.sock did not answer" in proxy.unavailable
+
+    def test_when_no_daemon_answers_the_proxy_answers_503_with_the_reason_and_no_probe_runs(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        proxy = rig.start()
+
+        run_user = tmp_path / "run-user" / "docker.sock"
+        assert proxy.unavailable == (
+            "[DOCKER_UNAVAILABLE] Docker is not available to agent sessions: no Docker daemon answered on "
+            f"{run_user}, /var/run/docker.sock. See docs/zero-to-ready.md, Docker for agents."
+        )
+        assert proxy.socket.is_socket()
+        assert rig.probes == []
+
+    def test_the_probe_runs_once_after_the_proxy_listens_with_the_workspace_the_run_config_and_the_environment(
+        self, rig: _StartDockerProxyRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock"}
+        link = tmp_path / "workspace-link"
+        link.symlink_to(rig.workspace)
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", link)
+
+        proxy = rig.start()
+
+        assert len(rig.probes) == 1
+        probe = rig.probes[0]
+        assert probe["proxy"] is proxy
+        assert probe["workspace_root"] == rig.workspace.resolve()
+        assert probe["workspace_root"] != link
+        assert probe["docker_config"] == rig.run_root / "docker-config"
+        assert probe["environ"] is os.environ
+        assert set(probe) == {"proxy", "workspace_root", "docker_config", "environ"}
+        assert rig.probe_sees == [(True, None)]
+
+    def test_a_probe_that_switches_docker_off_leaves_the_proxy_up_and_start_going(
+        self, rig: _StartDockerProxyRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock"}
+        monkeypatch.setattr(
+            "devbench.docker_probe.run_startup_probe", lambda proxy, **_kwargs: proxy.disable("the probe said no")
+        )
+
+        proxy = rig.start()
+
+        assert proxy.unavailable == "the probe said no"
+        assert proxy.socket.is_socket()
+
+    def test_the_proxy_listens_in_the_run_directory_of_the_broker_under_the_session_name(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        default = rig.start()
+        named_stack = contextlib.ExitStack()
+        try:
+            named = cli._start_docker_proxy("x", rig.run_root, named_stack)
+            state = push_broker.state_home()
+            assert default.socket == push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT)
+            assert named.socket == push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT, "x")
+            assert default.socket.name == "docker.sock"
+            assert named.socket.name != "docker.sock"
+            assert default.socket.parent == named.socket.parent
+        finally:
+            named_stack.close()
+
+    def test_every_object_is_labelled_with_the_run_id(self, rig: _StartDockerProxyRig) -> None:
+        proxy = rig.start()
+
+        assert proxy.session == "abc123"
+        assert proxy.session == agent_sandbox.run_id(rig.run_root)
+
+    def test_the_mounts_are_the_workspace_the_checkouts_the_run_tmp_and_the_operators_additions(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(
+                cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig(None, ("/opt/fixtures", "/opt/more"))
+            ),
+        )
+        checkouts = [
+            cli.get_repo_local_path(repo, cli.RUNTIME_CONFIG, cli.WORKSPACE_ROOT).resolve()
+            for repo in cli.RUNTIME_CONFIG.repos
+        ]
+
+        mounts = rig.start().context.mounts
+
+        assert mounts.roots == (
+            rig.workspace.resolve(),
+            *checkouts,
+            (rig.run_root / "tmp").resolve(),
+            Path("/opt/fixtures"),
+            Path("/opt/more"),
+        )
+
+    def test_the_default_mounts_hold_no_operator_addition_and_no_default_hides_the_run_tmp(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        mounts = rig.start().context.mounts
+
+        assert (rig.run_root / "tmp").resolve() in mounts.roots
+        assert all(not str(root).startswith("/opt") for root in mounts.roots)
+
+    def test_the_hidden_locations_are_the_policys_hidden_list_and_the_docker_extras(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+
+        mounts = rig.start().context.mounts
+
+        expected = [
+            *agent_sandbox.hidden_read_paths(rig.home, os.environ),
+            *agent_sandbox.docker_hidden_paths(rig.home, "/dev/ctr.sock"),
+        ]
+        assert list(mounts.deny_read) == expected
+        assert Path("/dev/ctr.sock") in mounts.deny_read
+        assert rig.home / ".docker" / "desktop" in mounts.deny_read
+
+    def test_the_write_protected_locations_are_those_of_the_policys_deny_write_list(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        mounts = rig.start().context.mounts
+
+        state = push_broker.state_home()
+        assert list(mounts.deny_write) == [
+            push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            rig.workspace.resolve() / OPERATOR_GITLEAKS_RULES_SUBPATH,
+            *agent_sandbox.git_config_files(rig.home, os.environ),
+        ]
+
+    @pytest.mark.parametrize(("system", "ignores_case"), [("Linux", False), ("Darwin", True)])
+    def test_paths_compare_without_letter_case_on_macos_only(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch, system: str, ignores_case: bool
+    ) -> None:
+        monkeypatch.setattr(cli.platform, "system", lambda: system)
+
+        assert rig.start().context.mounts.ignore_case is ignores_case
+
+    def test_the_proxy_stops_and_its_socket_goes_with_the_exit_stack(self, rig: _StartDockerProxyRig) -> None:
+        proxy = rig.start()
+        assert proxy.socket.is_socket()
+
+        rig.stack.close()
+
+        assert not proxy.socket.exists()
+
+    def test_a_socket_that_cannot_be_bound_exits_1_names_the_reason_and_logs_the_start_tag(
+        self,
+        rig: _StartDockerProxyRig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def cannot_bind(self: Any) -> None:
+            raise RuntimeError("cannot prepare the Docker proxy run directory /x: denied")
+
+        monkeypatch.setattr("devbench.docker_proxy.DockerProxy.start", cannot_bind)
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            rig.start()
+
+        reason = "cannot prepare the Docker proxy run directory /x: denied"
+        assert raised.value.code == 1
+        assert f"[DOCKER_PROXY_START_FAILED] {reason}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: the Docker proxy could not start: {reason}\n"
+        assert rig.probes == []
+
+    def test_a_relative_state_home_fails_the_same_way(
+        self,
+        rig: _StartDockerProxyRig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            rig.start()
+
+        assert raised.value.code == 1
+        assert "[DOCKER_PROXY_START_FAILED] XDG_STATE_HOME must be an absolute path" in caplog.text
+        assert (
+            "ERROR: the Docker proxy could not start: XDG_STATE_HOME must be an absolute path"
+            in capsys.readouterr().err
+        )
+
+
+class TestCmdStartRunsTheDockerProxy:
+    """``cmd_start`` starts the proxy on the run's exit stack after the broker and the run directory and before the
+    policy, the proof of the sockets and the SDK, and stops it on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> Path:
+        """Override tests/conftest.py by name: the real ``_prepare_agent_sandbox`` builds the real policy against a
+        home of this test and no masked directory, with the preflight and the sweep neutral and the token set."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @pytest.fixture
+    def events(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """What ``start`` did, in order: the broker, the run directory, its tmp, the proxy, the policy, the proof."""
+        happened: list[str] = []
+        real_broker, real_prepare = cli._start_broker, cli._prepare_agent_sandbox
+        real_run_directory, real_tmp = agent_sandbox.run_directory, agent_sandbox.ensure_tmp_directory
+
+        def broker(session_name: str, stack: Any) -> Any:
+            happened.append("broker")
+            return real_broker(session_name, stack)
+
+        @contextlib.contextmanager
+        def run_directory() -> Iterator[Path]:
+            with real_run_directory() as root:
+                happened.append("run-directory")
+                yield root
+
+        def tmp(run_root: Path) -> Path:
+            happened.append("tmp")
+            return real_tmp(run_root)
+
+        def proxy(session_name: str, run_root: Path, stack: Any) -> None:
+            happened.append(f"proxy-start session={session_name} tmp={(run_root / 'tmp').is_dir()}")
+            stack.callback(happened.append, "proxy-stop")
+
+        def prepare(broker_server: Any, run_root: Path) -> Any:
+            happened.append("policy")
+            return real_prepare(broker_server, run_root)
+
+        def proof(sandbox_run: Any) -> None:
+            happened.append("proof")
+
+        monkeypatch.setattr(cli, "_start_broker", broker)
+        monkeypatch.setattr(agent_sandbox, "run_directory", run_directory)
+        monkeypatch.setattr(agent_sandbox, "ensure_tmp_directory", tmp)
+        monkeypatch.setattr(cli, "_start_docker_proxy", proxy)
+        monkeypatch.setattr(cli, "_prepare_agent_sandbox", prepare)
+        monkeypatch.setattr(cli, "_prove_sockets_hidden", proof)
+        return happened
+
+    @staticmethod
+    def _sdk(events: list[str]) -> Any:
+        async def mock_query(**_kwargs: Any) -> Any:
+            events.append("sdk")
+            yield types.SimpleNamespace(result="")
+
+        return _StartHarness.sdk(mock_query)
+
+    def test_the_order_is_broker_run_directory_tmp_proxy_policy_proof_sdk_and_the_proxy_stops_last(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        assert _StartHarness.start(tmp_path, self._sdk(events)) == 0
+
+        assert events == [
+            "broker",
+            "run-directory",
+            "tmp",
+            "proxy-start session=default tmp=True",
+            "policy",
+            "proof",
+            "sdk",
+            "proxy-stop",
+        ]
+
+    def test_a_named_session_hands_its_name_to_the_proxy(self, tmp_path: Path, events: list[str]) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), "--name", "x")
+
+        assert "proxy-start session=x tmp=True" in events
+
+    @pytest.mark.parametrize("how", ["normal", "the-run-raises", "the-policy-is-refused", "the-proof-refuses"])
+    def test_the_proxy_stops_on_every_exit_path(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch, how: str
+    ) -> None:
+        def explode(_run: Any, _name: str) -> Any:
+            raise ValueError("the run failed")
+
+        def refuse(*_args: Any) -> Any:
+            raise SystemExit(1)
+
+        if how == "the-policy-is-refused":
+            monkeypatch.setattr(cli, "_prepare_agent_sandbox", refuse)
+        if how == "the-proof-refuses":
+            monkeypatch.setattr(cli, "_prove_sockets_hidden", refuse)
+
+        if how == "normal":
+            _StartHarness.start(tmp_path, self._sdk(events))
+        else:
+            raised = ValueError if how == "the-run-raises" else SystemExit
+            with pytest.raises(raised):
+                _StartHarness.start(tmp_path, self._sdk(events), drive=explode if how == "the-run-raises" else None)
+
+        assert events.count("proxy-stop") == 1
+        assert events[-1] == "proxy-stop"
+
+    def test_a_broker_that_cannot_start_never_starts_the_proxy(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+
+        with pytest.raises(SystemExit) as raised:
+            _StartHarness.start(tmp_path, self._sdk(events))
+
+        assert raised.value.code == 1
+        assert events == ["broker"]
+
+    def test_under_local_only_no_broker_variables_exist_and_the_proxy_still_starts(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert "DEVBENCH_BROKER_SOCKET" not in env
+        assert "proxy-start session=default tmp=True" in events
+        assert env["DOCKER_HOST"].startswith("unix://")
+
+    def test_under_local_only_on_macos_the_policy_lists_only_the_docker_socket(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        assert json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"] == [str(socket)]
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+
+    def test_a_quota_resume_starts_one_proxy_builds_one_policy_and_proves_the_sockets_once(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        def two_sessions(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+            asyncio.run(run())
+            return cli._OrchestrateLoopResult(terminal_rc=None, stop_reason="clean", quota_drain_requested=False)
+
+        _StartHarness.start(tmp_path, self._sdk(events), drive=two_sessions)
+
+        assert events.count("policy") == events.count("proof") == 1
+        assert sum(event.startswith("proxy-start") for event in events) == 1
+        assert events.count("sdk") == 2
+
+    def test_the_per_run_tmp_directory_exists_while_the_sdk_runs_is_the_temp_directory_and_is_gone_after(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[tuple[bool, str, str, int]] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            env = kwargs["options"].kwargs["env"]
+            tmp = Path(env["TMPDIR"])
+            seen.append((tmp.is_dir(), env["TMPDIR"], env["CLAUDE_CODE_TMPDIR"], tmp.stat().st_mode & 0o777))
+            yield types.SimpleNamespace(result="")
+
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        _StartHarness.start(tmp_path, _StartHarness.sdk(mock_query))
+
+        assert len(roots) == 1
+        assert seen == [(True, str(roots[0] / "tmp"), str(roots[0] / "tmp"), 0o700)]
+        assert not roots[0].exists()
+
+    def test_the_session_environment_names_the_socket_the_policy_lists_for_the_run(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        listed = json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"]
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+        assert str(socket) in listed
+
+    def test_a_named_session_gets_a_docker_socket_of_its_own_in_the_environment_and_the_policy(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), "--name", "x", system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT, "x")
+        assert socket.name != "docker.sock"
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+        assert str(socket) in json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"]
+
+    def test_the_policy_hides_the_configured_daemon_socket_and_docker_desktop_on_linux(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        with patch.object(cli.RUNTIME_CONFIG, "agent_docker", AgentDockerConfig("/dev/ctr.sock")):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Linux")
+
+        filesystem = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]["filesystem"]
+        assert "/dev/ctr.sock" in filesystem["denyRead"]
+        assert str(tmp_path / "home" / ".docker" / "desktop") in filesystem["denyRead"]
+
+    def test_the_policy_gets_the_run_directory_in_place_of_the_system_temp_directory_on_linux(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        _StartHarness.start(tmp_path, self._sdk(events), system="Linux")
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        allowed = sandbox["filesystem"]["allowWrite"]
+        assert str(roots[0] / "tmp") in allowed
+        assert str(roots[0] / "docker-config") in allowed
+        assert sandbox["network"]["deniedDomains"][-2:] == ["localhost", "127.0.0.1"]
+
+
+class TestThePolicyPreparationHidesWhatTheCanaryProves:
+    """``_prepare_agent_sandbox`` makes git's credential cache directories, refuses a state directory inside a masked
+    one and hands the proof its roots."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture
+    def home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path / "ws")
+        (tmp_path / "ws").mkdir()
+        return home
+
+    @pytest.fixture
+    def run_root(self, tmp_path: Path) -> Path:
+        root = tmp_path / "devbench-run-abc123"
+        (root / "docker-config").mkdir(parents=True)
+        (root / "tmp").mkdir()
+        return root
+
+    def test_with_two_arguments_it_returns_a_run_with_the_socket_and_the_roots_of_the_proof(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        masked = tmp_path / "masked"
+        masked.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        assert sandbox_run.run_root == run_root
+        assert sandbox_run.docker_socket == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT
+        )
+        assert sandbox_run.canary_roots == (masked, home / ".cache" / "git" / "credential")
+        assert json.loads(sandbox_run.settings)["sandbox"]["enabled"] is True
+
+    def test_the_run_is_constructible_with_two_arguments_and_the_new_fields_default_to_nothing(self) -> None:
+        run = cli._AgentSandboxRun("{}", Path("/run"))
+
+        assert (run.docker_socket, run.canary_roots) == (None, ())
+
+    def test_both_credential_cache_directories_are_made_owner_only_and_are_roots_of_the_proof(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "xdg-cache"
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        first, second = home / ".cache" / "git" / "credential", cache / "git" / "credential"
+        assert sandbox_run.canary_roots == (first, second)
+        for directory in (first, second):
+            assert directory.is_dir()
+            assert directory.stat().st_mode & 0o777 == 0o700
+
+    def test_they_are_made_before_the_policy_is_built_with_the_home_and_the_environment(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        order: list[str] = []
+        real_ensure, real_build = agent_sandbox.ensure_credential_cache_directories, agent_sandbox.build_policy
+
+        def ensure(given_home: Path, env: Any) -> list[Path]:
+            order.append("directories")
+            assert (given_home, env) == (home, os.environ)
+            return real_ensure(given_home, env)
+
+        def build(**kwargs: Any) -> dict[str, Any]:
+            order.append("policy")
+            return real_build(**kwargs)
+
+        monkeypatch.setattr(agent_sandbox, "ensure_credential_cache_directories", ensure)
+        monkeypatch.setattr(agent_sandbox, "build_policy", build)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        assert order == ["directories", "policy"]
+
+    def test_a_credential_directory_that_cannot_be_made_exits_1_names_the_reason_and_builds_no_policy(
+        self,
+        home: Path,
+        run_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocker = home / ".cache" / "git" / "credential"
+        blocker.parent.mkdir(parents=True)
+        blocker.write_text("a file", encoding="utf-8")
+        monkeypatch.setattr(
+            agent_sandbox, "build_policy", lambda **_kwargs: pytest.fail("a policy was built after the refusal")
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            cli._prepare_agent_sandbox(None, run_root)
+
+        reason = (
+            f"{blocker} exists and is not a directory, so git's credential cache cannot be hidden there. Move it away."
+        )
+        assert raised.value.code == 1
+        assert f"[AGENT_SANDBOX] start refused: {reason}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {reason}\n"
+
+    def test_a_state_directory_inside_a_masked_directory_is_refused_with_the_state_and_the_root(
+        self,
+        home: Path,
+        run_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        state = isolated_state_home() / "devbench"
+        root = isolated_state_home().parent
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [root])
+        monkeypatch.setattr(
+            agent_sandbox, "build_policy", lambda **_kwargs: pytest.fail("a policy was built after the refusal")
+        )
+        message = (
+            f"the state directory ({state}) is inside a directory that devbench hides from agent commands ({root}), "
+            "so agent commands could not reach the broker or the Docker proxy. Set XDG_STATE_HOME to a directory "
+            "outside it."
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            cli._prepare_agent_sandbox(None, run_root)
+
+        assert raised.value.code == 1
+        assert f"[AGENT_SANDBOX] start refused: {message}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {message}\n"
+
+    def test_a_state_directory_outside_the_masked_directories_is_accepted(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [elsewhere])
+
+        assert cli._prepare_agent_sandbox(None, run_root).run_root == run_root
+
+    def test_the_masked_directories_are_asked_for_with_the_environment_and_the_user_id(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[tuple[object, int]] = []
+
+        def roots(environ: Any, euid: int, *, system: str | None = None) -> list[Path]:
+            asked.append((environ, euid))
+            return []
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        assert asked == [(os.environ, os.geteuid())]
+
+    def test_the_policy_is_built_with_the_four_product_inputs(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        masked = tmp_path / "masked"
+        masked.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+        built: list[dict[str, Any]] = []
+        real = agent_sandbox.build_policy
+
+        def recording(**kwargs: Any) -> dict[str, Any]:
+            built.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(agent_sandbox, "build_policy", recording)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        kwargs = built[0]
+        assert kwargs["run_root"] == run_root
+        assert kwargs["mask_roots"] == [masked]
+        assert kwargs["docker_socket"] == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT
+        )
+        assert kwargs["extra_deny_read"] == agent_sandbox.docker_hidden_paths(home, "/dev/ctr.sock")
+
+    def test_the_session_name_of_the_environment_names_the_docker_socket(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DEVBENCH_SESSION_NAME", "x")
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        assert sandbox_run.docker_socket == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT, "x"
+        )
+
+
+class TestProvingThatTheSocketsAreHidden:
+    """``_prove_sockets_hidden`` runs the canary once, on Linux, after the policy and before the SDK, and refuses a
+    start in which a socket is reachable or the proof could not run."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_socket_proof(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> None:
+        """Override tests/conftest.py by name: the real policy, against a home of this test and no masked directory."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+
+    @pytest.fixture
+    def proof(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        """Scripts ``locate_runtime`` and ``prove_hidden``; ``located`` and ``proved`` record the calls."""
+        from devbench import sandbox_canary
+
+        state: dict[str, Any] = {
+            "located": [],
+            "proved": [],
+            "reached": [],
+            "locate_raises": None,
+            "prove_raises": None,
+        }
+
+        def locate(path: str | None, expected_version: str) -> Any:
+            state["located"].append((path, expected_version))
+            if state["locate_raises"] is not None:
+                raise state["locate_raises"]
+            return sandbox_canary.Runtime(Path("/opt/srt"), expected_version)
+
+        def prove(**kwargs: Any) -> list[str]:
+            state["proved"].append(kwargs)
+            if state["prove_raises"] is not None:
+                raise state["prove_raises"]
+            return list(state["reached"])
+
+        monkeypatch.setattr(sandbox_canary, "locate_runtime", locate)
+        monkeypatch.setattr(sandbox_canary, "prove_hidden", prove)
+        return state
+
+    @staticmethod
+    def _run(tmp_path: Path, marker: list[str], *, system: str = "Linux") -> int:
+        async def mock_query(**_kwargs: Any) -> Any:
+            marker.append("sdk")
+            yield types.SimpleNamespace(result="")
+
+        return _StartHarness.start(tmp_path, _StartHarness.sdk(mock_query), system=system)
+
+    def test_a_pass_lets_the_sdk_run_and_logs_the_duration_the_runtime_and_the_roots(
+        self, tmp_path: Path, proof: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        marker: list[str] = []
+
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            assert self._run(tmp_path, marker) == 0
+
+        assert marker == ["sdk"]
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("[SANDBOX_CANARY]"))
+        assert re.fullmatch(r"\[SANDBOX_CANARY\] passed in \d+\.\d s \(runtime 0\.0\.69, roots .*\)", line)
+        assert str(tmp_path / "home" / ".cache" / "git" / "credential") in line
+
+    def test_the_proof_is_given_the_runtime_the_policy_start_gives_the_sdk_the_run_and_the_roots(
+        self, tmp_path: Path, proof: dict[str, Any]
+    ) -> None:
+        self._run(tmp_path, [])
+
+        ((path, version),) = proof["located"]
+        (kwargs,) = proof["proved"]
+        options = _CapturingOptions.instances[0].kwargs
+        assert (path, version) == (os.environ.get("PATH"), "0.0.69")
+        assert kwargs["runtime"].command == Path("/opt/srt")
+        assert kwargs["policy"] == json.loads(options["settings"])
+        run_root = Path(options["env"]["TMPDIR"]).parent
+        assert kwargs["run_root"] == run_root
+        assert kwargs["run_id"] == agent_sandbox.run_id(run_root)
+        assert kwargs["roots"] == (tmp_path / "home" / ".cache" / "git" / "credential",)
+        assert kwargs["environ"] is os.environ
+        assert set(kwargs) == {"runtime", "policy", "run_root", "run_id", "roots", "environ"}
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            ["a socket made before the sandbox started, in /tmp"],
+            ["a socket made after the sandbox started, in /run/user/1000", "a loopback TCP port"],
+            ["your ssh-agent socket (/tmp/ssh-x/agent.1)", "an abstract-namespace socket"],
+        ],
+    )
+    def test_a_reachable_socket_exits_1_names_every_target_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        proof: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        targets: list[str],
+    ) -> None:
+        proof["reached"] = targets
+        marker: list[str] = []
+        message = (
+            f"the agent sandbox did not hide: {'; '.join(targets)}. A command in the sandbox could connect to it, so "
+            "devbench refuses to start. See docs/git-ops-modes.md#who-can-push."
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert f"[SANDBOX_CANARY] reachable: {'; '.join(targets)}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {message}\n"
+
+    def test_a_proof_that_could_not_run_exits_1_with_the_reason_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        proof: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import sandbox_canary
+
+        proof["prove_raises"] = sandbox_canary.CanaryCouldNotRunError("the canary child printed nothing")
+        marker: list[str] = []
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert "[SANDBOX_CANARY] could not run: the canary child printed nothing" in caplog.text
+        assert capsys.readouterr().err == (
+            "ERROR: the sandbox canary could not run: the canary child printed nothing. devbench refuses to start "
+            "because it cannot show that agent commands are cut off from your sockets. See "
+            "docs/git-ops-modes.md#who-can-push.\n"
+        )
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            pytest.param("RuntimeMissingError", id="missing"),
+            pytest.param("RuntimeWrongVersionError", id="wrong-version"),
+            pytest.param("RuntimeUnreadableError", id="unreadable"),
+        ],
+    )
+    def test_a_runtime_that_cannot_be_found_again_is_a_proof_that_could_not_run(
+        self, tmp_path: Path, proof: dict[str, Any], capsys: pytest.CaptureFixture[str], problem: str
+    ) -> None:
+        from devbench import sandbox_canary
+
+        errors = {
+            "RuntimeMissingError": sandbox_canary.RuntimeMissingError("srt"),
+            "RuntimeWrongVersionError": sandbox_canary.RuntimeWrongVersionError(Path("/opt/srt"), "0.0.70"),
+            "RuntimeUnreadableError": sandbox_canary.RuntimeUnreadableError(Path("/opt/srt"), "no package file"),
+        }
+        proof["locate_raises"] = errors[problem]
+        marker: list[str] = []
+
+        with pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert proof["proved"] == []
+        error = capsys.readouterr().err
+        assert error.startswith("ERROR: the sandbox canary could not run: the sandbox runtime could not be found again")
+        assert str(errors[problem]) in error
+
+    def test_a_missing_runtime_in_the_proof_is_a_defect_that_is_not_caught(
+        self, tmp_path: Path, proof: dict[str, Any]
+    ) -> None:
+        proof["prove_raises"] = RuntimeError("the sandbox canary was given no sandbox runtime")
+        marker: list[str] = []
+
+        with pytest.raises(RuntimeError, match="no sandbox runtime"):
+            self._run(tmp_path, marker)
+
+        assert marker == []
+
+    def test_on_macos_nothing_is_located_or_proved(self, tmp_path: Path, proof: dict[str, Any]) -> None:
+        marker: list[str] = []
+
+        assert self._run(tmp_path, marker, system="Darwin") == 0
+
+        assert marker == ["sdk"]
+        assert proof["located"] == []
+        assert proof["proved"] == []
+
+    def test_a_failed_proof_unwinds_the_run_directory(
+        self, tmp_path: Path, proof: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        proof["reached"] = ["a loopback TCP port"]
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        with pytest.raises(SystemExit):
+            self._run(tmp_path, [])
+
+        assert len(roots) == 1
+        assert not roots[0].exists()
+
+    def test_the_log_holds_no_token(
+        self, tmp_path: Path, proof: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG):
+            self._run(tmp_path, [])
+
+        assert BROKER_TEST_TOKEN not in caplog.text
+
+
+class TestTheRealTransportCarriesTheDockerEnvironment:
+    """Fed to the SDK's own transport, the options ``start`` builds make the child use the proxy and the run's tmp."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> None:
+        """Override tests/conftest.py by name: the real policy, against a home of this test and no masked directory."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+
+    def test_the_child_environment_has_the_proxy_the_tmp_and_the_emptied_selectors_over_the_operators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport import subprocess_cli
+
+        operator = {
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "DOCKER_CONTEXT": "operator-context",
+            "BUILDX_BUILDER": "operator-builder",
+            "TMPDIR": "/operator/tmp",
+            "CLAUDE_CODE_TMPDIR": "/operator/claude-tmp",
+        }
+        for name, value in operator.items():
+            if name != "TMPDIR":
+                monkeypatch.setenv(name, value)
+        monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+        captured: list[Any] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            captured.append(kwargs["options"])
+            yield types.SimpleNamespace(result="")
+
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = ClaudeAgentOptions
+        sdk.query = mock_query
+        _StartHarness.start(tmp_path, sdk)
+        monkeypatch.setenv("TMPDIR", operator["TMPDIR"])
+
+        spawned: list[dict[str, Any]] = []
+
+        async def open_process(cmd: list[str], **kwargs: Any) -> Any:
+            process = MagicMock(stdout=None, stdin=None, stderr=None)
+            spawned.append({"cmd": cmd, "process": process, **kwargs})
+            return process
+
+        monkeypatch.setattr(anyio, "open_process", open_process)
+
+        async def connect(options: Any) -> dict[str, Any]:
+            transport = subprocess_cli.SubprocessCLITransport(
+                prompt="p", options=dataclasses.replace(options, cli_path="/fake/claude")
+            )
+            await transport.connect()
+            subprocess_cli._ACTIVE_CHILDREN.discard(spawned[-1]["process"])
+            return spawned[-1]
+
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        run_tmp = captured[0].env["TMPDIR"]
+        child = asyncio.run(connect(captured[0]))["env"]
+        assert child["DOCKER_HOST"] == f"unix://{socket}"
+        assert (child["DOCKER_CONTEXT"], child["BUILDX_BUILDER"]) == ("", "")
+        assert child["TMPDIR"] == child["CLAUDE_CODE_TMPDIR"] == run_tmp
+        assert run_tmp not in operator.values()
+
+        without_names = {k: v for k, v in captured[0].env.items() if k not in operator}
+        control = asyncio.run(connect(dataclasses.replace(captured[0], env=without_names)))["env"]
+        assert {name: control[name] for name in operator} == operator
+
+
+class TestDockerProxyAndSocketProofNeutralisers:
+    """Pin the suite-wide ``_neutralise_docker_proxy`` and ``_neutralise_socket_proof`` fixtures of conftest.
+
+    They patch ``cli._start_docker_proxy`` and ``cli._prove_sockets_hidden`` with ``raising=False`` so the TDD RED gate
+    can run a test against the pre-change source. A tolerant patch on a renamed or removed seam would silently stop
+    neutralising it, and every in-process ``cmd_start`` test would then look for a Docker daemon on the machine and
+    start the sandbox runtime. These tests fail in that case: each makes the real work raise and drives ``cmd_start``
+    through the patched names. They run under the fixtures (no override by name).
+    """
+
+    def test_start_reaches_neither_the_proxy_the_probe_the_detection_nor_the_proof(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _CapturingOptions.instances.clear()
+        monkeypatch.delenv("DOCKER_HOST", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_TMPDIR", raising=False)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.docker_proxy.DockerProxy", side_effect=AssertionError("a real proxy started")),
+            patch("devbench.docker_probe.ping_daemon", side_effect=AssertionError("a daemon was looked for")),
+            patch("devbench.docker_probe.run_startup_probe", side_effect=AssertionError("the probe ran")),
+            patch("devbench.sandbox_canary.locate_runtime", side_effect=AssertionError("the runtime was located")),
+            patch("devbench.sandbox_canary.prove_hidden", side_effect=AssertionError("the canary ran")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch.object(cli.platform, "system", return_value="Linux"),
+            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+        ):
+            rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert "DOCKER_HOST" not in env
+        assert "CLAUDE_CODE_TMPDIR" not in env

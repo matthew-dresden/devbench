@@ -66,7 +66,7 @@ EXACT_GOLDENS = tuple(
     for name in surfaces.RENDERERS
     if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS, *HEAD_GOLDENS)
 )
-NEW_CONFIG_FIELDS = ("verification", "agent_sandbox")
+NEW_CONFIG_FIELDS = ("verification", "agent_sandbox", "agent_docker")
 COMMIT_GOLDENS = (
     "git-ops-commit-local-staged.txt",
     "git-ops-commit-local-clean.txt",

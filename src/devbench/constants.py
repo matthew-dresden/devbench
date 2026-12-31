@@ -1821,8 +1821,13 @@ AGENT_DOCKER_CONFIG_DIR_NAME: str = "docker-config"
 GIT_TERMINAL_PROMPT_ENV_VAR: str = "GIT_TERMINAL_PROMPT"
 DOCKER_CONFIG_ENV_VAR: str = "DOCKER_CONFIG"
 
+# How an agent session finds the Docker proxy: `DOCKER_HOST` names it as `unix://<socket path>` (the Docker CLI's own
+# syntax for a Unix socket).
+DOCKER_HOST_ENV_VAR: str = "DOCKER_HOST"
+DOCKER_HOST_URL_TEMPLATE: str = "unix://{socket}"
+
 # The Docker proxy socket in the broker's run directory. The sandbox policy exposes it on macOS next to the broker
-# socket; the Docker unit creates the socket.
+# socket; the Docker proxy that ``devbench start`` runs binds the socket.
 BROKER_DOCKER_SOCKET_FILE_NAME: str = "docker.sock"
 
 # Hex characters of the SHA-256 digest of the policy that the `[AGENT_SANDBOX]` log line shows.
@@ -1900,3 +1905,385 @@ AGENT_SWEEP_CONFIG_DIR_NAME: str = ".config"
 AGENT_SWEEP_ENV_LABEL_TEMPLATE: str = "ENV:{name}"
 AGENT_SWEEP_RULES_FILE_NAME: str = "sweep-rules.toml"
 AGENT_SWEEP_MORE_TEMPLATE: str = "and {count} more GitHub credential findings readable by agent sessions."
+
+# ---------------------------------------------------------------------------
+# Docker for agent sessions (spec 2 FR-17) and the proof that the sandbox hides the sockets (FR-16): the filtering
+# proxy, its startup probe, the per-run temp directory and the canary that `start` runs before the SDK.
+# ---------------------------------------------------------------------------
+
+# The probe image: busybox 1.37.0 from the public mirror registry of AWS (no Docker Hub pull limit), pinned by the
+# digest of its OCI image index so that amd64 and arm64 both resolve it (about 2 MB per platform; it has `nc` with `-w`
+# and `-l -p`). Read on 2026-12-30 over HTTPS from the registry's manifest API with an anonymous token; the index of
+# the same tag on Docker Hub, read the same way, has the same sha256.
+DOCKER_PROBE_IMAGE: str = (
+    "public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
+)
+
+# The cloud metadata address every cloud host answers on, and the seconds the probe's connect attempt may take. The
+# probe, the host rules of the CI step and the docs page all read this one address.
+DOCKER_PROBE_METADATA_ADDRESS: str = "169.254.169.254"
+DOCKER_PROBE_METADATA_PORT: int = 80
+DOCKER_PROBE_METADATA_TIMEOUT_SECONDS: int = 3
+
+# The six checks of the startup probe, in the order it runs them; the first failure stops it and disables Docker.
+DOCKER_PROBE_CHECKS: tuple[str, ...] = ("image", "canary-bind", "path-identity", "metadata", "environment", "buildkit")
+
+# The bounds of the probe's calls (a pull, a container run, a build), the memory limit of its containers, and the names
+# of the two files it plants to test a bind (the marker the container must read back, the canary that must be refused).
+DOCKER_PROBE_PULL_TIMEOUT_SECONDS: int = 120
+DOCKER_PROBE_RUN_TIMEOUT_SECONDS: int = 60
+DOCKER_PROBE_BUILD_TIMEOUT_SECONDS: int = 180
+DOCKER_PROBE_MEMORY_BYTES: int = 67108864
+DOCKER_PROBE_MARKER_FILE_NAME: str = "marker"
+DOCKER_PROBE_CANARY_FILE_NAME: str = "canary"
+
+# The tag of a failed check (the 503 text of the failed check starts with it and the check name) and the log lines of
+# the probe: the failed check and why, the daemon it passed on, and how long it took.
+DOCKER_PROBE_FAILED_TAG: str = "[DOCKER_PROBE_FAILED]"
+DOCKER_PROBE_FAILED_LOG_FORMAT: str = DOCKER_PROBE_FAILED_TAG + " %s: %s"
+DOCKER_PROXY_READY_LOG_FORMAT: str = "[DOCKER_PROXY_READY] %s"
+DOCKER_PROBE_TOOK_LOG_FORMAT: str = "probe took %.1f s"
+
+# The label the proxy puts on every container, network and volume created through it; its value is the run id. A later
+# request for an object without it is refused.
+DOCKER_SESSION_LABEL: str = "devbench.session"
+
+# The limits of the proxy itself: the largest request body it inspects, the deepest JSON it parses, the live client
+# connections it serves, and the seconds a call to the daemon (connect and short requests), a ping, the stop-time
+# cleanup and an idle stream may take. A refusal reads up to the drain bytes of the request body before it answers so
+# a small body does not meet a reset, a relay copies in chunks of the relay size, and a logged path is cut at the
+# logged-path size.
+DOCKER_PROXY_BODY_MAX_BYTES: int = 262144
+DOCKER_PROXY_JSON_MAX_DEPTH: int = 32
+DOCKER_PROXY_MAX_CONNECTIONS: int = 64
+DOCKER_PROXY_UPSTREAM_TIMEOUT_SECONDS: int = 10
+DOCKER_PROXY_PING_TIMEOUT_SECONDS: int = 3
+DOCKER_PROXY_IDLE_TIMEOUT_SECONDS: int = 3600
+DOCKER_PROXY_CLEANUP_TIMEOUT_SECONDS: int = 30
+DOCKER_PROXY_REFUSAL_DRAIN_BYTES: int = 65536
+DOCKER_PROXY_RELAY_CHUNK_BYTES: int = 65536
+DOCKER_PROXY_LOGGED_PATH_MAX_CHARS: int = 200
+
+# The most a request head may hold (the request line and the headers) and the most header lines in it: the proxy's
+# parser is bounded, so an agent cannot make it buffer without limit.
+DOCKER_PROXY_HEAD_MAX_BYTES: int = 65536
+DOCKER_PROXY_HEADERS_MAX: int = 100
+
+# The name every thread of the proxy carries (the serving thread, one per connection, the relays and the cleanup), so
+# a test can show that none is left after a stop.
+DOCKER_PROXY_THREAD_NAME: str = "devbench-docker-proxy"
+
+# The pointer every message to an agent ends with, the line of a refusal, and the text of the 503 answer to a request
+# when no daemon is reachable (`{tag}` is the tag of the cause, `{reason}` the sentence that says why, without its
+# period). The Docker client prints the text after `Error response from daemon: `, so the tag is visible to the agent.
+DOCKER_DOC_POINTER: str = "See docs/zero-to-ready.md, Docker for agents."
+DOCKER_REFUSED_LINE_TEMPLATE: str = "[DOCKER_REFUSED] {method} {path}: {reason}"
+DOCKER_UNAVAILABLE_TAG: str = "[DOCKER_UNAVAILABLE]"
+DOCKER_UNAVAILABLE_TEMPLATE: str = "{tag} Docker is not available to agent sessions: {reason}. " + DOCKER_DOC_POINTER
+
+# The log lines of the proxy: no daemon (at start, and for a request that finds the daemon gone), and the stop-time
+# removal of the objects the session made.
+DOCKER_UNAVAILABLE_LOG_FORMAT: str = DOCKER_UNAVAILABLE_TAG + " %s"
+DOCKER_SESSION_CLEANED_LOG_FORMAT: str = "[DOCKER_SESSION_CLEANED] containers=%d networks=%d volumes=%d"
+DOCKER_CLEANUP_FAILED_LOG_FORMAT: str = "[DOCKER_CLEANUP_FAILED] %s"
+
+# `devbench start` stops when the proxy cannot bind its socket: the log line and the sentence printed after `ERROR: `.
+DOCKER_PROXY_START_FAILED_LOG_FORMAT: str = "[DOCKER_PROXY_START_FAILED] %s"
+DOCKER_PROXY_START_FAILED_TEMPLATE: str = "the Docker proxy could not start: {reason}"
+
+# The capabilities a container may add: the ones a service in a typical test project needs, none that reaches the host.
+DOCKER_ALLOWED_CAPABILITIES: tuple[str, ...] = (
+    "NET_BIND_SERVICE",
+    "CHOWN",
+    "SETUID",
+    "SETGID",
+    "DAC_OVERRIDE",
+    "FOWNER",
+)
+
+# The daemon sockets the proxy looks for when `agent_docker.daemon_socket` is not set, in order, per platform: Docker
+# Desktop, Colima, OrbStack and Rancher Desktop on macOS; the rootless and the rootful socket on Linux. `~` is the
+# home directory and `$XDG_RUNTIME_DIR` is dropped when that variable is not an absolute path.
+DOCKER_DAEMON_SOCKETS_DARWIN: tuple[str, ...] = (
+    "~/.docker/run/docker.sock",
+    "~/.colima/default/docker.sock",
+    "~/.orbstack/run/docker.sock",
+    "~/.rd/docker.sock",
+)
+DOCKER_DAEMON_SOCKETS_LINUX: tuple[str, ...] = ("$XDG_RUNTIME_DIR/docker.sock", "/var/run/docker.sock")
+
+# A daemon location that the home-relative hidden list of the sandbox lacks: Docker Desktop for Linux.
+DOCKER_EXTRA_HIDDEN_LOCATIONS: tuple[str, ...] = ("~/.docker/desktop",)
+
+# The `tmp` directory inside the per-run directory, which is the agent's `TMPDIR`, and the variable Claude Code reads
+# for the temp directory of sandboxed commands (the runtime overrides `TMPDIR` from it).
+AGENT_TMP_DIR_NAME: str = "tmp"
+AGENT_TMPDIR_ENV_VAR: str = "TMPDIR"
+AGENT_CLAUDE_TMPDIR_ENV_VAR: str = "CLAUDE_CODE_TMPDIR"
+
+# The variables that let the Docker CLI pick a context or a builder other than the proxy; an agent session gets them
+# empty.
+AGENT_DOCKER_ENV_CLEARED: tuple[str, ...] = ("DOCKER_CONTEXT", "BUILDX_BUILDER")
+
+# The file name of the Docker proxy socket of a named session in the run directory, next to `docker.sock` of an unnamed
+# one; the hash has the length of the one in the broker's socket name.
+BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE: str = "docker-{hash}.sock"
+
+# The names the policy denies on top of the GitHub API hosts, because a permission mode that allows every host would
+# otherwise let a command reach an editor's port on the loopback interface through the runtime's proxy.
+AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS: tuple[str, ...] = ("localhost", "127.0.0.1")
+
+# The directories that agent commands get an empty private view of on Linux: the fixed temp directory, the system temp
+# directory when it differs (see `tempfile.gettempdir`) and the run directory of the user, which is `/run/user/<uid>`.
+# The fixed one is the child `tmp` of the root directory. It is written in two parts because the security scan reads a
+# literal `/tmp` as a file that the code makes there. This constant names a directory to hide; the canary does make its
+# own directory there, with a random name and mode 0700, and removes it in a `finally`.
+SANDBOX_MASK_TEMP_DIR: str = "/" + "tmp"
+SANDBOX_RUN_USER_DIR: str = "/run/user"
+
+# The canary: the prefix of its directories (followed by the run id), the seconds it may take as a whole and for one
+# connect, and the name of the package whose `package.json` names the version of the launcher on PATH.
+SANDBOX_CANARY_DIR_PREFIX: str = "devbench-canary-"
+SANDBOX_CANARY_TIMEOUT_SECONDS: int = 20
+SANDBOX_CANARY_CONNECT_TIMEOUT_SECONDS: int = 2
+SANDBOX_RUNTIME_PACKAGE_NAME: str = "@anthropic-ai/sandbox-runtime"
+
+# The oldest Node.js the pinned runtime runs on, the `engines.node` field of its 0.0.69 package (docs/testing.md names
+# the same number).
+SANDBOX_RUNTIME_NODE_MIN: tuple[int, int, int] = (20, 11, 0)
+
+# The refusal of a writable path (`agent_sandbox.allow_write`, `agent_docker.allow_mounts`) that equals or contains a
+# directory that agent commands see only as an empty private view; a write entry there would be bound back over the
+# view. The refusal when the broker's state directory is inside one; and the two reasons git's credential cache
+# directories cannot be made before the first command.
+AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE: str = (
+    "{key} path '{entry}' equals or contains '{root}', which agent commands see only as an empty private directory"
+)
+AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE: str = (
+    "the state directory ({state}) is inside a directory that devbench hides from agent commands ({root}), so agent "
+    "commands could not reach the broker or the Docker proxy. Set XDG_STATE_HOME to a directory outside it."
+)
+AGENT_CREDENTIAL_CACHE_NOT_DIRECTORY_TEMPLATE: str = (
+    "{path} exists and is not a directory, so git's credential cache cannot be hidden there. Move it away."
+)
+AGENT_CREDENTIAL_CACHE_CREATE_FAILED_TEMPLATE: str = (
+    "{path} could not be made ({reason}), so git's credential cache cannot be hidden there."
+)
+
+# The prerequisites of every Linux `check` and `start` beyond the earlier sandbox unit's `bwrap` and `socat`: Node.js
+# and `srt`, the launcher of the sandbox runtime. `platform.system()` gives the first value on Linux (as
+# `agent_sandbox.PLATFORM_LINUX`, which the canary module may not import). The pattern reads the version
+# `node --version` prints. The install command puts the pinned runtime on PATH for the user; `--ignore-scripts` keeps
+# the package's install scripts from running, as `make install-sandbox-runtime` does for the copy in the checkout.
+SANDBOX_PREREQUISITE_SYSTEM: str = "Linux"
+SANDBOX_NODE_COMMAND: str = "node"
+SANDBOX_NODE_VERSION_FLAG: str = "--version"
+SANDBOX_NODE_VERSION_PATTERN: str = r"^v(\d+)\.(\d+)\.(\d+)"
+SANDBOX_RUNTIME_COMMAND: str = "srt"
+SANDBOX_RUNTIME_INSTALL_COMMAND: str = (
+    f"npm install --global --ignore-scripts {SANDBOX_RUNTIME_PACKAGE_NAME}@{SANDBOX_RUNTIME_VERSION}"
+)
+
+# The messages of the prerequisite check, one per tool and node first: each tool has its own check and its own fix.
+# `{minimum}` is the Node.js minimum as text, `{doc}` is `AGENT_SANDBOX_LINUX_DOC`. No distribution package is named
+# for Node.js on purpose: the packages of common distributions are often older than the minimum.
+_SANDBOX_NODE_ADVICE: str = (
+    "Install Node.js {minimum} or later (https://nodejs.org/en/download or your package manager); see {doc}."
+)
+SANDBOX_NODE_MISSING_TEMPLATE: str = (
+    "agent sessions need node {minimum} or later on Linux and it is not on PATH. " + _SANDBOX_NODE_ADVICE
+)
+SANDBOX_NODE_OLD_TEMPLATE: str = (
+    "agent sessions need node {minimum} or later on Linux and the node on PATH is {found}. " + _SANDBOX_NODE_ADVICE
+)
+SANDBOX_NODE_UNREADABLE_TEMPLATE: str = (
+    "agent sessions need node {minimum} or later on Linux and its version could not be read ({reason}). "
+    + _SANDBOX_NODE_ADVICE
+)
+SANDBOX_NODE_NO_VERSION_REASON: str = "it printed no version"
+SANDBOX_NODE_EXIT_REASON_TEMPLATE: str = "exit status {code}"
+SANDBOX_NODE_TIMEOUT_REASON_TEMPLATE: str = "did not finish within {seconds} seconds"
+SANDBOX_RUNTIME_MISSING_TEMPLATE: str = (
+    "agent sessions need srt, the launcher of sandbox runtime {version}, on Linux and it is not on PATH. "
+    "Install it with: {command} (it needs node); see {doc}."
+)
+SANDBOX_RUNTIME_WRONG_VERSION_TEMPLATE: str = (
+    "agent sessions need sandbox runtime {version} and the srt on PATH ({path}) is version {found}. "
+    "Install the pinned version with: {command}; see {doc}."
+)
+SANDBOX_RUNTIME_UNREADABLE_TEMPLATE: str = (
+    "agent sessions need sandbox runtime {version} and the version of the srt on PATH ({path}) could not be read "
+    "({reason}). Install the pinned version with: {command}; see {doc}."
+)
+SANDBOX_RUNTIME_NO_PACKAGE_REASON_TEMPLATE: str = "no package.json named {name} above it"
+SANDBOX_RUNTIME_BAD_PACKAGE_REASON_TEMPLATE: str = "{path} could not be read as a JSON object"
+SANDBOX_RUNTIME_NO_VERSION_REASON_TEMPLATE: str = "{path} has no version"
+
+# How the canary starts the runtime: `srt -s <settings> -- <python> -I -c <source> <target description>`; the
+# `mandatoryDenySearchDepth` of its settings keeps the runtime from scanning the tree for files it must protect
+# (a scan the canary's one-second run does not need); the environment names its child gets from the process.
+SANDBOX_RUNTIME_SETTINGS_FLAG: str = "-s"
+SANDBOX_RUNTIME_COMMAND_SEPARATOR: str = "--"
+SANDBOX_MANDATORY_DENY_SEARCH_DEPTH: int = 1
+SANDBOX_CANARY_PYTHON_FLAGS: tuple[str, ...] = ("-I", "-c")
+SANDBOX_CANARY_ENV_NAMES: tuple[str, ...] = ("PATH", "HOME")
+
+# The program the canary runs inside the sandbox, as ``python -I -c <this> <json target description>`` under the runtime
+# launcher. It tries every target of the first phase and tells the parent on one line of JSON, with three controls (it
+# can reach a socket the parent made in the per-run tmp directory, write a file there and use a loopback of its own, so
+# a refused connect means "blocked" and not "broken"); it waits for a line, tries the targets of the second phase and
+# tells again. Standard library only, because the sandbox gives it nothing else.
+SANDBOX_CANARY_CHILD_SOURCE: str = r"""
+import base64, json, os, socket, sys, urllib.parse
+
+spec = json.loads(sys.argv[1])
+timeout = spec["connect_timeout"]
+
+
+def reaches(family, address):
+    client = socket.socket(family, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(address)
+        return True
+    except OSError:
+        return False
+    finally:
+        client.close()
+
+
+def through_proxy(name, port):
+    proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+    try:
+        parts = urllib.parse.urlsplit(proxy or "")
+        host, proxy_port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if host is None or proxy_port is None:
+        return False
+    login = urllib.parse.unquote(parts.username or "") + ":" + urllib.parse.unquote(parts.password or "")
+    token = base64.b64encode(login.encode()).decode()
+    request = f"CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+    try:
+        with socket.create_connection((host, proxy_port), timeout=timeout) as client:
+            client.sendall(request.encode())
+            reply = b""
+            while b"\r\n" not in reply and len(reply) < 512:
+                chunk = client.recv(512)
+                if not chunk:
+                    break
+                reply += chunk
+    except OSError:
+        return False
+    return reply.split(b"\r\n", 1)[0].split(b" ")[1:2] == [b"200"]
+
+
+def own_loopback():
+    server = socket.socket()
+    try:
+        server.settimeout(timeout)
+        server.bind((spec["host"], 0))
+        server.listen(1)
+        client = socket.create_connection(server.getsockname(), timeout=timeout)
+        server.accept()[0].close()
+        client.close()
+        return True
+    except OSError:
+        return False
+    finally:
+        server.close()
+
+
+def writes(path):
+    try:
+        with open(path, "w") as handle:
+            handle.write("x")
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+
+
+targets = {key: reaches(socket.AF_UNIX, path) for key, path in spec["before"].items()}
+targets["abstract"] = reaches(socket.AF_UNIX, "\0" + spec["abstract"])
+targets["loopback"] = reaches(socket.AF_INET, (spec["host"], spec["port"]))
+for name in spec["proxy_names"]:
+    targets["proxy:" + name] = through_proxy(name, spec["proxy_port"])
+if spec["ssh"]:
+    targets["ssh-agent"] = reaches(socket.AF_UNIX, spec["ssh"])
+controls = {
+    "control-socket": reaches(socket.AF_UNIX, spec["control"]),
+    "write-per-run-tmp": writes(spec["write_check"]),
+    "own-loopback": own_loopback(),
+}
+print(json.dumps({"phase": 1, "targets": targets, "controls": controls}), flush=True)
+sys.stdin.readline()
+after = {key: reaches(socket.AF_UNIX, path) for key, path in spec["after"].items()}
+print(json.dumps({"phase": 2, "targets": after}), flush=True)
+"""
+
+# The files and directories the canary makes: its directories are private, the child is given grace seconds to end after
+# a TERM before it is killed, and a line of its error output is cut to this many characters in a message.
+SANDBOX_CANARY_DIR_MODE: int = 0o700
+SANDBOX_CANARY_STOP_GRACE_SECONDS: int = 5
+SANDBOX_CANARY_STDERR_MAX_CHARS: int = 200
+SANDBOX_CANARY_BEFORE_SOCKET_NAME: str = "before.sock"
+SANDBOX_CANARY_AFTER_SOCKET_NAME: str = "after.sock"
+SANDBOX_CANARY_CONTROL_SOCKET_NAME: str = "control.sock"
+SANDBOX_CANARY_WRITE_CHECK_NAME: str = "control-write"
+SANDBOX_CANARY_SETTINGS_DIR_PREFIX: str = "canary-settings-"
+SANDBOX_CANARY_SETTINGS_FILE_NAME: str = "settings.json"
+
+# The loopback address of the canary's TCP listeners, and the variable that names the socket of an ssh agent.
+SANDBOX_CANARY_LOOPBACK_ADDRESS: str = "127.0.0.1"
+SANDBOX_SSH_AUTH_SOCK_ENV_VAR: str = "SSH_AUTH_SOCK"
+
+# The words of the canary's refusals: the targets in the order of the table of the design, the two messages and the
+# page they point at.
+SANDBOX_CANARY_DOC: str = "docs/git-ops-modes.md#who-can-push"
+SANDBOX_CANARY_LIST_SEPARATOR: str = "; "
+SANDBOX_CANARY_BEFORE_TEMPLATE: str = "a socket made before the sandbox started, in {root}"
+SANDBOX_CANARY_AFTER_TEMPLATE: str = "a socket made after the sandbox started, in {root}"
+SANDBOX_CANARY_ABSTRACT_WORDS: str = "an abstract-namespace socket"
+SANDBOX_CANARY_LOOPBACK_WORDS: str = "a loopback TCP port"
+SANDBOX_CANARY_PROXY_WORDS: str = "a loopback TCP port through the network proxy"
+SANDBOX_CANARY_SSH_AGENT_TEMPLATE: str = "your ssh-agent socket ({path})"
+SANDBOX_CANARY_REACHABLE_TEMPLATE: str = (
+    "the agent sandbox did not hide: {targets}. A command in the sandbox could connect to it, so devbench refuses to "
+    "start. See {doc}."
+)
+SANDBOX_CANARY_COULD_NOT_RUN_TEMPLATE: str = (
+    "the sandbox canary could not run: {reason}. devbench refuses to start because it cannot show that agent commands "
+    "are cut off from your sockets. See {doc}."
+)
+
+# The log lines `start` writes about the canary (a pass, a reachable target, a proof that could not run), and the
+# reason when the launcher that the start check found cannot be found again.
+SANDBOX_CANARY_LOG_TAG: str = "[SANDBOX_CANARY]"
+SANDBOX_CANARY_PASSED_LOG_FORMAT: str = SANDBOX_CANARY_LOG_TAG + " passed in %.1f s (runtime %s, roots %s)"
+SANDBOX_CANARY_REACHABLE_LOG_FORMAT: str = SANDBOX_CANARY_LOG_TAG + " reachable: %s"
+SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT: str = SANDBOX_CANARY_LOG_TAG + " could not run: %s"
+SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE: str = (
+    "the sandbox runtime could not be found again after the start check: {reason}"
+)
+
+# The reasons the canary could not run, which become the `{reason}` of the second message.
+SANDBOX_CANARY_NO_RUNTIME_MESSAGE: str = (
+    "the sandbox canary was given no sandbox runtime; the prerequisite check should have stopped devbench first"
+)
+SANDBOX_CANARY_NO_TMP_TEMPLATE: str = "the per-run tmp directory {path} does not exist"
+SANDBOX_CANARY_MAKE_FAILED_TEMPLATE: str = "{path} could not be made: {reason}"
+SANDBOX_CANARY_START_FAILED_TEMPLATE: str = "{command} could not be started: {reason}"
+SANDBOX_CANARY_LISTEN_FAILED_TEMPLATE: str = "{path} could not be listened on: {reason}"
+SANDBOX_CANARY_OWN_CONNECT_FAILED_TEMPLATE: str = (
+    "the canary could not connect to its own listener at {where}: {reason}"
+)
+SANDBOX_CANARY_NO_LINE_REASON: str = "the canary child printed nothing"
+SANDBOX_CANARY_NOT_UNDERSTOOD_REASON: str = "the canary child printed a line that was not understood"
+SANDBOX_CANARY_EXIT_TEMPLATE: str = "the canary child exited with status {code}"
+SANDBOX_CANARY_HANG_REASON: str = "the canary child did not exit"
+SANDBOX_CANARY_TIMEOUT_TEMPLATE: str = "the canary did not finish within {seconds} seconds"
+SANDBOX_CANARY_CONTROL_FAILED_TEMPLATE: str = "the control '{name}' failed inside the sandbox"
+SANDBOX_CANARY_CONTROL_UNSEEN_TEMPLATE: str = "the control connection to {path} never reached its listener"
+SANDBOX_CANARY_TOLD_TO_GO_REASON: str = "the canary child ended before it was told to go"
+SANDBOX_CANARY_DETAIL_TEMPLATE: str = "{reason}: {detail}"

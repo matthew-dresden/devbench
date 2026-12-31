@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from devbench import agent_sandbox, cli, config, constants, push_broker
+from devbench import agent_sandbox, cli, config, constants, docker_probe, push_broker
 from devbench.github.git_ops import GitOpsService
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -2101,7 +2101,12 @@ class TestThePushBrokerIsListedWhereTheModesAndCommandsAre:
             assert lead in gaps, lead
         flat_gaps = _flat_section_text(gaps)
         assert "the git configuration files and the whole of `/proc`" in flat_gaps
-        assert "a sandboxed command can connect to any Unix socket whose path it can see" in flat_gaps
+        assert "a sandboxed command can connect to a Unix socket outside" in flat_gaps
+        assert (
+            "the broker finds `git`, `gh` and the credential helper's `sh` through the `PATH` of `devbench start`"
+        ) in flat_gaps
+        assert "`check` and `start` also run `node` and `srt` from that `PATH`, outside the sandbox." in flat_gaps
+        assert "a sandboxed command can connect to any Unix socket whose path it can see" not in flat_gaps
         assert "Unix socket found by listing the temp directory (VS Code's forwarding sockets)" not in flat_gaps
         assert "- **Push broker** --" in text
 
@@ -2169,10 +2174,14 @@ class TestWhoCanPushStatesWhatAKeyHolderCanDoAndTheSameUserLimits:
             "Stopping the broker does not cancel a request that is already running.",
             "The file tools run outside the sandbox.",
             "`orchestrate.inherit_user_settings: true` loads your settings, hooks and MCP servers",
-            "On Linux a sandboxed command can connect to any Unix socket whose path it can see.",
+            "On Linux a sandboxed command can connect to a Unix socket outside the three directories that devbench "
+            "hides, if it can see the path.",
             "A hidden location that does not exist when a command starts is not hidden from that command.",
             "`agent_sandbox.allow_write` refuses a path over a credential location, the broker's directories",
             "The sandbox runtime also refuses agent writes to shell startup files",
+            "A `start` that is killed while it proves the hidden sockets can leave a `devbench-canary-<run id>` "
+            "directory, holding only sockets, in one of the hidden directories or in git's credential cache "
+            "directory; remove it by hand.",
             "A token kept outside the candidates of the sweep",
         ],
     )
@@ -2421,7 +2430,9 @@ WHO_CAN_PUSH_LINK = "git-ops-modes.md#who-can-push"
 TOKEN_FILE_VARIABLE = "DEVBENCH_GH_TOKEN_FILE"
 CONFIGURE_SKILL = "plugin-authoring/devbench-authoring/skills/configure-devbench/SKILL.md"
 AGENT_SANDBOX_STEP = "agent_sandbox section (optional)"
+AGENT_DOCKER_STEP = "agent_docker section (optional)"
 FINAL_STEP = "Final validation and write"
+BOOTSTRAP_SKILL = "plugin-authoring/devbench-authoring/skills/bootstrap-environment/SKILL.md"
 #: Names of a runner, a package manager or an application. The home-relative tool cache paths of the question are
 #: facts of the policy, not an instruction to run a tool, so the scan reads the prose without them.
 RUNNER_WORDS = re.compile(
@@ -2525,9 +2536,10 @@ class TestWhoCanPushStatesTheAgentSandboxOnce:
             "`git config --show-origin --get-all credential.helper`",
             "The sandbox hides the sockets that `REMOTE_CONTAINERS_IPC`, `VSCODE_GIT_IPC_HANDLE` and `SSH_AUTH_SOCK` "
             "name",
-            "`check` cannot see any other forwarding socket",
+            "empty private views of the temp directories",
         ):
             assert needle in block, needle
+        assert "`check` cannot see any other forwarding socket" not in block
         assert "gitCredentialHelperConfigLocation" not in block
 
     def test_the_hidden_locations_of_the_page_are_the_hidden_list_of_the_code_in_both_directions(self) -> None:
@@ -2609,12 +2621,13 @@ class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
             "`PATH` of `devbench start`",
             "the file tools (Read, Edit, Write, Grep and Glob) that run outside the sandbox",
             "other processes on macOS",
-            "a Unix socket whose path it can see on Linux",
+            "a Unix socket outside the three directories that Linux hides",
             "`orchestrate.inherit_user_settings: true`",
             f"[Who can push]({WHO_CAN_PUSH_LINK})",
             "[Current gaps](#10-current-gaps-known-limitations)",
         ):
             assert needle in limits, needle
+        assert "a Unix socket whose path it can see on Linux" not in limits
         assert "found by listing the temp directory" not in limits
 
     def test_the_architecture_names_the_module_that_builds_the_policy_and_runs_the_preflight(self) -> None:
@@ -2684,11 +2697,19 @@ class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
 
         assert "| bubblewrap (Linux only) | any version that provides `bwrap` | `bwrap --version` |" in rows
         assert "| socat (Linux only) | any version | `socat -V` |" in rows
+        assert "| Node.js (Linux only) | 20.11 or later | `node --version` |" in rows
         assert (
-            "On Linux, `devbench check` and `devbench start` need `bwrap` and `socat` for the agent sandbox and a "
-            "kernel that lets an unprivileged user make a user namespace, and refuse to run without them: "
-            "[Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs neither."
+            f"| srt, the sandbox runtime launcher (Linux only) | exactly {constants.SANDBOX_RUNTIME_VERSION} | "
+            f"`npm ls --global {constants.SANDBOX_RUNTIME_PACKAGE_NAME}` |"
+        ) in rows
+        assert (
+            "On Linux, `devbench check` and `devbench start` need `bwrap`, `socat`, `node` and `srt` for the agent "
+            "sandbox and a kernel that lets an unprivileged user make a user namespace, and refuse to run without "
+            "them: [Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs "
+            "none of them."
         ) in flat
+        assert "and `socat` for the agent sandbox" not in flat
+        assert "macOS needs neither" not in flat
         assert (
             "On `devbench start`, agent shells hold no GitHub credential: the sandbox hides the places a credential "
             "lives and `start` removes every token variable from the agent environment "
@@ -2717,6 +2738,23 @@ class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
             "`devbench check` runs a trial that starts the sandbox and names the reason when it cannot",
         ):
             assert needle in section, needle
+
+    def test_the_linux_section_installs_node_and_the_one_pinned_runtime_and_the_version_is_the_constant(self) -> None:
+        raw = _section(_read("docs/zero-to-ready.md"), "### Agent sandbox on Linux")
+        section = _flat_section_text(raw)
+
+        for needle in (
+            "The runtime launcher `srt` runs on Node.js 20.11 or later, and `devbench start` uses it at every start to "
+            "prove that agent commands cannot reach your sockets ([Who can push](git-ops-modes.md#who-can-push)).",
+            "Install Node.js 20.11 or later from [nodejs.org](https://nodejs.org/en/download) or your package manager "
+            "(a distribution package is often older), then install the one version of the runtime that devbench is "
+            "tested with, and no other:",
+            "`devbench check` names whichever of the two is missing or on another version.",
+        ):
+            assert needle in section, needle
+        assert constants.SANDBOX_RUNTIME_INSTALL_COMMAND in raw
+        assert f"@{constants.SANDBOX_RUNTIME_VERSION}" in raw
+        assert constants.SANDBOX_RUNTIME_NODE_MIN[:2] == (20, 11)
 
     def test_testing_has_the_sandbox_proof_section_for_a_contributor(self) -> None:
         text = _read("docs/testing.md")
@@ -2751,7 +2789,7 @@ class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
 
         assert text.splitlines().count(heading) == 1
         assert _github_anchor(heading) == "the-sandbox-proof"
-        assert "see docs/testing.md#the-sandbox-proof" in _read("tests/test_integration/test_agent_cannot_push.py")
+        assert "see docs/testing.md#the-sandbox-proof" in _read("tests/test_integration/sandbox_harness.py")
         for package in ("ripgrep", "bubblewrap", "socat"):
             assert f"`{package}`" in section, package
 
@@ -2761,7 +2799,7 @@ class TestTheOtherPagesStateTheirPartOfTheAgentSandboxAndLinkIt:
 
         assert (
             "`verification` (optional: a no writes nothing), `agent_sandbox` (optional: a no writes nothing), "
-            "and a final write."
+            "`agent_docker` (optional: a no writes nothing), and a final write."
         ) in step
 
 
@@ -2782,6 +2820,10 @@ class TestTheSandboxConfigurationAndTheAuthoringSurfaces:
             f"a hidden location ([Who can push]({WHO_CAN_PUSH_LINK}))",
             "`$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison "
             "ignores case.",
+            "On Linux an entry that equals or contains `/tmp`, the system temp directory or `/run/user/<uid>` is "
+            "refused too, because agent commands see those directories as empty private views; the writable temp "
+            "directory there is the per-run `tmp` directory that `TMPDIR` names, so a file written directly into "
+            "`/tmp` lasts for one command.",
         ):
             assert needle in flat, needle
 
@@ -2815,7 +2857,9 @@ class TestTheSandboxConfigurationAndTheAuthoringSurfaces:
         numbers = [int(number) for number in re.findall(r"^## Step (\d+) --", content, re.MULTILINE)]
 
         assert headings.count(AGENT_SANDBOX_STEP) == 1
-        assert headings.index(AGENT_SANDBOX_STEP) == headings.index(FINAL_STEP) - 1
+        assert headings.count(AGENT_DOCKER_STEP) == 1
+        assert headings.index(AGENT_DOCKER_STEP) == headings.index(AGENT_SANDBOX_STEP) + 1
+        assert headings.index(AGENT_DOCKER_STEP) == headings.index(FINAL_STEP) - 1
         assert headings[-1] == FINAL_STEP
         assert numbers == list(range(1, len(numbers) + 1))
 
@@ -2826,7 +2870,7 @@ class TestTheSandboxConfigurationAndTheAuthoringSurfaces:
             heading: number for number, heading in re.findall(r"^## Step (\d+) -- (.+)$", content, flags=re.MULTILINE)
         }
 
-        for heading in (AGENT_SANDBOX_STEP, FINAL_STEP):
+        for heading in (AGENT_SANDBOX_STEP, AGENT_DOCKER_STEP, FINAL_STEP):
             assert f"Step {numbers[heading]}" not in body, heading
 
     def test_the_step_asks_whether_tests_write_outside_the_defaults_and_defaults_to_none(self) -> None:
@@ -2882,7 +2926,9 @@ class TestTheSandboxConfigurationAndTheAuthoringSurfaces:
         names = re.findall(r"^\d+\. \*\*(.+?)\*\*", steps, re.MULTILINE)
 
         assert names.count("agent_sandbox section") == 1
-        assert names.index("agent_sandbox section") == names.index("Final validation and write") - 1
+        assert names.count("agent_docker section") == 1
+        assert names.index("agent_docker section") == names.index("agent_sandbox section") + 1
+        assert names.index("agent_docker section") == names.index("Final validation and write") - 1
         assert names[-1] == "Final validation and write"
         assert re.search(r"\b(?:all|every one of the) \d+ (?:steps|sections)\b", text) is None
 
@@ -2947,8 +2993,574 @@ class TestTheReadmeLinksTheLinuxSandboxPrerequisite:
         assert "unshare --user --map-root-user true" in section
         assert trial in section
 
-    def test_the_section_says_each_container_must_allow_user_namespaces_and_hold_both_packages(self) -> None:
+    def test_the_section_says_each_container_must_allow_user_namespaces_and_hold_the_tools(self) -> None:
         section = self._section()
 
         assert "Each container that runs `devbench` must permit user namespaces" in section
-        assert "The container image needs `bubblewrap` and `socat` installed" in section
+        assert (
+            "The container image needs `bubblewrap`, `socat`, Node.js 20.11 or later and the pinned `srt` installed, "
+            "because the packages of the host are not visible inside it."
+        ) in section
+        assert "The container image needs `bubblewrap` and `socat` installed" not in section
+
+
+DOCKER_HEADING = "## Docker for agents"
+DOCKER_SUBSECTIONS = (
+    "### What agents can do with Docker",
+    "### Daemons per platform",
+    "### The keys",
+    "### What the probe checks",
+    "### Linux hosts in the cloud",
+    "### Dev containers",
+    "### Limits",
+    "### No Docker",
+    "### After a crashed run",
+)
+METADATA_STEP_NAME = "Block the cloud metadata address for containers and the Docker daemon"
+#: Where an id of a ruling, an amendment or a finding would show; no page, skill, sample or source file holds one.
+RULING_ID = re.compile(r"\bP10-\d+\b|\bP[2-9]-\d+\b|\bOQ-\d+\b")
+#: The words of the retired promise that the Linux socket guarantee would be completed by a later unit
+#: ("until the Docker unit", "completed by the Docker unit"); no page, skill or source file says either.
+LATER_UNIT_PHRASES = ("the Docker " + "unit",)
+
+
+def _docker_section() -> str:
+    return _section(_read("docs/zero-to-ready.md"), DOCKER_HEADING)
+
+
+def _docker_subsection(heading: str) -> str:
+    return _section(_docker_section(), heading)
+
+
+def _documents_without_the_tests() -> list[Path]:
+    """Every page, skill, sample and source file that a ruling id must stay out of."""
+    roots = [REPO_ROOT / "docs", REPO_ROOT / "plugin-authoring", REPO_ROOT / "plugin", REPO_ROOT / "src"]
+    files = [REPO_ROOT / "sample-config.yaml", REPO_ROOT / "README.md"]
+    for root in roots:
+        files.extend(path for path in _files_under(root) if path.suffix in {".md", ".py", ".yaml", ".yml", ".json"})
+    return files
+
+
+@pytest.mark.unit
+class TestDockerForAgentsIsStatedOnceInTheWalkthrough:
+    def test_the_heading_the_contents_entry_and_the_subsections_come_in_the_stated_order(self) -> None:
+        text = _read("docs/zero-to-ready.md")
+        lines = text.splitlines()
+        section = _docker_section()
+
+        assert lines.count(DOCKER_HEADING) == 1
+        assert _github_anchor(DOCKER_HEADING) == "docker-for-agents"
+        assert (
+            lines.index("## Stopping a run cleanly") < lines.index(DOCKER_HEADING) < lines.index("## Step 9: Validate")
+        )
+        contents = [line for line in lines if line.startswith("- [")]
+        assert contents.index("- [Docker for agents](#docker-for-agents)") == (
+            contents.index("- [Stopping a run cleanly](#stopping-a-run-cleanly)") + 1
+        )
+        assert contents.index("- [Docker for agents](#docker-for-agents)") == (
+            contents.index("- [Step 9: Validate](#step-9-validate)") - 1
+        )
+        assert tuple(line for line in section.splitlines() if line.startswith("### ")) == DOCKER_SUBSECTIONS
+
+    def test_the_messages_point_at_the_heading_that_exists(self) -> None:
+        assert constants.DOCKER_DOC_POINTER == "See docs/zero-to-ready.md, Docker for agents."
+        assert DOCKER_HEADING.removeprefix("## ") in constants.DOCKER_DOC_POINTER
+
+    def test_the_first_subsection_says_what_agents_can_do_and_what_they_cannot(self) -> None:
+        flat = _flat_section_text(_docker_subsection("### What agents can do with Docker"))
+        names = [f"`{name}`" for name in constants.DOCKER_ALLOWED_CAPABILITIES]
+
+        assert len(names) == 6
+        for needle in (
+            "Under `devbench start` an agent session can run Docker-based tests: `docker run`, `docker build` "
+            "(BuildKit included) and `docker compose` work against a proxy that devbench runs, never against your "
+            "daemon.",
+            "Containers can bind-mount only the workspace, a repository checkout, the per-run temp directory and "
+            "`agent_docker.allow_mounts` (session volumes, `tmpfs` mounts and `image` mounts are allowed too); they "
+            "cannot be privileged, add a capability other than "
+            f"{', '.join(names[:-1])} and {names[-1]}, use devices or host namespaces, or push an image.",
+            "Containers, networks and volumes belong to the session and are removed when the run stops.",
+            f"`{constants.BROKER_DOCKER_SOCKET_FILE_NAME}` in the run directory of the push broker",
+            "[Broker state directory](cli-reference.md#broker-state-directory)",
+            "Agent commands are given the proxy, not the daemon: the sandbox hides the daemon sockets that devbench "
+            "knows",
+            "the sandbox hides the daemon sockets that devbench knows",
+            f"the label `{constants.DOCKER_SESSION_LABEL}=<run id>`",
+            "a label that an agent sets for that key is overwritten",
+            "[Who can push](git-ops-modes.md#who-can-push)",
+            "hides from agents. The sandbox also hides `~/.docker/desktop` and the socket that "
+            "`agent_docker.daemon_socket` names, so a bind source cannot contain or lie inside those either.",
+            "A container or network name that is only lower case hex digits (0 to 9 and a to f) and shorter than 64 "
+            "characters, such as `db`, is refused, because the daemon would also read it as the start of an object "
+            "id; add a character outside that set, such as `-` or a letter after `f`.",
+        ):
+            assert needle in flat, needle
+        assert "only Docker endpoint" not in flat
+
+    def test_the_daemons_of_each_platform_are_the_lists_of_the_code(self) -> None:
+        subsection = _docker_subsection("### Daemons per platform")
+        flat = _flat_section_text(subsection)
+
+        for template in (*constants.DOCKER_DAEMON_SOCKETS_DARWIN, *constants.DOCKER_DAEMON_SOCKETS_LINUX):
+            assert f"`{template}`" in subsection, template
+        for platform, templates in (
+            ("macOS", constants.DOCKER_DAEMON_SOCKETS_DARWIN),
+            ("Linux", constants.DOCKER_DAEMON_SOCKETS_LINUX),
+        ):
+            (row,) = [line for line in subsection.splitlines() if line.startswith(f"| {platform} |")]
+            positions = [row.index(f"`{template}`") for template in templates]
+            assert positions == sorted(positions), f"the sockets of {platform} are not in the order of the code"
+        assert "`devbench start` looks for a daemon once, when it starts; start Docker first." in flat
+        assert "With `agent_docker.daemon_socket` set, that socket is the only one asked." in flat
+        assert "| Dev container |" in subsection
+
+    def test_the_keys_are_named_with_their_defaults_the_refusal_rule_and_the_reference(self) -> None:
+        flat = _flat_section_text(_docker_subsection("### The keys"))
+        reference = "devbench-yaml-reference.md#" + _github_anchor("## `agent_docker:` -- Docker for agent sessions")
+
+        for needle in (
+            "`agent_docker.daemon_socket` names the daemon (an absolute path; default: the first default socket of "
+            "your platform that answers).",
+            "When it is set and does not answer, there is no Docker for the run and no other socket is tried.",
+            "`agent_docker.allow_mounts` lists absolute paths that containers may also bind-mount (default: none).",
+            "A path that equals, contains or lies inside a hidden location is refused when the file loads.",
+            "No key turns the filter off, and no key lets a container mount a hidden location.",
+            f"({reference})",
+        ):
+            assert needle in flat, needle
+
+    def test_the_probe_table_lists_the_checks_in_the_order_of_the_code_with_the_fix_of_each_message(self) -> None:
+        subsection = _docker_subsection("### What the probe checks")
+        rows = [line for line in subsection.splitlines() if line.startswith("| `")]
+        flat = _flat_section_text(subsection)
+
+        assert [row.split("`")[1] for row in rows] == list(constants.DOCKER_PROBE_CHECKS)
+        for message in (
+            docker_probe._PULL,
+            docker_probe._CANARY,
+            docker_probe._IDENTITY,
+            docker_probe._METADATA,
+            docker_probe._CREDENTIAL,
+            docker_probe._BUILD_REACHED,
+            docker_probe._BUILD_RUN,
+            docker_probe._NOT_RUN,
+        ):
+            assert message.fix in flat, message.fix
+        for tag in (
+            constants.DOCKER_PROBE_FAILED_TAG,
+            constants.DOCKER_UNAVAILABLE_TAG,
+            constants.DOCKER_REFUSED_LINE_TEMPLATE.split()[0],
+            constants.DOCKER_PROXY_READY_LOG_FORMAT.split()[0],
+        ):
+            assert f"`{tag}" in subsection, tag
+        assert "It runs the six checks in this order and stops at the first failure" in flat
+        assert (
+            "a BuildKit step with host networking cannot reach the metadata address either, and the build runs "
+            "(or the daemon refuses the host-network entitlement) |"
+        ) in flat
+        assert (
+            f"`{constants.DOCKER_UNAVAILABLE_TAG}` is logged, and opens the HTTP 503 text that answers a Docker "
+            "request, when no daemon answers, when the daemon stops answering, when there are too many connections "
+            "and when the proxy fails on a request."
+        ) in flat
+        assert "answers every Docker request" not in flat
+
+    def test_the_cloud_rules_are_built_from_the_address_and_equal_the_workflow_step(self) -> None:
+        section = _docker_subsection("### Linux hosts in the cloud")
+        address = constants.DOCKER_PROBE_METADATA_ADDRESS
+        commands = [f"sudo iptables -I {chain} -d {address} -j DROP" for chain in ("DOCKER-USER", "OUTPUT")]
+        block = re.search(r"```bash\n(.*?)```", section, re.DOTALL)
+        steps = yaml.safe_load(_read(".github/workflows/ci.yml"))["jobs"]["tests"]["steps"]
+        (step,) = [step for step in steps if step.get("name") == METADATA_STEP_NAME]
+        step_lines = [line.strip() for line in step["run"].splitlines()]
+
+        assert block is not None
+        assert block.group(1).splitlines() == commands
+        assert [line for line in step_lines if " -I " in line] == commands
+        assert set(re.findall(r"169\.254\.\d+\.\d+", section)) == {address}
+        assert f"curl -s -m 2 -o /dev/null -w '%{{http_code}}' http://{address}/" in section
+        flat = _flat_section_text(section)
+        for needle in (
+            "The first drops traffic from containers, the second traffic from the daemon itself and from host-network "
+            "build steps, which no firewall rule on container traffic sees.",
+            "The rules are not persistent: add them again after a reboot.",
+            "so the second rule is required, not optional.",
+            "other link-local service addresses of a cloud, such as the Azure wire server or an IPv6 metadata address, "
+            "are not covered. macOS has no such address and needs nothing.",
+        ):
+            assert needle in flat, needle
+
+    def test_the_dev_container_text_recommends_docker_in_docker_and_links_the_socket_limits(self) -> None:
+        flat = _flat_section_text(_docker_subsection("### Dev containers"))
+
+        for needle in (
+            "Docker-in-docker is the setup to use",
+            "A daemon socket forwarded from the host fails the `path-identity` check unless the same path exists on "
+            "the host.",
+            "`SSH_AUTH_SOCK` socket",
+            "[Who can push](git-ops-modes.md#who-can-push)",
+        ):
+            assert needle in flat, needle
+
+    def test_the_limits_are_one_sentence_each_and_hold_the_exact_facts(self) -> None:
+        section = _docker_subsection("### Limits")
+        items = [" ".join(item[2:].split()) for item in re.split(r"\n(?=- )", section.strip())]
+        flat = _flat_section_text(section)
+
+        assert len(items) == 13
+        for item in items:
+            assert item.endswith(".") and ". " not in item, item
+        for needle in (
+            "`devbench start` finds `docker` through your `PATH` once, at start",
+            "the TCP services on the host's bridge address",
+            "a port that a container publishes is bound on the host's interfaces",
+            "swapped for a symlink in the instant between the daemon receiving `start` and mounting it is not "
+            "excluded; the proxy checks the sources again at `start`",
+            "- Images are shared with your own: an agent can list, tag and remove any image of the daemon, so it can "
+            "replace a tag that you use, removing an image removes it for you too, and a container made from an image "
+            "that an agent built with the session label counts as the session's and is removed when the run stops.",
+            "`TESTCONTAINERS_RYUK_DISABLED=true`",
+            "A daemon that you start after `devbench start` is not picked up.",
+            "A daemon socket at a path that is neither a default one nor `agent_docker.daemon_socket` is not hidden.",
+            "cover one address, as [Linux hosts in the cloud](#linux-hosts-in-the-cloud) says",
+            "A field that a later Docker release adds to a request is refused until devbench classifies it.",
+            "- A request about a container, network, volume or exec instance outside the session answers 403 where "
+            "such an object exists and 404 where none does (503 where an id prefix matches more than one container or "
+            "network), so an agent can learn which names and id prefixes exist in your daemon.",
+            "- A container with a read-write bind of a repository checkout, or of its `.git/hooks`, `.git/config`, "
+            "`.mcp.json`, `.vscode` or Claude Code project settings, or of the `.mcp.json`, `.vscode` or Claude Code "
+            "project settings of the workspace, can write files that the sandbox runtime refuses to agent commands, so "
+            "bind a checkout read-only, or only the subdirectory that a test must write.",
+            "- A BuildKit step that asks for host networking runs in the host's network namespace and reaches the TCP "
+            "services on the host's loopback addresses, which the sandbox denies to agent commands; the probe and the "
+            "firewall rules cover only the metadata address.",
+            "- A network that an agent creates takes the options and address ranges that Docker accepts, because the "
+            "proxy forwards them as written.",
+        ):
+            assert needle in flat, needle
+
+    def test_no_docker_and_a_crashed_run_are_stated(self) -> None:
+        no_docker = _flat_section_text(_docker_subsection("### No Docker"))
+        crashed = _flat_section_text(_docker_subsection("### After a crashed run"))
+
+        assert (
+            "With no daemon, or when the probe fails, every Docker request from an agent session answers HTTP 503 "
+            "with the reason, and for a failed check the fix, devbench logs `[DOCKER_UNAVAILABLE]` or "
+            "`[DOCKER_PROBE_FAILED]`, and the run continues; a step that needs Docker fails with that message and "
+            "the executor reports it like any failing step."
+        ) in no_docker
+        for needle in (
+            f"They carry the label `{constants.DOCKER_SESSION_LABEL}`",
+            f"`docker ps -a --filter label={constants.DOCKER_SESSION_LABEL}`",
+            f"`docker network ls --filter label={constants.DOCKER_SESSION_LABEL}`",
+            f"`docker volume ls --filter label={constants.DOCKER_SESSION_LABEL}`",
+            "`docker rm -f -v`, `docker network rm` and `docker volume rm` on the ids you reviewed",
+        ):
+            assert needle in crashed, needle
+
+
+@pytest.mark.unit
+class TestTheOtherPagesStateTheirPartOfDockerAndTheSocketProof:
+    def test_the_architecture_has_the_three_docker_paragraphs_and_the_hidden_sockets_paragraph_in_order(self) -> None:
+        section = _architecture_broker_section()
+        sandbox = section.index("**Agent sandbox.**")
+        docker = section.index("**Docker for agents.**")
+        hidden = section.index("**Hidden sockets.**")
+        paragraph = _block_with(section, "**Docker for agents.**")
+        second = _block_with(section, f"`{constants.DOCKER_SESSION_LABEL}=<run id>`")
+        third = _block_with(section, "makes every Docker request answer 503")
+
+        assert sandbox < docker < hidden
+        for needle in (
+            "Agent sessions reach Docker only through a proxy that `devbench start` runs for the whole session, with "
+            "or without a broker.",
+            f"It listens on `{constants.BROKER_DOCKER_SOCKET_FILE_NAME}` in the broker's run directory (mode 0600)",
+            "`DOCKER_HOST` points at it",
+            "the sandbox hides the daemon sockets that devbench knows",
+            "so agent commands are given the proxy, not the daemon.",
+            "a deny-by-default rule table",
+            "HTTP 403 and `[DOCKER_REFUSED]`",
+        ):
+            assert needle in paragraph, needle
+        assert "only Docker endpoint" not in paragraph
+        assert "the operator's own containers and volumes stay out of reach" in second
+        assert "When the run stops, the session's objects are removed." in second
+        assert "agent_docker.allow_mounts" in second
+        assert "a probe pulls its image" in third
+        assert "[Docker for agents](zero-to-ready.md#docker-for-agents)" in third
+        assert re.search(r"no broker[^.]*no Docker", _flat("docs/architecture.md"), re.IGNORECASE) is None
+
+    def test_the_hidden_sockets_paragraph_and_the_known_gap_say_the_same_three_directories(self) -> None:
+        section = _architecture_broker_section()
+        paragraph = _block_with(section, "**Hidden sockets.**")
+        gaps = _flat_section_text(_section(_read("docs/architecture.md"), "## 10. Current gaps (known limitations)"))
+
+        assert (
+            "On Linux the sandbox policy masks `/tmp`, the system temp directory and `/run/user/<uid>` with empty "
+            "views and binds back the per-run `tmp` and `docker-config` directories, so agent commands see no socket "
+            "that anything else made there."
+        ) in paragraph
+        assert "`devbench start` proves it with canary connections before the SDK starts" in paragraph
+        assert "refuses to run when one connects or when the proof cannot run" in paragraph
+        assert "refuses to run only when one connects" not in paragraph
+        assert f"[Who can push]({WHO_CAN_PUSH_LINK})" in paragraph
+        assert (
+            "- **Linux sockets**: a sandboxed command can connect to a Unix socket outside `/tmp`, the system temp "
+            "directory and `/run/user/<uid>` if it can see the path; devbench hides those three and proves it at "
+            "every start."
+        ) in gaps
+        assert "`check` does not refuse a run that has another one yet" not in gaps
+
+    def test_who_can_push_states_the_views_the_proof_and_the_runtime_once(self) -> None:
+        section = _git_ops_modes_who_can_push()
+        paragraph = _block_with(section, "**Sockets on Linux.**")
+        version = constants.SANDBOX_RUNTIME_VERSION
+
+        for needle in (
+            "On Linux, agent commands get empty private views of `/tmp`, the system temp directory and "
+            "`/run/user/<uid>`, so the sockets that an editor, tmux or an ssh-agent forwarding setup keep there are "
+            "not visible to them, whenever those sockets were made.",
+            "At every start devbench proves this from inside the sandbox: a socket made before the sandbox started "
+            "and one made after it was running, an abstract-namespace socket, a loopback TCP port (directly and "
+            "through the network proxy) and, when it names an existing socket, your `SSH_AUTH_SOCK` socket, wherever "
+            "it is, must all fail to connect, and `devbench start` refuses to run when one connects, naming it, or "
+            "when the proof cannot run, naming the reason.",
+            f"The proof runs the sandbox runtime {version} (`srt`) on Node.js, which `devbench check` and "
+            "`devbench start` require on Linux like `bwrap` and `socat` "
+            "([Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux)).",
+        ):
+            assert needle in paragraph, needle
+        assert _flat_section_text(section).count("empty private views of `/tmp`") == 1
+        assert (
+            "Under `git_ops.local_only: true` no broker starts and the sandbox still applies. "
+            "The socket proof still runs."
+        ) in _flat_section_text(section)
+
+    def test_who_can_push_limits_the_sockets_claim_and_rewrites_the_late_daemon_bullet(self) -> None:
+        text = _flat_section_text(_git_ops_modes_who_can_push())
+        names = " and ".join(f"`{name}`" for name in constants.AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS[:2])
+
+        for needle in (
+            "- On Linux a sandboxed command can connect to a Unix socket outside the three directories that devbench "
+            "hides, if it can see the path.",
+            "The proof tries only the one socket `SSH_AUTH_SOCK` names, wherever it is.",
+            "A file that an agent command writes directly into `/tmp` lasts for that command only, so use `TMPDIR`, "
+            "which devbench points at a per-run directory.",
+            "The hidden views are memory backed, and a command can fill memory with what it writes there.",
+            "The proof covers the runtime found on `PATH` and the configuration devbench hands it, not the copy "
+            "inside the Claude Code CLI.",
+            f"except the loopback names {names}, which devbench denies, so other loopback addresses and other names "
+            "for loopback are not denied by name.",
+            "- A hidden location that does not exist when a command starts is not hidden from that command. A daemon "
+            "that you start while an agent command is running, behind a path that did not exist when the command "
+            "started (for example a Docker socket in a directory that the Docker runtime makes later), can be reached "
+            "by that command; devbench creates git's credential cache directories itself, empty and owner-only, "
+            "before the first command, so the credential cache is not affected. Every command that starts after the "
+            "location exists has it hidden.",
+            "If `start` cannot make one of those directories it exits 1 and names it.",
+            "`check` and `start` also find `node` and `srt` through that `PATH` and run them outside the sandbox, so "
+            "the same rule holds for them.",
+            "`agent_sandbox.allow_write` refuses a path over a credential location, the broker's directories and the "
+            "git configuration files, and, on Linux, an entry that equals or contains a directory that agent commands "
+            "see as an empty private view, and nothing else:",
+            "Run it from the workspace root, or treat those files as writable. That refusal covers agent commands, "
+            "not containers: a container started through the Docker proxy with a read-write bind of a checkout, or of "
+            "the workspace's own `.mcp.json`, `.vscode` or Claude Code project settings, can write them "
+            "([Docker for agents](zero-to-ready.md#docker-for-agents)).",
+            "so other loopback addresses and other names for loopback are not denied by name. A BuildKit step that a "
+            "container build runs with host networking is not held to that denial "
+            "([Docker for agents](zero-to-ready.md#docker-for-agents)).",
+        ):
+            assert needle in text, needle
+        for gone in (
+            "A credential daemon that you start while an agent command is running",
+            "and `check` does not refuse a run that has one",
+            "a socket owned by you sits within two levels",
+        ):
+            assert gone not in text, gone
+
+    def test_cli_reference_check_adds_node_and_srt_and_start_adds_the_proxy_and_the_proof(self) -> None:
+        check = _flat_section_text(_cli_reference_command("check"))
+        start = _flat_section_text(_cli_reference_command("start"))
+
+        assert (
+            "On Linux it also checks that `bwrap` and `socat` are on `PATH` and runs a trial that starts the agent"
+        ) in check
+        assert (
+            "On Linux it also checks that `node` (20.11 or later) and `srt` (the pinned sandbox runtime version) are "
+            "on `PATH`, and refuses to run without them."
+        ) in check
+        for needle in (
+            "Under `git_ops.local_only: true` no broker starts. "
+            "`start` then runs the Docker proxy: it listens on a socket next to the broker's, sets `DOCKER_HOST`, "
+            "`TMPDIR` and `CLAUDE_CODE_TMPDIR` for agent sessions, probes the daemon and logs "
+            "`[DOCKER_PROXY_READY]` or `[DOCKER_PROBE_FAILED]`, and on every exit path it removes the session's Docker "
+            "objects ([Docker for agents](zero-to-ready.md#docker-for-agents)). "
+            "`TMPDIR` and `CLAUDE_CODE_TMPDIR` name the `tmp` directory of a per-run directory that `start` makes "
+            "under the system temp directory and removes when the run stops. "
+            f"On Linux it then proves with canary connections that agent commands cannot reach your sockets and logs "
+            f"`{constants.SANDBOX_CANARY_LOG_TAG} passed`, or refuses to run and names what was reachable or why the "
+            "proof could not run; the proof and the Docker proxy still run under `git_ops.local_only: true`.",
+        ):
+            assert needle in start, needle
+
+    def test_the_broker_state_directory_says_the_docker_proxy_binds_there_under_local_only_too(self) -> None:
+        section = _flat_section_text(_cli_reference_section("Broker state directory"))
+
+        assert (
+            f"The Docker proxy socket, `{constants.BROKER_DOCKER_SOCKET_FILE_NAME}` "
+            "(`docker-<hash>.sock` for a named session), sits next to `broker.sock` in the run directory with the "
+            "same modes."
+        ) in section
+        assert constants.BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE == "docker-{hash}.sock"
+        assert (
+            "On Linux the directory must also not lie inside `/tmp`, the system temp directory or `/run/user/<uid>`, "
+            "which agent commands see as empty private views; `start` then exits 1 and says so."
+        ) in section
+        assert (
+            "Under `git_ops.local_only: true` no broker starts, but the Docker proxy still binds its socket in this "
+            "directory, so both rules still apply and a value that breaks either one makes `start` exit 1 with "
+            "`ERROR: the Docker proxy could not start: <reason>` and `[DOCKER_PROXY_START_FAILED] <reason>`."
+        ) in section
+        assert "and neither check runs" not in section
+        assert constants.DOCKER_PROXY_START_FAILED_LOG_FORMAT == "[DOCKER_PROXY_START_FAILED] %s"
+        assert constants.DOCKER_PROXY_START_FAILED_TEMPLATE == "the Docker proxy could not start: {reason}"
+
+    def test_the_yaml_reference_and_the_sample_hold_the_agent_docker_section_and_its_refusal_rule(self) -> None:
+        heading = "## `agent_docker:` -- Docker for agent sessions"
+        section = _section(_read("docs/devbench-yaml-reference.md"), heading)
+        flat = _flat_section_text(section)
+        sample = _read("sample-config.yaml")
+
+        assert _read("docs/devbench-yaml-reference.md").splitlines().count(heading) == 1
+        for needle in (
+            "| `daemon_socket` | absolute path |",
+            "| `allow_mounts` | list of absolute paths | `[]` |",
+            "No key turns the filter off or lets a container mount a hidden location.",
+            "`daemon_socket` must be an absolute path",
+            "Each `allow_mounts` entry is refused when the file loads, with an error that names the key and the path, "
+            "if it is relative, starts with `~`, or equals, contains or lies inside a hidden location",
+            "the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or "
+            "`~/.ssh`;",
+            "[Docker for agents](zero-to-ready.md#docker-for-agents)",
+        ):
+            assert needle in flat, needle
+        assert "\nagent_docker:\n  allow_mounts: []" in sample
+        assert yaml.safe_load(sample)["agent_docker"] == {"allow_mounts": []}
+        assert sample.index("\nagent_sandbox:\n") < sample.index("\nagent_docker:\n")
+
+    def test_testing_names_the_hides_proof_and_has_the_docker_proof_section(self) -> None:
+        text = _read("docs/testing.md")
+        sandbox = _flat_section_text(_section(text, "## The sandbox proof"))
+        docker = _flat_section_text(_section(text, "## The Docker proof"))
+        source = _read("tests/test_integration/test_agent_docker.py")
+
+        assert text.splitlines().count("## The Docker proof") == 1
+        assert _github_anchor("## The Docker proof") == "the-docker-proof"
+        assert source.count("see docs/testing.md#the-docker-proof") == 3
+        assert (
+            "`tests/test_integration/test_agent_hides_sockets.py` runs the same runtime against the sockets of the "
+            "machine: it needs the pinned `srt` and Node.js as well as `bwrap`, `socat` and `rg`, fails and never "
+            "skips when one is missing, and makes short-lived sockets in the real temp directories, which it removes."
+        ) in sandbox
+        for needle in (
+            "uv run --locked pytest -m integration tests/test_integration/test_agent_docker.py -q",
+            "a Docker daemon that your user can reach",
+            "`docker` with the buildx and compose plugins installed system-wide",
+            "the requirements of [The sandbox proof](#the-sandbox-proof)",
+            "network access to one image, the probe image",
+            "The file fails, and never skips, when one of these is missing",
+            "holds a lock on a file in the system temp directory, so one proof runs per machine",
+            f"removes only objects that carry its own session label (`{constants.DOCKER_SESSION_LABEL}`)",
+            "Tier 1 needs a reachable daemon",
+            "Tier 2 needs a host that passes the startup probe, so on a cloud host it needs the two rules of "
+            "[Linux hosts in the cloud](zero-to-ready.md#linux-hosts-in-the-cloud)",
+            "a host that fails the probe fails the tier 2 tests with the probe's own message, which names the check "
+            "that failed",
+        ):
+            assert needle in docker, needle
+
+    def test_no_page_skill_sample_or_source_holds_a_ruling_id_or_the_retired_promise(self) -> None:
+        hits: list[str] = []
+        for path in _documents_without_the_tests():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            hits.extend(f"{path.relative_to(REPO_ROOT)}: {found}" for found in RULING_ID.findall(text))
+            hits.extend(f"{path.relative_to(REPO_ROOT)}: {phrase}" for phrase in LATER_UNIT_PHRASES if phrase in text)
+
+        assert hits == []
+
+    def test_the_documents_name_no_other_proof_of_the_sockets_than_the_one_the_code_runs(self) -> None:
+        for relative in ("docs/git-ops-modes.md", "docs/architecture.md", "docs/cli-reference.md"):
+            text = _flat(relative)
+            assert "within two levels of `/tmp`" not in text, relative
+            assert "falls back to refusing" not in text, relative
+
+
+@pytest.mark.unit
+class TestTheSkillsAskAboutDockerAndCheckTheDaemon:
+    def test_the_configure_step_asks_for_a_daemon_and_mounts_and_defaults_to_none(self) -> None:
+        step = _configure_skill_step(AGENT_DOCKER_STEP)
+        flat = " ".join(step.split())
+
+        for needle in (
+            "`devbench start` lets agent sessions use Docker only through a filtering proxy that runs for the whole "
+            "session; no key turns the filter off.",
+            "The `agent_docker:` section has two keys, `daemon_socket` and `allow_mounts`.",
+            "`docs/zero-to-ready.md#docker-for-agents` and `docs/devbench-yaml-reference.md`",
+            '> "Section: agent_docker',
+            "Which Docker daemon should agent sessions use? Leave this blank to use the first default socket of your",
+            "daemon_socket -- [absolute path, default: platform default]",
+            "allow_mounts -- [list of absolute paths, default: none]",
+            "A blank answer, or an answer that names no path, writes nothing: leave the `agent_docker:` key out when "
+            "both answers are blank.",
+            "Each path must be absolute. Reject a relative path or one that starts with `~` and ask again.",
+            "Never accept `/`, the home directory or the system temp directory as a mount path.",
+            "Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of "
+            "Step 2 and the `agent_docker:` block.",
+            "If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location",
+            "Never copy a path from `sample-config.yaml` into the assembled config; its `allow_mounts: []` is the "
+            "default.",
+        ):
+            assert needle in flat, needle
+        assert re.search(r"default:\s*(yes|true)", step, re.IGNORECASE) is None
+        assert "enabled: false" not in step
+        assert RUNNER_WORDS.findall(HOME_PATH.sub("", re.sub(r"```.*?```", "", step, flags=re.DOTALL))) == []
+
+    def test_the_bootstrap_step_checks_the_three_commands_and_says_the_probe_runs_only_in_start(self) -> None:
+        text = _read(BOOTSTRAP_SKILL)
+        headings = re.findall(r"^## Step (\w+) -- (.+)$", text, re.MULTILINE)
+        match = re.search(r"^## Step 3b -- Check the Docker daemon for agents\n(.*?)(?=^## )", text, re.M | re.S)
+
+        assert match is not None
+        assert [number for number, _ in headings] == ["1", "2", "3", "3b", "4"]
+        flat = " ".join(match.group(1).split())
+        for needle in (
+            "Agent sessions use Docker only through the proxy that `devbench start` runs.",
+            "The proxy needs a daemon, the `docker` CLI and the buildx plugin on this machine; agent tests also need "
+            "the compose plugin.",
+            "`command -v docker` prints a path.",
+            "`docker buildx version` and `docker compose version` both succeed.",
+            "a plugin kept only in the home directory is not found by agent sessions "
+            "(`docs/zero-to-ready.md#docker-for-agents`)",
+            "`docker version --format '{{.Server.Version}}'` prints a version.",
+            "The startup probe runs only inside `devbench start`, so this step cannot report it.",
+            "`[DOCKER_PROXY_READY]` (Docker is enabled) or `[DOCKER_PROBE_FAILED]` (Docker is disabled, naming the "
+            "failed check)",
+            "Do not run the probe's checks yourself. A machine without Docker is not an error.",
+        ):
+            assert needle in flat, needle
+        assert text.index("## Step 3 --") < text.index("## Step 3b --") < text.index("## Step 4 --")
+
+    def test_the_quickstarts_describe_the_new_steps_by_name(self) -> None:
+        configure = _read("docs/skills/configure-devbench.md")
+        bootstrap = _flat("docs/skills/bootstrap-environment.md")
+        steps = _section(configure, "## What the skill does (step by step)")
+
+        assert re.search(r"^19\. \*\*agent_docker section\*\* \(optional\)", steps, re.MULTILINE)
+        assert re.search(r"^20\. \*\*Final validation and write\*\*", steps, re.MULTILINE)
+        assert "[Docker for agents](../zero-to-ready.md#docker-for-agents)" in " ".join(steps.split())
+        assert "Checks the Docker daemon for agents" in bootstrap
+        assert (
+            "The Docker daemon, `docker` CLI and the buildx and compose plugins checked; the probe result is read from "
+            "the first start's log."
+        ) in bootstrap

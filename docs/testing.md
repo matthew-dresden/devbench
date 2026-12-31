@@ -96,6 +96,33 @@ lack a wheel for a locked dependency on macOS. On macOS the keychain case uses a
 directory of the test, which the test creates, makes the only keychain searched and deletes when it ends. The login
 keychain of the person who runs the proof and its search list are never read or changed.
 
+`tests/test_integration/test_agent_hides_sockets.py` runs the same runtime against the sockets of the machine: it needs
+the pinned `srt` and Node.js as well as `bwrap`, `socat` and `rg`, fails and never skips when one is missing, and makes
+short-lived sockets in the real temp directories, which it removes. Its tests are defined on Linux only.
+
+## The Docker proof
+
+`tests/test_integration/test_agent_docker.py` runs the sandbox runtime and the real Docker daemon of the machine through
+the filtering proxy and shows what [Docker for agents](zero-to-ready.md#docker-for-agents) claims: a hidden script
+cannot start a container that reads a credential, the daemon sockets cannot be reached from the sandbox, one session
+cannot touch another's objects, the `docker` CLI reads no registry login, and the startup probe, a container that tries
+the metadata address and a two-service compose project behave as described. A contributor machine needs a Docker daemon
+that your user can reach, `docker` with the buildx and compose plugins installed system-wide, the requirements of
+[The sandbox proof](#the-sandbox-proof), and network access to one image, the probe image. The file fails, and never
+skips, when one of these is missing, and the message names the fix. Run it with:
+
+```bash
+uv run --locked pytest -m integration tests/test_integration/test_agent_docker.py -q
+```
+
+The daemon is shared, so the file keeps to small limits: it holds a lock on a file in the system temp directory, so one
+proof runs per machine; it makes at most three containers, one network and one volume at a time, each with a 64 MiB
+limit, and no published port; and it removes only objects that carry its own session label (`devbench.session`), never
+with a prune and never an image. The tests come in two tiers. Tier 1 needs a reachable daemon and no rule on the host.
+Tier 2 needs a host that passes the startup probe, so on a cloud host it needs the two rules of
+[Linux hosts in the cloud](zero-to-ready.md#linux-hosts-in-the-cloud); a host that fails the probe fails the tier 2
+tests with the probe's own message, which names the check that failed.
+
 ## Measuring the gate
 
 The target is `make validate` in under 5 minutes on at most 18 CPUs. Measure it like this, on a machine with no other pytest, mypy, ruff or gitleaks process running and a one-minute load average under 4:

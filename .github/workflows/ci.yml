@@ -125,6 +125,7 @@ jobs:
     name: Tests (Python ${{ matrix.python }})
     needs: python-versions
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +159,14 @@ jobs:
       - name: Install the pinned sandbox runtime
         shell: bash
         run: make install-sandbox-runtime
+      - name: Block the cloud metadata address for containers and the Docker daemon
+        shell: bash
+        run: |
+          sudo iptables -L DOCKER-USER -n
+          sudo iptables -I DOCKER-USER -d 169.254.169.254 -j DROP
+          sudo iptables -I OUTPUT -d 169.254.169.254 -j DROP
+          sudo iptables -C DOCKER-USER -d 169.254.169.254 -j DROP
+          sudo iptables -C OUTPUT -d 169.254.169.254 -j DROP
       - name: Tests with the 98% coverage gate (lowest supported version)
         if: matrix.python == needs.python-versions.outputs.lowest
         run: make test-coverage

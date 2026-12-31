@@ -90,13 +90,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 # Resolved once at import time so each watch tick doesn't re-PATH-search.
 # Used by `cmd_report --watch` to clear both the viewport AND the scrollback
@@ -121,7 +122,7 @@ def _pre_parse_config(argv: list[str]) -> None:
 
 _pre_parse_config(sys.argv)
 
-from devbench import agent_sandbox, push_broker, secret_scan
+from devbench import agent_sandbox, docker_probe, docker_proxy, push_broker, sandbox_canary, secret_scan
 from devbench.backlog.amendment import (
     REVIEW_FAILURES_DIR_NAME,
     AmendmentError,
@@ -239,11 +240,16 @@ from devbench.config_loader import (
     get_repo_local_path,
 )
 from devbench.constants import (
+    AGENT_CLAUDE_TMPDIR_ENV_VAR,
     AGENT_CREDENTIAL_ENV_PREFIXES,
     AGENT_CREDENTIAL_ENV_VARS,
     AGENT_DOCKER_CONFIG_DIR_NAME,
+    AGENT_DOCKER_ENV_CLEARED,
     AGENT_SANDBOX_LOG_FORMAT,
     AGENT_SANDBOX_REFUSED_LOG_FORMAT,
+    AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE,
+    AGENT_TMP_DIR_NAME,
+    AGENT_TMPDIR_ENV_VAR,
     AGENT_WRITABLE_TDD_PHASES,
     ALL_REQUIRED_JUDGE_NAMES,
     BACKLOG_LOCAL_PATH_RE,
@@ -261,6 +267,12 @@ from devbench.constants import (
     DEFAULT_PLUGIN_SUBPATH,
     DISPLAY_STATUS_VALUES,
     DOCKER_CONFIG_ENV_VAR,
+    DOCKER_DAEMON_SOCKETS_DARWIN,
+    DOCKER_DAEMON_SOCKETS_LINUX,
+    DOCKER_HOST_ENV_VAR,
+    DOCKER_HOST_URL_TEMPLATE,
+    DOCKER_PROXY_START_FAILED_LOG_FORMAT,
+    DOCKER_PROXY_START_FAILED_TEMPLATE,
     EM_DASH,
     EXPECTED_OUTPUT_NONE,
     FAILURE_DIGEST_MAX_LENGTH,
@@ -270,6 +282,7 @@ from devbench.constants import (
     FINALIZE_PR_TITLE_TEMPLATE,
     GIT_TERMINAL_PROMPT_ENV_VAR,
     KNOWN_JUDGE_NAMES,
+    OPERATOR_GITLEAKS_RULES_SUBPATH,
     OPERATOR_INPUT_REQUIRED_TAG,
     ORCHESTRATOR_AUTO_RESTART_AUDIT_PREFIX,
     ORCHESTRATOR_BLOCK_QUARANTINE_AUDIT_PREFIX,
@@ -288,6 +301,12 @@ from devbench.constants import (
     RED_OBSERVED_RECORD_MISSING_FIELD_TEMPLATE,
     RED_OBSERVED_RECORD_WHITESPACE_TEST_NODE_ID_TEMPLATE,
     RED_OBSERVED_RECORD_ZERO_EXIT_CODE_MESSAGE,
+    SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT,
+    SANDBOX_CANARY_LIST_SEPARATOR,
+    SANDBOX_CANARY_PASSED_LOG_FORMAT,
+    SANDBOX_CANARY_REACHABLE_LOG_FORMAT,
+    SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE,
+    SANDBOX_RUNTIME_VERSION,
     SECRET_FALSE_POSITIVE_SUSPECTED_TAG,
     SECRET_FALSE_POSITIVE_TAG,
     SECRET_FINDING_RESOLVED_BY_TAGS,
@@ -3769,11 +3788,13 @@ def _sandbox_preflight_errors() -> list[str]:
     """Return the reasons the agent sandbox cannot run on this machine, or nothing on macOS and where it can.
 
     On Linux that is a missing ``bwrap`` or ``socat`` and a failed trial run of ``bwrap`` (see
-    :func:`devbench.agent_sandbox.preflight_errors`). Always asked, ``git_ops.local_only`` included: agents never
+    :func:`devbench.agent_sandbox.preflight_errors`), then a missing or wrong Node.js or sandbox runtime launcher (see
+    :func:`devbench.sandbox_canary.prerequisite_errors`). Always asked, ``git_ops.local_only`` included: agents never
     need push capability, so the sandbox applies in every mode. Shared by ``devbench check`` and ``devbench start``
     so both print the same messages.
     """
-    return agent_sandbox.preflight_errors(platform.system(), os.environ.get("PATH"))
+    system, path = platform.system(), os.environ.get("PATH")
+    return [*agent_sandbox.preflight_errors(system, path), *sandbox_canary.prerequisite_errors(system, path)]
 
 
 def _credential_sweep_errors(config: RuntimeConfig) -> list[str]:
@@ -3898,8 +3919,9 @@ def cmd_check() -> int:
        gitleaks at the pinned version on ``PATH`` and git 2.44 or later.
        Skipped under ``git_ops.local_only: true``.
     7. The agent sandbox (:func:`_sandbox_preflight_errors`): on Linux ``bwrap`` and
-       ``socat`` on ``PATH`` and a trial run of ``bwrap`` that makes the user, process
-       and network namespaces. macOS needs neither. Applies under
+       ``socat`` on ``PATH``, a trial run of ``bwrap`` that makes the user, process
+       and network namespaces, and ``node`` 20.11 or later and the pinned ``srt``
+       on ``PATH``. macOS needs none of them. Applies under
        ``git_ops.local_only: true`` too.
     8. The credential sweep (:func:`_credential_sweep_errors`): no GitHub token is
        readable by agent sessions in the workspace, a checkout, the devbench
@@ -10353,7 +10375,10 @@ def _sandbox_denied_env_names(base_env: Mapping[str, str]) -> tuple[str, ...]:
 
 
 def _agent_session_environment(
-    base_env: Mapping[str, str], broker: push_broker.BrokerServer | None, run_root: Path
+    base_env: Mapping[str, str],
+    broker: push_broker.BrokerServer | None,
+    run_root: Path,
+    docker_socket: Path | None = None,
 ) -> dict[str, str]:
     """Return the environment of an agent session: no credential variable, a quiet git and an empty Docker config.
 
@@ -10366,6 +10391,12 @@ def _agent_session_environment(
     (spec 2 FR-15), so a session with a broker also gets ``DEVBENCH_BROKER_SOCKET`` and ``DEVBENCH_BROKER_KEY`` (the
     key is not a GitHub credential). With no broker (``git_ops.local_only``) there are no broker variables. See
     "Who can push" in ``docs/git-ops-modes.md``.
+
+    With *docker_socket* (the socket of the Docker proxy of the run, spec 2 FR-17) the session also gets
+    ``DOCKER_HOST`` for it, the variables that select another Docker context or builder emptied, and the ``tmp``
+    directory of *run_root* as ``TMPDIR`` and ``CLAUDE_CODE_TMPDIR``, so that a command that writes a file for a
+    container writes it where the proxy lets a container mount from. Without it the environment is the one of the
+    sandbox unit.
     """
     environment = {
         **_agent_environment(base_env),
@@ -10373,33 +10404,56 @@ def _agent_session_environment(
         GIT_TERMINAL_PROMPT_ENV_VAR: "0",
         DOCKER_CONFIG_ENV_VAR: str(run_root / AGENT_DOCKER_CONFIG_DIR_NAME),
     }
+    if docker_socket is not None:
+        run_tmp = str(run_root / AGENT_TMP_DIR_NAME)
+        environment = {
+            **environment,
+            DOCKER_HOST_ENV_VAR: DOCKER_HOST_URL_TEMPLATE.format(socket=docker_socket),
+            **dict.fromkeys(AGENT_DOCKER_ENV_CLEARED, ""),
+            AGENT_TMPDIR_ENV_VAR: run_tmp,
+            AGENT_CLAUDE_TMPDIR_ENV_VAR: run_tmp,
+        }
     if broker is None:
         return environment
     return {**environment, **broker.environment}
 
 
 class _AgentSandboxRun(NamedTuple):
-    """What one ``start`` hands to every agent session: the sandbox settings and the private directory of the run."""
+    """What one ``start`` hands to every agent session: the sandbox settings, the private directory of the run, the
+    socket of the Docker proxy (``None`` when there is none) and the directories the proof of the sockets works in."""
 
     settings: str
     run_root: Path
+    docker_socket: Path | None = None
+    canary_roots: tuple[Path, ...] = ()
 
 
 def _prepare_agent_sandbox(broker: push_broker.BrokerServer | None, run_root: Path) -> _AgentSandboxRun:
     """Build the sandbox policy once for this ``start``, log it and return it as the JSON Claude Code reads.
 
-    Built after the broker is up, because on macOS the policy lists the broker's socket. A quota resume reuses it.
-    Nothing here can switch the sandbox off: a policy that cannot be built stops the run.
+    Built after the broker and the Docker proxy are up, because on macOS the policy lists their sockets. A quota resume
+    reuses it. Before the policy, git's credential cache directories are made when they are absent (so that every
+    command mounts over a real directory), and a state directory inside a directory that commands get an empty view of
+    is refused, because the broker and the proxy could not be reached from there. Nothing here can switch the sandbox
+    off: a policy that cannot be built stops the run.
 
     Raises:
         SystemExit: The policy cannot be built (a relative path, a writable path over a hidden location, a bad state
-            home); the reason is logged as ``[AGENT_SANDBOX] start refused`` and printed, and the SDK is never launched.
+            home, a state directory in a masked directory, a credential cache directory that cannot be made); the
+            reason is logged as ``[AGENT_SANDBOX] start refused`` and printed, and the SDK is never launched.
     """
     try:
+        home = Path.home()
         state = push_broker.state_home()
+        credential_caches = agent_sandbox.ensure_credential_cache_directories(home, os.environ)
+        masked = agent_sandbox.mask_roots(os.environ, os.geteuid())
+        state_directory = agent_sandbox.state_directory(home, os.environ)
+        if (inside := agent_sandbox.state_directory_mask_root(state_directory, masked)) is not None:
+            raise ValueError(AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE.format(state=state_directory, root=inside))
+        docker_socket = push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT, _session_name())
         policy = agent_sandbox.build_policy(
             system=platform.system(),
-            home=Path.home(),
+            home=home,
             env=os.environ,
             workspace_root=WORKSPACE_ROOT.resolve(),
             checkouts=[
@@ -10411,6 +10465,10 @@ def _prepare_agent_sandbox(broker: push_broker.BrokerServer | None, run_root: Pa
             run_dir=push_broker.socket_path(state, push_broker.WORKSPACE_ROOT).parent,
             broker_socket=None if broker is None else Path(broker.environment[BROKER_SOCKET_ENV_VAR]),
             denied_env_names=_sandbox_denied_env_names(os.environ),
+            run_root=run_root,
+            mask_roots=masked,
+            docker_socket=docker_socket,
+            extra_deny_read=agent_sandbox.docker_hidden_paths(home, RUNTIME_CONFIG.agent_docker.daemon_socket),
         )
     except (ValueError, RuntimeError) as exc:
         logger.error(AGENT_SANDBOX_REFUSED_LOG_FORMAT, exc)
@@ -10423,7 +10481,152 @@ def _prepare_agent_sandbox(broker: push_broker.BrokerServer | None, run_root: Pa
         len(filesystem["denyRead"]),
         len(filesystem["allowWrite"]),
     )
-    return _AgentSandboxRun(settings=json.dumps(policy), run_root=run_root)
+    return _AgentSandboxRun(
+        settings=json.dumps(policy),
+        run_root=run_root,
+        docker_socket=docker_socket,
+        canary_roots=(*masked, *credential_caches),
+    )
+
+
+def _session_name() -> str | None:
+    """Return the name of this session as ``cmd_start`` publishes it in ``DEVBENCH_SESSION_NAME``, or ``None``."""
+    return os.environ.get("DEVBENCH_SESSION_NAME", "").strip() or None
+
+
+def _docker_mounts(run_root: Path) -> docker_proxy.MountPolicy:
+    """Return where a container started through the Docker proxy may bind from, and what it may not.
+
+    The roots are the workspace, each repository checkout, the ``tmp`` directory of the run and the paths of
+    ``agent_docker.allow_mounts``. A source that equals, contains or lies inside a hidden location (the policy's list
+    plus the Docker locations) is refused in every mode, and one that lies inside a root may still not be mounted
+    read-write when it is a location the policy write-protects.
+    """
+    home = Path.home()
+    state = push_broker.state_home()
+    settings = RUNTIME_CONFIG.agent_docker
+    workspace = WORKSPACE_ROOT.resolve()
+    return docker_proxy.MountPolicy(
+        roots=(
+            workspace,
+            *(get_repo_local_path(repo, RUNTIME_CONFIG, WORKSPACE_ROOT).resolve() for repo in RUNTIME_CONFIG.repos),
+            (run_root / AGENT_TMP_DIR_NAME).resolve(),
+            *(Path(entry) for entry in settings.allow_mounts),
+        ),
+        deny_read=(
+            *agent_sandbox.hidden_read_paths(home, os.environ),
+            *agent_sandbox.docker_hidden_paths(home, settings.daemon_socket),
+        ),
+        deny_write=(
+            push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            push_broker.socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            workspace / OPERATOR_GITLEAKS_RULES_SUBPATH,
+            *agent_sandbox.git_config_files(home, os.environ),
+        ),
+        ignore_case=platform.system() == agent_sandbox.PLATFORM_DARWIN,
+    )
+
+
+def _start_docker_proxy(session_name: str, run_root: Path, stack: ExitStack) -> docker_proxy.DockerProxy:
+    """Find the Docker daemon, start the filtering proxy on *stack* and prove it, for this ``start`` (spec 2 FR-17).
+
+    The daemon is the ``agent_docker.daemon_socket`` when one is configured (and then no other is tried), else the
+    first default socket of the platform that answers. The proxy listens in the run directory of the broker's socket,
+    labels every object it makes with the run id, and answers every request with a 503 that says why when no daemon
+    answered. When a daemon did, the startup probe runs once, before the first agent command; a probe that fails
+    switches Docker off for agents and start goes on, because Docker is not needed to work. Closing *stack* stops the
+    proxy and removes the objects the session made.
+
+    Raises:
+        SystemExit: The proxy cannot bind its socket (or the state home is unusable); the reason is logged as
+            ``[DOCKER_PROXY_START_FAILED]`` and printed to stderr, and the SDK is never launched.
+    """
+    settings = RUNTIME_CONFIG.agent_docker
+    try:
+        templates = (
+            DOCKER_DAEMON_SOCKETS_DARWIN
+            if platform.system() == agent_sandbox.PLATFORM_DARWIN
+            else DOCKER_DAEMON_SOCKETS_LINUX
+        )
+        upstream, reason = docker_probe.resolve_upstream_socket(
+            None if settings.daemon_socket is None else Path(settings.daemon_socket),
+            docker_probe.socket_candidates(templates, Path.home(), os.environ),
+            docker_probe.ping_daemon,
+        )
+        proxy = docker_proxy.DockerProxy(
+            push_broker.docker_socket_path(push_broker.state_home(), push_broker.WORKSPACE_ROOT, session_name),
+            session=agent_sandbox.run_id(run_root),
+            mounts=_docker_mounts(run_root),
+            upstream=upstream,
+            no_daemon_reason=reason,
+        )
+        stack.enter_context(proxy)
+        if proxy.unavailable is None:
+            docker_probe.run_startup_probe(
+                proxy,
+                workspace_root=WORKSPACE_ROOT.resolve(),
+                docker_config=run_root / AGENT_DOCKER_CONFIG_DIR_NAME,
+                environ=os.environ,
+            )
+    except RuntimeError as exc:
+        logger.error(DOCKER_PROXY_START_FAILED_LOG_FORMAT, exc)
+        print(f"ERROR: {DOCKER_PROXY_START_FAILED_TEMPLATE.format(reason=exc)}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    return proxy
+
+
+def _prove_sockets_hidden(sandbox_run: _AgentSandboxRun) -> None:
+    """Prove, once per ``start`` and on Linux only, that no socket of the operator is reachable from the sandbox.
+
+    The canary (:func:`devbench.sandbox_canary.prove_hidden`) runs under the pinned sandbox runtime with the policy
+    that every session gets and tries to connect to sockets made before it started and while it waited, in the
+    directories the sandbox hides and in git's credential cache directories, to an abstract-namespace socket, to two
+    loopback ports and to the socket ``SSH_AUTH_SOCK`` names. Nothing turns the proof off, and there is no other way
+    to start: a socket it reached, or a proof that could not be carried out, ends the run.
+
+    Raises:
+        SystemExit: A target connected (``[SANDBOX_CANARY] reachable``), or the proof could not run (``[SANDBOX_CANARY]
+            could not run``); the message is printed to stderr and the SDK is never launched.
+    """
+    if platform.system() != agent_sandbox.PLATFORM_LINUX:
+        return
+    started = time.monotonic()
+    try:
+        runtime = sandbox_canary.locate_runtime(os.environ.get("PATH"), SANDBOX_RUNTIME_VERSION)
+    except (
+        sandbox_canary.RuntimeMissingError,
+        sandbox_canary.RuntimeWrongVersionError,
+        sandbox_canary.RuntimeUnreadableError,
+    ) as exc:
+        _refuse_unproven(SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE.format(reason=exc), exc)
+    try:
+        reached = sandbox_canary.prove_hidden(
+            runtime=runtime,
+            policy=json.loads(sandbox_run.settings),
+            run_root=sandbox_run.run_root,
+            run_id=agent_sandbox.run_id(sandbox_run.run_root),
+            roots=sandbox_run.canary_roots,
+            environ=os.environ,
+        )
+    except sandbox_canary.CanaryCouldNotRunError as exc:
+        _refuse_unproven(exc.reason, exc)
+    if reached:
+        logger.error(SANDBOX_CANARY_REACHABLE_LOG_FORMAT, SANDBOX_CANARY_LIST_SEPARATOR.join(reached))
+        print(f"ERROR: {sandbox_canary.refusal_message(reached)}", file=sys.stderr)
+        raise SystemExit(1)
+    logger.info(
+        SANDBOX_CANARY_PASSED_LOG_FORMAT,
+        time.monotonic() - started,
+        runtime.version,
+        SANDBOX_CANARY_LIST_SEPARATOR.join(str(root) for root in sandbox_run.canary_roots),
+    )
+
+
+def _refuse_unproven(reason: str, cause: Exception) -> NoReturn:
+    """Log and print that the proof of the sockets could not run for *reason*, then exit 1."""
+    logger.error(SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT, reason)
+    print(f"ERROR: {sandbox_canary.could_not_run_message(reason)}", file=sys.stderr)
+    raise SystemExit(1) from cause
 
 
 def _start_broker(session_name: str, stack: ExitStack) -> push_broker.BrokerServer | None:
@@ -11205,11 +11408,20 @@ def cmd_start(*argv: str) -> int:
     start exits 1 (``SystemExit``) before the SDK is launched.
 
     **Agent sandbox (spec 2 FR-16):** once the broker is up, ``start`` makes the private directory of the run (it
-    holds the empty ``DOCKER_CONFIG`` and is removed on every exit path, on the same ``ExitStack``), builds the
+    holds the empty ``DOCKER_CONFIG`` and the ``tmp`` directory that is the agent's ``TMPDIR``, and is removed on
+    every exit path, on the same ``ExitStack``), starts the Docker proxy (:func:`_start_docker_proxy`), builds the
     sandbox policy once with :func:`_prepare_agent_sandbox` and passes it to every session, quota resumes included,
     as ``ClaudeAgentOptions(settings=...)``. The policy hides the credential locations, denies the GitHub API hosts
     and limits writes; no configuration turns it off. A policy that cannot be built exits 1 before the SDK is
-    launched, and ``[AGENT_SANDBOX]`` logs its hash and sizes.
+    launched, and ``[AGENT_SANDBOX]`` logs its hash and sizes. On Linux, :func:`_prove_sockets_hidden` then proves
+    from inside that sandbox that no socket of the operator can be reached; a socket it reaches, or a proof that
+    cannot run, exits 1 before the SDK is launched.
+
+    **Docker for agents (spec 2 FR-17):** the proxy is the only way an agent session reaches Docker (``DOCKER_HOST``
+    names its socket). It starts after the broker and the run directory, on the same ``ExitStack``, so it stops with
+    them on every exit path, also under ``git_ops.local_only`` where no broker starts. A socket that cannot be bound
+    exits 1 (``[DOCKER_PROXY_START_FAILED]``) before the SDK is launched; no daemon, or a failed startup probe,
+    leaves Docker off for agents with a 503 that says why, and ``start`` goes on.
 
     **Settings isolation and model pin (spec 2 FR-5):** every SDK session is
     started with ``model=DEVBENCH_CLAUDE_MODEL`` and, unless
@@ -11455,7 +11667,9 @@ def cmd_start(*argv: str) -> int:
                 options=ClaudeAgentOptions(
                     plugins=[{"type": "local", "path": str(plugin_path)}],
                     permission_mode="bypassPermissions",
-                    env=_agent_session_environment(os.environ, _broker_server, sandbox_run.run_root),
+                    env=_agent_session_environment(
+                        os.environ, _broker_server, sandbox_run.run_root, docker_socket=sandbox_run.docker_socket
+                    ),
                     # The agent sandbox policy as the JSON Claude Code reads (never ``sandbox=``, which the
                     # transport merges over it), built once in _prepare_agent_sandbox.
                     settings=sandbox_run.settings,
@@ -11541,9 +11755,12 @@ def cmd_start(*argv: str) -> int:
             # The broker starts before the first SDK call (spec 2 FR-15); the outermost finally stops it. It
             # starts inside this try so a start failure still restores the session name and the SIGTERM handler.
             _broker_server = _start_broker(parsed.name, _broker_stack)
-            _sandbox_run = _prepare_agent_sandbox(
-                _broker_server, _broker_stack.enter_context(agent_sandbox.run_directory())
-            )
+            _run_root = _broker_stack.enter_context(agent_sandbox.run_directory())
+            agent_sandbox.ensure_tmp_directory(_run_root)
+            # The Docker proxy (spec 2 FR-17) is on the same stack, so it stops with the broker on every exit path.
+            _start_docker_proxy(parsed.name, _run_root, _broker_stack)
+            _sandbox_run = _prepare_agent_sandbox(_broker_server, _run_root)
+            _prove_sockets_hidden(_sandbox_run)
             _loop_result = _drive_orchestrate_with_quota_resume(lambda: _run(_sandbox_run), parsed.name)
             _quota_drain_requested = _loop_result.quota_drain_requested
             if _loop_result.terminal_rc is not None:

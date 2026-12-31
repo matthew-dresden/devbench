@@ -188,6 +188,18 @@ On a scanner line, report:
 
 ---
 
+## Step 3b -- Check the Docker daemon for agents
+
+Agent sessions use Docker only through the proxy that `devbench start` runs. The proxy needs a daemon, the `docker` CLI and the buildx plugin on this machine; agent tests also need the compose plugin. Run these checks once, after the scanner step, and report each result:
+
+1. `command -v docker` prints a path.
+2. `docker buildx version` and `docker compose version` both succeed. If one fails, tell the operator to install the plugin system-wide; a plugin kept only in the home directory is not found by agent sessions (`docs/zero-to-ready.md#docker-for-agents`).
+3. `docker version --format '{{.Server.Version}}'` prints a version. If it fails, no daemon answers: agent sessions will get the "Docker is not available to agent sessions" message and the run continues without Docker.
+
+The startup probe runs only inside `devbench start`, so this step cannot report it. Tell the operator to look for `[DOCKER_PROXY_READY]` (Docker is enabled) or `[DOCKER_PROBE_FAILED]` (Docker is disabled, naming the failed check) in the orchestrator log of the first start. Do not run the probe's checks yourself. A machine without Docker is not an error.
+
+---
+
 ## Step 4 -- Final summary
 
 After processing all repos, print a summary table:

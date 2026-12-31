@@ -12,10 +12,16 @@ module owns:
 * the policy itself, one plain ``dict`` for both platforms (:func:`build_policy`) and its hash (:func:`policy_hash`);
   its file tool rules deny reading the whole of ``/proc``, where the environment of every process of the user can be
   read;
-* the private per-run directory and its empty ``DOCKER_CONFIG`` (:func:`run_directory`);
-* the Linux preflight, which looks for ``bwrap`` and ``socat`` and then really tries to start the sandbox
+* the private per-run directory, its empty ``DOCKER_CONFIG`` (:func:`run_directory`) and its ``tmp`` directory, which is
+  the agent's ``TMPDIR`` (:func:`ensure_tmp_directory`);
+* on Linux the directories that agent commands get an empty private view of (:func:`mask_roots`), and git's credential
+  cache directories, which are made before the first command so that they are hidden from it
+  (:func:`ensure_credential_cache_directories`);
+* the Linux preflight, which looks for ``bwrap`` and ``socat`` (Node.js and the pinned ``srt`` are asked for by
+  ``devbench.sandbox_canary``) and then really tries to start the sandbox
   (:func:`preflight_errors`);
-* the overlap rule that refuses a writable path on top of a protected location (:func:`refused_overlap`).
+* the overlap rule that refuses a writable path on top of a protected location (:func:`refused_overlap`) and the rule
+  that refuses a writable path that equals or contains a masked directory (:func:`covered_root`).
 
 The module imports only the standard library and :mod:`devbench.constants`, so the configuration loader can use the
 refusal rule without importing the broker, which imports the configuration. There is no key, flag or function here
@@ -37,6 +43,8 @@ from pathlib import Path
 from typing import Any
 
 from devbench.constants import (
+    AGENT_CREDENTIAL_CACHE_CREATE_FAILED_TEMPLATE,
+    AGENT_CREDENTIAL_CACHE_NOT_DIRECTORY_TEMPLATE,
     AGENT_CREDENTIAL_SOCKET_ENV_VARS,
     AGENT_DOCKER_CONFIG_DIR_NAME,
     AGENT_RUN_DIR_PREFIX,
@@ -44,6 +52,8 @@ from devbench.constants import (
     AGENT_SANDBOX_DENIED_DOMAINS,
     AGENT_SANDBOX_LINUX_DOC,
     AGENT_SANDBOX_LINUX_TOOLS,
+    AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS,
+    AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE,
     AGENT_SANDBOX_MISSING_TOOL_TEMPLATE,
     AGENT_SANDBOX_POLICY_HASH_LENGTH,
     AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS,
@@ -51,10 +61,15 @@ from devbench.constants import (
     AGENT_SANDBOX_TRIAL_EXIT_TEMPLATE,
     AGENT_SANDBOX_TRIAL_FAILED_TEMPLATE,
     AGENT_SANDBOX_TRIAL_TIMEOUT_TEMPLATE,
+    AGENT_TMP_DIR_NAME,
+    AGENT_TMPDIR_ENV_VAR,
     BROKER_DOCKER_SOCKET_FILE_NAME,
     BROKER_STATE_DIR_NAME,
+    DOCKER_EXTRA_HIDDEN_LOCATIONS,
     GH_TOKEN_FILE_DEFAULT_NAME,
     OPERATOR_GITLEAKS_RULES_SUBPATH,
+    SANDBOX_MASK_TEMP_DIR,
+    SANDBOX_RUN_USER_DIR,
 )
 
 PLATFORM_DARWIN = "Darwin"
@@ -75,13 +90,14 @@ _HIDDEN_HOME_RELATIVE_HEAD: tuple[str, ...] = (
     "Library/Keychains",
 )
 _HIDDEN_SYSTEM_SOCKETS: tuple[str, ...] = ("/var/run/docker.sock", "/run/docker.sock")
+_GIT_CREDENTIAL_CACHE_HOME_RELATIVE = ".cache/git/credential"
 _HIDDEN_HOME_RELATIVE_TAIL: tuple[str, ...] = (
     ".docker/run",
     ".colima",
     ".orbstack/run",
     ".rd",
     ".git-credential-cache",
-    ".cache/git/credential",
+    _GIT_CREDENTIAL_CACHE_HOME_RELATIVE,
 )
 
 # The tool caches that agent commands may write, relative to the home directory.
@@ -96,6 +112,7 @@ _XDG_STATE_HOME = "XDG_STATE_HOME"
 _XDG_RUNTIME_DIR = "XDG_RUNTIME_DIR"
 _XDG_CACHE_HOME = "XDG_CACHE_HOME"
 _XDG_CONFIG_HOME = "XDG_CONFIG_HOME"
+_HOME_PREFIX = "~/"
 _TOKEN_FILE_VARIABLE = "DEVBENCH_GH_TOKEN_FILE"
 _DEFAULT_STATE_RELATIVE = (".local", "state")
 _PROC_RULE = "Read(//proc/**)"
@@ -234,7 +251,14 @@ def overlaps(first: Path, second: Path, *, ignore_case: bool = False) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
-def refused_overlap(path: Path, home: Path, env: Mapping[str, str], *, system: str | None = None) -> Path | None:
+def refused_overlap(
+    path: Path,
+    home: Path,
+    env: Mapping[str, str],
+    *,
+    system: str | None = None,
+    extra: Iterable[Path] = (),
+) -> Path | None:
     """Return the first protected location that *path* overlaps, or ``None`` when it overlaps none.
 
     Args:
@@ -242,12 +266,133 @@ def refused_overlap(path: Path, home: Path, env: Mapping[str, str], *, system: s
         home: The home directory the protected locations are relative to.
         env: The environment the protected locations are read from.
         system: ``platform.system()``; ``None`` means the machine's own. On ``Darwin`` the comparison ignores case.
+        extra: More protected locations, checked after :func:`protected_paths` (the loader passes the locations of
+            the Docker daemons here).
     """
     ignore_case = (system or platform.system()) == PLATFORM_DARWIN
-    for protected in protected_paths(home, env):
+    for protected in [*protected_paths(home, env), *extra]:
         if overlaps(path, protected, ignore_case=ignore_case):
             return protected
     return None
+
+
+def docker_hidden_paths(home: Path, daemon_socket: str | Path | None) -> list[Path]:
+    """Return the Docker daemon locations that :func:`hidden_read_paths` does not already hide.
+
+    ``~/.docker/desktop`` (Docker Desktop for Linux) and the configured ``agent_docker.daemon_socket`` when there is
+    one. Every default socket of the proxy's detection (``~/.docker/run``, ``~/.colima``, ``~/.orbstack/run``,
+    ``~/.rd``, the two system sockets and ``$XDG_RUNTIME_DIR``) lies inside an entry of that list already, so none is
+    added here.
+    """
+    listed = [home / location.removeprefix(_HOME_PREFIX) for location in DOCKER_EXTRA_HIDDEN_LOCATIONS]
+    if daemon_socket:
+        listed.append(Path(daemon_socket))
+    return list(dict.fromkeys(listed))
+
+
+def mask_roots(environ: Mapping[str, str], euid: int, *, system: str | None = None) -> list[Path]:
+    """Return the directories that Linux agent commands get an empty private view of, each once, absent ones left out.
+
+    The fixed temp directory, the system temp directory when it differs (``TMPDIR`` of *environ* when that is an
+    absolute path, else the process's own) and ``/run/user/<euid>``, taken from the user id and not from
+    ``XDG_RUNTIME_DIR`` so that the directory is masked when that variable is unset. Sockets that an editor, tmux or an
+    ssh-agent forwarding setup keep there are therefore not visible to a command, whenever they were made. macOS and
+    other systems have none.
+
+    Args:
+        environ: The environment ``TMPDIR`` is read from.
+        euid: The effective user id of the process.
+        system: ``platform.system()``; ``None`` means the machine's own.
+    """
+    if (platform.system() if system is None else system) != PLATFORM_LINUX:
+        return []
+    configured = _absolute_variable(environ, AGENT_TMPDIR_ENV_VAR)
+    candidates = [
+        Path(SANDBOX_MASK_TEMP_DIR),
+        configured if configured is not None else Path(tempfile.gettempdir()),
+        Path(SANDBOX_RUN_USER_DIR) / str(euid),
+    ]
+    return [Path(root) for root in _unique(path for path in candidates if path.is_dir())]
+
+
+def covered_root(path: Path, roots: Iterable[Path]) -> Path | None:
+    """Return the first of *roots* that *path* equals or contains after resolving links, or ``None``.
+
+    A path strictly inside a root is not covered: the runtime binds such a path back over the empty view, which is the
+    operator's explicit choice. ``/`` and ``/run`` cover ``/run/user/<uid>``.
+    """
+    resolved = path.resolve(strict=False)
+    for root in roots:
+        target = root.resolve(strict=False)
+        if target == resolved or resolved in target.parents:
+            return root
+    return None
+
+
+def state_directory_mask_root(state: Path, roots: Iterable[Path]) -> Path | None:
+    """Return the first of *roots* that the broker's state directory equals or lies inside, or ``None``.
+
+    The broker and the Docker proxy keep their sockets in that directory; a command whose view of the root is empty
+    could not reach them.
+    """
+    for root in roots:
+        if _lies_in(state, [root]):
+            return root
+    return None
+
+
+def credential_cache_directories(home: Path, env: Mapping[str, str]) -> list[Path]:
+    """Return git's credential cache directories: ``~/.cache/git/credential`` and, when ``$XDG_CACHE_HOME`` is an
+    absolute path that gives another one, ``$XDG_CACHE_HOME/git/credential``.
+
+    ``~/.git-credential-cache`` is not one of them: git uses it instead of these whenever it exists, so making it would
+    move the operator's cache socket.
+    """
+    listed = [home / _GIT_CREDENTIAL_CACHE_HOME_RELATIVE]
+    cache_home = _absolute_variable(env, _XDG_CACHE_HOME)
+    if cache_home is not None:
+        candidate = cache_home / _GIT_CREDENTIAL_CACHE_XDG_RELATIVE
+        if candidate.resolve(strict=False) not in [path.resolve(strict=False) for path in listed]:
+            listed.append(candidate)
+    return listed
+
+
+def _make_owner_only_directory(directory: Path) -> None:
+    """Make *directory* and every missing parent with mode 0700; leave one that exists exactly as it is."""
+    if directory.is_dir():
+        return
+    missing = [directory]
+    for parent in directory.parents:
+        if parent.exists():
+            break
+        missing.append(parent)
+    for target in reversed(missing):
+        try:
+            target.mkdir(mode=_OWNER_ONLY_DIRECTORY_MODE)
+        except FileExistsError:
+            if not target.is_dir():
+                raise ValueError(AGENT_CREDENTIAL_CACHE_NOT_DIRECTORY_TEMPLATE.format(path=target)) from None
+        except OSError as exc:
+            raise ValueError(
+                AGENT_CREDENTIAL_CACHE_CREATE_FAILED_TEMPLATE.format(path=target, reason=exc.strerror or exc)
+            ) from exc
+
+
+def ensure_credential_cache_directories(home: Path, env: Mapping[str, str]) -> list[Path]:
+    """Make git's credential cache directories when they are absent, empty and owner-only, and return them all.
+
+    The runtime hides a location only when it exists when a command starts, so a directory that is absent would let a
+    credential daemon started later, or a directory that a command makes and listens in, be reached. With the
+    directories made before the policy is built, every command that starts mounts over a real directory. A directory
+    that exists (a link to one included) is left alone and never changed.
+
+    Raises:
+        ValueError: A path exists and is not a directory, or a directory cannot be made; the sentence names the path.
+    """
+    directories = credential_cache_directories(home, env)
+    for directory in directories:
+        _make_owner_only_directory(directory)
+    return directories
 
 
 def _permission_path(path: str) -> str:
@@ -279,14 +424,26 @@ def build_policy(
     run_dir: Path,
     broker_socket: Path | None,
     denied_env_names: Sequence[str],
+    run_root: Path | None = None,
+    mask_roots: Sequence[Path] = (),
+    docker_socket: Path | None = None,
+    extra_deny_read: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Return the settings that make a Claude Code session run in the agent sandbox, as one plain ``dict``.
 
     The same dict serves both platforms; only the Unix socket rule differs (macOS lists the broker's socket and the
-    Docker socket of the run directory, Linux cannot scope sockets by path and allows them all). Every path is absolute,
+    Docker socket, Linux cannot scope sockets by path and allows them all). Every path is absolute,
     resolved through its links (see :func:`_unique`) and appears once; sandbox lists take ``/abs`` and permission
     rules ``//abs``. Agent commands and the file tools cannot write the git configuration files
     (:func:`git_config_files`), and the file tools cannot read any file under ``/proc``.
+
+    The four optional arguments are what ``devbench start`` adds; with none of them the result is the policy of
+    the sandbox unit exactly. *extra_deny_read* is a hidden location in every sense (``denyRead``, ``Read`` and ``Edit``
+    rules, and a writable path that overlaps it is refused). *run_root* replaces the system temp directory in
+    ``allowWrite`` by the ``tmp`` and ``docker-config`` directories of the run and adds the names in
+    ``AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS`` to the denied domains (Linux only; macOS ignores it). *mask_roots* are
+    appended to ``denyRead`` after the permission rules are computed, so only the sandbox, and no file tool rule,
+    hides them. *docker_socket* is the Docker proxy's socket, listed with the broker's on macOS.
 
     Args:
         system: ``platform.system()``: ``Darwin`` or ``Linux``.
@@ -301,36 +458,66 @@ def build_policy(
         run_dir: The broker's run directory; never writable.
         broker_socket: The broker's socket, or ``None`` under ``git_ops.local_only``.
         denied_env_names: The variable names Claude Code removes from the commands it runs.
+        run_root: The private directory of the run; ``None`` leaves the system temp directory writable.
+        mask_roots: The directories that agent commands get an empty private view of (:func:`mask_roots`).
+        docker_socket: The Docker proxy's socket; ``None`` means ``docker.sock`` in *run_dir* where the broker has a
+            socket.
+        extra_deny_read: Locations hidden on top of :func:`hidden_read_paths`.
 
     Raises:
-        ValueError: A path is relative, or an ``allow_write`` entry overlaps a hidden or protected location.
+        ValueError: A path is relative, or an ``allow_write`` entry overlaps a hidden or protected location or equals
+            or contains a mask root.
     """
-    deny_read = hidden_read_paths(home, env)
+    deny_read = [*hidden_read_paths(home, env), *extra_deny_read]
     deny_write = [
         staging_root,
         run_dir,
         workspace_root / OPERATOR_GITLEAKS_RULES_SUBPATH,
         *git_config_files(home, env),
     ]
+    per_run_root = None if system == PLATFORM_DARWIN else run_root
+    run_entries = (
+        [temp_dir]
+        if per_run_root is None
+        else [per_run_root / AGENT_TMP_DIR_NAME, per_run_root / AGENT_DOCKER_CONFIG_DIR_NAME]
+    )
     allowed = [
         workspace_root,
         *checkouts,
-        temp_dir,
+        *run_entries,
         *(home / relative for relative in _WRITABLE_HOME_RELATIVE),
         *(Path(entry) for entry in allow_write),
     ]
-    for role, paths in (("denyRead", deny_read), ("denyWrite", deny_write), ("allowWrite", allowed)):
+    for role, paths in (
+        ("denyRead", [*deny_read, *mask_roots]),
+        ("denyWrite", deny_write),
+        ("allowWrite", allowed),
+    ):
         for path in paths:
             _require_absolute(path, role)
     for entry in allow_write:
         for protected in [*deny_read, *deny_write, state_directory(home, env)]:
             if overlaps(Path(entry), protected, ignore_case=system == PLATFORM_DARWIN):
                 raise ValueError(f"agent_sandbox.allow_write path '{entry}' overlaps the protected path '{protected}'")
+        if (masked := covered_root(Path(entry), mask_roots)) is not None:
+            raise ValueError(
+                AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE.format(
+                    key="agent_sandbox.allow_write", entry=entry, root=masked
+                )
+            )
     deny_read_list = _unique(deny_read)
     deny_write_list = _unique(deny_write)
-    network: dict[str, Any] = {"deniedDomains": list(AGENT_SANDBOX_DENIED_DOMAINS)}
+    permissions = _permission_rules(deny_read_list, deny_write_list)
+    deny_read_list = _unique([*(Path(path) for path in deny_read_list), *mask_roots])
+    loopback_names = () if per_run_root is None else AGENT_SANDBOX_LOOPBACK_DENIED_DOMAINS
+    denied_domains = [*AGENT_SANDBOX_DENIED_DOMAINS, *loopback_names]
+    network: dict[str, Any] = {"deniedDomains": denied_domains}
     if system == PLATFORM_DARWIN:
-        sockets = [] if broker_socket is None else [broker_socket, run_dir / BROKER_DOCKER_SOCKET_FILE_NAME]
+        sockets: list[Path] = [] if broker_socket is None else [broker_socket]
+        if docker_socket is not None:
+            sockets.append(docker_socket)
+        elif broker_socket is not None:
+            sockets.append(run_dir / BROKER_DOCKER_SOCKET_FILE_NAME)
         network["allowUnixSockets"] = _unique(sockets)
     else:
         network["allowAllUnixSockets"] = True
@@ -348,7 +535,7 @@ def build_policy(
             },
             "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in denied_env_names]},
         },
-        "permissions": {"deny": _permission_rules(deny_read_list, deny_write_list)},
+        "permissions": {"deny": permissions},
     }
 
 
@@ -394,6 +581,25 @@ def run_directory() -> Iterator[Path]:
             shutil.rmtree(root)
         except OSError as exc:
             logging.getLogger(__name__).error(AGENT_RUN_DIR_REMOVE_FAILED_LOG_FORMAT, root, exc)
+
+
+def run_id(run_root: Path) -> str:
+    """Return the id of the run: the name of its directory without :data:`~devbench.constants.AGENT_RUN_DIR_PREFIX`.
+
+    It names the Docker session label, the canary's directories and the proxy's cleanup, so one run has one id.
+    """
+    return run_root.name.removeprefix(AGENT_RUN_DIR_PREFIX)
+
+
+def ensure_tmp_directory(run_root: Path) -> Path:
+    """Make the ``tmp`` directory of the run, owner-only, if it is absent, and return it.
+
+    It is the agent's ``TMPDIR`` (and ``CLAUDE_CODE_TMPDIR``): on Linux the sandbox binds it back over the empty views
+    of the temp directories, and the runtime keeps its network bridge in it. The removal of *run_root* takes it along.
+    """
+    directory = run_root / AGENT_TMP_DIR_NAME
+    directory.mkdir(mode=_OWNER_ONLY_DIRECTORY_MODE, exist_ok=True)
+    return directory
 
 
 def _first_line(text: str) -> str:

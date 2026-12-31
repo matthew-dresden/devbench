@@ -985,3 +985,556 @@ class TestThePreflight:
         assert "--unshare-net" in recorded["argv"]
         assert recorded["kwargs"]["timeout"] == AGENT_SANDBOX_PROBE_TIMEOUT_SECONDS
         assert recorded["kwargs"].get("shell", False) is False
+
+
+# ---------------------------------------------------------------------------
+# The mask roots, the product policy, the per-run tmp directory and the hidden Docker locations
+# ---------------------------------------------------------------------------
+
+
+def _mask_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """Point the two fixed directories of the masks at folders under *tmp_path* so no test reads the real ones."""
+    fixed = tmp_path.resolve() / "fixed-temp"
+    run_user = tmp_path.resolve() / "run-user"
+    fixed.mkdir()
+    run_user.mkdir()
+    monkeypatch.setattr(agent_sandbox, "SANDBOX_MASK_TEMP_DIR", str(fixed))
+    monkeypatch.setattr(agent_sandbox, "SANDBOX_RUN_USER_DIR", str(run_user))
+    return {"fixed": fixed, "run_user": run_user, "euid_dir": run_user / "1234"}
+
+
+class TestTheMaskRoots:
+    @pytest.mark.unit
+    def test_the_fixed_temp_directory_is_listed_once_when_it_is_the_temp_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        assert agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234, system=LINUX) == [layout["fixed"]]
+
+    @pytest.mark.unit
+    def test_the_temp_directory_follows_when_it_differs_and_is_read_from_the_mapping_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        other = tmp_path.resolve() / "other-temp"
+        other.mkdir()
+        roots = agent_sandbox.mask_roots({"TMPDIR": str(other)}, 1234, system=LINUX)
+        assert roots == [layout["fixed"], other]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("configured", ["", "relative/temp"])
+    def test_an_empty_or_relative_temp_variable_means_the_temp_directory_of_the_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        process_temp = tmp_path.resolve() / "process-temp"
+        process_temp.mkdir()
+        monkeypatch.setattr(agent_sandbox.tempfile, "gettempdir", lambda: str(process_temp))
+        roots = agent_sandbox.mask_roots({"TMPDIR": configured}, 1234, system=LINUX)
+        assert roots == [layout["fixed"], process_temp]
+
+    @pytest.mark.unit
+    def test_the_run_user_directory_comes_from_the_user_id_and_not_from_the_runtime_variable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        layout["euid_dir"].mkdir()
+        roots = agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234, system=LINUX)
+        assert roots == [layout["fixed"], layout["euid_dir"]]
+
+    @pytest.mark.unit
+    def test_a_runtime_variable_that_names_the_run_user_directory_lists_it_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        layout["euid_dir"].mkdir()
+        environ = {"TMPDIR": str(layout["fixed"]), "XDG_RUNTIME_DIR": str(layout["euid_dir"])}
+        assert agent_sandbox.mask_roots(environ, 1234, system=LINUX) == [layout["fixed"], layout["euid_dir"]]
+
+    @pytest.mark.unit
+    def test_a_root_that_does_not_exist_is_left_out_and_never_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        roots = agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234, system=LINUX)
+        assert layout["euid_dir"] not in roots
+        assert not layout["euid_dir"].exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("system", [DARWIN, "Windows", ""])
+    def test_only_linux_has_mask_roots(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        layout["euid_dir"].mkdir()
+        assert agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234, system=system) == []
+
+    @pytest.mark.unit
+    def test_the_system_is_the_one_the_code_runs_on_unless_one_is_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _mask_layout(tmp_path, monkeypatch)
+        monkeypatch.setattr(agent_sandbox.platform, "system", lambda: DARWIN)
+        assert agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234) == []
+        monkeypatch.setattr(agent_sandbox.platform, "system", lambda: LINUX)
+        assert agent_sandbox.mask_roots({"TMPDIR": str(layout["fixed"])}, 1234) == [layout["fixed"]]
+
+
+def _product_policy(tmp_path: Path, system: str, **overrides: Any) -> dict[str, Any]:
+    """The policy as `start` builds it on Linux: the four optional inputs given."""
+    layout = _paths(tmp_path)
+    run_root = tmp_path.resolve() / "devbench-run-abc"
+    inputs: dict[str, Any] = {
+        "run_root": run_root,
+        "mask_roots": [tmp_path.resolve() / "masked", tmp_path.resolve() / "also-masked"],
+        "docker_socket": layout["run_dir"] / "docker.sock",
+        "extra_deny_read": [],
+    }
+    inputs.update(overrides)
+    return _policy(tmp_path, system, **inputs)
+
+
+class TestTheProductPolicy:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("system", PLATFORMS)
+    def test_the_four_inputs_left_at_their_defaults_give_the_policy_of_the_sandbox_unit_exactly(
+        self, tmp_path: Path, system: str
+    ) -> None:
+        explicit = _policy(tmp_path, system, run_root=None, mask_roots=(), docker_socket=None, extra_deny_read=())
+        assert explicit == _policy(tmp_path, system) == _expected(tmp_path, system)
+        assert agent_sandbox.policy_hash(explicit) == agent_sandbox.policy_hash(_expected(tmp_path, system))
+
+    @pytest.mark.unit
+    def test_the_linux_product_policy_differs_in_exactly_the_three_lists(self, tmp_path: Path) -> None:
+        base = _policy(tmp_path, LINUX)
+        product = _product_policy(tmp_path, LINUX)
+        run_root = tmp_path.resolve() / "devbench-run-abc"
+        masks = [str(tmp_path.resolve() / "masked"), str(tmp_path.resolve() / "also-masked")]
+        base_sandbox, product_sandbox = base["sandbox"], product["sandbox"]
+        temp = str(tmp_path.resolve() / "tmp")
+        swapped = [
+            *base_sandbox["filesystem"]["allowWrite"][:2],
+            str(run_root / "tmp"),
+            str(run_root / "docker-config"),
+            *base_sandbox["filesystem"]["allowWrite"][3:],
+        ]
+        assert base_sandbox["filesystem"]["allowWrite"][2] == temp
+        assert product_sandbox["filesystem"]["allowWrite"] == swapped
+        assert product_sandbox["filesystem"]["denyRead"] == [*base_sandbox["filesystem"]["denyRead"], *masks]
+        assert product_sandbox["network"]["deniedDomains"] == [
+            *base_sandbox["network"]["deniedDomains"],
+            "localhost",
+            "127.0.0.1",
+        ]
+        product_sandbox["filesystem"]["allowWrite"] = base_sandbox["filesystem"]["allowWrite"]
+        product_sandbox["filesystem"]["denyRead"] = base_sandbox["filesystem"]["denyRead"]
+        product_sandbox["network"]["deniedDomains"] = base_sandbox["network"]["deniedDomains"]
+        assert product == base
+
+    @pytest.mark.unit
+    def test_no_permission_rule_names_a_mask_root_or_anything_inside_one(self, tmp_path: Path) -> None:
+        rules = _product_policy(tmp_path, LINUX)["permissions"]["deny"]
+        for root in ("masked", "also-masked"):
+            assert not [rule for rule in rules if str(tmp_path.resolve() / root) in rule]
+
+    @pytest.mark.unit
+    def test_a_mask_root_that_is_already_in_the_hidden_list_keeps_its_rules_and_is_listed_once(
+        self, tmp_path: Path
+    ) -> None:
+        runtime_dir = _paths(tmp_path)["runtime_dir"]
+        policy = _product_policy(tmp_path, LINUX, mask_roots=[runtime_dir, tmp_path.resolve() / "masked"])
+        deny_read = policy["sandbox"]["filesystem"]["denyRead"]
+        assert deny_read.count(str(runtime_dir)) == 1
+        assert deny_read[-1] == str(tmp_path.resolve() / "masked")
+        assert f"Read(/{runtime_dir})" in policy["permissions"]["deny"]
+
+    @pytest.mark.unit
+    def test_the_product_policy_never_allows_a_read_a_domain_or_a_new_key(self, tmp_path: Path) -> None:
+        policy = _product_policy(tmp_path, LINUX)
+        assert "allowRead" not in _walk_keys(policy)
+        assert "allowedDomains" not in _walk_keys(policy)
+        assert _walk_keys(policy) == _walk_keys(_policy(tmp_path, LINUX))
+
+    @pytest.mark.unit
+    def test_on_macos_the_run_root_changes_nothing(self, tmp_path: Path) -> None:
+        darwin = _product_policy(tmp_path, DARWIN, docker_socket=None, mask_roots=())
+        assert darwin == _policy(tmp_path, DARWIN)
+
+    @pytest.mark.unit
+    def test_the_temp_directory_is_not_listed_when_the_run_root_is_given(self, tmp_path: Path) -> None:
+        allow_write = _product_policy(tmp_path, LINUX)["sandbox"]["filesystem"]["allowWrite"]
+        assert str(tmp_path.resolve() / "tmp") not in allow_write
+
+    @pytest.mark.unit
+    def test_extra_deny_read_is_a_hidden_location_in_every_sense(self, tmp_path: Path) -> None:
+        extra = tmp_path.resolve() / "hidden-daemon" / "docker.sock"
+        policy = _policy(tmp_path, LINUX, extra_deny_read=[extra])
+        deny_read = policy["sandbox"]["filesystem"]["denyRead"]
+        base_read = _policy(tmp_path, LINUX)["sandbox"]["filesystem"]["denyRead"]
+        assert deny_read == [*base_read, str(extra)]
+        assert f"Read(/{extra})" in policy["permissions"]["deny"]
+        assert f"Edit(/{extra}/**)" in policy["permissions"]["deny"]
+
+    @pytest.mark.unit
+    def test_a_writable_path_over_an_extra_hidden_location_is_refused_with_the_message_of_the_sandbox_unit(
+        self, tmp_path: Path
+    ) -> None:
+        extra = tmp_path.resolve() / "hidden-daemon"
+        entry = str(extra / "inside")
+        with pytest.raises(ValueError, match=re.escape(f"agent_sandbox.allow_write path '{entry}' overlaps")):
+            _policy(tmp_path, LINUX, extra_deny_read=[extra], allow_write=[entry])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("system", PLATFORMS)
+    def test_a_relative_extra_hidden_location_is_refused(self, tmp_path: Path, system: str) -> None:
+        with pytest.raises(ValueError, match="absolute path"):
+            _policy(tmp_path, system, extra_deny_read=[Path("relative")])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("broker", "docker", "expected"),
+        [
+            (True, True, ["broker.sock", "chosen/docker.sock"]),
+            (True, False, ["broker.sock", "docker.sock"]),
+            (False, True, ["chosen/docker.sock"]),
+            (False, False, []),
+        ],
+        ids=["both", "broker-only", "docker-only", "neither"],
+    )
+    def test_the_macos_socket_list_is_the_builder_inputs(
+        self, tmp_path: Path, broker: bool, docker: bool, expected: list[str]
+    ) -> None:
+        run_dir = _paths(tmp_path)["run_dir"]
+        chosen = tmp_path.resolve() / "chosen" / "docker.sock"
+        policy = _policy(
+            tmp_path,
+            DARWIN,
+            broker_socket=run_dir / "broker.sock" if broker else None,
+            docker_socket=chosen if docker else None,
+        )
+        names = [str(run_dir / "broker.sock"), str(run_dir / "docker.sock"), str(chosen)]
+        mapping = {"broker.sock": names[0], "docker.sock": names[1], "chosen/docker.sock": names[2]}
+        assert policy["sandbox"]["network"]["allowUnixSockets"] == [mapping[name] for name in expected]
+
+    @pytest.mark.unit
+    def test_linux_ignores_the_docker_socket_and_allows_every_socket(self, tmp_path: Path) -> None:
+        network = _policy(tmp_path, LINUX, docker_socket=tmp_path / "docker.sock")["sandbox"]["network"]
+        assert network["allowAllUnixSockets"] is True
+        assert "allowUnixSockets" not in network
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("entry", ["roots/masked", "roots/masked/../../roots"], ids=["equal", "parent"])
+    def test_a_writable_entry_that_equals_or_contains_a_mask_root_is_refused_with_key_and_value(
+        self, tmp_path: Path, entry: str
+    ) -> None:
+        masked = tmp_path.resolve() / "roots" / "masked"
+        value = str(tmp_path.resolve() / entry)
+        message = f"agent_sandbox.allow_write path '{value}' equals or contains '{masked}'"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            _product_policy(tmp_path, LINUX, mask_roots=[masked], allow_write=[value])
+
+    @pytest.mark.unit
+    def test_a_link_to_a_mask_root_is_refused(self, tmp_path: Path) -> None:
+        masked = tmp_path.resolve() / "roots" / "masked"
+        masked.mkdir(parents=True)
+        link = tmp_path.resolve() / "link-to-masked"
+        link.symlink_to(masked)
+        message = f"agent_sandbox.allow_write path '{link}' equals or contains '{masked}'"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            _product_policy(tmp_path, LINUX, mask_roots=[masked], allow_write=[str(link)])
+
+    @pytest.mark.unit
+    def test_a_writable_entry_strictly_inside_a_mask_root_stays_allowed(self, tmp_path: Path) -> None:
+        masked = tmp_path.resolve() / "roots" / "masked"
+        inside = str(masked / "chosen")
+        policy = _product_policy(tmp_path, LINUX, mask_roots=[masked], allow_write=[inside])
+        assert inside in policy["sandbox"]["filesystem"]["allowWrite"]
+
+    @pytest.mark.unit
+    def test_without_mask_roots_the_same_entry_is_not_a_mask_refusal(self, tmp_path: Path) -> None:
+        entry = str(tmp_path.resolve() / "roots" / "masked")
+        assert entry in _policy(tmp_path, LINUX, allow_write=[entry])["sandbox"]["filesystem"]["allowWrite"]
+
+    @pytest.mark.unit
+    def test_the_builder_does_not_refuse_a_state_directory_inside_a_mask_root(self, tmp_path: Path) -> None:
+        # The refusal belongs to the start command, which has the state directory in hand; the builder only lists.
+        masked = tmp_path.resolve() / "masked"
+        env = _environment(tmp_path, XDG_STATE_HOME=str(masked / "state"))
+
+        policy = _product_policy(tmp_path, LINUX, env=env, mask_roots=[masked])
+
+        assert str(masked) in policy["sandbox"]["filesystem"]["denyRead"]
+
+
+class TestTheCoveredRoot:
+    @pytest.mark.unit
+    def test_a_path_that_equals_or_contains_a_root_is_covered_by_the_first_such_root(self, tmp_path: Path) -> None:
+        root = tmp_path.resolve() / "a" / "root"
+        other = tmp_path.resolve() / "b"
+        root.mkdir(parents=True)
+        other.mkdir()
+        assert agent_sandbox.covered_root(root, [other, root]) == root
+        assert agent_sandbox.covered_root(root.parent, [other, root]) == root
+        assert agent_sandbox.covered_root(tmp_path.resolve(), [root, other]) == root
+
+    @pytest.mark.unit
+    def test_the_filesystem_root_and_a_system_parent_cover_the_roots_they_hold(self) -> None:
+        roots = [Path("/run/user/1234")]
+        assert agent_sandbox.covered_root(Path("/"), roots) == roots[0]
+        assert agent_sandbox.covered_root(Path("/run"), roots) == roots[0]
+        assert agent_sandbox.covered_root(Path("/run/user"), roots) == roots[0]
+
+    @pytest.mark.unit
+    def test_a_path_strictly_inside_a_root_or_unrelated_to_it_is_not_covered(self, tmp_path: Path) -> None:
+        root = tmp_path.resolve() / "root"
+        (root / "inside").mkdir(parents=True)
+        assert agent_sandbox.covered_root(root / "inside", [root]) is None
+        assert agent_sandbox.covered_root(tmp_path.resolve() / "rootless", [root]) is None
+        assert agent_sandbox.covered_root(root, []) is None
+
+    @pytest.mark.unit
+    def test_a_link_to_a_root_is_covered(self, tmp_path: Path) -> None:
+        root = tmp_path.resolve() / "root"
+        root.mkdir()
+        link = tmp_path.resolve() / "link"
+        link.symlink_to(root)
+        assert agent_sandbox.covered_root(link, [root]) == root
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("state", "root", "expected"),
+        [
+            ("state", "state", "root"),
+            ("state/devbench", "state", "root"),
+            ("state", "state/devbench", None),
+            ("elsewhere/devbench", "state", None),
+        ],
+        ids=["equal", "inside", "above", "outside"],
+    )
+    def test_the_state_directory_is_refused_only_when_it_is_the_root_or_inside_it(
+        self, tmp_path: Path, state: str, root: str, expected: str | None
+    ) -> None:
+        masked = tmp_path.resolve() / root
+        masked.mkdir(parents=True, exist_ok=True)
+        found = agent_sandbox.state_directory_mask_root(tmp_path.resolve() / state, [masked])
+        assert found == (masked if expected else None)
+
+    @pytest.mark.unit
+    def test_a_state_directory_reached_through_a_link_is_refused(self, tmp_path: Path) -> None:
+        masked = tmp_path.resolve() / "masked"
+        masked.mkdir()
+        link = tmp_path.resolve() / "link"
+        link.symlink_to(masked)
+        assert agent_sandbox.state_directory_mask_root(link / "devbench", [masked]) == masked
+
+
+class TestTheExtraProtectedSet:
+    @pytest.mark.unit
+    def test_an_extra_protected_location_is_refused_and_named(self, tmp_path: Path) -> None:
+        layout = _paths(tmp_path)
+        extra = tmp_path.resolve() / "daemon" / "docker.sock"
+        found = agent_sandbox.refused_overlap(
+            extra, layout["home"], _environment(tmp_path), system=LINUX, extra=[extra.parent]
+        )
+        assert found == extra.parent
+
+    @pytest.mark.unit
+    def test_without_an_extra_set_the_refusal_is_the_one_of_the_sandbox_unit(self, tmp_path: Path) -> None:
+        layout = _paths(tmp_path)
+        extra = tmp_path.resolve() / "daemon"
+        env = _environment(tmp_path)
+        assert agent_sandbox.refused_overlap(extra, layout["home"], env, system=LINUX) is None
+        assert agent_sandbox.refused_overlap(extra, layout["home"], env, system=LINUX, extra=()) is None
+        refused = agent_sandbox.refused_overlap(layout["home"] / ".ssh", layout["home"], env, system=LINUX)
+        assert refused is not None
+        assert refused.name == ".ssh"
+
+    @pytest.mark.unit
+    def test_the_extra_set_comes_after_the_protected_paths_of_the_sandbox_unit(self, tmp_path: Path) -> None:
+        layout = _paths(tmp_path)
+        env = _environment(tmp_path)
+        both = layout["home"] / ".ssh"
+        found = agent_sandbox.refused_overlap(both, layout["home"], env, system=LINUX, extra=[both.parent])
+        assert found == both
+
+
+class TestTheDockerHiddenPaths:
+    @pytest.mark.unit
+    def test_docker_desktop_is_listed_against_the_home_directory_and_nothing_else_without_a_socket(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path.resolve() / "home"
+        assert agent_sandbox.docker_hidden_paths(home, None) == [home / ".docker" / "desktop"]
+
+    @pytest.mark.unit
+    def test_a_configured_socket_is_listed_after_it(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        socket_path = tmp_path.resolve() / "dind" / "docker.sock"
+        assert agent_sandbox.docker_hidden_paths(home, str(socket_path)) == [home / ".docker" / "desktop", socket_path]
+
+    @pytest.mark.unit
+    def test_a_socket_that_is_already_listed_is_not_listed_twice(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        desktop = home / ".docker" / "desktop"
+        assert agent_sandbox.docker_hidden_paths(home, str(desktop)) == [desktop]
+
+    @pytest.mark.unit
+    def test_it_holds_no_location_the_hidden_list_of_the_sandbox_unit_already_holds(self, tmp_path: Path) -> None:
+        layout = _paths(tmp_path)
+        hidden = agent_sandbox.hidden_read_paths(layout["home"], _environment(tmp_path))
+        extra = agent_sandbox.docker_hidden_paths(layout["home"], None)
+        assert not [path for path in extra if agent_sandbox._lies_in(path, hidden)]
+
+
+class TestThePerRunTmpDirectory:
+    @pytest.mark.unit
+    def test_it_is_a_private_directory_inside_the_run_directory_and_the_call_is_repeatable(self) -> None:
+        with agent_sandbox.run_directory() as root:
+            first = agent_sandbox.ensure_tmp_directory(root)
+            assert first == root / "tmp"
+            assert first.is_dir()
+            assert stat.S_IMODE(first.stat().st_mode) == 0o700
+            (first / "kept").write_text("x", encoding="utf-8")
+            assert agent_sandbox.ensure_tmp_directory(root) == first
+            assert (first / "kept").read_text(encoding="utf-8") == "x"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("raises", [False, True], ids=["normal-exit", "exception"])
+    def test_the_removal_of_the_run_directory_takes_it_along(self, raises: bool) -> None:
+        seen: list[Path] = []
+        try:
+            with agent_sandbox.run_directory() as root:
+                seen.append(agent_sandbox.ensure_tmp_directory(root))
+                if raises:
+                    raise RuntimeError("boom")
+        except RuntimeError:
+            assert raises
+        assert seen
+        assert not seen[0].exists()
+        assert not seen[0].parent.exists()
+
+    @pytest.mark.unit
+    def test_the_run_id_is_the_directory_name_without_the_prefix(self, tmp_path: Path) -> None:
+        assert agent_sandbox.run_id(tmp_path / "devbench-run-a1b2c3") == "a1b2c3"
+        assert agent_sandbox.run_id(tmp_path / "other-name") == "other-name"
+
+    @pytest.mark.unit
+    def test_the_run_id_of_a_real_run_directory_names_no_prefix(self) -> None:
+        with agent_sandbox.run_directory() as root:
+            assert not agent_sandbox.run_id(root).startswith("devbench-run-")
+            assert root.name.endswith(agent_sandbox.run_id(root))
+
+
+class TestTheCredentialCacheDirectories:
+    @pytest.mark.unit
+    def test_the_default_is_the_cache_directory_of_git_under_the_home_directory(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        assert agent_sandbox.credential_cache_directories(home, {}) == [home / ".cache" / "git" / "credential"]
+
+    @pytest.mark.unit
+    def test_an_absolute_cache_home_that_differs_adds_its_directory(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        cache = tmp_path.resolve() / "cache"
+        found = agent_sandbox.credential_cache_directories(home, {"XDG_CACHE_HOME": str(cache)})
+        assert found == [home / ".cache" / "git" / "credential", cache / "git" / "credential"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("configured", ["", "relative/cache", "HOME"], ids=["empty", "relative", "same"])
+    def test_an_empty_relative_or_equal_cache_home_adds_nothing(self, tmp_path: Path, configured: str) -> None:
+        home = tmp_path.resolve() / "home"
+        value = str(home / ".cache") if configured == "HOME" else configured
+        found = agent_sandbox.credential_cache_directories(home, {"XDG_CACHE_HOME": value})
+        assert found == [home / ".cache" / "git" / "credential"]
+
+    @pytest.mark.unit
+    def test_the_literal_of_the_relative_location_exists_once_in_the_module(self) -> None:
+        source = Path(agent_sandbox.__file__).read_text(encoding="utf-8")
+        assert source.count('".cache/git/credential"') == 1
+
+    @pytest.mark.unit
+    def test_missing_directories_are_made_owner_only_with_every_missing_parent(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        cache = tmp_path.resolve() / "xdg"
+        env = {"XDG_CACHE_HOME": str(cache)}
+        made = agent_sandbox.ensure_credential_cache_directories(home, env)
+        assert made == agent_sandbox.credential_cache_directories(home, env)
+        for directory in made:
+            assert directory.is_dir()
+            assert list(directory.iterdir()) == []
+        for directory in (home / ".cache", home / ".cache" / "git", home / ".cache" / "git" / "credential"):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        for directory in (cache / "git", cache / "git" / "credential"):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+    @pytest.mark.unit
+    def test_an_existing_directory_and_its_mode_are_left_alone(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        existing = home / ".cache" / "git" / "credential"
+        existing.mkdir(parents=True)
+        (home / ".cache").chmod(0o755)
+        existing.chmod(0o755)
+        (existing / "socket-placeholder").write_text("x", encoding="utf-8")
+        agent_sandbox.ensure_credential_cache_directories(home, {})
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+        assert stat.S_IMODE((home / ".cache").stat().st_mode) == 0o755
+        assert (existing / "socket-placeholder").exists()
+
+    @pytest.mark.unit
+    def test_a_directory_reached_through_a_link_is_left_as_it_is(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        real = tmp_path.resolve() / "real-cache"
+        real.mkdir(mode=0o755)
+        (home / ".cache" / "git").mkdir(parents=True)
+        (home / ".cache" / "git" / "credential").symlink_to(real)
+        agent_sandbox.ensure_credential_cache_directories(home, {})
+        assert stat.S_IMODE(real.stat().st_mode) == 0o755
+
+    @pytest.mark.unit
+    def test_the_directory_of_the_other_credential_cache_is_never_made(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        agent_sandbox.ensure_credential_cache_directories(home, {})
+        assert not (home / ".git-credential-cache").exists()
+
+    @pytest.mark.unit
+    def test_a_path_that_is_a_file_is_a_plain_sentence_naming_the_path(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        (home / ".cache" / "git").mkdir(parents=True)
+        blocker = home / ".cache" / "git" / "credential"
+        blocker.write_text("not a directory", encoding="utf-8")
+        with pytest.raises(ValueError, match=re.escape(str(blocker))) as caught:
+            agent_sandbox.ensure_credential_cache_directories(home, {})
+        assert "not a directory" in str(caught.value)
+
+    @pytest.mark.unit
+    def test_a_directory_that_cannot_be_made_is_a_plain_sentence_with_the_reason(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = tmp_path.resolve() / "home"
+        home.mkdir()
+
+        def _refuse(self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(Path, "mkdir", _refuse)
+        with pytest.raises(ValueError, match=r"Permission denied") as caught:
+            agent_sandbox.ensure_credential_cache_directories(home, {})
+        assert str(home / ".cache") in str(caught.value)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("system", PLATFORMS)
+    def test_after_the_directories_exist_every_hidden_path_inside_a_writable_one_exists_and_is_a_directory(
+        self, tmp_path: Path, system: str
+    ) -> None:
+        """No hidden location under a writable root is absent, so none can be created and listened in by a command."""
+        layout = _paths(tmp_path)
+        env = _environment(tmp_path, XDG_CACHE_HOME=str(tmp_path.resolve() / "xdg-cache"))
+        agent_sandbox.ensure_credential_cache_directories(layout["home"], env)
+        policy = _policy(tmp_path, system, env=env)
+        filesystem = policy["sandbox"]["filesystem"]
+        writable = [Path(path) for path in filesystem["allowWrite"]]
+        inside = [
+            Path(hidden)
+            for hidden in filesystem["denyRead"]
+            if any(Path(hidden) == root or root in Path(hidden).parents for root in writable)
+        ]
+        assert inside
+        for hidden in inside:
+            assert hidden.is_dir(), hidden

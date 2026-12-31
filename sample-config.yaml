@@ -664,6 +664,18 @@ agent_sandbox:
   allow_write: []                # e.g. [/opt/data]
 
 # ---------------------------------------------------------------------------
+# Agent Docker (devbench start lets agent sessions use Docker only through a filtering proxy)
+# ---------------------------------------------------------------------------
+# daemon_socket names the Docker daemon that the proxy forwards to; leave it out to use the first default
+# socket of your platform that answers (Docker Desktop, Colima, OrbStack or Rancher Desktop on macOS; the
+# rootless or rootful socket on Linux). A devcontainer names its daemon here.
+# allow_mounts adds absolute paths that containers may bind-mount, beyond the workspace, each repository
+# checkout and the per-run temp directory. A path that overlaps a hidden location is refused when this file loads.
+agent_docker:
+  allow_mounts: []                 # e.g. [/opt/fixtures]
+  # daemon_socket: /path/to/docker.sock
+
+# ---------------------------------------------------------------------------
 # Verification: run each declared tier once per code state (devbench run-verification).
 # ---------------------------------------------------------------------------
 # Off by default: with the section absent, or enabled: false, no command runs and no file is written; the few

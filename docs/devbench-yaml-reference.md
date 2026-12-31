@@ -199,7 +199,20 @@ git_ops:
 |---|---|---|---|
 | `allow_write` | list of absolute paths | `[]` | Paths agent commands may write, in addition to the workspace, each repository checkout, the temp directory and the tool caches |
 
-A path is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, holds a wildcard character (`*`, `?`, `[` or `]`), or equals, contains or lies inside a protected location: a hidden location ([Who can push](git-ops-modes.md#who-can-push)), the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison ignores case. Add a path when a test of a target repository must write outside the defaults; the failure of that test names the path.
+A path is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, holds a wildcard character (`*`, `?`, `[` or `]`), or equals, contains or lies inside a protected location: a hidden location ([Who can push](git-ops-modes.md#who-can-push)), the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison ignores case. On Linux an entry that equals or contains `/tmp`, the system temp directory or `/run/user/<uid>` is refused too, because agent commands see those directories as empty private views; the writable temp directory there is the per-run `tmp` directory that `TMPDIR` names, so a file written directly into `/tmp` lasts for one command. Add a path when a test of a target repository must write outside the defaults; the failure of that test names the path.
+
+---
+
+## `agent_docker:` -- Docker for agent sessions
+
+`devbench start` lets agent sessions use Docker only through a filtering proxy that it runs for the whole session ([Docker for agents](zero-to-ready.md#docker-for-agents)). No key turns the filter off or lets a container mount a hidden location.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `daemon_socket` | absolute path | the first default socket of the platform that answers | The Docker daemon the proxy forwards to; a devcontainer names its daemon here |
+| `allow_mounts` | list of absolute paths | `[]` | Paths that containers may bind-mount, in addition to the workspace, each repository checkout and the per-run temp directory |
+
+`daemon_socket` must be an absolute path; it is hidden from agent commands on top of the other hidden locations. Each `allow_mounts` entry is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, or equals, contains or lies inside a hidden location: a credential location, a Docker daemon socket, the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`; an entry that equals or contains the system temp directory (on Linux also `/tmp` and `/run/user/<uid>`, which agent commands see as empty private views) is refused too.
 
 ---
 

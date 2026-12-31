@@ -124,7 +124,10 @@ The skill walks through these sections, validating each before moving to the nex
 18. **agent_sandbox section** (optional) -- asks whether tests in the target repositories write outside the workspace,
     the checkouts, the temp directory and the tool caches; the default is none, and a blank answer writes nothing. A
     path that overlaps a hidden location is refused by the loader ([the key](../devbench-yaml-reference.md#agent_sandbox----extra-writable-paths-for-agent-sessions)).
-19. **Final validation and write** -- assembles the YAML (emitting every
+19. **agent_docker section** (optional) -- asks which Docker daemon agent sessions use and which extra directories
+    tests bind-mount; the default is the platform's first daemon that answers and no extra directory, and a blank
+    answer writes nothing. A path that overlaps a hidden location is refused by the loader ([the key](../devbench-yaml-reference.md#agent_docker----docker-for-agent-sessions), [Docker for agents](../zero-to-ready.md#docker-for-agents)).
+20. **Final validation and write** -- assembles the YAML (emitting every
     remaining `RuntimeConfig` section at its built-in default, see
     "Full-default emission" above), runs the full `RuntimeConfig` round-trip
     equivalence check, then writes `backlog/config/devbench.yaml`.

@@ -531,7 +531,7 @@ in [`agent_sandbox.allow_write`](devbench-yaml-reference.md#agent_sandbox----ext
 unauthenticated push and the broker is the only holder of the token, so a push hidden in a script fails with an
 authentication error. An agent that unsets `DEVBENCH_BROKER_SOCKET` gets the in-process path, which has no token to
 read and no route to the GitHub API in an agent session, so it fails before any remote operation. Under
-`git_ops.local_only: true` no broker starts and the sandbox still applies.
+`git_ops.local_only: true` no broker starts and the sandbox still applies. The socket proof still runs.
 
 The agent environment carries no credential variable. `devbench start` asks Claude Code to remove `GH_TOKEN`,
 `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, the token file variable
@@ -555,6 +555,16 @@ directory or no file there, and the file tools have a deny rule for each.
   `$XDG_CACHE_HOME/git/credential` (when that variable is set to an absolute path).
 - The sockets that `SSH_AUTH_SOCK`, `REMOTE_CONTAINERS_IPC` and `VSCODE_GIT_IPC_HANDLE` name in the environment of
   `devbench start` (each when it is set to an absolute path).
+
+**Sockets on Linux.** On Linux, agent commands get empty private views of `/tmp`, the system temp directory and
+`/run/user/<uid>`, so the sockets that an editor, tmux or an ssh-agent forwarding setup keep there are not visible to
+them, whenever those sockets were made. At every start devbench proves this from inside the sandbox: a socket made
+before the sandbox started and one made after it was running, an abstract-namespace socket, a loopback TCP port
+(directly and through the network proxy) and, when it names an existing socket, your `SSH_AUTH_SOCK` socket, wherever it
+is, must all fail to connect, and `devbench start` refuses to run when one connects, naming it, or when the proof cannot
+run, naming the reason. The proof runs the sandbox runtime 0.0.69 (`srt`) on Node.js, which `devbench check` and
+`devbench start` require on Linux like `bwrap` and `socat`
+([Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux)).
 
 **What they cannot write**, besides everything outside the writable paths above: the broker's
 [staging root](cli-reference.md#broker-state-directory) and run directory, `backlog/config/gitleaks.toml`,
@@ -586,7 +596,8 @@ with it off the container keeps only your git user name and email. The Dev Conta
 credential helper into the git configuration of the container, and no documentation this project knows says which
 setting, if any, stops that: run `git config --show-origin --get-all credential.helper` in the container and remove
 any helper that is not yours. The sandbox hides the sockets that `REMOTE_CONTAINERS_IPC`, `VSCODE_GIT_IPC_HANDLE` and
-`SSH_AUTH_SOCK` name from agent commands, but `check` cannot see any other forwarding socket (see the limits below).
+`SSH_AUTH_SOCK` name from agent commands, and on Linux it also gives them empty private views of the temp directories
+where such sockets usually are (see the limits below).
 
 These limits remain, because agents and the broker run as the same operating-system user:
 
@@ -594,7 +605,9 @@ These limits remain, because agents and the broker run as the same operating-sys
   write a directory on it can run its own `git` with the token: the Edit and Write tools reach any directory your
   user can write, and Bash reaches every writable directory that can hold an executable you run later: the tool
   caches the sandbox allows (`~/.cache`, `~/.local/share/uv`, `~/.npm`, `~/.cargo`, `~/go`, `~/.asdf`) and the temp
-  directory. Keep those directories off that `PATH` until the broker resolves the executables when it starts.
+  directory. Keep those directories off that `PATH` until the broker resolves the executables when it starts. `check`
+  and `start` also find `node` and `srt` through that `PATH` and run them outside the sandbox, so the same rule holds
+  for them.
 - The broker pins the scanner's path and version, not its bytes.
 - The token is in the environment of the running `git` and `gh` children, so a same-user process outside the sandbox
   can see it for the life of each request. On Linux a sandboxed command sees no other process; on macOS the sandbox is
@@ -608,21 +621,33 @@ These limits remain, because agents and the broker run as the same operating-sys
   you.
 - `orchestrate.inherit_user_settings: true` loads your settings, hooks and MCP servers, which run outside the
   sandbox, so the guarantee does not hold under it.
-- On Linux a sandboxed command can connect to any Unix socket whose path it can see. The hidden locations name the
-  sockets of Docker, of git's credential cache and of `$XDG_RUNTIME_DIR`, and the sockets that the three variables
-  above name. The socket of any other agent or credential forwarder at a path the list does not name, such as one
-  found by listing the temp directory or one that a credential helper is told to use with `--socket`, can be reached,
-  and `check` does not refuse a run that has one.
-- A hidden location that does not exist when a command starts is not hidden from that command. A credential daemon
-  that you start while an agent command is running, such as git's credential cache the first time you use it, can be
-  reached by that command, and a command can create the missing directory and listen there to see what a later git
-  credential request sends it. Every command that starts after the location exists has it hidden.
+- On Linux a sandboxed command can connect to a Unix socket outside the three directories that devbench hides, if it
+  can see the path. The proof tries only the one socket `SSH_AUTH_SOCK` names, wherever it is. A file that an agent
+  command writes directly into `/tmp` lasts for that command only, so use `TMPDIR`, which devbench points at a per-run
+  directory. The hidden views are memory backed, and a command can fill memory with what it writes there. The proof
+  covers the runtime found on `PATH` and the configuration devbench hands it, not the copy inside the Claude Code CLI.
+  Agent commands can reach any network host that the permission mode allows, except the loopback names `localhost` and
+  `127.0.0.1`, which devbench denies, so other loopback addresses and other names for loopback are not denied by name.
+  A BuildKit step that a container build runs with host networking is not held to that denial
+  ([Docker for agents](zero-to-ready.md#docker-for-agents)).
+- A hidden location that does not exist when a command starts is not hidden from that command. A daemon that you start
+  while an agent command is running, behind a path that did not exist when the command started (for example a Docker
+  socket in a directory that the Docker runtime makes later), can be reached by that command; devbench creates git's
+  credential cache directories itself, empty and owner-only, before the first command, so the credential cache is not
+  affected. Every command that starts after the location exists has it hidden. If `start` cannot make one of those
+  directories it exits 1 and names it.
+- A `start` that is killed while it proves the hidden sockets can leave a `devbench-canary-<run id>` directory,
+  holding only sockets, in one of the hidden directories or in git's credential cache directory; remove it by hand.
 - `agent_sandbox.allow_write` refuses a path over a credential location, the broker's directories and the git
-  configuration files, and nothing else: a directory on your `PATH`, a shell startup file or an autostart directory
+  configuration files, and, on Linux, an entry that equals or contains a directory that agent commands see as an empty
+  private view, and nothing else: a directory on your `PATH`, a shell startup file or an autostart directory
   is accepted. An agent can edit `backlog/config/devbench.yaml`, which holds the key, so review a change to it.
 - The sandbox runtime also refuses agent writes to shell startup files, the project settings of Claude Code,
   `.mcp.json`, `.vscode` and the `.git/config` and `.git/hooks` of a checkout, but only under the directory
-  `devbench start` was run from. Run it from the workspace root, or treat those files as writable.
+  `devbench start` was run from. Run it from the workspace root, or treat those files as writable. That refusal covers
+  agent commands, not containers: a container started through the Docker proxy with a read-write bind of a checkout, or
+  of the workspace's own `.mcp.json`, `.vscode` or Claude Code project settings, can write them
+  ([Docker for agents](zero-to-ready.md#docker-for-agents)).
 - A token kept outside the candidates of the sweep (`/etc`, other directories under `~/.local`, a mounted volume) is
   not found.
 

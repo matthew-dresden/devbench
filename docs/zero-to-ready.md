@@ -30,6 +30,7 @@ You have two ways to reach a running DevBench orchestrator:
 - [Bulk operations on the backlog](#bulk-operations-on-the-backlog)
 - [Scoping a run](#scoping-a-run)
 - [Stopping a run cleanly](#stopping-a-run-cleanly)
+- [Docker for agents](#docker-for-agents)
 - [Step 9: Validate](#step-9-validate)
 - [Step 10: Launch](#step-10-launch)
 - [Decision points](#decision-points)
@@ -52,11 +53,13 @@ Verify each tool is present before cloning.
 | python3 (system) with PyYAML | 3.9+ | `python3 -c 'import yaml'` |
 | bubblewrap (Linux only) | any version that provides `bwrap` | `bwrap --version` |
 | socat (Linux only) | any version | `socat -V` |
+| Node.js (Linux only) | 20.11 or later | `node --version` |
+| srt, the sandbox runtime launcher (Linux only) | exactly 0.0.69 | `npm ls --global @anthropic-ai/sandbox-runtime` |
 | GitHub token | with the scopes in [GitHub token](cli-reference.md#github-token) | `uv run --locked devbench check` after Step 7 confirms it can push |
 
 gitleaks is pinned to one exact version, like uv, and devbench scans every push with it ([Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push)). The pin and the installer live in the devbench checkout, so install it in [Step 2](#install-gitleaks), after cloning, not now. A workspace with `git_ops.local_only: true` pushes nothing and needs neither gitleaks nor git 2.44.
 
-On Linux, `devbench check` and `devbench start` need `bwrap` and `socat` for the agent sandbox and a kernel that lets an unprivileged user make a user namespace, and refuse to run without them: [Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs neither. On `devbench start`, agent shells hold no GitHub credential: the sandbox hides the places a credential lives and `start` removes every token variable from the agent environment ([Who can push](git-ops-modes.md#who-can-push)).
+On Linux, `devbench check` and `devbench start` need `bwrap`, `socat`, `node` and `srt` for the agent sandbox and a kernel that lets an unprivileged user make a user namespace, and refuse to run without them: [Agent sandbox on Linux](#agent-sandbox-on-linux) has the packages and the setting. macOS needs none of them. On `devbench start`, agent shells hold no GitHub credential: the sandbox hides the places a credential lives and `start` removes every token variable from the agent environment ([Who can push](git-ops-modes.md#who-can-push)).
 
 `make start` also needs a [GitHub token](cli-reference.md#github-token), because every push, fetch and `gh` call is a request to the push broker that `devbench start` hosts ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)); `make start-interactive` hosts no broker; its commands read the same token when they push. Put the token in place before [Step 10](#step-10-launch). A `git_ops.local_only: true` workspace needs no token.
 
@@ -146,6 +149,14 @@ sudo dnf install -y bubblewrap socat       # Fedora
 sudo pacman -S bubblewrap socat            # Arch
 ```
 
+The runtime launcher `srt` runs on Node.js 20.11 or later, and `devbench start` uses it at every start to prove that agent commands cannot reach your sockets ([Who can push](git-ops-modes.md#who-can-push)). Install Node.js 20.11 or later from [nodejs.org](https://nodejs.org/en/download) or your package manager (a distribution package is often older), then install the one version of the runtime that devbench is tested with, and no other:
+
+```bash
+npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.69
+```
+
+`devbench check` names whichever of the two is missing or on another version.
+
 Ubuntu 24.04 and later restrict unprivileged user namespaces with AppArmor, and bubblewrap cannot start while the restriction is on. The [Claude Code sandbox troubleshooting page](https://code.claude.com/docs/en/sandbox-troubleshooting) describes the two fixes: a narrow AppArmor profile for `bwrap` that grants it user namespaces, or the machine-wide `sysctl` setting that lifts the restriction for every program. A container needs the same setting on its host. devbench changes none of it. `devbench check` runs a trial that starts the sandbox and names the reason when it cannot.
 
 A `sysctl -w` setting is gone after a reboot. To keep it, write the line
@@ -164,7 +175,7 @@ bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unsha
 
 Each container that runs `devbench` must permit user namespaces for the programs inside it, and the host kernel setting
 above applies to it as well: the default security profile of a container runtime may refuse them. The container image
-needs `bubblewrap` and `socat` installed, because the packages of the host are not visible inside it.
+needs `bubblewrap`, `socat`, Node.js 20.11 or later and the pinned `srt` installed, because the packages of the host are not visible inside it.
 
 ---
 
@@ -817,6 +828,149 @@ drain is pending before starting the next full run (AC-188-6).
 For the complete flag reference, exit-code table, and session-scoped drain variants
 (`devbench drain --session <name>`, `devbench drain --all`), see
 [`docs/cli-reference.md` -- drain](cli-reference.md#drain).
+
+---
+
+## Docker for agents
+
+Agent sessions can use Docker, and only through a proxy that `devbench start` runs. This section is the one statement
+of what they can do with it, which daemon the proxy uses, what `start` checks before an agent may use Docker, and what
+the host needs.
+
+### What agents can do with Docker
+
+Under `devbench start` an agent session can run Docker-based tests: `docker run`, `docker build` (BuildKit included)
+and `docker compose` work against a proxy that devbench runs, never against your daemon. Containers can bind-mount only
+the workspace, a repository checkout, the per-run temp directory and `agent_docker.allow_mounts` (session volumes,
+`tmpfs` mounts and `image` mounts are allowed too); they cannot be privileged, add a capability other than
+`NET_BIND_SERVICE`, `CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE` and `FOWNER`, use devices or host namespaces, or push an
+image. Containers, networks and volumes belong to the session and are removed when the run stops.
+
+Agent commands are given the proxy, not the daemon: the sandbox hides the daemon sockets that devbench
+knows, and `DOCKER_HOST` names the proxy's socket, `docker.sock` in the run directory of the push broker
+([Broker state directory](cli-reference.md#broker-state-directory)). It answers a request that it does not allow with
+HTTP 403 and `[DOCKER_REFUSED] <method> <path>: <reason>`. Every container, network and volume made through it carries
+the label `devbench.session=<run id>`; a request about an object without that label is refused, so your own containers
+and volumes are out of reach, and a label that an agent sets for that key is overwritten. A bind source must resolve
+inside one of the roots above and may not contain or lie inside a location that
+[Who can push](git-ops-modes.md#who-can-push) hides from agents. The sandbox also hides `~/.docker/desktop` and the
+socket that `agent_docker.daemon_socket` names, so a bind source cannot contain or lie inside those either. A container
+or network name that is only lower case hex digits (0 to 9 and a to f) and shorter than 64 characters, such as `db`, is
+refused, because the daemon would also read it as the start of an object id; add a character outside that set, such as
+`-` or a letter after `f`.
+
+### Daemons per platform
+
+`devbench start` looks for a daemon once, when it starts; start Docker first. With `agent_docker.daemon_socket` set,
+that socket is the only one asked.
+
+| Where | Sockets, in order; the first that answers is used |
+|---|---|
+| macOS | Docker Desktop `~/.docker/run/docker.sock`, Colima `~/.colima/default/docker.sock`, OrbStack `~/.orbstack/run/docker.sock`, Rancher Desktop `~/.rd/docker.sock` |
+| Linux | `$XDG_RUNTIME_DIR/docker.sock` (a rootless daemon; skipped when that variable is not an absolute path), then `/var/run/docker.sock` |
+| Dev container | the container's own daemon; name it in `agent_docker.daemon_socket` when it is not one of the sockets above ([Dev containers](#dev-containers)) |
+
+### The keys
+
+`agent_docker.daemon_socket` names the daemon (an absolute path; default: the first default socket of your platform that
+answers). When it is set and does not answer, there is no Docker for the run and no other socket is tried.
+`agent_docker.allow_mounts` lists absolute paths that containers may also bind-mount (default: none). A path that
+equals, contains or lies inside a hidden location is refused when the file loads. No key turns the filter off, and no
+key lets a container mount a hidden location. The keys, the refusal rule and an example are in
+[`agent_docker:`](devbench-yaml-reference.md#agent_docker----docker-for-agent-sessions).
+
+### What the probe checks
+
+Before the first agent command, `start` runs a probe once, through the proxy, against the daemon it found. It runs the
+six checks in this order and stops at the first failure:
+
+| Check | What it shows | If it fails |
+|---|---|---|
+| `image` | the probe image (a small `busybox`, pinned by digest) can be pulled | Check that this machine can reach the image registry, or load the image into the daemon |
+| `canary-bind` | the proxy refuses a bind of a path outside the allowed roots | This is a defect in devbench; report it |
+| `path-identity` | the daemon sees the workspace at the path devbench uses: a container reads back a marker file bound read-only | Use a daemon that shares that path (docker-in-docker in a devcontainer, or a share that mounts it at the same path), or set agent_docker.daemon_socket to such a daemon |
+| `metadata` | a container cannot connect to the cloud metadata address, and can connect to a loopback control | Add the DOCKER-USER rule for the metadata address ([Linux hosts in the cloud](#linux-hosts-in-the-cloud)) |
+| `environment` | no container carries a credential variable of the agent environment | Remove it from the image or from the daemon's default environment |
+| `buildkit` | a BuildKit step with host networking cannot reach the metadata address either, and the build runs (or the daemon refuses the host-network entitlement) | When the step reached the address: Add the OUTPUT rule for the metadata address ([Linux hosts in the cloud](#linux-hosts-in-the-cloud)). When the build could not run: Install docker buildx system-wide and check that a build works on this daemon |
+
+A check that runs a container can also fail because the container cannot run. The fix is then: Check that the Docker
+daemon is running and can start a container from the probe image.
+
+Four tags tell you what happened. `[DOCKER_PROXY_READY] <socket>` is logged when every check passed.
+`[DOCKER_PROBE_FAILED] <check>: <detail>` is logged when a check failed, and Docker is then off for agents.
+`[DOCKER_UNAVAILABLE]` is logged, and opens the HTTP 503 text that answers a Docker request, when no daemon answers,
+when the daemon stops answering, when there are too many connections and when the proxy fails on a request.
+`[DOCKER_REFUSED]` is the line of a request that the proxy refused.
+
+### Linux hosts in the cloud
+
+On a cloud-hosted Linux machine the cloud metadata address 169.254.169.254 answers from the host, and a container or a
+BuildKit step could ask it for the host's cloud identity. If it answers from your host
+(`curl -s -m 2 -o /dev/null -w '%{http_code}' http://169.254.169.254/` prints a code other than 000), add both rules
+before you run `devbench start`, in the machine that runs the daemon:
+
+```bash
+sudo iptables -I DOCKER-USER -d 169.254.169.254 -j DROP
+sudo iptables -I OUTPUT -d 169.254.169.254 -j DROP
+```
+
+The first drops traffic from containers, the second traffic from the daemon itself and from host-network build steps,
+which no firewall rule on container traffic sees. The rules are not persistent: add them again after a reboot. The
+probe fails when a container or a host-network build step can reach the address with the rules in place. It cannot
+show that the daemon's own downloads (a build that adds a URL) cannot, so the second rule is required, not optional.
+The rules and the probe cover this one address; other link-local service addresses of a cloud, such as the Azure wire
+server or an IPv6 metadata address, are not covered. macOS has no such address and needs nothing.
+
+### Dev containers
+
+Docker-in-docker is the setup to use: the daemon runs in the container, so every path is the same on both sides, and
+its socket is the container's own; name it in `agent_docker.daemon_socket` when it is not one of the default sockets. A
+daemon socket forwarded from the host fails the `path-identity` check unless the same path exists on the host. The
+sockets that an editor forwards into the container, and the `SSH_AUTH_SOCK` socket, are a separate matter:
+[Who can push](git-ops-modes.md#who-can-push) says what is hidden and what is proved at every start.
+
+### Limits
+
+- `devbench start` finds `docker` through your `PATH` once, at start, and runs the probe's build with it as you; keep
+  directories that agent commands can write off that `PATH`.
+- A container can reach the TCP services on the host's bridge address, and a port that a container publishes is bound
+  on the host's interfaces.
+- A bind source that is swapped for a symlink in the instant between the daemon receiving `start` and mounting it is
+  not excluded; the proxy checks the sources again at `start`.
+- Images are shared with your own: an agent can list, tag and remove any image of the daemon, so it can replace a tag
+  that you use, removing an image removes it for you too, and a container made from an image that an agent built with
+  the session label counts as the session's and is removed when the run stops.
+- The reaper container of Testcontainers binds the daemon socket and is refused by design; set
+  `TESTCONTAINERS_RYUK_DISABLED=true` in the test environment of a repository that uses it.
+- A daemon that you start after `devbench start` is not picked up.
+- A daemon socket at a path that is neither a default one nor `agent_docker.daemon_socket` is not hidden.
+- The metadata rules and the probe cover one address, as [Linux hosts in the cloud](#linux-hosts-in-the-cloud) says.
+- A field that a later Docker release adds to a request is refused until devbench classifies it.
+- A request about a container, network, volume or exec instance outside the session answers 403 where such an object
+  exists and 404 where none does (503 where an id prefix matches more than one container or network), so an agent can
+  learn which names and id prefixes exist in your daemon.
+- A container with a read-write bind of a repository checkout, or of its `.git/hooks`, `.git/config`, `.mcp.json`,
+  `.vscode` or Claude Code project settings, or of the `.mcp.json`, `.vscode` or Claude Code project settings of the
+  workspace, can write files that the sandbox runtime refuses to agent commands, so bind a checkout read-only, or only
+  the subdirectory that a test must write.
+- A BuildKit step that asks for host networking runs in the host's network namespace and reaches the TCP services on
+  the host's loopback addresses, which the sandbox denies to agent commands; the probe and the firewall rules cover
+  only the metadata address.
+- A network that an agent creates takes the options and address ranges that Docker accepts, because the proxy forwards
+  them as written.
+
+### No Docker
+
+With no daemon, or when the probe fails, every Docker request from an agent session answers HTTP 503 with the reason,
+and for a failed check the fix, devbench logs `[DOCKER_UNAVAILABLE]` or `[DOCKER_PROBE_FAILED]`, and the run continues; a step that needs
+Docker fails with that message and the executor reports it like any failing step.
+
+### After a crashed run
+
+A run that was killed leaves its Docker objects behind. They carry the label `devbench.session`; list them with
+`docker ps -a --filter label=devbench.session`, `docker network ls --filter label=devbench.session` and
+`docker volume ls --filter label=devbench.session`, and remove them with `docker rm -f -v`, `docker network rm` and
+`docker volume rm` on the ids you reviewed.
 
 ---
 

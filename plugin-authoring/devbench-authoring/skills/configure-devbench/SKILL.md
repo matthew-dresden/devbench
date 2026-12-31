@@ -518,7 +518,32 @@ Ask the operator:
 
 ---
 
-## Step 19 -- Final validation and write
+## Step 19 -- agent_docker section (optional)
+
+`devbench start` lets agent sessions use Docker only through a filtering proxy that runs for the whole session; no key turns the filter off. The `agent_docker:` section has two keys, `daemon_socket` and `allow_mounts`. See `docs/zero-to-ready.md#docker-for-agents` and `docs/devbench-yaml-reference.md`.
+
+Ask the operator:
+
+> "Section: agent_docker
+>
+>   Which Docker daemon should agent sessions use? Leave this blank to use the first default socket of your
+>   platform that answers (Docker Desktop, Colima, OrbStack or Rancher Desktop on macOS; the rootless or
+>   rootful socket on Linux). A devcontainer names its daemon here.
+>   daemon_socket -- [absolute path, default: platform default]
+>
+>   Do tests in your target repositories bind-mount directories other than the workspace, the repository
+>   checkouts and the per-run temp directory? If so, list the absolute paths.
+>   allow_mounts -- [list of absolute paths, default: none]"
+
+- The default is blank and none. A blank answer, or an answer that names no path, writes nothing: leave the `agent_docker:` key out when both answers are blank.
+- Each path must be absolute. Reject a relative path or one that starts with `~` and ask again.
+- Never accept `/`, the home directory or the system temp directory as a mount path.
+- Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of Step 2 and the `agent_docker:` block. If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location (a credential location, a Docker daemon socket, the broker's state directory, the system temp directory, `~/.gitconfig` or `~/.ssh`). Ask for another path or none.
+- Never copy a path from `sample-config.yaml` into the assembled config; its `allow_mounts: []` is the default.
+
+---
+
+## Step 20 -- Final validation and write
 
 > **`orchestrate.*` transport-restart knobs -- what to tell the operator.**
 > These are emitted at their built-in defaults like every other FR-3.6 tuning

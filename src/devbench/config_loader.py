@@ -15,7 +15,7 @@ identifiers, region) are applied by ``config.py``.  Optional fields in the
 dataclasses default to ``None``; callers are responsible for substituting
 environment-driven values when ``None`` is encountered.  The ``env`` mapping that
 ``load_runtime_config`` receives is read only to find the workspace root and, for the
-``agent_sandbox.allow_write`` refusal rule, the home directory, the state home, the
+``agent_sandbox.allow_write`` and ``agent_docker.allow_mounts`` refusal rules, the home directory, the state home, the
 runtime directory and the token file.
 
 YAML schema::
@@ -61,6 +61,10 @@ YAML schema::
     agent_sandbox:                       # optional -- extra writable paths for agent sessions
       allow_write: []                    # absolute paths; a path over a hidden location is refused at load
 
+    agent_docker:                        # optional -- the Docker daemon and extra mount sources for agent sessions
+      daemon_socket: <absolute-path>     # optional -- omit to use the first default socket of the platform that answers
+      allow_mounts: []                   # absolute paths; a path over a hidden location is refused at load
+
 Example config file (``backlog/config/devbench.yaml``)::
 
     repos:
@@ -74,7 +78,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import shlex
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,6 +91,7 @@ import yaml
 
 from devbench import agent_sandbox
 from devbench.constants import (
+    AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE,
     ALL_REQUIRED_JUDGE_NAMES,
     ALLOWED_AGENT_MODEL_SHORT_NAMES,
     ANTHROPIC_AGENT_MODEL_PATTERN,
@@ -834,6 +841,26 @@ class AgentSandboxConfig:
     allow_write: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class AgentDockerConfig:
+    """Loaded from the ``agent_docker:`` YAML section: the Docker daemon and the extra mount sources of agent sessions.
+
+    ``devbench start`` lets agent sessions use Docker only through a filtering proxy. This section only names the
+    daemon the proxy forwards to and adds mount sources; no key turns the filter off or lets a container mount a hidden
+    location.
+
+    Attributes:
+        daemon_socket: Absolute path of the Docker daemon socket the proxy forwards to; ``None`` means the first
+            default socket of the platform that answers.
+        allow_mounts: Absolute paths that containers started by agents may bind-mount, in addition to the workspace,
+            each repository checkout and the per-run temp directory. Each was checked at load against the hidden
+            locations.
+    """
+
+    daemon_socket: str | None = None
+    allow_mounts: tuple[str, ...] = ()
+
+
 def _parse_model_rates(model_id: str, raw: object, source: str) -> ModelRates:
     """Parse one ``report.models.<id>`` entry into a ``ModelRates``.
 
@@ -1481,6 +1508,7 @@ def _parse_agent_sandbox_config(path: Path, raw: Mapping[str, Any], env: Mapping
     if not entries:
         return AgentSandboxConfig()
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    masked = agent_sandbox.mask_roots(env, os.geteuid())
     for entry in entries:
         if not entry or entry.startswith("~") or not Path(entry).is_absolute():
             raise ValueError(
@@ -1499,7 +1527,62 @@ def _parse_agent_sandbox_config(path: Path, raw: Mapping[str, Any], env: Mapping
                 f"'{protected}'. Choose a path outside the credential locations, the broker state directory, "
                 "the git configuration files and ~/.ssh."
             )
+        if (root := agent_sandbox.covered_root(Path(entry), masked)) is not None:
+            template = AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE.format(
+                key="agent_sandbox.allow_write", entry=entry, root=root
+            )
+            raise ValueError(f"Config file '{path}': {template}.")
     return AgentSandboxConfig(allow_write=tuple(entries))
+
+
+def _agent_docker_path_error(path: Path, key: str, entry: str) -> str | None:
+    """Return why *entry* cannot be an ``agent_docker`` path, or ``None`` when it is absolute."""
+    if entry and not entry.startswith("~") and Path(entry).is_absolute():
+        return None
+    return f"Config file '{path}': {key} path '{entry}' must be an absolute path (no '~', no relative path, not empty)."
+
+
+def _parse_agent_docker_config(path: Path, raw: Mapping[str, Any], env: Mapping[str, str]) -> AgentDockerConfig:
+    """Build the ``agent_docker`` section (already schema-validated) and refuse a mount over a hidden location.
+
+    The ``daemon_socket`` only has to be an absolute path: a daemon listens in a hidden location by design, and the
+    path is hidden from agent commands on top of the others. Each ``allow_mounts`` entry is checked in this order:
+    absolute, then overlap with a hidden or protected location (the locations of ``agent_sandbox.allow_write`` and the
+    Docker locations, the configured ``daemon_socket`` included), then whether it equals or contains the system temp
+    directory or a directory that agent commands see only as an empty private view. The home directory, the state
+    home, the runtime directory and the token file come from *env*, falling back to the real home directory only when
+    ``HOME`` is unset. Nothing is read when no mount is listed.
+
+    Raises:
+        ValueError: The ``daemon_socket`` is not an absolute path, or an ``allow_mounts`` entry is not absolute, or
+            equals, contains or lies inside a hidden location, or equals or contains one of those directories. The
+            message names the key and the entry.
+    """
+    socket = raw.get("daemon_socket")
+    if socket is not None and (problem := _agent_docker_path_error(path, "agent_docker.daemon_socket", socket)):
+        raise ValueError(problem)
+    entries: list[str] = raw.get("allow_mounts") or []
+    if not entries:
+        return AgentDockerConfig(daemon_socket=socket)
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    hidden = agent_sandbox.docker_hidden_paths(home, socket)
+    covered = [Path(tempfile.gettempdir()), *agent_sandbox.mask_roots(env, os.geteuid())]
+    for entry in entries:
+        if problem := _agent_docker_path_error(path, "agent_docker.allow_mounts", entry):
+            raise ValueError(problem)
+        protected = agent_sandbox.refused_overlap(Path(entry), home, env, extra=hidden)
+        if protected is not None:
+            raise ValueError(
+                f"Config file '{path}': agent_docker.allow_mounts path '{entry}' overlaps the hidden location "
+                f"'{protected}'. Choose a path outside the credential locations, the Docker daemon sockets, the "
+                "broker state directory, the git configuration files and ~/.ssh."
+            )
+        if (root := agent_sandbox.covered_root(Path(entry), covered)) is not None:
+            template = AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE.format(
+                key="agent_docker.allow_mounts", entry=entry, root=root
+            )
+            raise ValueError(f"Config file '{path}': {template}.")
+    return AgentDockerConfig(daemon_socket=socket, allow_mounts=tuple(entries))
 
 
 @dataclass
@@ -1789,6 +1872,7 @@ class RuntimeConfig:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     verification: VerificationConfig = field(default_factory=VerificationConfig)
     agent_sandbox: AgentSandboxConfig = field(default_factory=AgentSandboxConfig)
+    agent_docker: AgentDockerConfig = field(default_factory=AgentDockerConfig)
     allowed_orgs: list[str] = field(default_factory=list)
     use_bedrock: bool = False
     bedrock_region: str | None = None
@@ -2422,6 +2506,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     # Populate AgentSandboxConfig; each listed path is refused when it overlaps a hidden location.
     agent_sandbox_config = _parse_agent_sandbox_config(path, raw.get("agent_sandbox") or {}, _env)
 
+    # Populate AgentDockerConfig; the socket must be absolute and each mount is refused over a hidden location.
+    agent_docker_config = _parse_agent_docker_config(path, raw.get("agent_docker") or {}, _env)
+
     return RuntimeConfig(
         repos=repos,
         timeouts=timeouts,
@@ -2442,6 +2529,7 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         notifications=notifications,
         verification=verification,
         agent_sandbox=agent_sandbox_config,
+        agent_docker=agent_docker_config,
         allowed_orgs=allowed_orgs,
         use_bedrock=bool(raw.get("use_bedrock", False)),
         bedrock_region=raw.get("bedrock_region") or None,

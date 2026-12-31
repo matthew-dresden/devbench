@@ -58,6 +58,8 @@ from devbench import secret_scan
 from devbench.config import GH_API_TIMEOUT, REPO_LOCAL_PATHS, WORKSPACE_ROOT, MergeStrategy, get_gh_token
 from devbench.constants import (
     BROKER_BIND_UMASK,
+    BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE,
+    BROKER_DOCKER_SOCKET_FILE_NAME,
     BROKER_GH_TIMEOUT_MAX_SECONDS,
     BROKER_GITHUB_TOKEN_ENV_VARS,
     BROKER_HANDLER_READ_TIMEOUT_SECONDS,
@@ -172,6 +174,16 @@ def staging_path(root: Path, repo: str) -> Path:
     return root / f"{repo.replace('/', '__')}.git"
 
 
+def _run_directory(home: Path, workspace_root: Path) -> Path:
+    """Return the directory that holds the sockets of the sessions of *workspace_root*."""
+    return home / BROKER_STATE_DIR_NAME / BROKER_RUN_DIR_NAME / workspace_hash(workspace_root)
+
+
+def _session_digest(session: str) -> str:
+    """Return the short hash that names the sockets of a named *session*."""
+    return hashlib.sha256(session.encode("utf-8")).hexdigest()[:BROKER_SESSION_HASH_LENGTH]
+
+
 def socket_path(home: Path, workspace_root: Path, session: str | None = None) -> Path:
     """Return the broker socket of *workspace_root*; a named session gets a socket of its own.
 
@@ -179,12 +191,89 @@ def socket_path(home: Path, workspace_root: Path, session: str | None = None) ->
     workspace each host a broker, so each needs its own socket; the name is hashed so it can hold any
     character a session name may.
     """
-    run_dir = home / BROKER_STATE_DIR_NAME / BROKER_RUN_DIR_NAME / workspace_hash(workspace_root)
+    run_dir = _run_directory(home, workspace_root)
     if session is None or session == SESSION_DEFAULT_NAME:
         return run_dir / BROKER_SOCKET_FILE_NAME
     stem, suffix = BROKER_SOCKET_FILE_NAME.rsplit(".", 1)
-    digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:BROKER_SESSION_HASH_LENGTH]
-    return run_dir / f"{stem}-{digest}.{suffix}"
+    return run_dir / f"{stem}-{_session_digest(session)}.{suffix}"
+
+
+def docker_socket_path(home: Path, workspace_root: Path, session: str | None = None) -> Path:
+    """Return the socket of the Docker proxy of *workspace_root*, in the run directory of the broker's socket.
+
+    The default session uses ``docker.sock``; a named session hashes its name the way :func:`socket_path` does, so
+    sessions that run side by side in one workspace never share a proxy socket.
+    """
+    run_dir = _run_directory(home, workspace_root)
+    if session is None or session == SESSION_DEFAULT_NAME:
+        return run_dir / BROKER_DOCKER_SOCKET_FILE_NAME
+    return run_dir / BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE.format(hash=_session_digest(session))
+
+
+def socket_is_serving(socket_file: Path) -> bool:
+    """Return whether something accepts connections on *socket_file*."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.connect(str(socket_file))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
+def prepare_socket_directory(socket_file: Path, what: str) -> None:
+    """Create the run directory of *socket_file* and clear a stale socket file.
+
+    A directory that has to be created gets :data:`BROKER_RUN_DIR_MODE` (readable, not writable by others; the umask
+    may narrow it). One that already exists is left exactly as it was found.
+
+    Args:
+        socket_file: The socket the caller is about to bind.
+        what: What the caller is (``broker``), for the messages.
+
+    Raises:
+        RuntimeError: The directory cannot be created or the stale socket cannot be cleared, or another *what* is
+            already serving the socket.
+    """
+    run_dir = socket_file.parent
+    try:
+        run_dir.mkdir(mode=BROKER_RUN_DIR_MODE, parents=True, exist_ok=True)
+        if socket_file.exists() or socket_file.is_symlink():
+            if socket_is_serving(socket_file):
+                raise RuntimeError(f"another {what} is already serving {socket_file}")
+            socket_file.unlink()
+    except OSError as exc:
+        raise RuntimeError(f"cannot prepare the {what} run directory {run_dir}: {exc}") from exc
+
+
+def bind_owner_only[S](socket_file: Path, what: str, make_server: Callable[[str], S]) -> S:
+    """Return what *make_server* builds for *socket_file*, bound with the file owner-only (mode 0600).
+
+    Args:
+        socket_file: The path to bind.
+        what: What the caller is (``broker``), for the message.
+        make_server: Called with the path while the umask is :data:`BROKER_BIND_UMASK`; it binds and returns the
+            server.
+
+    Raises:
+        RuntimeError: The bind fails. The message names the setting that usually causes it: a path longer than the
+            platform allows (an ``OSError`` without an errno) or a directory that is not writable.
+    """
+    previous_umask = os.umask(BROKER_BIND_UMASK)
+    try:
+        server = make_server(str(socket_file))
+    except OSError as exc:
+        hint = (
+            "A Unix socket path is limited to about 100 bytes; set XDG_STATE_HOME to a shorter directory."
+            if exc.errno is None
+            else "Set XDG_STATE_HOME to a writable directory on a local filesystem."
+        )
+        raise RuntimeError(f"cannot bind the {what} socket {socket_file}: {exc}. {hint}") from exc
+    finally:
+        os.umask(previous_umask)
+    socket_file.chmod(BROKER_SOCKET_MODE)
+    return server
 
 
 def github_remote_url(repo: str) -> str:
@@ -1322,6 +1411,10 @@ class BrokerServer:
     Agents run as the same operating-system user, in a sandbox that hides every GitHub credential and cannot write the
     socket's directory or the staging repositories; the directory is separate from every checkout. See
     ``docs/git-ops-modes.md``, "Who can push". A context manager: ``with BrokerServer(broker) as running: ...``.
+
+    The Docker proxy of the session (:class:`devbench.docker_proxy.DockerProxy`) is a sibling of this server, not a
+    part of it: it listens in the same run directory, starts under ``git_ops.local_only`` too, and is stopped by the
+    same exit stack. See ``docs/cli-reference.md``, "Broker state directory".
     """
 
     def __init__(self, broker: Broker, *, session: str | None = None) -> None:
@@ -1355,8 +1448,10 @@ class BrokerServer:
         if self._server is not None:
             raise RuntimeError("the broker is already started")
         self._broker.verify_scanner()
-        self._prepare_socket_directory()
-        server = self._bind()
+        prepare_socket_directory(self.socket, "broker")
+        server = bind_owner_only(
+            self.socket, "broker", lambda path: _BrokerHTTPServer(path, _handler_class(self._broker, self.key))
+        )
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever,
@@ -1380,54 +1475,6 @@ class BrokerServer:
             thread.join()
         self.socket.unlink(missing_ok=True)
         logger.info("[BROKER_STOPPED]")
-
-    def _prepare_socket_directory(self) -> None:
-        """Create the run directory and clear a stale socket file.
-
-        A directory that has to be created gets :data:`BROKER_RUN_DIR_MODE` (readable, not writable by others;
-        the umask may narrow it). One that already exists is left exactly as it was found.
-
-        Raises:
-            RuntimeError: The directory cannot be created or the stale socket cannot be cleared, or another
-                broker is already serving the socket.
-        """
-        run_dir = self.socket.parent
-        try:
-            run_dir.mkdir(mode=BROKER_RUN_DIR_MODE, parents=True, exist_ok=True)
-            if self.socket.exists() or self.socket.is_symlink():
-                if self._is_serving():
-                    raise RuntimeError(f"another broker is already serving {self.socket}")
-                self.socket.unlink()
-        except OSError as exc:
-            raise RuntimeError(f"cannot prepare the broker run directory {run_dir}: {exc}") from exc
-
-    def _is_serving(self) -> bool:
-        """Whether something accepts connections on the socket path."""
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.connect(str(self.socket))
-        except OSError:
-            return False
-        finally:
-            probe.close()
-        return True
-
-    def _bind(self) -> _BrokerHTTPServer:
-        """Bind the socket owner-only; a failure names the setting that usually causes it."""
-        previous_umask = os.umask(BROKER_BIND_UMASK)
-        try:
-            server = _BrokerHTTPServer(str(self.socket), _handler_class(self._broker, self.key))
-        except OSError as exc:
-            hint = (
-                "A Unix socket path is limited to about 100 bytes; set XDG_STATE_HOME to a shorter directory."
-                if exc.errno is None
-                else "Set XDG_STATE_HOME to a writable directory on a local filesystem."
-            )
-            raise RuntimeError(f"cannot bind the broker socket {self.socket}: {exc}. {hint}") from exc
-        finally:
-            os.umask(previous_umask)
-        self.socket.chmod(BROKER_SOCKET_MODE)
-        return server
 
 
 # ---------------------------------------------------------------------------

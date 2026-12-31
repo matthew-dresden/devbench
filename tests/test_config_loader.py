@@ -4873,3 +4873,434 @@ class TestAgentSandboxConfig:
         sample = Path(__file__).parent.parent / "sample-config.yaml"
         loaded = yaml.safe_load(sample.read_text(encoding="utf-8"))
         assert loaded["agent_sandbox"] == {"allow_write": []}
+
+
+# ---------------------------------------------------------------------------
+# The directories that agent commands see only as an empty private view
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAllowWriteAndTheMaskedDirectories:
+    """An ``agent_sandbox.allow_write`` entry that equals or contains such a directory is refused at load."""
+
+    @pytest.fixture
+    def masked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        root = tmp_path / "masks" / "tmp"
+        root.mkdir(parents=True)
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [root])
+        return root
+
+    @staticmethod
+    def _load(tmp_path: Path, entry: str) -> tuple[Path, RuntimeConfig]:
+        path = tmp_path / "cfg.yaml"
+        path.write_text(
+            f"repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: ['{entry}']\n",
+            encoding="utf-8",
+        )
+        return path, load_runtime_config(path, {"HOME": str(tmp_path / "home")})
+
+    def test_an_entry_equal_to_a_masked_directory_is_refused_with_both_paths(
+        self, tmp_path: Path, masked: Path
+    ) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(masked))
+        assert str(raised.value) == (
+            f"Config file '{tmp_path / 'cfg.yaml'}': agent_sandbox.allow_write path '{masked}' equals or contains "
+            f"'{masked}', which agent commands see only as an empty private directory."
+        )
+
+    def test_an_entry_that_contains_a_masked_directory_is_refused(self, tmp_path: Path, masked: Path) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(masked.parent))
+        assert f"path '{masked.parent}' equals or contains '{masked}'" in str(raised.value)
+
+    def test_a_link_to_a_masked_directory_is_refused_under_the_name_it_was_given(
+        self, tmp_path: Path, masked: Path
+    ) -> None:
+        link = tmp_path / "link"
+        link.symlink_to(masked)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(link))
+        assert f"path '{link}' equals or contains '{masked}'" in str(raised.value)
+
+    def test_an_entry_strictly_inside_a_masked_directory_loads(self, tmp_path: Path, masked: Path) -> None:
+        inside = str(masked / "inside")
+        assert self._load(tmp_path, inside)[1].agent_sandbox.allow_write == (inside,)
+
+    def test_an_entry_beside_a_masked_directory_loads(self, tmp_path: Path, masked: Path) -> None:
+        beside = str(masked.parent / "other")
+        assert self._load(tmp_path, beside)[1].agent_sandbox.allow_write == (beside,)
+
+    def test_the_protected_location_message_comes_first_when_both_rules_apply(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ssh = tmp_path / "home" / ".ssh"
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [ssh / "inner"])
+        with pytest.raises(ValueError, match="overlaps the protected path") as raised:
+            self._load(tmp_path, str(ssh))
+        assert "equals or contains" not in str(raised.value)
+
+    def test_the_roots_are_asked_for_with_the_environment_and_the_user_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        asked: list[tuple[object, int]] = []
+
+        def roots(environ: object, euid: int, *, system: str | None = None) -> list[Path]:
+            asked.append((environ, euid))
+            return []
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+        path = tmp_path / "cfg.yaml"
+        path.write_text(
+            "repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: [/opt/data]\n",
+            encoding="utf-8",
+        )
+        env = {"HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path)}
+        load_runtime_config(path, env)
+        assert asked == [(env, os.geteuid())]
+
+    def test_nothing_is_asked_when_no_entry_is_listed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        def roots(environ: object, euid: int, *, system: str | None = None) -> list[Path]:
+            raise AssertionError("the masked directories were looked up for an empty list")
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+        path = tmp_path / "cfg.yaml"
+        path.write_text("repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: []\n", "utf-8")
+        assert load_runtime_config(path, {"HOME": str(tmp_path / "home")}).agent_sandbox.allow_write == ()
+
+
+# ---------------------------------------------------------------------------
+# agent_docker: the daemon and the mounts of agent sessions
+# ---------------------------------------------------------------------------
+
+
+AGENT_DOCKER_SECTION_DESCRIPTION = (
+    "Docker access for agent sessions. Agents reach Docker only through a filtering proxy that devbench runs; this "
+    "section names the daemon and adds mount sources. The filter itself cannot be turned off."
+)
+AGENT_DOCKER_DAEMON_SOCKET_DESCRIPTION = (
+    "Absolute path of the Docker daemon socket that the proxy forwards to. When absent, devbench uses the first "
+    "default socket of the platform that answers. A devcontainer names its daemon here. The path is hidden from agent "
+    "commands."
+)
+AGENT_DOCKER_ALLOW_MOUNTS_DESCRIPTION = (
+    "Absolute paths that containers started by agents may bind-mount, in addition to the workspace, each repository "
+    "checkout and the per-run temp directory. A path that overlaps a hidden location is refused at load."
+)
+
+
+@pytest.mark.unit
+class TestAgentDockerConfig:
+    """``agent_docker`` names the daemon and adds mount sources; nothing in it can weaken the filter."""
+
+    @staticmethod
+    def _config(tmp_path: Path, section: str | None) -> Path:
+        body = "repos:\n  org/repo:\n    default_branch: main\n"
+        if section is not None:
+            body += f"agent_docker: {section}\n"
+        path = tmp_path / "cfg.yaml"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    @classmethod
+    def _mounts(cls, tmp_path: Path, *entries: str) -> Path:
+        listed = ", ".join(f"'{entry}'" for entry in entries)
+        return cls._config(tmp_path, f"{{allow_mounts: [{listed}]}}")
+
+    @staticmethod
+    def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+        return {"HOME": str(tmp_path / "home"), **extra}
+
+    @pytest.fixture
+    def temp_and_masks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        """A system temp directory and a masked directory of their own, neither near the home directory."""
+        system_temp, masked = tmp_path / "s" / "tmp", tmp_path / "m" / "run"
+        system_temp.mkdir(parents=True)
+        masked.mkdir(parents=True)
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(system_temp))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+        return system_temp, masked
+
+    def test_the_defaults_are_nothing_at_every_level(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        assert AgentDockerConfig() == AgentDockerConfig(None, ())
+        assert AgentDockerConfig().daemon_socket is None
+        assert AgentDockerConfig().allow_mounts == ()
+        assert RuntimeConfig().agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_section_is_frozen(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        field_name = "daemon_socket"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(AgentDockerConfig(), field_name, "/x")
+
+    def test_an_absent_key_gives_the_default_section(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        loaded = load_runtime_config(self._config(tmp_path, None), self._env(tmp_path))
+        assert loaded.agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_config_after_a_fresh_import_holds_the_defaults_when_the_key_is_absent(self) -> None:
+        """Rule 3 of the spec's test section: the default is checked at the point of use, not only in the loader."""
+        import importlib
+
+        from devbench import config
+        from devbench.config_loader import AgentDockerConfig
+
+        importlib.reload(config)
+        try:
+            assert config.RUNTIME_CONFIG.agent_docker == AgentDockerConfig(None, ())
+        finally:
+            importlib.reload(config)
+
+    def test_writing_the_key_for_the_first_time_loads(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        for section in ("{}", "{allow_mounts: []}"):
+            loaded = load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+            assert loaded.agent_docker == AgentDockerConfig(None, ())
+
+    def test_a_daemon_socket_and_the_mounts_load_exactly_as_given(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        section = "{daemon_socket: /opt/daemon/docker.sock, allow_mounts: [/opt/fixtures, /opt/more]}"
+        loaded = load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+        assert loaded.agent_docker == AgentDockerConfig("/opt/daemon/docker.sock", ("/opt/fixtures", "/opt/more"))
+
+    @pytest.mark.parametrize(
+        "socket", ["/var/run/docker.sock", "/run/docker.sock", "{home}/.colima/default/docker.sock"]
+    )
+    def test_a_daemon_socket_inside_a_hidden_location_loads_because_that_is_where_daemons_listen(
+        self, tmp_path: Path, socket: str
+    ) -> None:
+        named = socket.format(home=tmp_path / "home")
+        loaded = load_runtime_config(self._config(tmp_path, f"{{daemon_socket: '{named}'}}"), self._env(tmp_path))
+        assert loaded.agent_docker.daemon_socket == named
+
+    @pytest.mark.parametrize("socket", ["docker.sock", "relative/docker.sock", "~/docker.sock", "~", "", "./here.sock"])
+    def test_a_daemon_socket_that_is_not_absolute_is_refused_with_its_value(self, tmp_path: Path, socket: str) -> None:
+        config_path = self._config(tmp_path, f"{{daemon_socket: '{socket}'}}")
+        with pytest.raises(ValueError, match=r"agent_docker\.daemon_socket") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.daemon_socket path '{socket}' must be an absolute path "
+            "(no '~', no relative path, not empty)."
+        )
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            ".config/gh",
+            ".config/gh/hosts.yml",
+            ".gh_token_env",
+            ".ssh",
+            ".ssh/id_x",
+            ".git-credentials",
+            ".netrc",
+            ".docker/config.json",
+            ".docker/desktop",
+            ".docker/desktop/docker.sock",
+            ".colima",
+            ".colima/default/docker.sock",
+            ".local/state/devbench",
+            ".local/state/devbench/run/abc/docker.sock",
+            ".local/state/devbench/push-staging/abc",
+            ".gitconfig",
+            ".config/git/config",
+            ".cache/git/credential",
+            "",
+        ],
+    )
+    def test_a_mount_on_a_hidden_or_protected_location_or_above_one_is_refused_and_named(
+        self, tmp_path: Path, relative: str
+    ) -> None:
+        offender = str(tmp_path / "home" / relative).rstrip("/")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, offender), self._env(tmp_path))
+        assert f"path '{offender}' overlaps the hidden location '" in str(raised.value)
+
+    def test_the_overlap_refusal_has_this_text(self, tmp_path: Path) -> None:
+        offender = str(tmp_path / "home" / ".config" / "gh")
+        config_path = self._mounts(tmp_path, offender)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.allow_mounts path '{offender}' overlaps the hidden location "
+            f"'{offender}'. Choose a path outside the credential locations, the Docker daemon sockets, the broker "
+            "state directory, the git configuration files and ~/.ssh."
+        )
+
+    def test_the_token_file_of_the_environment_argument_is_hidden(self, tmp_path: Path) -> None:
+        token = str(tmp_path / "secrets" / "gh-token")
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=token)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, token), env)
+        assert f"path '{token}'" in str(raised.value)
+
+    def test_the_state_directory_follows_the_state_home_of_the_environment_argument(self, tmp_path: Path) -> None:
+        state = str(tmp_path / "custom-state" / "devbench")
+        env = self._env(tmp_path, XDG_STATE_HOME=str(tmp_path / "custom-state"))
+        for offender in (state, f"{state}/run/x"):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, offender), env)
+            assert f"path '{offender}'" in str(raised.value)
+
+    @pytest.mark.parametrize("suffix", ["", "/x"])
+    def test_the_configured_daemon_socket_and_a_path_inside_it_are_refused_as_mounts(
+        self, tmp_path: Path, suffix: str
+    ) -> None:
+        offender = f"/opt/daemon/docker.sock{suffix}"
+        config_path = self._config(
+            tmp_path, f"{{daemon_socket: /opt/daemon/docker.sock, allow_mounts: ['{offender}']}}"
+        )
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert f"path '{offender}' overlaps the hidden location '/opt/daemon/docker.sock'" in str(raised.value)
+
+    def test_the_directory_that_holds_the_configured_daemon_socket_is_refused_as_a_mount(self, tmp_path: Path) -> None:
+        config_path = self._config(tmp_path, "{daemon_socket: /opt/daemon/docker.sock, allow_mounts: [/opt/daemon]}")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts"):
+            load_runtime_config(config_path, self._env(tmp_path))
+
+    def test_a_mount_that_names_no_daemon_socket_is_not_refused_for_one(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._mounts(tmp_path, "/opt/daemon"), self._env(tmp_path))
+        assert loaded.agent_docker.allow_mounts == ("/opt/daemon",)
+
+    def test_the_system_temp_directory_and_a_parent_of_it_are_refused_as_mounts_and_a_child_is_not(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        system_temp, _ = temp_and_masks
+        for offender in (system_temp, system_temp.parent):
+            config_path = self._mounts(tmp_path, str(offender))
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(config_path, self._env(tmp_path))
+            assert str(raised.value) == (
+                f"Config file '{config_path}': agent_docker.allow_mounts path '{offender}' equals or contains "
+                f"'{system_temp}', which agent commands see only as an empty private directory."
+            )
+        child = str(system_temp / "fixtures")
+        assert load_runtime_config(self._mounts(tmp_path, child), self._env(tmp_path)).agent_docker.allow_mounts == (
+            child,
+        )
+
+    def test_a_masked_directory_and_a_parent_of_it_are_refused_as_mounts_and_a_child_is_not(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        _, masked = temp_and_masks
+        for offender in (masked, masked.parent):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, str(offender)), self._env(tmp_path))
+            assert f"path '{offender}' equals or contains '{masked}'" in str(raised.value)
+        child = str(masked / "fixtures")
+        assert load_runtime_config(self._mounts(tmp_path, child), self._env(tmp_path)).agent_docker.allow_mounts == (
+            child,
+        )
+
+    def test_a_link_to_the_system_temp_directory_is_refused_under_the_name_it_was_given(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        system_temp, _ = temp_and_masks
+        link = tmp_path / "link"
+        link.symlink_to(system_temp)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, str(link)), self._env(tmp_path))
+        assert f"path '{link}' equals or contains '{system_temp}'" in str(raised.value)
+
+    def test_the_real_system_temp_directory_and_the_root_are_refused_as_mounts(self, tmp_path: Path) -> None:
+        import tempfile
+
+        for offender in (tempfile.gettempdir(), "/"):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, offender), self._env(tmp_path))
+            assert f"path '{offender}'" in str(raised.value)
+
+    @pytest.mark.parametrize("entry", ["relative/dir", "~/data", "~", "./here", ""])
+    def test_a_mount_that_is_not_absolute_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        config_path = self._mounts(tmp_path, entry)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.allow_mounts path '{entry}' must be an absolute path "
+            "(no '~', no relative path, not empty)."
+        )
+
+    def test_the_first_bad_mount_is_the_one_named(self, tmp_path: Path) -> None:
+        config_path = self._mounts(tmp_path, "/opt/fine", "relative", str(tmp_path / "home" / ".ssh"))
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert "path 'relative'" in str(raised.value)
+
+    def test_the_state_home_is_not_read_when_nothing_is_listed(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        assert load_runtime_config(self._config(tmp_path, "{}"), env).agent_docker == AgentDockerConfig()
+
+    def test_a_mount_without_a_home_variable_resolves_against_the_real_home_directory(self, tmp_path: Path) -> None:
+        offender = str(Path.home() / ".ssh")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts"):
+            load_runtime_config(self._mounts(tmp_path, offender), {})
+
+    @pytest.mark.parametrize(
+        "section",
+        [
+            "{privileged: true}",
+            "{enabled: false}",
+            "{filter: off}",
+            "{allow_mounts: [], socket: /x}",
+            "{allow_mounts: /opt/fixtures}",
+            "{daemon_socket: 5}",
+            "[]",
+        ],
+    )
+    def test_no_other_key_or_shape_loads(self, tmp_path: Path, section: str) -> None:
+        with pytest.raises(ValueError, match="schema validation"):
+            load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+
+    def test_the_schema_object_has_exactly_the_two_properties_and_closes_the_rest(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        section = json.loads(schema_path.read_text(encoding="utf-8"))["properties"]["agent_docker"]
+        assert list(section["properties"]) == ["daemon_socket", "allow_mounts"]
+        assert section["type"] == "object"
+        assert section["additionalProperties"] is False
+        assert section["description"] == AGENT_DOCKER_SECTION_DESCRIPTION
+        assert section["properties"]["daemon_socket"] == {
+            "type": "string",
+            "description": AGENT_DOCKER_DAEMON_SOCKET_DESCRIPTION,
+        }
+        assert section["properties"]["allow_mounts"] == {
+            "type": "array",
+            "description": AGENT_DOCKER_ALLOW_MOUNTS_DESCRIPTION,
+            "items": {"type": "string"},
+            "default": [],
+        }
+
+    def test_the_schema_places_the_docker_section_directly_before_the_sandbox_section(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        names = list(json.loads(schema_path.read_text(encoding="utf-8"))["properties"])
+        assert names.index("agent_docker") == names.index("agent_sandbox") - 1
+
+    def test_the_sample_config_loads_with_the_default_section(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        assert load_runtime_config(sample, {}).agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_sample_config_writes_the_mounts_as_an_active_empty_default_and_the_socket_as_a_comment(self) -> None:
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        text = sample.read_text(encoding="utf-8")
+        assert yaml.safe_load(text)["agent_docker"] == {"allow_mounts": []}
+        assert "  # daemon_socket: /path/to/docker.sock\n" in text
+
+    def test_the_sample_config_block_is_between_the_sandbox_block_and_the_verification_block(self) -> None:
+        text = (Path(__file__).parent.parent / "sample-config.yaml").read_text(encoding="utf-8")
+        sandbox = text.index("\nagent_sandbox:\n")
+        docker = text.index("\nagent_docker:\n")
+        verification = text.index("# Verification: run each declared tier once per code state")
+        assert sandbox < docker < verification
+        assert text.index("# Agent Docker (devbench start lets agent sessions use Docker") > sandbox

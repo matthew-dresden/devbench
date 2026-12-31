@@ -883,6 +883,25 @@
         }
       }
     },
+    "agent_docker": {
+      "type": "object",
+      "description": "Docker access for agent sessions. Agents reach Docker only through a filtering proxy that devbench runs; this section names the daemon and adds mount sources. The filter itself cannot be turned off.",
+      "additionalProperties": false,
+      "properties": {
+        "daemon_socket": {
+          "type": "string",
+          "description": "Absolute path of the Docker daemon socket that the proxy forwards to. When absent, devbench uses the first default socket of the platform that answers. A devcontainer names its daemon here. The path is hidden from agent commands."
+        },
+        "allow_mounts": {
+          "type": "array",
+          "description": "Absolute paths that containers started by agents may bind-mount, in addition to the workspace, each repository checkout and the per-run temp directory. A path that overlaps a hidden location is refused at load.",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
     "agent_sandbox": {
       "type": "object",
       "description": "Agent sandbox settings. The sandbox itself cannot be turned off; this section only adds writable paths.",

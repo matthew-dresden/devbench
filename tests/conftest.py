@@ -176,6 +176,49 @@ def _neutralise_agent_sandbox_preflight(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("devbench.cli._prepare_agent_sandbox", _neutral_agent_sandbox_run, raising=False)
 
 
+def _neutral_docker_proxy(session_name: str, run_root: Path, stack: object) -> None:
+    """Stand in for ``cli._start_docker_proxy``: no daemon is looked for, no proxy starts and no probe runs."""
+
+
+def _neutral_socket_proof(sandbox_run: object) -> None:
+    """Stand in for ``cli._prove_sockets_hidden``: the proof reports that the sockets are hidden."""
+
+
+@pytest.fixture(autouse=True)
+def _neutralise_docker_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let an in-process ``start`` test look for a Docker daemon, start a proxy or run the startup probe.
+
+    ``cli._start_docker_proxy`` looks for the daemon sockets of the machine, binds a socket in the state directory and,
+    when a daemon answers, runs containers and a build through it. The in-process ``cmd_start`` tests run on whatever
+    machine the suite is on, so without this seam each of them would depend on that machine's Docker. The tests that are
+    about the proxy override this fixture by name and patch the daemon boundary themselves.
+
+    This is a test fixture only: no environment variable, key or flag of the product skips the proxy or the probe.
+
+    Targeted by dotted path so importing ``devbench.cli`` stays lazy, with ``raising=False`` for the reason the token
+    preflight fixture above gives. ``TestDockerProxyAndSocketProofNeutralisers`` in ``tests/test_cli.py`` fails if
+    ``cmd_start`` stops going through the patched name, and ``tests/test_workspace_isolation.py`` pins the fixture
+    itself.
+    """
+    monkeypatch.setattr("devbench.cli._start_docker_proxy", _neutral_docker_proxy, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralise_socket_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let an in-process ``start`` test locate the sandbox runtime or run the canary.
+
+    ``cli._prove_sockets_hidden`` starts the pinned sandbox runtime and makes sockets in the directories that the
+    sandbox hides. The tests that are about the proof override this fixture by name and script the runtime and the
+    canary themselves; the subprocess tests of ``start`` replace the function in the child.
+
+    This is a test fixture only: no environment variable, key or flag of the product skips the proof.
+
+    Targeted by dotted path with ``raising=False`` as above; ``TestDockerProxyAndSocketProofNeutralisers`` and
+    ``tests/test_workspace_isolation.py`` pin it.
+    """
+    monkeypatch.setattr("devbench.cli._prove_sockets_hidden", _neutral_socket_proof, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_push_broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Give every test a private push-broker state directory and a dummy GitHub token.

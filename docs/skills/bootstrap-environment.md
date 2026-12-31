@@ -12,6 +12,7 @@ and runs the `make validate` baseline with a self-verify retry loop.
 - `make validate` passing for each repo (green baseline).
 - The secret scanner confirmed: gitleaks at the pinned version on `PATH` and git 2.44 or later, checked once
   after every repo is bootstrapped.
+- The Docker daemon, `docker` CLI and the buildx and compose plugins checked; the probe result is read from the first start's log.
 - A final summary table showing clone, toolchain, and validate status per repo.
 
 ## Prerequisites
@@ -86,6 +87,14 @@ run devbench:bootstrap-environment
    re-run the check. Under `git_ops.local_only: true` the check does not look for the scanner,
    because nothing is pushed. A `GitHub token not found` line in the output means the token source
    is missing, not the scanner; see [GitHub token](../cli-reference.md#github-token).
+
+   **Checks the Docker daemon for agents** (Step 3b of the skill, between the scanner check and the summary) -- once,
+   runs `command -v docker`, `docker buildx version`, `docker compose version` and
+   `docker version --format '{{.Server.Version}}'` and reports each result. A plugin kept only in the home directory
+   is not found by agent sessions, so a missing plugin is fixed by installing it system-wide. The startup probe runs
+   only inside `devbench start`; the skill tells the operator to look for `[DOCKER_PROXY_READY]` or
+   `[DOCKER_PROBE_FAILED]` in the log of the first start. A machine without Docker is not an error
+   ([Docker for agents](../zero-to-ready.md#docker-for-agents)).
 
 4. **Final summary table** -- printed after the scanner check:
 

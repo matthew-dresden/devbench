@@ -250,6 +250,38 @@ class TestConftestNeutralisesTheAgentSandboxPreflight:
 
         assert cli._prepare_agent_sandbox(None, tmp_path) == cli._AgentSandboxRun(settings="{}", run_root=tmp_path)
 
+    def test_both_new_seams_apply_to_every_test_without_being_requested(self, request: pytest.FixtureRequest) -> None:
+        assert "_neutralise_docker_proxy" in request.fixturenames
+        assert "_neutralise_socket_proof" in request.fixturenames
+
+    def test_the_docker_proxy_starts_nothing_and_looks_for_no_daemon(self, tmp_path: Path) -> None:
+        from contextlib import ExitStack
+
+        from devbench import cli, docker_probe, docker_proxy
+
+        def _nothing(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the proxy seam reached the real work")
+
+        with (
+            pytest.MonkeyPatch.context() as patched,
+            ExitStack() as stack,
+        ):
+            patched.setattr(docker_proxy, "DockerProxy", _nothing)
+            patched.setattr(docker_probe, "ping_daemon", _nothing)
+            assert cli._start_docker_proxy("default", tmp_path, stack) is None
+
+    def test_the_socket_proof_runs_no_canary_and_looks_for_no_runtime(self, tmp_path: Path) -> None:
+        from devbench import cli, sandbox_canary
+
+        def _nothing(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the proof seam reached the real work")
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(cli.platform, "system", lambda: "Linux")
+            patched.setattr(sandbox_canary, "locate_runtime", _nothing)
+            patched.setattr(sandbox_canary, "prove_hidden", _nothing)
+            cli._prove_sockets_hidden(cli._AgentSandboxRun(settings="{}", run_root=tmp_path))
+
 
 @pytest.mark.unit
 class TestAmbientPushBrokerStateCannotSteerTheSuite:

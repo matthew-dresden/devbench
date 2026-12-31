@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,14 +31,19 @@ from test_integration.conftest import fake_token, isolated_state_home
 from devbench import push_broker, secret_scan
 from devbench.config import MergeStrategy
 from devbench.constants import (
+    BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE,
+    BROKER_DOCKER_SOCKET_FILE_NAME,
     BROKER_GH_TIMEOUT_MAX_SECONDS,
     BROKER_KEY_HEADER,
     BROKER_REDACTION_MARKER,
     BROKER_REQUEST_TIMEOUT_SECONDS,
     BROKER_RESPONSE_GRACE_SECONDS,
     BROKER_RUN_DIR_MODE,
+    BROKER_SESSION_HASH_LENGTH,
     BROKER_SOCKET_ENV_VAR,
+    BROKER_SOCKET_MODE,
     BROKER_STAGING_DIR_MODE,
+    SESSION_DEFAULT_NAME,
 )
 
 REPO = "org/repo-a"
@@ -2033,3 +2040,230 @@ class TestRemoteUrl:
         broker = push_broker.Broker(repos={REPO: tmp_path}, token=TOKEN, state_home=tmp_path, workspace_root=tmp_path)
 
         assert broker._remote_url(REPO) == "https://github.com/org/repo-a.git"
+
+
+def bound_listener(path: str) -> socket_module.socket:
+    """Bind and listen on the Unix socket *path*: what a server factory hands back."""
+    listener = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+    try:
+        listener.bind(path)
+        listener.listen(1)
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+@contextlib.contextmanager
+def umask_of(value: int) -> Iterator[None]:
+    """Run with the process umask set to *value*, and restore it."""
+    previous = os.umask(value)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.unit
+class TestDockerSocketPath:
+    """The Docker proxy socket sits in the broker's run directory and follows the broker's session naming."""
+
+    def test_the_unnamed_session_uses_docker_sock_next_to_broker_sock(self, tmp_path: Path) -> None:
+        home, workspace = isolated_state_home(), tmp_path / "workspace"
+
+        docker = push_broker.docker_socket_path(home, workspace)
+
+        assert docker == push_broker.socket_path(home, workspace).parent / BROKER_DOCKER_SOCKET_FILE_NAME
+        assert docker == push_broker.docker_socket_path(home, workspace, SESSION_DEFAULT_NAME)
+
+    def test_a_named_session_gets_a_hashed_name_with_the_length_of_the_brokers(self, tmp_path: Path) -> None:
+        home, workspace = isolated_state_home(), tmp_path / "workspace"
+
+        docker = push_broker.docker_socket_path(home, workspace, "second")
+        broker = push_broker.socket_path(home, workspace, "second")
+
+        digest = hashlib.sha256(b"second").hexdigest()[:BROKER_SESSION_HASH_LENGTH]
+        assert docker.name == BROKER_DOCKER_NAMED_SOCKET_FILE_TEMPLATE.format(hash=digest)
+        assert docker.parent == broker.parent
+        assert docker.stem.removeprefix("docker-") == broker.stem.removeprefix("broker-")
+        assert len(digest) == BROKER_SESSION_HASH_LENGTH
+
+    def test_sessions_and_the_two_sockets_never_share_a_path(self, tmp_path: Path) -> None:
+        home, workspace = isolated_state_home(), tmp_path / "workspace"
+        paths = {
+            push_broker.docker_socket_path(home, workspace),
+            push_broker.docker_socket_path(home, workspace, "second"),
+            push_broker.docker_socket_path(home, workspace, "third"),
+            push_broker.socket_path(home, workspace),
+            push_broker.socket_path(home, workspace, "second"),
+        }
+
+        assert len(paths) == 5
+
+
+@pytest.mark.unit
+class TestSharedSocketHelpers:
+    """The directory, stale-socket and bind steps that the broker and the Docker proxy both take."""
+
+    def socket_file(self, name: str = "unit.sock") -> Path:
+        return isolated_state_home() / "helpers" / name
+
+    def test_a_missing_run_directory_is_created_with_the_run_directory_mode_the_umask_may_only_narrow(self) -> None:
+        target = self.socket_file()
+
+        with umask_of(0o000):
+            push_broker.prepare_socket_directory(target, "unit")
+
+        assert stat.S_IMODE(target.parent.stat().st_mode) == BROKER_RUN_DIR_MODE
+
+    def test_a_directory_that_exists_is_left_exactly_as_it_was_found(self) -> None:
+        target = self.socket_file()
+        target.parent.mkdir(parents=True)
+        target.parent.chmod(0o750)
+
+        push_broker.prepare_socket_directory(target, "unit")
+
+        assert stat.S_IMODE(target.parent.stat().st_mode) == 0o750
+
+    def test_a_stale_socket_file_is_cleared(self) -> None:
+        target = self.socket_file()
+        target.parent.mkdir(parents=True)
+        bound_listener(str(target)).close()
+        assert target.exists()
+
+        push_broker.prepare_socket_directory(target, "unit")
+
+        assert not target.exists()
+
+    def test_a_socket_that_is_serving_is_refused_and_left_alone(self) -> None:
+        target = self.socket_file()
+        target.parent.mkdir(parents=True)
+        listener = bound_listener(str(target))
+        try:
+            with pytest.raises(RuntimeError, match=f"another unit is already serving {target}"):
+                push_broker.prepare_socket_directory(target, "unit")
+        finally:
+            listener.close()
+
+        assert target.exists()
+
+    def test_a_stale_entry_that_cannot_be_cleared_names_the_directory(self) -> None:
+        target = self.socket_file()
+        target.mkdir(parents=True)
+
+        with pytest.raises(RuntimeError, match=f"cannot prepare the unit run directory {target.parent}: "):
+            push_broker.prepare_socket_directory(target, "unit")
+
+    def test_a_directory_below_a_regular_file_names_the_directory(self) -> None:
+        blocker = isolated_state_home() / "blocker"
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text("x", encoding="utf-8")
+        target = blocker / "run" / "unit.sock"
+
+        with pytest.raises(RuntimeError, match=f"cannot prepare the unit run directory {target.parent}: "):
+            push_broker.prepare_socket_directory(target, "unit")
+
+    def test_serving_is_true_only_for_a_socket_that_accepts_connections(self) -> None:
+        target = self.socket_file()
+        target.parent.mkdir(parents=True)
+        assert not push_broker.socket_is_serving(target)
+        listener = bound_listener(str(target))
+        try:
+            assert push_broker.socket_is_serving(target)
+        finally:
+            listener.close()
+        assert target.exists()
+        assert not push_broker.socket_is_serving(target)
+
+    def test_the_bind_runs_the_factory_with_the_path_under_the_bind_umask_and_leaves_the_socket_owner_only(
+        self,
+    ) -> None:
+        target = self.socket_file()
+        target.parent.mkdir(parents=True)
+        seen: list[tuple[str, int]] = []
+
+        def factory(path: str) -> socket_module.socket:
+            current = os.umask(0)
+            os.umask(current)
+            seen.append((path, current))
+            return bound_listener(path)
+
+        with umask_of(0o022):
+            listener = push_broker.bind_owner_only(target, "unit", factory)
+            restored = os.umask(0o022)
+        try:
+            assert seen == [(str(target), 0o177)]
+            assert restored == 0o022
+            assert stat.S_IMODE(target.stat().st_mode) == BROKER_SOCKET_MODE
+        finally:
+            listener.close()
+
+    def test_an_error_without_an_errno_names_the_path_length_and_the_state_home(self) -> None:
+        target = self.socket_file()
+
+        def factory(path: str) -> socket_module.socket:
+            raise OSError("AF_UNIX path too long")
+
+        with umask_of(0o022):
+            with pytest.raises(RuntimeError) as raised:
+                push_broker.bind_owner_only(target, "unit", factory)
+            restored = os.umask(0o022)
+
+        assert restored == 0o022
+        text = str(raised.value)
+        assert text.startswith(f"cannot bind the unit socket {target}: AF_UNIX path too long. ")
+        assert "limited to about 100 bytes; set XDG_STATE_HOME to a shorter directory." in text
+        assert "writable" not in text
+
+    def test_an_error_with_an_errno_names_a_writable_local_directory(self) -> None:
+        target = self.socket_file()
+
+        def factory(path: str) -> socket_module.socket:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        with pytest.raises(RuntimeError) as raised:
+            push_broker.bind_owner_only(target, "unit", factory)
+
+        text = str(raised.value)
+        assert text.startswith(f"cannot bind the unit socket {target}: ")
+        assert "Permission denied" in text
+        assert "Set XDG_STATE_HOME to a writable directory on a local filesystem." in text
+        assert "shorter" not in text
+
+
+@pytest.mark.unit
+class TestTheBrokerUsesTheSharedHelpers:
+    """The broker's own start goes through the helpers by name, so the proxy and the broker cannot drift apart."""
+
+    def test_start_prepares_the_directory_and_binds_through_the_helpers_with_the_name_broker(
+        self, broker: push_broker.Broker, verified_scanner: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, Path, str]] = []
+        real_prepare, real_bind = push_broker.prepare_socket_directory, push_broker.bind_owner_only
+
+        def prepare(socket_file: Path, what: str) -> None:
+            calls.append(("prepare", socket_file, what))
+            real_prepare(socket_file, what)
+
+        def bind(socket_file: Path, what: str, make_server: Callable[[str], Any]) -> Any:
+            calls.append(("bind", socket_file, what))
+            return real_bind(socket_file, what, make_server)
+
+        monkeypatch.setattr(push_broker, "prepare_socket_directory", prepare)
+        monkeypatch.setattr(push_broker, "bind_owner_only", bind)
+
+        with push_broker.BrokerServer(broker) as running:
+            expected = [("prepare", running.socket, "broker"), ("bind", running.socket, "broker")]
+
+        assert calls == expected
+
+    def test_a_socket_the_helper_finds_serving_refuses_the_start(
+        self, broker: push_broker.Broker, verified_scanner: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        running = push_broker.BrokerServer(broker)
+        running.socket.parent.mkdir(parents=True)
+        bound_listener(str(running.socket)).close()
+        monkeypatch.setattr(push_broker, "socket_is_serving", lambda socket_file: True)
+
+        with pytest.raises(RuntimeError, match=f"another broker is already serving {running.socket}"):
+            running.start()

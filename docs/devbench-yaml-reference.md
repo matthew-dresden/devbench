@@ -192,6 +192,7 @@ git_ops:
   # branch_prefix: wg_004      # namespaces per-unit branches: backlog/<prefix>/<id-lower>
   defer_pr: false               # requires single_branch; defers only the PR to git-ops-finalize (the branch is pushed after each commit)
   push_after_commit: true       # push the shared branch after each deferred commit; false keeps it local until finalize; false under local_only
+  push_checkpoints: true        # mirror refs/devbench/checkpoint/<unit-id> snapshots to origin; false keeps them local; false under local_only
   local_only: false             # no origin remote: nothing is pushed, no PR (requires single_branch and defer_pr)
   isolate_worktrees: false      # one git worktree per work unit (exclusive with single_branch)
   pause_before_merge: false     # push + wait for CI, then transition to in-review
@@ -212,6 +213,8 @@ git_ops:
 ```
 
 `push_after_commit` has no environment override and no per-repo override. It applies only to the defer-PR commit path; modes that open a PR per unit push regardless. See [Branch pushes in deferred mode](git-ops-modes.md#branch-pushes-in-deferred-mode).
+
+`push_checkpoints` has no environment override and no per-repo override. A snapshot holds the whole working tree, including untracked files `.gitignore` does not exclude, so on a public repository anyone can read it; set it to `false` where in-progress work must not be exposed. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
 
 ---
 
@@ -597,7 +600,7 @@ notifications:
     quota_resumed: false                 # quota recovered and the run resumed; see `quota_handling:` above.
 ```
 
-The `git-ops` branch-push warning is not an event and has no key under `events:`; it is sent when `enabled` is true and a Slack webhook is set. See [Durability warnings](slack-notifications.md#durability-warnings).
+The `git-ops` branch-push warning is not an event and has no key under `events:`; it is sent when `enabled` is true and a Slack webhook is set. The checkpoint-mirror warnings are not events either and are sent under the same conditions. See [Durability warnings](slack-notifications.md#durability-warnings).
 
 ---
 

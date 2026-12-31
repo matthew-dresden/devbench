@@ -189,6 +189,10 @@
           "type": "boolean",
           "description": "When true (the default), the defer_pr commit path pushes the branch to origin right after each work-unit commit, so git-ops defers only the PR. Modes that open a PR per unit push regardless. A failed push logs [PUSH_AFTER_COMMIT_FAILED] and the unit still completes. Resolves to false under local_only: true; setting it true alongside local_only is a load error. No environment override. Default: true."
         },
+        "push_checkpoints": {
+          "type": "boolean",
+          "description": "When true (the default), every refs/devbench/checkpoint/<unit-id> snapshot devbench writes (stop handler, claim-time and block-time quarantine) is mirrored to the same ref on origin, and the remote ref is deleted when the unit reaches done or declined. A snapshot holds the whole working tree, including untracked files .gitignore does not exclude, so anyone who can read the repository can read it; set false where in-progress work must not be exposed. Mirror and delete failures log a warning and never fail the unit. Resolves to false under local_only: true; setting it true alongside local_only is a load error. No environment override. Default: true."
+        },
         "pause_before_merge": {
           "type": "boolean",
           "description": "When true, cmd_git_ops pushes the PR and waits for green CI then transitions the work unit to in-review instead of merging; the orchestrator's loop reconciles in-review tasks via cmd_check_merge on the next iteration. Issue #101. Default false. Mutually exclusive with defer_pr: true and single_branch: <name> (validated at config load)."

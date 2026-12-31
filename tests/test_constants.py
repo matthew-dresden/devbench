@@ -2084,3 +2084,83 @@ class TestPushAfterCommitConstants:
         tag = getattr(constants_module, name)
         assert tag.startswith("[")
         assert tag.endswith("]")
+
+
+CHECKPOINT_MIRROR_NAMES_AND_VALUES = [
+    ("CHECKPOINT_PUSH_TIMEOUT_SECONDS", 20),
+    ("CHECKPOINT_MIRRORED_TAG", "[CHECKPOINT_MIRRORED]"),
+    ("CHECKPOINT_MIRROR_FAILED_TAG", "[CHECKPOINT_MIRROR_FAILED]"),
+    ("CHECKPOINT_MIRROR_REFUSED_TAG", "[CHECKPOINT_MIRROR_REFUSED]"),
+    ("SECRET_SCAN_PENDING_TAG", "[SECRET_SCAN_PENDING]"),
+    ("CHECKPOINT_FINDINGS_SOURCE", "checkpoint"),
+    ("DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED", "checkpoint-mirror-failed"),
+    ("DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED", "checkpoint-mirror-refused"),
+]
+
+
+class TestCheckpointMirrorConstants:
+    """The mirror's time limit, log tags, findings source and event names are named constants, defined once."""
+
+    @staticmethod
+    def _definitions(name: str) -> list[object]:
+        import ast
+        from pathlib import Path
+
+        import devbench.constants as constants_module
+
+        tree = ast.parse(Path(constants_module.__file__).read_text(encoding="utf-8"))
+        return [
+            node
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name
+        ]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), CHECKPOINT_MIRROR_NAMES_AND_VALUES)
+    def test_the_values_of_the_checkpoint_mirror_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+        assert type(getattr(constants_module, name)) is type(value)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in CHECKPOINT_MIRROR_NAMES_AND_VALUES])
+    def test_each_checkpoint_mirror_setting_is_defined_exactly_once_as_an_annotated_assignment(self, name: str) -> None:
+        assert len(self._definitions(name)) == 1
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), CHECKPOINT_MIRROR_NAMES_AND_VALUES)
+    def test_each_value_has_the_type_its_annotation_names(self, name: str, value: object) -> None:
+        import ast
+
+        (definition,) = self._definitions(name)
+        assert isinstance(definition, ast.AnnAssign)
+        assert ast.unparse(definition.annotation) == type(value).__name__
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "CHECKPOINT_MIRRORED_TAG",
+            "CHECKPOINT_MIRROR_FAILED_TAG",
+            "CHECKPOINT_MIRROR_REFUSED_TAG",
+            "SECRET_SCAN_PENDING_TAG",
+        ],
+    )
+    def test_each_log_tag_is_wrapped_in_square_brackets(self, name: str) -> None:
+        import devbench.constants as constants_module
+
+        tag = getattr(constants_module, name)
+        assert tag.startswith("[")
+        assert tag.endswith("]")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name", ["DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED", "DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED"]
+    )
+    def test_each_event_name_is_a_valid_durability_event(self, name: str) -> None:
+        import re
+
+        import devbench.constants as constants_module
+
+        assert re.fullmatch(constants_module.DURABILITY_EVENT_PATTERN, getattr(constants_module, name)) is not None

@@ -258,6 +258,10 @@ from devbench.constants import (
     BRANCH_PUSHED_TAG,
     BROKER_REDACTION_MARKER,
     BROKER_SOCKET_ENV_VAR,
+    CHECKPOINT_FINDINGS_SOURCE,
+    CHECKPOINT_MIRROR_FAILED_TAG,
+    CHECKPOINT_MIRROR_REFUSED_TAG,
+    CHECKPOINT_MIRRORED_TAG,
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
     COMMENTS_SECTION_HEADER,
@@ -276,6 +280,8 @@ from devbench.constants import (
     DOCKER_PROXY_START_FAILED_LOG_FORMAT,
     DOCKER_PROXY_START_FAILED_TEMPLATE,
     DURABILITY_EVENT_BRANCH_PUSH_FAILED,
+    DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED,
+    DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED,
     EM_DASH,
     EXPECTED_OUTPUT_NONE,
     FAILURE_DIGEST_MAX_LENGTH,
@@ -324,6 +330,7 @@ from devbench.constants import (
     SECRET_HISTORY_REWRITTEN_TAG,
     SECRET_SCAN_BLOCKED_TAG,
     SECRET_SCAN_FAIL_TAG,
+    SECRET_SCAN_PENDING_TAG,
     SECRET_SCAN_RETRY_EXIT_CODE,
     SESSION_DEFAULT_NAME,
     SESSION_DRAIN_SIGNAL_FILENAME,
@@ -386,7 +393,13 @@ from devbench.constants import (
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
-from devbench.git_quarantine import UNATTRIBUTED_OWNER, QuarantineRecord, RestoreRecord
+from devbench.git_quarantine import (
+    CHECKPOINT_UNIT_ID_RE,
+    UNATTRIBUTED_OWNER,
+    QuarantineRecord,
+    RestoreRecord,
+    group_paths_by_owner,
+)
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
@@ -1563,35 +1576,39 @@ def _prepare_worktree_for_claim(unit: WorkUnit, wu_file: Path, unit_id: str) -> 
 
 
 def _checkpoint_owners_before_quarantine(repo_path: Path, foreign: list[str], canonical_repo: str) -> None:
-    """Snapshot the checkout before foreign work is stashed out of it.
+    """Snapshot the checkout and mirror the snapshot to the remote before foreign work is stashed out of it.
 
-    One snapshot covers every displaced owner, because ``git stash create``
-    captures the whole tree rather than a path subset. That is deliberately
-    coarser than the per-owner stash entries: the checkpoint is a safety net
-    for the case where the stash stack is lost, not the primary recovery path,
-    and a single reachable commit holding everything is both cheaper and
-    harder to lose than one ref per owner.
+    One snapshot covers every displaced owner, because it holds the whole working tree and cannot be split by path.
+    Each owner gets a checkpoint ref of its own and every ref points at that one commit, so the stash stack is no
+    longer the only copy of an owner's work.  Residue that no unit declares has no owner: when it is all the displaced
+    residue nothing is snapshotted or mirrored, and when it comes with an owner's work the snapshot holds it too,
+    because the snapshot holds the whole tree.  The quarantine clears it into its own stash entry either way.
 
-    Best-effort: a failed snapshot is logged and the quarantine proceeds. The
-    stash is still written, so refusing to continue here would stop an
+    Once the refs are written, :func:`_mirror_checkpoints_best_effort` sends them to the remote, still before the
+    caller stashes anything: a process killed during the mirror loses nothing, and the claim is retried.  The
+    mirror's one call is bounded by ``CHECKPOINT_PUSH_TIMEOUT_SECONDS``.
+
+    Best-effort: a failed snapshot is logged and the quarantine proceeds, and a mirror that fails or is refused is a
+    warning that never changes the outcome. The stash is still written, so refusing to continue here would stop an
     unattended run to protect a backup of a backup.
     """
-    from devbench.git_quarantine import checkpoint_work, group_paths_by_owner
+    from devbench.git_quarantine import checkpoint_work_for
 
-    owners = [
+    owners = sorted(
         owner
         for owner in group_paths_by_owner(foreign, _non_terminal_manifests(canonical_repo))
         if owner != UNATTRIBUTED_OWNER
-    ]
+    )
     if not owners:
         return
     try:
-        sha = checkpoint_work(repo_path, sorted(owners)[0])
-    except RuntimeError as exc:
+        sha = checkpoint_work_for(repo_path, owners)
+    except (RuntimeError, ValueError) as exc:
         logger.warning("[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: %s", exc)
         return
     if sha:
-        logger.info("[WORK_CHECKPOINTED] pre-quarantine snapshot %s covers %s", sha, sorted(owners))
+        logger.info("[WORK_CHECKPOINTED] pre-quarantine snapshot %s covers %s", sha, owners)
+        _mirror_checkpoints_best_effort(canonical_repo, repo_path, owners)
 
 
 def _non_terminal_manifests(canonical_repo: str) -> dict[str, list[str]]:
@@ -2194,6 +2211,14 @@ def _clean_target_repo_on_block(wu_file: Path, unit_id: str) -> int:
     "clear this shared checkout" paths now share one implementation instead of
     disagreeing about whether the work survives.
 
+    When the file also names its repository (a ``Repo:`` line that resolves),
+    the paths are snapshotted and the snapshot is mirrored to the remote first,
+    through :func:`_checkpoint_owners_before_quarantine`, as claim-time
+    quarantine does: the stash entries are then not the only copy. Without a
+    ``Repo:`` line nothing is snapshotted or mirrored and the quarantine runs
+    as before. A failed snapshot or mirror is a warning and never stops the
+    quarantine.
+
     If ``Local path:`` is absent from the file (e.g. validation gates with no
     local path), logs a warning and returns 0 as a defensive skip -- this is
     NOT a fallback; the task is already blocked, so failing here would obscure
@@ -2242,6 +2267,8 @@ def _clean_target_repo_on_block(wu_file: Path, unit_id: str) -> int:
 
     repo_match = BACKLOG_REPO_RE.search(content)
     canonical_repo = resolve_repo(repo_match.group(1).strip()) if repo_match else ""
+    if canonical_repo:
+        _checkpoint_owners_before_quarantine(repo_path, changed, canonical_repo)
     try:
         records = quarantine_paths(
             repo_path,
@@ -6358,6 +6385,141 @@ def _push_after_deferred_commit(
     return "ok"
 
 
+# What a checkpoint mirror may meet that a stop, a claim or a block passes over: git's own refusal or a missing
+# token or the time limit (``RuntimeError``), a bad id or repository (``ValueError``), a full disk (``OSError``), and
+# every failure of the broker, an unreachable one included (``BrokerError``).  The wrapper below widens the branch-push
+# rule on purpose: the snapshot is already safe in the local refs, and a mirror that fails must never stop the work.
+# A secret outcome is handled on its own and is not in this tuple.
+_CHECKPOINT_MIRROR_FAILURES: tuple[type[Exception], ...] = (
+    push_broker.BrokerError,
+    RuntimeError,
+    ValueError,
+    OSError,
+)
+
+
+def _mirror_checkpoints_best_effort(canonical_repo: str, repo_path: Path, unit_ids: Sequence[str]) -> bool:
+    """Mirror the checkpoint refs of *unit_ids* to the remote when ``git_ops.push_checkpoints`` is on; never raise.
+
+    The toggle is read when the function runs, so a reload of the configuration reaches it.  When it is off the
+    function returns ``False`` before it builds, calls, logs or sends anything.  Otherwise it makes one
+    :meth:`~devbench.github.git_ops.GitOpsService.mirror_checkpoints` call for the sorted, unique ids and returns
+    ``True`` after logging ``[CHECKPOINT_MIRRORED]``.
+
+    Every other outcome is a warning that carries the ids, sends one durability notification with the same reason and
+    returns ``False``: a failure in ``_CHECKPOINT_MIRROR_FAILURES`` (``[CHECKPOINT_MIRROR_FAILED]``), a scanner that
+    cannot be used or trusted (``[CHECKPOINT_MIRROR_REFUSED]``), and a secret finding, which also reaches the units
+    that own the files (see :func:`_report_refused_checkpoint_findings`).  The local refs are kept in every case and the
+    next snapshot tries again, so a refused or failed mirror never blocks a claim, a stop or a block.
+    """
+    from devbench import notifications
+    from devbench.config import PUSH_CHECKPOINTS
+
+    if not PUSH_CHECKPOINTS:
+        return False
+    ids = sorted(set(unit_ids))
+    try:
+        GitOpsService().mirror_checkpoints(canonical_repo, repo_path, ids)
+    except secret_scan.SecretFindings as exc:
+        tag = CHECKPOINT_MIRROR_REFUSED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED
+        reason = _report_refused_checkpoint_findings(canonical_repo, ids, exc)
+    except secret_scan.SecretScanProblem as exc:
+        tag = CHECKPOINT_MIRROR_REFUSED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED
+        reason = f"secret scanner unavailable: {_branch_push_failure_reason(exc)}"
+    except _CHECKPOINT_MIRROR_FAILURES as exc:
+        tag = CHECKPOINT_MIRROR_FAILED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED
+        reason = _branch_push_failure_reason(exc)
+    else:
+        logger.info("%s %s -> origin", CHECKPOINT_MIRRORED_TAG, ids)
+        return True
+    logger.warning("%s %s: %s", tag, ids, reason)
+    notifications.notify_durability_degraded(", ".join(ids), event, reason)
+    return False
+
+
+def _report_refused_checkpoint_findings(
+    canonical_repo: str, unit_ids: Sequence[str], exc: secret_scan.SecretFindings
+) -> str:
+    """Tell each unit that owns a finding of a refused checkpoint mirror, and return the reason to log and send.
+
+    A finding is attributed with :func:`~devbench.git_quarantine.group_paths_by_owner` against every non-terminal unit
+    of the repository, as the claim path does.  A unit gets its own findings and the ones nobody owns: a finding of a
+    path no manifest declares, and a finding with no file (one in a commit message), go to every unit the snapshot
+    covers.  A unit that gets none is not written to.  Each receiving unit gets one findings file and one
+    ``[SECRET_SCAN_PENDING]`` comment (see :func:`_tell_unit_of_checkpoint_findings`).
+
+    The reason is ``secret scan found <n> finding(s)``, with ``; see <paths>`` after it when files were written.
+    Nothing here raises: a unit that cannot be written to is logged and passed over.
+    """
+    groups = group_paths_by_owner(
+        sorted({finding.file for finding in exc.findings if finding.file is not None}),
+        _non_terminal_manifests(canonical_repo),
+    )
+    owner_of = {path: owner for owner, paths in groups.items() if owner != UNATTRIBUTED_OWNER for path in paths}
+    owners = [owner_of.get(finding.file) if finding.file is not None else None for finding in exc.findings]
+    covered = set(unit_ids)
+    written: list[str] = []
+    for unit_id in sorted(covered | {owner for owner in owners if owner is not None}):
+        owned = [
+            finding
+            for finding, owner in zip(exc.findings, owners, strict=True)
+            if owner == unit_id or (owner is None and unit_id in covered)
+        ]
+        relative = _tell_unit_of_checkpoint_findings(unit_id, owned) if owned else None
+        if relative is not None:
+            written.append(relative)
+    reason = f"secret scan found {len(exc.findings)} finding(s)"
+    return f"{reason}; see {', '.join(written)}" if written else reason
+
+
+def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_scan.Finding]) -> str | None:
+    """Write the findings file and the ``[SECRET_SCAN_PENDING]`` comment of one unit; return the file's relative path.
+
+    The file is ``.devbench/secret-findings/<unit_id>-checkpoint-<k>.json`` with the keys of the fix loop's findings
+    file, ``source`` ``checkpoint`` and ``history_rewrite_required`` false.  ``k`` is one more than the number of
+    pending comments the unit already holds, so two refusals never write the same file.  The comment is
+    ``[SECRET_SCAN_PENDING] findings=<path>: <entries>``, appended as an orchestrator comment so that it names no
+    executor, review verdict or commit state the stop hook reads.  It holds rule, file, line and commit only, on one
+    line: a file name can hold a line break, so every run of whitespace in the entries becomes one space (the findings
+    file keeps the name exactly).
+
+    Best-effort: a unit id outside ``CHECKPOINT_UNIT_ID_RE`` (it would become part of a file name), a unit without a
+    file, a findings file that cannot be written (the comment is not appended then) and a comment that cannot be
+    appended are logged as warnings.  ``None`` is returned when no file was written.
+    """
+    if CHECKPOINT_UNIT_ID_RE.match(unit_id) is None:
+        logger.warning("not telling %r about its checkpoint findings: it is not a valid unit id", unit_id)
+        return None
+    wu_file = _resolve_unit_file_by_id(unit_id)
+    if wu_file is None:
+        logger.warning("no work-unit file for %s to tell about its checkpoint findings", unit_id)
+        return None
+    try:
+        pending = sum(1 for message in _unit_comment_messages(wu_file) if message.startswith(SECRET_SCAN_PENDING_TAG))
+        attempt = pending + 1
+        _write_secret_findings_file(
+            unit_id,
+            attempt,
+            secret_scan.SecretFindings(findings, CHECKPOINT_FINDINGS_SOURCE),
+            history_rewrite_required=False,
+            stem=CHECKPOINT_FINDINGS_SOURCE,
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning("could not write the checkpoint findings file of %s: %s", unit_id, exc)
+        return None
+    relative = _secret_findings_relative_path(unit_id, attempt, stem=CHECKPOINT_FINDINGS_SOURCE)
+    entries = " ".join(secret_scan.format_findings(findings).split())
+    text = f"{SECRET_SCAN_PENDING_TAG} findings={relative}: {entries}"
+    try:
+        BacklogManager()._append_agent_comment(wu_file, "orchestrator", text)
+    except (OSError, ValueError) as exc:
+        logger.warning("could not append the checkpoint pending comment of %s: %s", unit_id, exc)
+    return relative
+
+
 def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path, branch: str) -> int:
     """Commit on the shared branch and push it, opening no PR and merging nothing (single-branch deferred mode).
 
@@ -7494,9 +7656,14 @@ def _secret_fail_attempts(messages: Sequence[str]) -> int:
     return sum(1 for message in messages if message.startswith(SECRET_SCAN_FAIL_TAG))
 
 
-def _secret_findings_relative_path(unit_id: str, attempt: int) -> str:
-    """The workspace-relative path of the findings file for *attempt*, as ``/``-separated text."""
-    return f"{SECRET_FINDINGS_DIR_NAME}/{unit_id}-{attempt}.json"
+def _secret_findings_relative_path(unit_id: str, attempt: int, *, stem: str | None = None) -> str:
+    """The workspace-relative path of the findings file for *attempt*, as ``/``-separated text.
+
+    The name is ``<unit_id>-<attempt>.json``, or ``<unit_id>-<stem>-<attempt>.json`` when *stem* is given: a refused
+    checkpoint mirror passes ``"checkpoint"`` so that its files and the fix loop's never share a name.
+    """
+    name = f"{unit_id}-{attempt}" if stem is None else f"{unit_id}-{stem}-{attempt}"
+    return f"{SECRET_FINDINGS_DIR_NAME}/{name}.json"
 
 
 def _record_git_ops_refusal(wu_file: Path | None, message: str, *, level: int = logging.WARNING) -> int:
@@ -7597,12 +7764,18 @@ def _route_secret_findings(unit_id: str, wu_file: Path | None, exc: secret_scan.
 
 
 def _write_secret_findings_file(
-    unit_id: str, attempt: int, exc: secret_scan.SecretFindings, *, history_rewrite_required: bool
+    unit_id: str,
+    attempt: int,
+    exc: secret_scan.SecretFindings,
+    *,
+    history_rewrite_required: bool,
+    stem: str | None = None,
 ) -> Path:
     """Write ``<workspace>/.devbench/secret-findings/<unit_id>-<attempt>.json`` and return its path.
 
     The file holds exactly the spec Section 5.7 keys: per finding the rule, file, line and commit, and never the
-    secret, the match, the commit message, the author, the email, the fingerprint or the entropy.
+    secret, the match, the commit message, the author, the email, the fingerprint or the entropy.  With *stem* the
+    file is ``<unit_id>-<stem>-<attempt>.json`` (see :func:`_secret_findings_relative_path`).
     """
     document = {
         "unit_id": unit_id,
@@ -7615,7 +7788,7 @@ def _write_secret_findings_file(
             for finding in exc.findings
         ],
     }
-    path = WORKSPACE_ROOT / _secret_findings_relative_path(unit_id, attempt)
+    path = WORKSPACE_ROOT / _secret_findings_relative_path(unit_id, attempt, stem=stem)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, json.dumps(document, indent=2) + "\n")
     return path
@@ -13015,6 +13188,12 @@ def _requeue_in_flight_wu(wu: WorkUnit | None, session_name: str) -> None:
     restore on the claim path means the unit resumes on the attempt it had
     already produced.
 
+    The order is the checkpoint, the status write, the audit comment and, last, the mirror of the checkpoint ref to
+    the remote (see :func:`_mirror_in_flight_checkpoint`).  The mirror runs only when a checkpoint was written, so a
+    clean tree and a failed snapshot mirror nothing, and it comes last so that a slow or hung broker cannot delay
+    the release of the unit: its one call is bounded by ``CHECKPOINT_PUSH_TIMEOUT_SECONDS``.  The mirror never raises,
+    so the errors listed below are the only ones this function can raise.
+
     When *wu* is ``None`` (no in-flight unit found), this function is a no-op.
 
     Args:
@@ -13040,6 +13219,40 @@ def _requeue_in_flight_wu(wu: WorkUnit | None, session_name: str) -> None:
         "orchestrator",
         f"{_INTERRUPTED_ON_STOP_AUDIT_PREFIX}{session_name}{detail}",
     )
+    if checkpoint_sha:
+        _mirror_in_flight_checkpoint(wu)
+
+
+def _checkout_for_checkpoint(repo: str) -> tuple[str, Path] | None:
+    """Return the canonical name and the configured checkout of *repo*, or ``None`` when there is no git checkout.
+
+    ``None`` means the repository has no local path configured, or the path is not a git work tree.  A unit's
+    checkpoint is taken and mirrored from this checkout only.
+
+    Raises:
+        ValueError: *repo* is not a repository devbench knows.
+    """
+    canonical_repo = resolve_repo(repo)
+    repo_path = REPO_LOCAL_PATHS.get(canonical_repo)
+    if repo_path is None or not (repo_path / ".git").exists():
+        return None
+    return canonical_repo, repo_path
+
+
+def _mirror_in_flight_checkpoint(wu: WorkUnit) -> None:
+    """Mirror the checkpoint ref of an interrupted unit to the remote, as the last step of a stop; never raise.
+
+    The checkout is found as the snapshot found it (:func:`_checkout_for_checkpoint`), and a failure to find it is
+    logged as ``[CHECKPOINT_SKIPPED]``, as the snapshot's own failures are.  Raising inside a SIGTERM handler would
+    skip the rest of the shutdown, so nothing here propagates.
+    """
+    try:
+        checkout = _checkout_for_checkpoint(wu.repo)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("[CHECKPOINT_SKIPPED] could not snapshot %s: %s", wu.id, exc)
+        return
+    if checkout is not None:
+        _mirror_checkpoints_best_effort(checkout[0], checkout[1], [wu.id])
 
 
 def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
@@ -13047,9 +13260,10 @@ def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
 
     The stop path is the last moment devbench controls before an interrupted
     unit's uncommitted work depends on something else keeping it safe. The
-    snapshot costs one git command, touches neither the worktree nor the
-    index, and gives the work a reachable ref that a later ``git stash clear``
-    cannot discard.
+    snapshot is built in a temporary index, touches neither the worktree nor
+    the real index, and gives the work a reachable ref that a later
+    ``git stash clear`` cannot discard. The caller mirrors that ref to the
+    remote afterwards (:func:`_mirror_in_flight_checkpoint`).
 
     Best-effort by design: this runs inside a SIGTERM handler, so a repo that
     cannot be resolved or a git call that fails is logged and passed over. The
@@ -13064,10 +13278,10 @@ def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
     from devbench.git_quarantine import checkpoint_work
 
     try:
-        repo_path = REPO_LOCAL_PATHS.get(resolve_repo(wu.repo))
-        if repo_path is None or not (repo_path / ".git").exists():
+        checkout = _checkout_for_checkpoint(wu.repo)
+        if checkout is None:
             return None
-        sha = checkpoint_work(repo_path, wu.id)
+        sha = checkpoint_work(checkout[1], wu.id)
     except (OSError, ValueError, RuntimeError) as exc:
         logger.warning("[CHECKPOINT_SKIPPED] could not snapshot %s: %s", wu.id, exc)
         return None

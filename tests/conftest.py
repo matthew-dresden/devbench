@@ -220,6 +220,28 @@ def _neutralise_socket_proof(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _neutralise_checkpoint_mirroring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let an in-process test mirror a checkpoint ref: the key defaults to on, and a mirror reaches the broker.
+
+    ``cli._mirror_checkpoints_best_effort`` reads ``devbench.config.PUSH_CHECKPOINTS`` each time it runs. With the key
+    on, the real-git claim tests and the stop-handler tests would each ask a push broker to fetch from the
+    repository's configured remote, which is a live network call from a unit test. A test that needs the mirror
+    patches the same name to ``True`` by name and fakes the client or the primitive itself.
+
+    The subprocess integration tests run the real configuration and a hosted broker, so an in-process patch does not
+    reach them: they set the key through the seeded workspace (``git_ops_extra``) when they need it off.
+
+    This is a test fixture only: no environment variable, key or flag of the product skips the mirror.
+
+    Targeted by dotted path so importing ``devbench.config`` stays lazy, with ``raising=False`` for the reason the
+    token preflight fixture above gives. ``TestTheCheckpointMirrorSeam`` in ``tests/test_cli.py`` fails if the wrapper
+    stops reading the patched name, and ``TestConftestNeutralisesCheckpointMirroring`` in
+    ``tests/test_workspace_isolation.py`` pins the fixture itself.
+    """
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_push_broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Give every test a private push-broker state directory and a dummy GitHub token.
 

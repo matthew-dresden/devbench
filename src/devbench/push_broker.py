@@ -91,7 +91,7 @@ from devbench.constants import (
     SECURITY_FEATURE_ENABLED,
     SESSION_DEFAULT_NAME,
 )
-from devbench.git_quarantine import checkpoint_ref
+from devbench.git_quarantine import CHECKPOINT_UNIT_ID_RE, checkpoint_ref
 from devbench.utils.process import run_command
 
 logger = logging.getLogger(__name__)
@@ -286,9 +286,6 @@ def github_remote_url(repo: str) -> str:
 # ---------------------------------------------------------------------------
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
-#: A checkpoint owner id: the ref component ``refs/devbench/checkpoint/<id>`` is built from it. The CLI's delete
-#: guard and the broker's ``delete_checkpoint`` both use this one pattern.
-CHECKPOINT_UNIT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
 #: Branch and tag names: starts alphanumeric; alphanumerics, dots, hyphens, underscores and single slashes.
 BRANCH_NAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9_]|[.\-/][a-zA-Z0-9_])*\Z")
 _LS_REMOTE_PATTERN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./*-]*\Z")

@@ -22,7 +22,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import suite_support
 from git_identity import ensure_identity
-from test_integration.conftest import ScriptedBroker, fake_token, install_scripted_broker, isolated_state_home
+from test_integration.conftest import (
+    SUBPROCESS_TIMEOUT_SECONDS,
+    ScriptedBroker,
+    fake_token,
+    install_scripted_broker,
+    isolated_state_home,
+    make_bare_origin,
+)
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
@@ -26478,7 +26485,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         """Unattributed residue has no unit to checkpoint for."""
         with (
             patch("devbench.cli._non_terminal_manifests", return_value={}),
-            patch("devbench.git_quarantine.checkpoint_work") as snapshot,
+            patch("devbench.git_quarantine.checkpoint_work_for") as snapshot,
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/orphan.py"], self._REPO)
         snapshot.assert_not_called()
@@ -26487,10 +26494,10 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.INFO, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", return_value="abc123") as snapshot,
+            patch("devbench.git_quarantine.checkpoint_work_for", return_value="abc123") as snapshot,
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
-        snapshot.assert_called_once()
+        snapshot.assert_called_once_with(tmp_path, ["E0-F1-S1-T9"])
         assert any("[WORK_CHECKPOINTED]" in r.getMessage() for r in caplog.records)
 
     def test_clean_tree_logs_nothing(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -26498,7 +26505,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.INFO, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", return_value=None),
+            patch("devbench.git_quarantine.checkpoint_work_for", return_value=None),
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
         assert not any("[WORK_CHECKPOINTED]" in r.getMessage() for r in caplog.records)
@@ -26510,7 +26517,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.WARNING, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", side_effect=RuntimeError("git exploded")),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=RuntimeError("git exploded")),
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
         assert any("[CHECKPOINT_SKIPPED]" in r.getMessage() for r in caplog.records)
@@ -28484,6 +28491,12 @@ def _comment_messages(wu: Path) -> list[str]:
         for line in wu.read_text(encoding="utf-8").partition("## Comments")[2].splitlines()
         if line.startswith("[")
     ]
+
+
+def _raw_comment_lines(wu: Path) -> list[str]:
+    """The audit-comment lines of ``wu`` as written, ``[<time>] [agent/<name>]`` prefix included, oldest first."""
+    comments = wu.read_text(encoding="utf-8").partition("## Comments")[2]
+    return [line for line in comments.splitlines() if line.startswith("[")]
 
 
 @pytest.mark.unit
@@ -32180,3 +32193,1126 @@ class TestDockerProxyAndSocketProofNeutralisers:
         assert rc == 0
         assert "DOCKER_HOST" not in env
         assert "CLAUDE_CODE_TMPDIR" not in env
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint mirroring (E1-F2-S1-T1): the best-effort wrapper, a refused mirror, the seam
+# ---------------------------------------------------------------------------
+
+MIRROR_REPO = "example-org/git-repo"
+DEADLINE_TEXT = "checkpoint mirror did not finish within 20 s; the broker may still complete the push"
+MIRROR_FAILURES = [
+    pytest.param(
+        RuntimeError("git push failed (exit 1): To x\n ! [rejected] b -> b (fetch first)"),
+        "To x ! [rejected] b -> b (fetch first)",
+        id="rejected-non-fast-forward",
+    ),
+    pytest.param(RuntimeError(DEADLINE_TEXT), DEADLINE_TEXT, id="deadline"),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(ValueError("not a valid ref component"), "not a valid ref component", id="value-error"),
+    pytest.param(OSError("No space left on device"), "No space left on device", id="os-error"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("mirror_checkpoints", "the request is not valid"),
+        "[BROKER_REFUSED] mirror_checkpoints: the request is not valid",
+        id="broker-refused",
+    ),
+]
+
+
+def _mirror_with(
+    tmp_path: Path, failure: Exception | None, ids: Sequence[str] = ("B", "A", "A")
+) -> tuple[bool, MagicMock]:
+    """Run the wrapper with the toggle on and a primitive that raises *failure* (or returns); return both results."""
+    with patch("devbench.config.PUSH_CHECKPOINTS", True), patch("devbench.cli.GitOpsService") as ops_class:
+        ops_class.return_value.mirror_checkpoints.side_effect = failure
+        mirrored = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ids)
+    return mirrored, ops_class
+
+
+@pytest.mark.unit
+class TestMirrorCheckpointsBestEffort:
+    """AC-14, AC-16, AC-21 and AC-22: the wrapper mirrors when the toggle is on, and nothing it meets leaves it."""
+
+    def test_with_the_toggle_off_nothing_is_built_called_logged_or_sent(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_CHECKPOINTS", False), patch("devbench.cli.GitOpsService") as ops_class:
+            mirrored = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A", "B"])
+
+        assert mirrored is False
+        assert ops_class.mock_calls == []
+        assert [r for r in caplog.records if r.name == "devbench.cli" and r.levelno > logging.DEBUG] == []
+        notify_durability.assert_not_called()
+
+    def test_a_success_returns_true_after_one_primitive_call_with_sorted_unique_ids(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, ops_class = _mirror_with(tmp_path, None, ids=("B", "A", "A"))
+
+        assert mirrored is True
+        ops_class.return_value.mirror_checkpoints.assert_called_once_with(MIRROR_REPO, tmp_path, ["A", "B"])
+        assert _infos_of_the_cli(caplog) == ["[CHECKPOINT_MIRRORED] ['A', 'B'] -> origin"]
+        assert _warnings_of_the_cli(caplog) == []
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), MIRROR_FAILURES)
+    def test_a_failure_returns_false_warns_and_notifies_once_with_the_same_reason(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, _ = _mirror_with(tmp_path, failure)
+
+        assert mirrored is False
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_MIRROR_FAILED] ['A', 'B']: {reason}"]
+        assert _infos_of_the_cli(caplog) == []
+        notify_durability.assert_called_once_with("A, B", "checkpoint-mirror-failed", reason)
+
+    def test_an_exception_that_is_not_a_mirror_failure_is_not_swallowed(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        """A defect (here a ``KeyError``) must stay visible: the wrapper absorbs the listed failures and no more."""
+        with pytest.raises(KeyError, match="defect"):
+            _mirror_with(tmp_path, KeyError("defect"))
+
+        notify_durability.assert_not_called()
+
+    def test_a_dead_broker_is_a_warning_and_never_leaves_the_wrapper(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        """The inverted reading of the broker rule: an unreachable broker does not stop a claim, a stop or a block."""
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        mirrored, _ = _mirror_with(tmp_path, failure)
+
+        assert mirrored is False
+        notify_durability.assert_called_once()
+
+    def test_the_socket_path_of_an_unavailable_broker_reaches_neither_the_log_nor_the_notification(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        _mirror_with(tmp_path, failure)
+
+        assert "/run/user" not in caplog.text
+        assert "/run/user" not in str(notify_durability.call_args)
+
+    @pytest.mark.parametrize(
+        ("failure", "reason"),
+        [
+            pytest.param(secret_scan.SecretScanUnavailable("no scanner"), "no scanner", id="scanner-unavailable"),
+            pytest.param(
+                secret_scan.SecretScanError("untrusted result"),
+                "secret scan failed: untrusted result",
+                id="scanner-error",
+            ),
+            pytest.param(
+                secret_scan.SecretScanUnavailable("no scanner\n  on the path"),
+                "no scanner on the path",
+                id="scanner-text-on-two-lines",
+            ),
+            pytest.param(
+                secret_scan.SecretScanUnavailable("no scanner " + "x" * 600),
+                ("no scanner " + "x" * 600)[: cli.RAW_RESPONSE_PREVIEW_CHARS],
+                id="scanner-text-cut-at-the-preview-limit",
+            ),
+        ],
+    )
+    def test_a_scanner_problem_is_a_refusal_that_writes_no_file_and_no_comment(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path, "A", files=("src/a.py",))
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: tmp_path / f"{unit_id}.md")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, _ = _mirror_with(tmp_path, failure, ids=("A", "B"))
+
+        refused = f"secret scanner unavailable: {reason}"
+        assert mirrored is False
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: {refused}"]
+        notify_durability.assert_called_once_with("A, B", "checkpoint-mirror-refused", refused)
+        assert not (tmp_path / ".devbench").exists()
+        assert _comment_messages(wu) == []
+
+
+FINDINGS_PENDING_TAG = "[SECRET_SCAN_PENDING]"
+
+
+def _finding(rule: str, file: str | None, line: int, commit: str | None = None) -> Any:
+    from devbench.secret_scan import Finding
+
+    return Finding(rule, file, line, commit, "push-range")
+
+
+@pytest.fixture
+def refused_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Units A, B and C declare ``src/a.py``, ``src/b.py`` and ``src/c.py``; the workspace is *tmp_path*."""
+    for unit_id in ("A", "B", "C"):
+        _seed_wu_file(tmp_path, unit_id, files=(f"src/{unit_id.lower()}.py",))
+    manifests = {unit_id: [f"src/{unit_id.lower()}.py"] for unit_id in ("A", "B", "C")}
+    monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: manifests)
+    monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: tmp_path / f"{unit_id}.md")
+    return tmp_path
+
+
+def _refuse(workspace: Path, findings: list[Any], ids: Sequence[str] = ("A", "B")) -> bool:
+    """Run the wrapper against a primitive whose scan found *findings*; return what the wrapper returned."""
+    exc = secret_scan.SecretFindings(findings, "push-range")
+    with patch("devbench.config.PUSH_CHECKPOINTS", True), patch("devbench.cli.GitOpsService") as ops_class:
+        ops_class.return_value.mirror_checkpoints.side_effect = exc
+        return cli._mirror_checkpoints_best_effort(MIRROR_REPO, workspace, ids)
+
+
+def _findings_document(workspace: Path, name: str) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads((workspace / ".devbench" / "secret-findings" / name).read_text("utf-8"))
+    return document
+
+
+LINE_BREAKS = [
+    pytest.param("\n", id="lf"),
+    pytest.param("\r", id="cr"),
+    pytest.param("\r\n", id="crlf"),
+    pytest.param("\x0b", id="vertical-tab"),
+    pytest.param("\x0c", id="form-feed"),
+    pytest.param("\x1c", id="file-separator"),
+    pytest.param("\x1d", id="group-separator"),
+    pytest.param("\x1e", id="record-separator"),
+    pytest.param("\x85", id="next-line"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
+
+
+@pytest.mark.unit
+class TestARefusedCheckpointMirror:
+    """FR-12: findings reach the units that own the files, as a file and a pending comment; nothing is pushed."""
+
+    def test_findings_are_attributed_by_path_and_the_shared_ones_go_to_every_covered_unit(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        a_finding = _finding("rule-a", "src/a.py", 1)
+        b_finding = _finding("rule-b", "src/b.py", 2)
+        unowned = _finding("rule-x", "docs/x.md", 3)
+        message_only = _finding("rule-m", None, 4, "abc1234")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored = _refuse(refused_workspace, [a_finding, b_finding, unowned, message_only])
+
+        assert mirrored is False
+        for unit_id, own in (("A", a_finding), ("B", b_finding)):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert list(document) == [
+                "unit_id",
+                "attempt",
+                "max_attempts",
+                "source",
+                "history_rewrite_required",
+                "findings",
+            ]
+            assert document["unit_id"] == unit_id
+            assert document["attempt"] == 1
+            assert document["max_attempts"] == cli.SECRET_FIX_MAX_ATTEMPTS
+            assert document["source"] == "checkpoint"
+            assert document["history_rewrite_required"] is False
+            assert document["findings"] == [
+                {"rule_id": f.rule_id, "file": f.file, "line": f.line, "commit": f.commit}
+                for f in (own, unowned, message_only)
+            ]
+            assert _comment_messages(refused_workspace / f"{unit_id}.md") == [
+                f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/{unit_id}-checkpoint-1.json: "
+                + secret_scan.format_findings([own, unowned, message_only])
+            ]
+        assert _comment_messages(refused_workspace / "C.md") == []
+        assert _warnings_of_the_cli(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 4 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-1.json"
+        ]
+        notify_durability.assert_called_once_with(
+            "A, B",
+            "checkpoint-mirror-refused",
+            "secret scan found 4 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-1.json",
+        )
+
+    def test_a_single_owner_gets_its_own_and_the_shared_findings_and_the_other_unit_nothing(
+        self, refused_workspace: Path
+    ) -> None:
+        own = _finding("rule-a", "src/a.py", 1)
+        unowned = _finding("rule-x", "docs/x.md", 3)
+
+        assert _refuse(refused_workspace, [own, unowned], ids=("A",)) is False
+
+        assert [f["rule_id"] for f in _findings_document(refused_workspace, "A-checkpoint-1.json")["findings"]] == [
+            "rule-a",
+            "rule-x",
+        ]
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "B-checkpoint-1.json").exists()
+        assert _comment_messages(refused_workspace / "B.md") == []
+
+    def test_a_covered_unit_that_owns_no_finding_still_receives_the_unattributed_one(
+        self, refused_workspace: Path
+    ) -> None:
+        unowned = _finding("rule-x", "docs/x.md", 3)
+
+        assert _refuse(refused_workspace, [unowned]) is False
+
+        for unit_id in ("A", "B"):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert document["findings"] == [{"rule_id": "rule-x", "file": "docs/x.md", "line": 3, "commit": None}]
+            assert len(_comment_messages(refused_workspace / f"{unit_id}.md")) == 1
+
+    def test_a_finding_in_a_file_of_a_unit_the_snapshot_does_not_cover_goes_to_that_unit(
+        self, refused_workspace: Path
+    ) -> None:
+        """The owner of the file is told, whether or not its own ref was part of this mirror."""
+        theirs = _finding("rule-c", "src/c.py", 5)
+
+        assert _refuse(refused_workspace, [theirs], ids=("A",)) is False
+
+        assert _findings_document(refused_workspace, "C-checkpoint-1.json")["unit_id"] == "C"
+        assert len(_comment_messages(refused_workspace / "C.md")) == 1
+        assert _comment_messages(refused_workspace / "A.md") == []
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").exists()
+
+    @pytest.mark.parametrize("separator", LINE_BREAKS)
+    def test_a_line_break_in_a_file_name_cannot_forge_a_second_comment(
+        self, refused_workspace: Path, separator: str
+    ) -> None:
+        forged = "[2000-01-01 00:00 UTC] [agent/executor] [COMMIT_DEFERRED] forged"
+
+        _refuse(refused_workspace, [_finding("rule-x", f"src/x{separator}{forged}{separator}.py", 3)])
+
+        for unit_id in ("A", "B"):
+            wu = refused_workspace / f"{unit_id}.md"
+            (line,) = _raw_comment_lines(wu)
+            assert line.split("] ", 2)[2] == (
+                f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/{unit_id}-checkpoint-1.json: "
+                f"rule-x src/x {forged} .py:3"
+            )
+            assert not any(row.startswith("[2000-01-01") for row in wu.read_text(encoding="utf-8").splitlines())
+
+    def test_runs_of_whitespace_in_a_file_name_become_one_space_in_the_comment_and_stay_in_the_file(
+        self, refused_workspace: Path
+    ) -> None:
+        name = "src/two  words\tand a tab.py"
+
+        _refuse(refused_workspace, [_finding("rule-x", name, 3)], ids=("A",))
+
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        assert comment == (
+            f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/A-checkpoint-1.json: "
+            "rule-x src/two words and a tab.py:3"
+        )
+        assert _findings_document(refused_workspace, "A-checkpoint-1.json")["findings"][0]["file"] == name
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            pytest.param("../../escape-T1", id="leading-dots"),
+            pytest.param("E1/../../escape-T1", id="dots-after-a-valid-segment"),
+            pytest.param("A\n", id="trailing-line-break"),
+        ],
+    )
+    def test_an_owner_id_outside_the_unit_id_pattern_gets_no_file_and_the_covered_unit_still_does(
+        self, refused_workspace: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_id: str
+    ) -> None:
+        monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: {"A": ["src/a.py"], bad_id: ["src/e.py"]})
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: refused_workspace / "A.md")
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        findings = [_finding("rule-a", "src/a.py", 1), _finding("rule-e", "src/e.py", 2)]
+        assert _refuse(refused_workspace, findings, ids=("A",)) is False
+
+        document = _findings_document(refused_workspace, "A-checkpoint-1.json")
+        assert [f["rule_id"] for f in document["findings"]] == ["rule-a"]
+        written = sorted(
+            path.relative_to(refused_workspace).as_posix() for path in refused_workspace.rglob("*-checkpoint-*.json")
+        )
+        assert written == [".devbench/secret-findings/A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        assert _warnings_of_the_cli(caplog) == [
+            f"not telling {bad_id!r} about its checkpoint findings: it is not a valid unit id",
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 2 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json",
+        ]
+
+    def test_a_unit_without_a_work_unit_file_is_logged_and_passed_over(
+        self, refused_workspace: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def resolve(unit_id: str) -> Path | None:
+            return None if unit_id == "B" else refused_workspace / f"{unit_id}.md"
+
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", resolve)
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        assert _refuse(refused_workspace, [_finding("rule-x", "docs/x.md", 3)]) is False
+
+        assert _warnings_of_the_cli(caplog) == [
+            "no work-unit file for B to tell about its checkpoint findings",
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json",
+        ]
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "B-checkpoint-1.json").exists()
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+
+    def test_a_unit_the_snapshot_does_not_cover_gets_its_own_finding_and_not_the_unattributed_ones(
+        self, refused_workspace: Path
+    ) -> None:
+        unowned = _finding("rule-x", "docs/x.md", 3)
+        theirs = _finding("rule-c", "src/c.py", 5)
+
+        assert _refuse(refused_workspace, [unowned, theirs], ids=("A",)) is False
+
+        for unit_id, expected in (("A", ["rule-x"]), ("C", ["rule-c"])):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert [f["rule_id"] for f in document["findings"]] == expected
+
+    @pytest.mark.parametrize(
+        ("earlier", "expected"),
+        [
+            pytest.param((), 1, id="none-before"),
+            pytest.param((FINDINGS_PENDING_TAG, FINDINGS_PENDING_TAG), 3, id="two-pending-before"),
+            pytest.param(("[SECRET_SCAN_FAIL] attempt=1/3",), 1, id="a-fix-attempt-is-not-counted"),
+            pytest.param(("[SECRET_SCAN_FAIL] attempt=1/3", FINDINGS_PENDING_TAG), 2, id="only-the-pending-ones-count"),
+        ],
+    )
+    def test_the_index_is_one_more_than_the_pending_comments_the_unit_holds(
+        self, refused_workspace: Path, earlier: tuple[str, ...], expected: int
+    ) -> None:
+        _add_audit_comments(refused_workspace / "A.md", *earlier)
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        document = _findings_document(refused_workspace, f"A-checkpoint-{expected}.json")
+        assert document["attempt"] == expected
+        assert _comment_messages(refused_workspace / "A.md")[-1].startswith(
+            f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/A-checkpoint-{expected}.json: "
+        )
+
+    def test_a_large_scan_keeps_every_finding_in_the_file_and_the_bounded_text_in_the_comment(
+        self, refused_workspace: Path
+    ) -> None:
+        many = [_finding(f"rule-{i:02d}", "src/a.py", i + 1) for i in range(25)]
+
+        _refuse(refused_workspace, many, ids=("A",))
+
+        assert len(_findings_document(refused_workspace, "A-checkpoint-1.json")["findings"]) == 25
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        assert comment.endswith(secret_scan.format_findings(many))
+        assert comment.endswith("and 5 more")
+
+    def test_the_pending_comment_holds_none_of_the_words_the_stop_hook_reads(self, refused_workspace: Path) -> None:
+        """The stop hook classifies a unit's last comment by these words; the fixed text must not hold them."""
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        for word in ("executor", "REVIEW_FAIL", "COMMIT_DEFERRED", "PR_MERGED", "DONE"):
+            assert word not in comment
+        (raw,) = _raw_comment_lines(refused_workspace / "A.md")
+        assert "] [agent/orchestrator] [SECRET_SCAN_PENDING] findings=" in raw
+        assert "[agent/executor]" not in raw
+
+    def test_no_secret_value_reaches_the_comment_the_file_the_log_or_the_notification(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        _refuse(refused_workspace, [_finding("github-pat", "src/a.py", 1)], ids=("A",))
+
+        _assert_no_secret_leak(
+            refused_workspace, refused_workspace / "A.md", caplog, str(notify_durability.call_args), ""
+        )
+
+    def test_the_findings_directory_blocked_by_a_file_warns_and_still_refuses_notifies_and_returns_false(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        (refused_workspace / ".devbench").mkdir()
+        (refused_workspace / ".devbench" / "secret-findings").write_text("in the way\n", encoding="utf-8")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        warnings = _warnings_of_the_cli(caplog)
+        assert mirrored is False
+        assert "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s)" in warnings
+        assert any("checkpoint findings file" in w for w in warnings)
+        notify_durability.assert_called_once_with("A", "checkpoint-mirror-refused", "secret scan found 1 finding(s)")
+        assert _comment_messages(refused_workspace / "A.md") == []
+
+    def test_a_comment_that_cannot_be_written_warns_and_still_refuses_notifies_and_returns_false(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.cli.BacklogManager") as manager:
+            manager.return_value._append_agent_comment.side_effect = OSError("read-only file system")
+            mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        warnings = _warnings_of_the_cli(caplog)
+        assert mirrored is False
+        assert (
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json"
+        ) in warnings
+        assert any("checkpoint pending comment" in w and "read-only file system" in w for w in warnings)
+        notify_durability.assert_called_once()
+        assert (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").is_file()
+
+    def test_the_default_writer_still_names_its_file_after_the_attempt(self, tmp_path: Path) -> None:
+        """The stem argument added for checkpoints defaults to today's ``<unit>-<attempt>.json``."""
+        assert cli._secret_findings_relative_path("UNIT", 2) == ".devbench/secret-findings/UNIT-2.json"
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            written = cli._write_secret_findings_file(
+                "UNIT", 2, _fix_loop_findings("staged"), history_rewrite_required=False
+            )
+
+        assert written == tmp_path / ".devbench" / "secret-findings" / "UNIT-2.json"
+        assert json.loads(written.read_text(encoding="utf-8"))["source"] == "staged"
+
+    def test_the_stem_argument_gives_the_checkpoint_name(self, tmp_path: Path) -> None:
+        assert (
+            cli._secret_findings_relative_path("A", 3, stem="checkpoint")
+            == ".devbench/secret-findings/A-checkpoint-3.json"
+        )
+
+
+@pytest.mark.unit
+class TestTheCheckpointMirrorSeam:
+    """The autouse fixture of ``tests/conftest.py`` keeps the real mirror out; a test that wants it asks by name."""
+
+    def test_the_wrapper_reads_the_toggle_at_call_time(self, tmp_path: Path) -> None:
+        with patch("devbench.cli.GitOpsService") as ops_class:
+            with patch("devbench.config.PUSH_CHECKPOINTS", False):
+                first = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A"])
+            with patch("devbench.config.PUSH_CHECKPOINTS", True):
+                second = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A"])
+
+        assert (first, second) == (False, True)
+        ops_class.return_value.mirror_checkpoints.assert_called_once_with(MIRROR_REPO, tmp_path, ["A"])
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint mirroring (E1-F2-S1-T1): the stop, claim and block call sites
+# ---------------------------------------------------------------------------
+
+STOP_UNIT = "E1-F1-S1-T1"
+CLAIMING_UNIT = "E0-F1-S1-T2"
+BLOCKING_UNIT = "E9-F1-S1-T1"
+FAILED_MIRROR_TAG = "[CHECKPOINT_MIRROR_FAILED]"
+REFUSED_MIRROR_TAG = "[CHECKPOINT_MIRROR_REFUSED]"
+
+
+def _stop_unit(tmp_path: Path, repo: str = MIRROR_REPO) -> WorkUnit:
+    """An in-progress unit with a real unit file, a real index row and the repository of the given name."""
+    wu_file = _seed_wu_file(tmp_path, STOP_UNIT, files=("src/foo.py",))
+    _make_backlog_index_for_tdd(tmp_path, STOP_UNIT, wu_file)
+    return WorkUnit(
+        id=STOP_UNIT,
+        title="Test Task",
+        status=WorkUnitStatus.IN_PROGRESS,
+        unit_type=WorkUnitType.TASK,
+        file_path=wu_file,
+        repo=repo,
+    )
+
+
+def _git_checkout(tmp_path: Path) -> Path:
+    """A real checkout holding one baseline commit of ``src/own.py`` and ``src/sibling.py``: a copy of a template."""
+    template = suite_support.TEMPLATES.get("cli-claim-quarantine", TestCmdClaimQuarantinesForeignWork._build_git_repo)
+    return suite_support.copy_repository_template(template, tmp_path / "checkout")
+
+
+def _recorded_stop(
+    tmp_path: Path, *, sha: str | None, mirrored: bool = True, checkout: bool = True, repo: str = MIRROR_REPO
+) -> list[tuple[Any, ...]]:
+    """Stop an in-progress unit with every step replaced by a double that records its call; return the call order."""
+    from devbench.backlog.manager import BacklogManager
+
+    order: list[tuple[Any, ...]] = []
+    wu = _stop_unit(tmp_path, repo)
+    (tmp_path / ".git").mkdir()
+
+    def checkpoint(unit: WorkUnit) -> str | None:
+        order.append(("checkpoint", unit.id))
+        return sha
+
+    def force_status(self: object, wu_path: Path, index: Path, unit_id: str, status: str, **kw: object) -> None:
+        order.append(("status", status))
+
+    def append(self: object, path: Path, agent: str, message: str) -> None:
+        order.append(("comment", agent, message))
+
+    def mirror(canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+        order.append(("mirror", canonical_repo, repo_path, list(ids)))
+        return mirrored
+
+    with (
+        patch.object(BacklogManager, "force_status", force_status),
+        patch.object(BacklogManager, "_append_agent_comment", append),
+        patch("devbench.cli._checkpoint_in_flight_work", side_effect=checkpoint),
+        patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=mirror),
+        patch("devbench.cli.BACKLOG_INDEX", tmp_path / "BACKLOG.md"),
+        patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path} if checkout else {}, clear=True),
+    ):
+        cli._requeue_in_flight_wu(wu, session_name="myrun")
+    return order
+
+
+@pytest.mark.unit
+class TestTheStopPathMirrorsLast:
+    """AC-20: the checkpoint, the status, the comment, and only then the mirror, which runs once and only for a ref."""
+
+    def test_the_order_is_checkpoint_status_comment_mirror(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123")
+
+        assert order == [
+            ("checkpoint", STOP_UNIT),
+            ("status", "in-queue"),
+            ("comment", "orchestrator", f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun checkpoint=abc123"),
+            ("mirror", MIRROR_REPO, tmp_path, [STOP_UNIT]),
+        ]
+
+    def test_without_a_snapshot_the_unit_is_still_released_and_nothing_is_mirrored(self, tmp_path: Path) -> None:
+        """A clean tree and a failed snapshot both give no sha: the comment loses its detail and no mirror is tried."""
+        order = _recorded_stop(tmp_path, sha=None)
+
+        assert order == [
+            ("checkpoint", STOP_UNIT),
+            ("status", "in-queue"),
+            ("comment", "orchestrator", f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun"),
+        ]
+
+    def test_a_checkout_that_cannot_be_found_mirrors_nothing_and_never_raises(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123", checkout=False)
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment"]
+
+    def test_a_mirror_that_reports_failure_changes_nothing(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123", mirrored=False)
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment", "mirror"]
+
+    def test_a_unit_that_names_its_repository_short_is_mirrored_under_the_canonical_name(self, tmp_path: Path) -> None:
+        with patch.dict("devbench.config.REPO_SHORT_TO_FULL", {"git-repo": MIRROR_REPO}):
+            order = _recorded_stop(tmp_path, sha="abc123", repo="git-repo")
+
+        assert order[-1] == ("mirror", MIRROR_REPO, tmp_path, [STOP_UNIT])
+
+    def test_a_repository_that_cannot_be_resolved_keeps_the_skipped_log_and_never_raises(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        order = _recorded_stop(tmp_path, sha="abc123", repo="no-such-org/none")
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment"]
+        (warning,) = _warnings_of_the_cli(caplog)
+        assert warning.startswith(f"[CHECKPOINT_SKIPPED] could not snapshot {STOP_UNIT}: Repository 'no-such-org/none'")
+
+
+class _FailingBroker:
+    """Stand-in for ``push_broker.client()``: every mirror call raises *failure*."""
+
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Sequence[str], snapshot_sha: str) -> None:
+        raise self.failure
+
+
+WIDE_NET = [
+    pytest.param(
+        RuntimeError("git push failed (exit 1): rejected"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "rejected",
+        id="runtime-error",
+    ),
+    pytest.param(
+        ValueError("not a valid ref component"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "not a valid ref component",
+        id="value-error",
+    ),
+    pytest.param(
+        OSError("No space left on device"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "No space left on device",
+        id="os-error",
+    ),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("mirror_checkpoints", "the request is not valid"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "[BROKER_REFUSED] mirror_checkpoints: the request is not valid",
+        id="broker-refused",
+    ),
+    pytest.param(
+        secret_scan.SecretScanUnavailable("no scanner"),
+        REFUSED_MIRROR_TAG,
+        "checkpoint-mirror-refused",
+        "secret scanner unavailable: no scanner",
+        id="scanner-unavailable",
+    ),
+    pytest.param(
+        secret_scan.SecretScanError("untrusted result"),
+        REFUSED_MIRROR_TAG,
+        "checkpoint-mirror-refused",
+        "secret scanner unavailable: secret scan failed: untrusted result",
+        id="scanner-error",
+    ),
+]
+
+
+def _status_of(unit_file: Path) -> str:
+    match = re.search(r"^## Status: (.+)$", unit_file.read_text(encoding="utf-8"), re.MULTILINE)
+    assert match is not None
+    return match.group(1).strip()
+
+
+def _stop_for_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, *, session: str = "myrun"
+) -> tuple[WorkUnit, Path]:
+    """Stop an in-progress unit whose checkout holds uncommitted work, with the real wrapper, primitive and git.
+
+    The broker client is a fake whose mirror call raises *failure*; the toggle is on for the duration of the test.
+    """
+    repo = make_bare_origin(tmp_path).clone
+    (repo / "base.txt").write_text("in flight\n", encoding="utf-8")
+    wu = _stop_unit(tmp_path)
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+    monkeypatch.setattr(cli, "BACKLOG_INDEX", tmp_path / "BACKLOG.md")
+    monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: wu.file_path)
+    monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: {STOP_UNIT: ["src/foo.py"]})
+    monkeypatch.setattr(push_broker, "client", lambda: _FailingBroker(failure))
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    cli._requeue_in_flight_wu(wu, session_name=session)
+    return wu, repo
+
+
+@pytest.mark.unit
+class TestTheStopPathSurvivesEveryMirrorFailure:
+    """The real stop function, wrapper and primitive, with a broker that fails in each way the wrapper must absorb."""
+
+    @pytest.mark.parametrize(("failure", "tag", "event", "reason"), WIDE_NET)
+    def test_the_unit_is_released_the_comment_is_written_and_a_warning_names_the_ids(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        tag: str,
+        event: str,
+        reason: str,
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        wu, repo = _stop_for_real(tmp_path, monkeypatch, failure)
+
+        sha = find_checkpoint(repo, STOP_UNIT)
+        assert sha is not None
+        assert _status_of(wu.file_path) == "in-queue"
+        assert _comment_messages(wu.file_path) == [f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun checkpoint={sha}"]
+        (warning,) = _warnings_of_the_cli(caplog)
+        assert warning == f"{tag} ['{STOP_UNIT}']: {reason}"
+        notify_durability.assert_called_once_with(STOP_UNIT, event, reason)
+
+    def test_a_secret_finding_also_writes_the_findings_file_and_the_pending_comment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        finding = _finding("rule-a", "src/foo.py", 7)
+
+        wu, repo = _stop_for_real(tmp_path, monkeypatch, secret_scan.SecretFindings([finding], "push-range"))
+
+        relative = f".devbench/secret-findings/{STOP_UNIT}-checkpoint-1.json"
+        assert (tmp_path / relative).is_file()
+        assert _status_of(wu.file_path) == "in-queue"
+        interrupted, pending = _comment_messages(wu.file_path)
+        assert interrupted.startswith(cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX)
+        assert pending == f"{FINDINGS_PENDING_TAG} findings={relative}: {secret_scan.format_findings([finding])}"
+        assert _warnings_of_the_cli(caplog) == [
+            f"{REFUSED_MIRROR_TAG} ['{STOP_UNIT}']: secret scan found 1 finding(s); see {relative}"
+        ]
+        assert (repo / "base.txt").read_text(encoding="utf-8") == "in flight\n"
+
+
+@pytest.mark.unit
+class TestTheSharedCheckoutHelper:
+    """``_checkout_for_checkpoint`` resolves a unit's repository to its configured checkout, or to nothing."""
+
+    def test_a_configured_checkout_with_a_git_directory_is_returned_with_its_canonical_repo(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".git").mkdir()
+
+        with patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) == (MIRROR_REPO, tmp_path)
+
+    def test_an_unconfigured_repository_gives_nothing(self) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) is None
+
+    def test_a_path_without_a_git_directory_gives_nothing(self, tmp_path: Path) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) is None
+
+    def test_a_repository_that_is_not_recognised_raises_for_the_callers_to_log(self) -> None:
+        with pytest.raises(ValueError, match="is not recognised"):
+            cli._checkout_for_checkpoint("no-such-org/none")
+
+    @pytest.mark.parametrize("failure", [OSError("disk"), ValueError("bad repo"), RuntimeError("git")])
+    def test_the_snapshot_step_keeps_the_skipped_log_for_each_failure(
+        self, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        unit = TestCheckpointInFlightWork._unit()
+
+        with patch("devbench.cli._checkout_for_checkpoint", side_effect=failure):
+            assert cli._checkpoint_in_flight_work(unit) is None
+
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] could not snapshot {unit.id}: {failure}"]
+
+    @pytest.mark.parametrize("failure", [OSError("disk"), ValueError("bad repo"), RuntimeError("git")])
+    def test_the_mirror_step_keeps_the_skipped_log_for_each_failure_and_calls_no_wrapper(
+        self, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        unit = TestCheckpointInFlightWork._unit()
+
+        with (
+            patch("devbench.cli._checkout_for_checkpoint", side_effect=failure),
+            patch("devbench.cli._mirror_checkpoints_best_effort") as wrapper,
+        ):
+            cli._mirror_in_flight_checkpoint(unit)
+
+        wrapper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] could not snapshot {unit.id}: {failure}"]
+
+
+class _OrderRecorder:
+    """The calls of a claim or a block, in order, for the doubles of the snapshot, the mirror and the quarantine."""
+
+    def __init__(self) -> None:
+        self.order: list[tuple[Any, ...]] = []
+
+    def snapshot(self, repo_path: Path, ids: list[str]) -> str:
+        self.order.append(("snapshot", repo_path, list(ids)))
+        return "abc123"
+
+    def mirror(self, canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+        self.order.append(("mirror", canonical_repo, repo_path, list(ids)))
+        return False
+
+    def quarantine(self, repo_path: Path, paths: list[str], manifests: dict[str, list[str]], unit_id: str) -> list[Any]:
+        self.order.append(("quarantine", repo_path, unit_id))
+        return []
+
+
+@pytest.mark.unit
+class TestTheClaimMirrorsBeforeItQuarantines:
+    """AC-21: one snapshot covers the owners of the foreign paths, is mirrored, and only then are the paths stashed."""
+
+    @staticmethod
+    def _claim_with_doubles(tmp_path: Path, recorder: _OrderRecorder, manifests: dict[str, list[str]]) -> str | None:
+        wu_file = _seed_wu_file(tmp_path, CLAIMING_UNIT, files=("src/own.py",))
+        unit = WorkUnit(
+            id=CLAIMING_UNIT,
+            title="Second Task",
+            status=WorkUnitStatus.IN_QUEUE,
+            unit_type=WorkUnitType.TASK,
+            file_path=wu_file,
+            repo=MIRROR_REPO,
+        )
+        checkout = tmp_path / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        with (
+            patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: checkout}, clear=True),
+            patch("devbench.cli._non_terminal_manifests", return_value=manifests),
+            patch("devbench.git_quarantine.restore_quarantine", return_value=None),
+            patch(
+                "devbench.backlog.manifest.list_changed_files",
+                side_effect=[["src/a.py", "src/b.py", "src/orphan.py"], []],
+            ),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=recorder.snapshot),
+            patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=recorder.mirror),
+            patch("devbench.git_quarantine.quarantine_paths", side_effect=recorder.quarantine),
+        ):
+            return cli._prepare_worktree_for_claim(unit, wu_file, CLAIMING_UNIT)
+
+    def test_the_mirror_is_called_once_for_the_sorted_owners_before_the_quarantine(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"B": ["src/b.py"], "A": ["src/a.py"]})
+
+        checkout = tmp_path / "checkout"
+        assert result is None
+        assert recorder.order == [
+            ("snapshot", checkout, ["A", "B"]),
+            ("mirror", MIRROR_REPO, checkout, ["A", "B"]),
+            ("quarantine", checkout, CLAIMING_UNIT),
+        ]
+
+    def test_residue_nobody_owns_is_neither_snapshotted_nor_mirrored_but_is_still_quarantined(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        result = self._claim_with_doubles(tmp_path, recorder, {})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+    def test_the_info_line_names_the_snapshot_and_the_owners(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        self._claim_with_doubles(tmp_path, _OrderRecorder(), {"B": ["src/b.py"], "A": ["src/a.py"]})
+
+        assert "[WORK_CHECKPOINTED] pre-quarantine snapshot abc123 covers ['A', 'B']" in _infos_of_the_cli(caplog)
+
+    @pytest.mark.parametrize("failure", [RuntimeError("git exploded"), ValueError("bad id")])
+    def test_a_snapshot_failure_is_logged_and_calls_no_mirror_and_the_quarantine_goes_on(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(side_effect=failure)  # type: ignore[method-assign]
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"A": ["src/a.py"]})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: {failure}"]
+
+    def test_a_clean_snapshot_result_calls_no_mirror(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"A": ["src/a.py"]})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+
+class _SpyBroker(ScriptedBroker):
+    """A scripted broker that also records which paths were still dirty in *checkout* when it was called."""
+
+    def __init__(self, checkout: Path) -> None:
+        super().__init__()
+        self.checkout = checkout
+        self.dirty_when_called: list[str] = []
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Sequence[str], snapshot_sha: str) -> None:
+        status = subprocess.run(
+            ["git", "-C", str(self.checkout), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout
+        self.dirty_when_called = sorted(line[3:] for line in status.splitlines())
+        super().mirror_checkpoints(repo, unit_ids, snapshot_sha)
+
+
+@pytest.mark.unit
+class TestARealClaimMirrorsTwoOwnersFromOneSnapshot:
+    """The claim, the snapshot, the real primitive and real git, with a spy in place of the broker."""
+
+    def test_both_refs_point_at_one_commit_that_holds_both_files_and_the_mirror_saw_the_dirty_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("work of A\n", encoding="utf-8")
+        (repo / "src/other.py").write_text("work of B\n", encoding="utf-8")
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+        wu_file = _seed_wu_file(tmp_path, CLAIMING_UNIT, files=("src/own.py",))
+        unit = WorkUnit(
+            id=CLAIMING_UNIT,
+            title="Second Task",
+            status=WorkUnitStatus.IN_QUEUE,
+            unit_type=WorkUnitType.TASK,
+            file_path=wu_file,
+            repo=MIRROR_REPO,
+        )
+        manifests = {"A": ["src/sibling.py"], "B": ["src/other.py"]}
+
+        with patch("devbench.cli._non_terminal_manifests", return_value=manifests):
+            result = cli._prepare_worktree_for_claim(unit, wu_file, CLAIMING_UNIT)
+
+        sha = find_checkpoint(repo, "A")
+        assert result is None
+        assert sha is not None
+        assert find_checkpoint(repo, "B") == sha
+        assert spy.calls == [("mirror_checkpoints", MIRROR_REPO, ["A", "B"], sha)]
+        assert spy.dirty_when_called == ["src/other.py", "src/sibling.py"]
+        tree = subprocess.run(
+            ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", sha],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout.split()
+        assert {"src/other.py", "src/sibling.py"} <= set(tree)
+        stashes = subprocess.run(
+            ["git", "-C", str(repo), "stash", "list", "--format=%gs"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout.splitlines()
+        assert len(stashes) == 2
+        assert (repo / "src/other.py").exists() is False
+
+
+def _block_unit_file(tmp_path: Path, checkout: Path, *, with_repo_line: bool = True) -> Path:
+    """A unit file whose ``Repo:`` and ``Local path:`` lines name the repository and the checkout."""
+    repo_line = f"- **Repo:** `{MIRROR_REPO}`\n" if with_repo_line else ""
+    unit_file = tmp_path / f"{BLOCKING_UNIT}.md"
+    unit_file.write_text(
+        f"# {BLOCKING_UNIT}: Blocked Task\n\n## Status: blocked\n\n{repo_line}- **Local path:** `{checkout}`\n",
+        encoding="utf-8",
+    )
+    return unit_file
+
+
+@pytest.mark.unit
+class TestBlockingMirrorsBeforeItQuarantines:
+    """AC-21 at block time: the snapshot and the mirror come first, and only for a repository that resolves."""
+
+    @staticmethod
+    def _block_with_doubles(tmp_path: Path, recorder: _OrderRecorder, *, with_repo_line: bool = True) -> int:
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        unit_file = _block_unit_file(tmp_path, checkout, with_repo_line=with_repo_line)
+        with (
+            patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/a.py"]}),
+            patch("devbench.backlog.manifest.list_changed_files", return_value=["src/a.py"]),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=recorder.snapshot),
+            patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=recorder.mirror),
+            patch("devbench.git_quarantine.quarantine_paths", side_effect=recorder.quarantine),
+        ):
+            return cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+    def test_the_snapshot_then_the_mirror_then_the_quarantine(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+
+        rc = self._block_with_doubles(tmp_path, recorder)
+
+        checkout = tmp_path / "checkout"
+        assert rc == 0
+        assert recorder.order == [
+            ("snapshot", checkout, [BLOCKING_UNIT]),
+            ("mirror", MIRROR_REPO, checkout, [BLOCKING_UNIT]),
+            ("quarantine", checkout, BLOCKING_UNIT),
+        ]
+
+    def test_without_a_repo_line_nothing_is_snapshotted_or_mirrored_and_the_quarantine_runs(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        rc = self._block_with_doubles(tmp_path, recorder, with_repo_line=False)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+    def test_a_snapshot_failure_never_stops_the_quarantine(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(side_effect=RuntimeError("git exploded"))  # type: ignore[method-assign]
+
+        rc = self._block_with_doubles(tmp_path, recorder)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+        assert "[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: git exploded" in _warnings_of_the_cli(caplog)
+
+    def test_the_checkpoint_exists_although_the_tree_is_clean_afterwards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("finished but uncommitted\n", encoding="utf-8")
+        unit_file = _block_unit_file(tmp_path, repo)
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+
+        with patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/sibling.py"]}):
+            rc = cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+        sha = find_checkpoint(repo, BLOCKING_UNIT)
+        assert rc == 0
+        assert sha is not None
+        assert spy.calls == [("mirror_checkpoints", MIRROR_REPO, [BLOCKING_UNIT], sha)]
+        assert spy.dirty_when_called == ["src/sibling.py"]
+        assert (repo / "src/sibling.py").read_text(encoding="utf-8") == "baseline\n"
+
+    def test_a_local_path_that_is_not_the_configured_checkout_logs_a_failed_mirror_and_still_quarantines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("finished but uncommitted\n", encoding="utf-8")
+        unit_file = _block_unit_file(tmp_path, repo)
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, tmp_path / "elsewhere")
+
+        with patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/sibling.py"]}):
+            rc = cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+        assert rc == 0
+        assert spy.calls == []
+        assert (repo / "src/sibling.py").read_text(encoding="utf-8") == "baseline\n"
+        (warning,) = [w for w in _warnings_of_the_cli(caplog) if w.startswith(FAILED_MIRROR_TAG)]
+        assert warning.startswith(f"{FAILED_MIRROR_TAG} ['{BLOCKING_UNIT}']: ")

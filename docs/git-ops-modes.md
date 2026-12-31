@@ -28,6 +28,9 @@ The schema rejects the illegal combinations at config load:
   pause before merging.
 - `local_only: true` + any `repos:` entry without an explicit
   `default_branch:` -- there is no `origin/HEAD` to fall back to.
+- `local_only: true` + an explicit `git_ops.push_after_commit: true` or `git_ops.push_checkpoints: true` -- a local-only
+  repo has no remote to push to or mirror to; each key resolves to `false` under `local_only`, and only an explicit
+  `true` is rejected.
 - `isolate_worktrees: true` + `single_branch: <name>` -- mutually
   exclusive. git allows a branch to be checked out in exactly one worktree at
   a time, while single-branch mode exists to land every unit on one shared
@@ -47,6 +50,8 @@ devbench handles that displacement in three layers, in order:
    `refs/devbench/checkpoint/<unit-id>` ref. A ref keeps its commit reachable,
    so unlike a stash entry it survives `git stash clear` and garbage
    collection. Inspect one with `git show refs/devbench/checkpoint/<unit-id>`.
+   With `git_ops.push_checkpoints` on (the default) the ref is also mirrored to `origin`, so the work can be recovered
+   in a fresh clone; see [Checkpoint refs on origin](#checkpoint-refs-on-origin).
 2. **Quarantine.** Foreign paths are stashed per owning unit under a
    `devbench-quarantine:<owner-id>` message, clearing the tree for the
    claiming unit.
@@ -63,6 +68,102 @@ backed by the same object store, so two units never share a working tree and
 nothing has to be displaced. It requires per-unit branches, which is why it
 cannot combine with `single_branch`. Single-branch workspaces rely on the
 three layers above.
+
+## Checkpoint refs on origin
+
+Work that is not committed yet lives only in the working tree. devbench protects it by writing a snapshot of the
+checkout to a `refs/devbench/checkpoint/<unit-id>` ref and, with `git_ops.push_checkpoints` on (the default), mirroring
+that ref to the same name on `origin`, so the work survives the loss of the machine. `local_only: true` turns the mirror
+off, and so does `push_checkpoints: false`; the local ref is written either way.
+
+**When a snapshot is taken.** When `devbench stop` interrupts a unit (the snapshot comes first, the unit goes back to
+`in-queue`, and the mirror comes last); when `devbench claim` is about to quarantine another unit's uncommitted work out
+of the checkout; and when `devbench set-status <id> blocked` quarantines a unit's residue. The block-time snapshot needs
+the unit file to name its checkout with a `- **Local path:**` line; a unit file without that line is neither quarantined
+nor checkpointed at block time. It also needs a `- **Repo:**` line that names a configured repository: without one the
+residue is quarantined but not snapshotted. Each unit that owns a displaced path gets its own ref; residue that no unit
+declares is stashed without a snapshot, unless it sits in the same tree as a unit's work, which the snapshot holds
+whole. A clean tree writes no ref.
+
+**What a snapshot holds.** The whole working tree: tracked changes, staged files, and untracked files that
+`.gitignore`, `.git/info/exclude` and your global ignore file do not exclude. An untracked ignored file, such as `.env`,
+is never in it; a file you staged with `git add -f`, or one that is tracked, is in it whatever the ignore rules say. The
+snapshot is one commit whose parent is the commit the checkout was on, built through a temporary index, so your index,
+working tree and stash list are untouched. One snapshot covers the whole checkout: when several units are displaced at
+once each gets its own ref and every ref points at the same commit, so recovering one unit's ref restores the other
+units' files too.
+
+**Mirroring.** A mirror goes through the push broker and the same secret scan as every other push, and uploads only
+`refs/devbench/checkpoint/*`: never a branch, a tag, or a forced update of anything else. The broker call is abandoned
+after 20 seconds. Taking the snapshot is not part of that bound, and a stop has shutdown work of its own (closing the
+Docker proxy, for one, is bounded separately), so a stop can take longer than the 30-second wait of
+`devbench stop-instance`; by then the local ref is written and the unit is already `in-queue`. A mirror that succeeds
+logs `[CHECKPOINT_MIRRORED]` with the unit ids.
+
+**When a mirror fails.** No network, no token, no `origin`, a rejected push, the 20-second limit, or a broker that cannot
+be reached: devbench logs `[CHECKPOINT_MIRROR_FAILED]` with the unit ids and git's reason (never the token), keeps the
+local ref, sends one Slack warning per 30 minutes when Slack notifications are configured (see
+[Durability warnings](slack-notifications.md#durability-warnings)), and carries on: a failed mirror never fails a stop,
+a claim or a block. The next snapshot tries again. This is the second place where a command that cannot reach the broker
+does not exit 1; the first is [Branch pushes in deferred mode](#branch-pushes-in-deferred-mode). A request the broker
+itself refuses (`[BROKER_REFUSED]`) is also a warning here, unlike the branch push, where it exits 1. If the scan itself
+runs past the 20 seconds, a secret it finds afterwards is not reported to the unit: that mirror is logged as failed with
+the time limit as its reason, nothing is pushed, and the next snapshot tries again.
+
+**When a mirror is refused.** If the secret scan finds a secret in the snapshot or in an unpushed commit below it, or the
+scanner is missing or cannot be trusted, nothing is pushed and devbench logs `[CHECKPOINT_MIRROR_REFUSED]`. For a finding
+it writes `.devbench/secret-findings/<unit-id>-checkpoint-<k>.json` (rule, file, line and commit, never the value) and
+appends a `[SECRET_SCAN_PENDING]` comment to each unit that owns an affected file; the executor reads it at the start of
+its next run. A finding in a file no unit declares, and a finding in a commit message, go to every unit the snapshot
+covers. Every later mirror refuses the same secret until it is removed. A merge commit among the unpushed commits is
+refused as well, with the scanner's reason.
+
+**When a snapshot is skipped.** A repository with no commit yet, no git identity, a git failure, or a git command that
+runs longer than 60 seconds gives `[CHECKPOINT_SKIPPED]`, and the stop, the claim or the block goes on. A very large
+untracked tree can reach that limit, and files that a git filter rewrites (for example Git LFS) are not guaranteed to
+restore as they were.
+
+Refs written by an earlier release (stash-shaped, local only) are never pushed retroactively; only a snapshot written
+after the upgrade is mirrored.
+
+### Exposure
+
+A snapshot holds the whole working tree, including untracked files that `.gitignore` does not exclude, and its parent is
+the commit the checkout was on, so every unpushed commit below it is uploaded with it. On a public repository anyone can
+read the ref and those commits. Deleting a ref from `origin` removes the name, not what a clone or a fork already
+fetched: deletion is not erasure. An untracked ignored file is never uploaded; a file you staged with `git add -f`, or
+that is tracked, is uploaded with the snapshot whatever the ignore rules say. To keep in-progress work off `origin`, set
+`git_ops.push_checkpoints: false`; because unpushed work also reaches `origin` through the branch, set
+`git_ops.push_after_commit: false` as well and do not run `git-ops-finalize`. Turning the key off does not remove refs
+that are already on `origin`.
+
+### Recovering work in a fresh clone
+
+If the machine that held an unfinished unit is gone, the checkpoint on `origin` holds the work. Run these lines,
+replacing the placeholders (`<origin-url>` is the repository's URL, `<dir>` a new directory, `<branch>` the name for the
+recovered branch, `<unit-id>` the unit as it appears in the ref name):
+
+<!-- checkpoint-recovery-procedure -->
+```bash
+git clone <origin-url> <dir>
+git -C <dir> fetch origin '+refs/devbench/checkpoint/*:refs/devbench/checkpoint/*'
+git -C <dir> switch -c <branch> refs/devbench/checkpoint/<unit-id>~1
+git -C <dir> restore --source=refs/devbench/checkpoint/<unit-id> --worktree -- .
+git -C <dir> status --short
+```
+
+`git clone` does not fetch `refs/devbench/*`, so the second line asks for them. `<unit-id>~1` is the commit the unit was
+on, so the branch is rebuilt even if it was never pushed. The restore writes the snapshot into the working tree,
+including files that were not in that commit; they come back unstaged, and `git-ops` stages by Manifest. Then restart
+devbench; if the backlog copy shows the unit `in-progress`, run `devbench set-status <id> in-queue` first. Losing the
+workspace itself (`backlog/`) is out of scope.
+
+| Symptom | Meaning | Operator action |
+|---|---|---|
+| `git ls-remote origin 'refs/devbench/checkpoint/<unit-id>'` prints nothing | no snapshot reached `origin` (clean tree, mirror failed, toggle off, or deleted at a terminal state) | recover from the unit's branch on `origin` if it was pushed; otherwise the uncommitted work is lost |
+| `switch` fails with "invalid reference" | the fetch did not bring the ref | rerun the fetch line; check the unit ID's case |
+| `switch` fails because `<branch>` exists | the branch already exists in this clone | `git -C <dir> switch <branch>`, then run the restore line |
+| The ref was written by an earlier release (stash-shaped) | its first parent is still `HEAD` and its tree is the tracked worktree | the same procedure works; untracked files were never captured |
 
 ## Decision tree
 
@@ -148,7 +249,8 @@ audit comment before `[COMMIT_DEFERRED]`, prints `"push": "failed"` and exits 0.
 it also sends one warning per 30 minutes (see [Durability warnings](slack-notifications.md#durability-warnings)). The
 next unit's push, or `git-ops-finalize`, carries the commit; `git-ops-finalize` fails loudly if `origin` is still
 unreachable. A failure here is an unreachable or rejecting `origin`, a missing token, a timeout, no `origin` remote, or
-a broker that cannot be reached. This is the one place where a command that cannot reach the broker does not exit 1.
+a broker that cannot be reached. This is one of two places where a command that cannot reach the broker does not exit
+1; the other is the checkpoint mirror (see [Checkpoint refs on origin](#checkpoint-refs-on-origin)).
 These are not push failures and keep their own routes: a secret found by the push (exit 4, or 1 when the fix budget is
 spent; nothing is pushed and `[COMMIT_DEFERRED]` is not written), a scanner problem (exit 1, `[SECRET_SCAN_ERROR]`) and
 a refused request (exit 1, `[BROKER_REFUSED]`). A unit with no output that fails to push ends with
@@ -166,7 +268,9 @@ the local commits on top of it, and run `git-ops` again. Automatic recovery is n
 **Keeping the branch local.** Set `git_ops.push_after_commit: false` and the branch first reaches `origin` at
 `git-ops-finalize`, as before. The key has no environment override and no per-repo override. Modes that open a PR per
 unit push regardless of it, because the PR needs the branch. `git-ops-finalize` is unchanged: it scans and asks the
-broker to push anything `origin` lacks, and git uploads nothing new when the per-unit pushes succeeded.
+broker to push anything `origin` lacks, and git uploads nothing new when the per-unit pushes succeeded. To keep unpushed
+work off `origin` entirely, set `git_ops.push_checkpoints: false` as well: a checkpoint ref carries the unpushed commits
+below it (see [Checkpoint refs on origin](#checkpoint-refs-on-origin)).
 
 **Outside an agent session.** `make start-interactive` and your own shell host no broker, so the push is made by the
 same process with your own GitHub token, as every other remote operation is there (see [Who can push](#who-can-push)).
@@ -325,7 +429,7 @@ What changes vs. single-branch + defer-PR mode:
 - `git-ops` commits locally only -- no push (`push_after_commit` resolves to
   `false` under `local_only`), no PR, no CI wait, no `git-ops-finalize` step.
 - `commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`,
-  and `rebase_and_force_push` are guarded -- calling any of them under
+  `rebase_and_force_push` and `mirror_checkpoints` are guarded -- calling any of them under
   `local_only: true` raises a clear `RuntimeError`. Defense-in-depth
   against future refactors.
 - No push exists, so there is no secret scan: `git-ops` commits with no staged scan,
@@ -382,6 +486,7 @@ except `git_ops.local_only: true`, which pushes nothing and so needs neither the
 | Every branch push (`git-ops`, `git-ops-finalize`) | The commits the server lacks, plus every one of their commit messages. |
 | An annotated tag | The tag message and the message of every tag it points to, even when the commit at the end is already on the server (a tag that ends at a tree or a blob is refused), then the commits the tag would upload. The broker does this in its staging repository. |
 | The rebase and lease push after a merge conflict | The rebased branch, after the rebase and before the push. |
+| A checkpoint mirror (`mirror_checkpoints`) | The snapshot commit and every unpushed commit below it, plus all of their commit messages. The broker scans them in its staging repository and the caller makes no scan of its own. A finding, a merge commit among the unpushed commits, or a scanner that is missing or cannot be trusted refuses the mirror: see [Checkpoint refs on origin](#checkpoint-refs-on-origin). |
 | A pull request | The title and body, which are free text sent to the GitHub API. Reusing an open pull request sends no text and needs no scan. |
 | A review-thread reply (`pr-reply`) | The reply text, by the caller and again by the broker. A finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and posts nothing. |
 
@@ -399,9 +504,10 @@ except `git_ops.local_only: true`, which pushes nothing and so needs neither the
 5. Right before the push, each pushed ref is resolved again and must still name the object that was
    scanned, so nothing changes between the check and the push.
 
-`GitOpsService._push` is the only method that asks for an upload, and what it asks is a typed request to the
-push broker (a `branch`, `tag` or `lease` push of one named ref), never a `git push` argument list.
-`GitOpsService._git` refuses every remote subcommand (`push`, `fetch`, `pull`, `ls-remote`, `clone`); the one
+Two methods of `GitOpsService` ask for an upload, and each asks the push broker for a typed request, never a `git push`
+argument list: `_push` (a `branch`, `tag` or `lease` push of one named ref) and `mirror_checkpoints` (the checkpoint
+refs of the unit ids it is given, and nothing else). `GitOpsService._git` refuses every remote subcommand (`push`,
+`fetch`, `pull`, `ls-remote`, `clone`); the one
 form it routes is the delete of a checkpoint ref (`origin --delete` of `refs/devbench/checkpoint/<id>`), which
 uploads nothing and goes to the broker's `delete_checkpoint`. The scan in `git-ops` and `git-ops-finalize` is
 early feedback: the broker repeats it in its staging repository before anything is uploaded
@@ -570,9 +676,10 @@ A push is safe against what an agent can plant in the checkout it writes:
   nothing. For an annotated tag it also scans the tag's message and the message of every tag it points to.
 
 Inside an agent session `DEVBENCH_BROKER_SOCKET` is set, and a command that cannot reach the broker exits 1
-with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. The one
-exception is the branch push after a deferred commit, which warns instead (see
-[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)). Outside a
+with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. The two
+exceptions are the branch push after a deferred commit, which warns instead (see
+[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)), and the checkpoint mirror, which logs a warning
+and never stops a claim, a stop or a block (see [Checkpoint refs on origin](#checkpoint-refs-on-origin)). Outside a
 session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
 same operations run in process with your token.
 

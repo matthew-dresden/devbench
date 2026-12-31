@@ -103,7 +103,7 @@ The skill walks through these sections, validating each before moving to the nex
 6. **agents section** -- per-agent model overrides (executor, judges, workflow agents).
 7. **git_ops section** -- `single_branch`, `defer_pr`, `push_after_commit`, `auto_finalize`, `auto_merge`,
    `pause_before_merge`, `update_submodule`, `inline_orphan_cleanup`, `orphan_patterns`,
-   `ci_failure_retry`, `local_only`.
+   `ci_failure_retry`, `local_only`, `push_checkpoints`.
 8. **task_factory section** -- `enabled`, `auto_accept_proposals`.
 9. **manifest_amendment section** -- `enabled`, `allowed_reasons`,
    `max_requests_per_execution`.
@@ -166,6 +166,7 @@ rejects absolute paths and `..` traversals immediately.
 | All tasks in one shared branch | `git_ops.single_branch: feat/my-branch` |
 | PR opened only at backlog completion | `git_ops.defer_pr: true` |
 | Keep the branch local until finalize | `git_ops.push_after_commit: false` |
+| Keep checkpoints local | `git_ops.push_checkpoints: false` |
 | Orchestrator auto-opens PR when all tasks are terminal | `git_ops.auto_finalize: true` (requires `defer_pr: true`) |
 
 ### default status for new work units

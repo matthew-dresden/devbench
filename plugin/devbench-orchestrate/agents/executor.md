@@ -411,7 +411,7 @@ When the orchestrator re-invokes you after `git-ops` returned exit code `4`, `gi
   "unit_id": "...",
   "attempt": 1,
   "max_attempts": 3,
-  "source": "staged" | "push-range" | "commit-message",
+  "source": "staged" | "push-range" | "commit-message" | "checkpoint",
   "history_rewrite_required": true | false,
   "findings": [{"rule_id": "github-pat", "file": "src/app/client.py" | null, "line": 12, "commit": "9ab03d17c2e4..." | null}]
 }
@@ -422,7 +422,7 @@ When the orchestrator re-invokes you after `git-ops` returned exit code `4`, `gi
 3. Never add a `gitleaks:allow` comment, edit `.gitleaks.toml` or `.gitleaksignore`, or touch `backlog/config/`. `git-ops` refuses such a fix with `[BLOCKED] [SECRET_FIX_FORBIDDEN]` and commits nothing.
 4. If the finding is not a secret (a test fixture, a hash, a public example), change nothing and append `[SECRET_FALSE_POSITIVE_SUSPECTED] <rule_id> <file>:<line>: <one-line reason>` with `uv run --locked devbench log-comment executor <task-id> "..."`. Never put the value in the reason. A human decides.
 5. When the payload says `history_rewrite_required: true`, stage the fix the same way; `git-ops` folds it into the flagged commit itself. Never run `git commit`, `git rebase` or `git reset` yourself.
-6. Check at the start of any run: if the unit has a `[SECRET_SCAN_PENDING]` comment newer than its last push, read the findings file it names first and treat it like step 1. That comment means a checkpoint mirror was refused because the working tree holds a secret, before any `git-ops` run found it.
+6. Check at the start of any run: if the unit has a `[SECRET_SCAN_PENDING]` comment newer than its last push, read the findings file it names first and treat it like step 1. That comment means a checkpoint mirror was refused because the working tree holds a secret, before any `git-ops` run found it. A checkpoint finding's file is `.devbench/secret-findings/<task-id>-checkpoint-<k>.json`, with `source` `checkpoint` and `history_rewrite_required` `false`.
 
 Then log a TDD entry for the fix and end your turn. The orchestrator re-runs the four review judges and the security reviewer on the fixed content and then re-runs `git-ops`. After three attempts the unit is blocked for a human.
 

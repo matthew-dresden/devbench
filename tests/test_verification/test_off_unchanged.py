@@ -68,7 +68,7 @@ EXACT_GOLDENS = tuple(
     if name not in (*LISTING_GOLDENS, UNKNOWN_COMMAND_GOLDEN, *CONFIG_GOLDENS, *HEAD_GOLDENS)
 )
 NEW_CONFIG_FIELDS = ("verification", "agent_sandbox", "agent_docker")
-NEW_NESTED_CONFIG_FIELDS = ("git_ops.push_after_commit",)
+NEW_NESTED_CONFIG_FIELDS = ("git_ops.push_after_commit", "git_ops.push_checkpoints")
 COMMIT_GOLDENS = (
     "git-ops-commit-local-staged.txt",
     "git-ops-commit-local-clean.txt",

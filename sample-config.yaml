@@ -124,6 +124,8 @@ git_ops:
   # local_only; true with local_only is a load error. No environment
   # override.
   push_after_commit: true
+  # Mirror refs/devbench/checkpoint/<unit-id> snapshots of in-progress work to origin. A snapshot holds the whole working tree, including untracked files .gitignore does not exclude, so on a public repo anyone can read it; false keeps them local. Resolves to false under local_only; true with local_only is a load error. No environment override.
+  push_checkpoints: true
   # Issue #101: when true, cmd_git_ops pushes the PR + waits for green CI,
   # then transitions the work unit to in-review instead of merging. The
   # orchestrator's loop reconciles in-review tasks via cmd_check_merge.

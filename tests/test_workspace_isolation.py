@@ -284,6 +284,42 @@ class TestConftestNeutralisesTheAgentSandboxPreflight:
 
 
 @pytest.mark.unit
+class TestConftestNeutralisesCheckpointMirroring:
+    """Every test runs with the checkpoint mirror switched off, so no test reaches a push broker by accident.
+
+    The key defaults to on, so without the fixture the real-git claim tests and the stop-handler tests would each ask
+    a broker to fetch from the repository's configured remote. ``TestTheCheckpointMirrorSeam`` in ``tests/test_cli.py``
+    pins the other half: that the wrapper reads the patched name at call time.
+    """
+
+    def test_the_fixture_applies_to_every_test_without_being_requested(self, request: pytest.FixtureRequest) -> None:
+        assert "_neutralise_checkpoint_mirroring" in request.fixturenames
+
+    def test_a_plain_test_sees_the_key_off(self) -> None:
+        from devbench import config
+
+        assert config.PUSH_CHECKPOINTS is False
+
+    def test_the_wrapper_returns_false_and_an_attempted_mirror_would_fail_the_test(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench import cli
+        from devbench.github.git_ops import GitOpsService
+
+        def _no_mirror(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a mirror ran under the suite-wide fixture")
+
+        monkeypatch.setattr(GitOpsService, "mirror_checkpoints", _no_mirror)
+
+        assert cli._mirror_checkpoints_best_effort("example-org/git-repo", tmp_path, ["E1-F1-S1-T1"]) is False
+
+    def test_the_fixture_sets_the_attribute_without_requiring_it_to_exist(self) -> None:
+        text = (Path(__file__).parent / "conftest.py").read_text(encoding="utf-8")
+
+        assert 'monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False, raising=False)' in text
+
+
+@pytest.mark.unit
 class TestAmbientPushBrokerStateCannotSteerTheSuite:
     def test_inherited_broker_state_and_token_are_overridden_not_adopted(self, tmp_path: Path) -> None:
         """Re-run the isolation assertions in a child pytest with every hostile ambient value exported.

@@ -5330,6 +5330,20 @@ PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE = (
     "Local-only repos have no origin remote to push to. Remove git_ops.push_after_commit "
     "(it resolves to false under local_only) or set it to false."
 )
+PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION = (
+    "When true (the default), every refs/devbench/checkpoint/<unit-id> snapshot devbench writes (stop handler, "
+    "claim-time and block-time quarantine) is mirrored to the same ref on origin, and the remote ref is deleted when "
+    "the unit reaches done or declined. A snapshot holds the whole working tree, including untracked files "
+    ".gitignore does not exclude, so anyone who can read the repository can read it; set false where in-progress "
+    "work must not be exposed. Mirror and delete failures log a warning and never fail the unit. Resolves to false "
+    "under local_only: true; setting it true alongside local_only is a load error. No environment override. "
+    "Default: true."
+)
+PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE = (
+    "Config file '{path}': git_ops.push_checkpoints: true is incompatible with git_ops.local_only: true. "
+    "Local-only repos have no origin remote to push to. Remove git_ops.push_checkpoints "
+    "(it resolves to false under local_only) or set it to false."
+)
 _DEFER_PR_BLOCK = "git_ops:\n  single_branch: feat/batch\n  defer_pr: true\n"
 _LOCAL_ONLY_BLOCK = f"{_DEFER_PR_BLOCK}  local_only: true\n"
 _REPOS_BLOCK = "repos:\n  org/repo:\n    default_branch: main\n"
@@ -5377,30 +5391,58 @@ class TestPushAfterCommitConfig:
         assert "git_ops.local_only" in str(raised.value)
 
     @pytest.mark.parametrize(
-        ("local_only", "raw", "resolved"),
+        ("local_only", "raw_push_after_commit", "raw_push_checkpoints", "resolved"),
         [
-            pytest.param(False, None, True, id="open-absent"),
-            pytest.param(False, True, True, id="open-true"),
-            pytest.param(False, False, False, id="open-false"),
-            pytest.param(True, None, False, id="local-only-absent"),
-            pytest.param(True, False, False, id="local-only-false"),
+            pytest.param(False, None, None, (True, True), id="open-absent-absent"),
+            pytest.param(False, None, True, (True, True), id="open-absent-true"),
+            pytest.param(False, None, False, (True, False), id="open-absent-false"),
+            pytest.param(False, True, None, (True, True), id="open-true-absent"),
+            pytest.param(False, True, True, (True, True), id="open-true-true"),
+            pytest.param(False, True, False, (True, False), id="open-true-false"),
+            pytest.param(False, False, None, (False, True), id="open-false-absent"),
+            pytest.param(False, False, True, (False, True), id="open-false-true"),
+            pytest.param(False, False, False, (False, False), id="open-false-false"),
+            pytest.param(True, None, None, (False, False), id="local-only-absent-absent"),
+            pytest.param(True, None, False, (False, False), id="local-only-absent-false"),
+            pytest.param(True, False, None, (False, False), id="local-only-false-absent"),
+            pytest.param(True, False, False, (False, False), id="local-only-false-false"),
         ],
     )
-    def test_the_validator_resolves_each_row_of_the_table(
-        self, local_only: bool, raw: bool | None, resolved: bool
+    def test_the_validator_resolves_each_row_of_the_table_in_the_order_after_commit_then_checkpoints(
+        self,
+        local_only: bool,
+        raw_push_after_commit: bool | None,
+        raw_push_checkpoints: bool | None,
+        resolved: tuple[bool, bool],
     ) -> None:
         from devbench.config_loader import _validate_push_toggles
 
-        assert _validate_push_toggles(Path("cfg.yaml"), local_only, raw) is resolved
+        result = _validate_push_toggles(Path("cfg.yaml"), local_only, raw_push_after_commit, raw_push_checkpoints)
 
-    def test_the_validator_refuses_true_under_local_only_with_the_exact_text(self) -> None:
+        assert result == resolved
+
+    @pytest.mark.parametrize(
+        ("raw_push_after_commit", "raw_push_checkpoints", "message"),
+        [
+            pytest.param(None, True, PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE, id="local-only-absent-true"),
+            pytest.param(True, None, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-absent"),
+            pytest.param(True, False, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-false"),
+            pytest.param(False, True, PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE, id="local-only-false-true"),
+            pytest.param(
+                True, True, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-true-names-the-first-key"
+            ),
+        ],
+    )
+    def test_the_validator_refuses_each_true_under_local_only_with_the_exact_text_of_the_first_key_that_is_true(
+        self, raw_push_after_commit: bool | None, raw_push_checkpoints: bool | None, message: str
+    ) -> None:
         from devbench.config_loader import _validate_push_toggles
 
         path = Path("cfg.yaml")
         with pytest.raises(ValueError) as raised:
-            _validate_push_toggles(path, True, True)
+            _validate_push_toggles(path, True, raw_push_after_commit, raw_push_checkpoints)
 
-        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=path)
+        assert str(raised.value) == message.format(path=path)
 
     def test_a_non_boolean_value_fails_the_schema_check_naming_the_key(self, tmp_path: Path) -> None:
         cfg = self._write(tmp_path, f'{_DEFER_PR_BLOCK}  push_after_commit: "yes"\n')
@@ -5458,3 +5500,119 @@ class TestPushAfterCommitConfig:
 
     def test_the_defer_pr_description_says_it_defers_only_the_pr(self) -> None:
         assert self._git_ops_schema()["defer_pr"]["description"] == DEFER_PR_SCHEMA_DESCRIPTION
+
+
+@pytest.mark.unit
+class TestPushCheckpointsConfig:
+    """``git_ops.push_checkpoints``: the field, an absent key, the local-only rule and the schema entry."""
+
+    @staticmethod
+    def _write(tmp_path: Path, git_ops: str) -> Path:
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text(f"{_REPOS_BLOCK}{git_ops}", encoding="utf-8")
+        return cfg
+
+    def test_the_dataclass_default_is_true(self) -> None:
+        assert GitOpsConfig().push_checkpoints is True
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param("", True, id="no-git_ops-section"),
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-in-defer-pr-mode"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n", False, id="explicit-false"),
+            pytest.param("git_ops:\n  push_checkpoints: true\n", True, id="true-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  push_checkpoints: false\n", False, id="false-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  defer_pr: false\n  push_checkpoints: true\n", True, id="true-with-defer-pr-off"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-key-absent"),
+            pytest.param(f"{_LOCAL_ONLY_BLOCK}  push_checkpoints: false\n", False, id="local-only-explicit-false"),
+            pytest.param(
+                f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", True, id="push-after-commit-off-leaves-it-true"
+            ),
+        ],
+    )
+    def test_the_loaded_value_follows_the_file(self, tmp_path: Path, git_ops: str, expected: bool) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, git_ops), {})
+
+        assert loaded.git_ops.push_checkpoints is expected
+
+    def test_the_two_toggles_are_independent(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n"), {})
+
+        assert (loaded.git_ops.push_after_commit, loaded.git_ops.push_checkpoints) == (True, False)
+
+    def test_explicit_true_with_local_only_fails_naming_both_keys_and_the_remedy(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_checkpoints: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE.format(path=cfg)
+        assert "git_ops.push_checkpoints" in str(raised.value)
+        assert "git_ops.local_only" in str(raised.value)
+
+    def test_both_explicit_true_with_local_only_name_the_first_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_after_commit: true\n  push_checkpoints: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=cfg)
+
+    def test_a_non_boolean_value_fails_the_schema_check_naming_the_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f'{_DEFER_PR_BLOCK}  push_checkpoints: "yes"\n')
+
+        with pytest.raises(ValueError, match=r"git_ops\.push_checkpoints: 'yes' is not of type 'boolean'"):
+            load_runtime_config(cfg, {})
+
+    @staticmethod
+    def _constant_after_a_fresh_import(cfg: Path) -> bool:
+        """``config.PUSH_CHECKPOINTS`` as the code reads it after ``devbench.config`` is imported again on *cfg*."""
+        try:
+            with patch.dict(os.environ, {"DEVBENCH_CONFIG_PATH": str(cfg)}):
+                importlib.reload(config)
+                return config.PUSH_CHECKPOINTS
+        finally:
+            importlib.reload(config)
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-is-the-documented-default"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n", False, id="explicit-false-takes-effect"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-forces-false-when-absent"),
+        ],
+    )
+    def test_the_constant_the_code_reads_follows_the_file_at_the_point_of_use(
+        self, tmp_path: Path, git_ops: str, expected: bool
+    ) -> None:
+        assert self._constant_after_a_fresh_import(self._write(tmp_path, git_ops)) is expected
+
+    def test_a_hand_built_local_only_config_still_resolves_to_false(self) -> None:
+        """The ``and not local_only`` term of the constant: a built ``GitOpsConfig`` bypasses the loader."""
+        built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=GitOpsConfig(local_only=True))
+        assert built.git_ops.push_checkpoints is True
+        try:
+            with patch("devbench.config_loader.load_runtime_config", return_value=built):
+                importlib.reload(config)
+                assert config.PUSH_CHECKPOINTS is False
+        finally:
+            importlib.reload(config)
+
+    def test_the_schema_entry_is_a_boolean_with_the_spec_text(self) -> None:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        entry = schema["properties"]["git_ops"]["properties"]["push_checkpoints"]
+
+        assert entry == {"type": "boolean", "description": PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION}
+
+    def test_the_schema_entry_sits_right_after_push_after_commit(self) -> None:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        names = list(schema["properties"]["git_ops"]["properties"])
+
+        assert names.index("push_checkpoints") == names.index("push_after_commit") + 1

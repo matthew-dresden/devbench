@@ -14,7 +14,11 @@ import re
 from pathlib import Path
 
 import pytest
-from test_config_loader import DEFER_PR_SCHEMA_DESCRIPTION, PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION
+from test_config_loader import (
+    DEFER_PR_SCHEMA_DESCRIPTION,
+    PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION,
+    PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION,
+)
 from test_docs.test_secret_scan_docs import _github_anchor, _section
 
 from devbench.config_loader import GitOpsConfig, load_runtime_config
@@ -23,7 +27,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SUBSECTION = "### Branch pushes in deferred mode"
 SUBSECTION_ANCHOR = _github_anchor(SUBSECTION)
 SUBSECTION_LINK = f"git-ops-modes.md#{SUBSECTION_ANCHOR}"
+CHECKPOINT_SECTION = "## Checkpoint refs on origin"
+CHECKPOINT_ANCHOR = _github_anchor(CHECKPOINT_SECTION)
+CHECKPOINT_LINK = f"git-ops-modes.md#{CHECKPOINT_ANCHOR}"
+RECOVERY_MARKER = "<!-- checkpoint-recovery-procedure -->"
+RECOVERY_BLOCK = [
+    "git clone <origin-url> <dir>",
+    "git -C <dir> fetch origin '+refs/devbench/checkpoint/*:refs/devbench/checkpoint/*'",
+    "git -C <dir> switch -c <branch> refs/devbench/checkpoint/<unit-id>~1",
+    "git -C <dir> restore --source=refs/devbench/checkpoint/<unit-id> --worktree -- .",
+    "git -C <dir> status --short",
+]
 GIT_OPS_MODES = "docs/git-ops-modes.md"
+ARCHITECTURE = "docs/architecture.md"
+CLI_REFERENCE = "docs/cli-reference.md"
 YAML_REFERENCE = "docs/devbench-yaml-reference.md"
 BACKLOG_CONTRACT = "docs/backlog-contract.md"
 ORCHESTRATE_SKILL = "plugin/devbench-orchestrate/skills/orchestrate/SKILL.md"
@@ -178,7 +195,10 @@ class TestPushAfterCommitDocs:
         )
         assert "appends the same words as an audit comment before `[COMMIT_DEFERRED]`" in section
         assert 'prints `"push": "failed"` and exits 0' in section
-        assert "This is the one place where a command that cannot reach the broker does not exit 1." in section
+        assert (
+            "This is one of two places where a command that cannot reach the broker does not exit 1; the other is "
+            "the checkpoint mirror (see [Checkpoint refs on origin](#checkpoint-refs-on-origin))."
+        ) in section
         assert "**Keeping the branch local.** Set `git_ops.push_after_commit: false`" in section
         assert "**Outside an agent session.**" in section
         assert "(see [Who can push](#who-can-push))" in section
@@ -191,12 +211,14 @@ class TestPushAfterCommitDocs:
         assert ("Every work unit commits to the same branch via `commit_local()` and pushes it (no PR).") in section
         assert "it pushes anything the remote still lacks" in section
 
-    def test_who_can_push_names_the_one_exception_to_the_broker_rule(self) -> None:
+    def test_who_can_push_names_the_two_exceptions_to_the_broker_rule(self) -> None:
         section = _one_line(_section(_read(GIT_OPS_MODES), "### Who can push"))
 
         assert (
-            "The one exception is the branch push after a deferred commit, which warns instead "
-            f"(see [Branch pushes in deferred mode](#{SUBSECTION_ANCHOR}))."
+            "The two exceptions are the branch push after a deferred commit, which warns instead "
+            f"(see [Branch pushes in deferred mode](#{SUBSECTION_ANCHOR})), and the checkpoint mirror, which logs a "
+            "warning and never stops a claim, a stop or a block "
+            f"(see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR}))."
         ) in section
 
     def test_the_local_only_bullet_says_the_push_toggle_resolves_to_false(self) -> None:
@@ -350,3 +372,331 @@ class TestPushAfterCommitDocs:
         assert "the check of three switches under Troubleshooting does not apply to it" in flat
         assert "The marker is advisory: anything that can write the workspace can write it" in flat
         assert "The log line and the audit comment of a failed push are not throttled" in flat
+
+
+def recovery_block_lines(page: str) -> list[str]:
+    """The lines of the fenced ``bash`` block that directly follows the recovery marker of *page*.
+
+    The recovery test of the integration suite extracts the procedure through this function, so the documented lines
+    and the lines that run are one text. It fails with a message that names what is wrong when the marker is missing
+    or repeated, or the block is not a fenced ``bash`` block.
+    """
+    lines = page.splitlines()
+    markers = [index for index, line in enumerate(lines) if line == RECOVERY_MARKER]
+    assert len(markers) == 1, f"the recovery marker {RECOVERY_MARKER!r} must occur exactly once, found {len(markers)}"
+    fence = lines[markers[0] + 1]
+    assert fence == "```bash", f"the line after the recovery marker must open a bash fence, found {fence!r}"
+    end = lines.index("```", markers[0] + 2)
+    return lines[markers[0] + 2 : end]
+
+
+@pytest.mark.unit
+class TestCheckpointRefsDocs:
+    """The documentation of ``git_ops.push_checkpoints`` and of the checkpoint mirror (spec 2 FR-12, AC-22, AC-23)."""
+
+    def test_the_new_section_sits_between_the_isolation_section_and_the_decision_tree_with_its_two_subsections(
+        self,
+    ) -> None:
+        text = _read(GIT_OPS_MODES)
+        headings = [line for line in text.splitlines() if line.startswith("## ")]
+        start = headings.index("## Checkout isolation and interrupted work")
+
+        assert headings[start : start + 3] == [
+            "## Checkout isolation and interrupted work",
+            CHECKPOINT_SECTION,
+            "## Decision tree",
+        ]
+        subheadings = [line for line in _section(text, CHECKPOINT_SECTION).splitlines() if line.startswith("### ")]
+        assert subheadings == ["### Exposure", "### Recovering work in a fresh clone"]
+
+    def test_the_recovery_marker_is_followed_by_a_fence_of_exactly_the_five_lines(self) -> None:
+        assert recovery_block_lines(_read(GIT_OPS_MODES)) == RECOVERY_BLOCK
+
+    def test_the_failure_table_has_its_four_rows_and_the_prose_after_the_block_its_two_facts(self) -> None:
+        section = _section(_read(GIT_OPS_MODES), "### Recovering work in a fresh clone")
+        rows = [line for line in section.splitlines() if line.startswith("| ") and not line.startswith("| Symptom")]
+
+        assert [row.split(" | ")[0].removeprefix("| ") for row in rows] == [
+            "`git ls-remote origin 'refs/devbench/checkpoint/<unit-id>'` prints nothing",
+            '`switch` fails with "invalid reference"',
+            "`switch` fails because `<branch>` exists",
+            "The ref was written by an earlier release (stash-shaped)",
+        ]
+        flat = _one_line(section)
+        assert "or deleted at a terminal state" in flat
+        assert "if the backlog copy shows the unit `in-progress`, run `devbench set-status <id> in-queue` first" in flat
+        assert "Losing the workspace itself (`backlog/`) is out of scope." in flat
+        assert "`git clone` does not fetch `refs/devbench/*`, so the second line asks for them." in flat
+
+    def test_the_exposure_subsection_names_every_limit_and_both_toggles(self) -> None:
+        flat = _one_line(_section(_read(GIT_OPS_MODES), "### Exposure"))
+
+        for needle in (
+            "including untracked files that `.gitignore` does not exclude",
+            "every unpushed commit below it is uploaded with it",
+            "On a public repository anyone can read the ref and those commits.",
+            "deletion is not erasure",
+            "An untracked ignored file is never uploaded; a file you staged with `git add -f`, or that is tracked, is "
+            "uploaded with the snapshot whatever the ignore rules say.",
+            "set `git_ops.push_checkpoints: false`",
+            "set `git_ops.push_after_commit: false` as well and do not run `git-ops-finalize`",
+            "Turning the key off does not remove refs that are already on `origin`.",
+        ):
+            assert needle in flat, needle
+
+    def test_the_section_says_when_a_snapshot_is_taken_and_that_block_time_needs_a_local_path_line(self) -> None:
+        flat = _one_line(_section(_read(GIT_OPS_MODES), CHECKPOINT_SECTION))
+
+        assert "the snapshot comes first, the unit goes back to `in-queue`, and the mirror comes last" in flat
+        assert (
+            "The block-time snapshot needs the unit file to name its checkout with a `- **Local path:**` line; a unit "
+            "file without that line is neither quarantined nor checkpointed at block time."
+        ) in flat
+        assert (
+            "It also needs a `- **Repo:**` line that names a configured repository: without one the residue is "
+            "quarantined but not snapshotted."
+        ) in flat
+        assert (
+            "Each unit that owns a displaced path gets its own ref; residue that no unit declares is stashed without a "
+            "snapshot, unless it sits in the same tree as a unit's work, which the snapshot holds whole."
+        ) in flat
+        assert "A clean tree writes no ref." in flat
+        assert (
+            "An untracked ignored file, such as `.env`, is never in it; a file you staged with `git add -f`, or one "
+            "that is tracked, is in it whatever the ignore rules say."
+        ) in flat
+        assert (
+            "every ref points at the same commit, so recovering one unit's ref restores the other units' files too"
+        ) in flat
+        assert (
+            "Refs written by an earlier release (stash-shaped, local only) are never pushed retroactively; only a "
+            "snapshot written after the upgrade is mirrored."
+        ) in flat
+        assert "0.6.0" not in flat
+
+    def test_the_mirroring_paragraph_bounds_one_broker_call_and_not_the_stop(self) -> None:
+        flat = _one_line(_section(_read(GIT_OPS_MODES), CHECKPOINT_SECTION))
+
+        assert "The broker call is abandoned after 20 seconds." in flat
+        assert "Taking the snapshot is not part of that bound" in flat
+        assert "a stop has shutdown work of its own (closing the Docker proxy, for one, is bounded separately)" in flat
+        assert "A mirror that succeeds logs `[CHECKPOINT_MIRRORED]` with the unit ids." in flat
+        assert "so a stop can take longer than the 30-second wait of `devbench stop-instance`" in flat
+        assert (
+            "uploads only `refs/devbench/checkpoint/*`: never a branch, a tag, or a forced update of anything else"
+            in flat
+        )
+
+    def test_the_failed_and_refused_paragraphs_name_their_tags_and_the_rule_for_a_refused_request(self) -> None:
+        flat = _one_line(_section(_read(GIT_OPS_MODES), CHECKPOINT_SECTION))
+
+        assert "devbench logs `[CHECKPOINT_MIRROR_FAILED]` with the unit ids and git's reason (never the token)" in flat
+        assert "a failed mirror never fails a stop, a claim or a block" in flat
+        assert (
+            "This is the second place where a command that cannot reach the broker does not exit 1; the first is "
+            f"[Branch pushes in deferred mode](#{SUBSECTION_ANCHOR})."
+        ) in flat
+        assert (
+            "A request the broker itself refuses (`[BROKER_REFUSED]`) is also a warning here, unlike the branch push, "
+            "where it exits 1."
+        ) in flat
+        assert (
+            "If the scan itself runs past the 20 seconds, a secret it finds afterwards is not reported to the unit: "
+            "that mirror is logged as failed with the time limit as its reason, nothing is pushed, and the next "
+            "snapshot tries again."
+        ) in flat
+        assert "nothing is pushed and devbench logs `[CHECKPOINT_MIRROR_REFUSED]`" in flat
+        assert (
+            "`.devbench/secret-findings/<unit-id>-checkpoint-<k>.json` (rule, file, line and commit, never the value)"
+            in flat
+        )
+        assert "appends a `[SECRET_SCAN_PENDING]` comment to each unit that owns an affected file" in flat
+        assert "go to every unit the snapshot covers" in flat
+
+    def test_layer_one_the_branch_paragraph_and_the_guarded_list_point_at_the_mirror(self) -> None:
+        text = _read(GIT_OPS_MODES)
+        isolation = _one_line(_section(text, "## Checkout isolation and interrupted work"))
+        keeping = _one_line(_section(text, SUBSECTION))
+        local_only = _one_line(_section(text, "## Local-only mode"))
+        glance = _one_line(_section(text, "## At a glance"))
+
+        assert (
+            "With `git_ops.push_checkpoints` on (the default) the ref is also mirrored to `origin`, so the work can be "
+            f"recovered in a fresh clone; see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR})."
+        ) in isolation
+        assert (
+            "To keep unpushed work off `origin` entirely, set `git_ops.push_checkpoints: false` as well: a checkpoint "
+            f"ref carries the unpushed commits below it (see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR}))."
+        ) in keeping
+        assert "`rebase_and_force_push` and `mirror_checkpoints` are guarded" in local_only
+        assert (
+            "`local_only: true` + an explicit `git_ops.push_after_commit: true` or `git_ops.push_checkpoints: true` -- "
+            "a local-only repo has no remote to push to or mirror to; each key resolves to `false` under `local_only`, "
+            "and only an explicit `true` is rejected."
+        ) in glance
+
+    def test_the_secret_scan_section_names_both_upload_methods_and_has_a_row_for_the_mirror(self) -> None:
+        section = _section(_read(GIT_OPS_MODES), "## Secret scan before every push")
+
+        assert (
+            "Two methods of `GitOpsService` ask for an upload, and each asks the push broker for a typed request, "
+            "never a `git push` argument list: `_push` (a `branch`, `tag` or `lease` push of one named ref) and "
+            "`mirror_checkpoints` (the checkpoint refs of the unit ids it is given, and nothing else)."
+        ) in _one_line(section)
+        assert "is the only method that asks for an upload" not in _one_line(section)
+        rows = [line for line in section.splitlines() if line.startswith("| A checkpoint mirror")]
+        assert rows == [
+            "| A checkpoint mirror (`mirror_checkpoints`) | The snapshot commit and every unpushed commit below it, "
+            "plus all of their commit messages. The broker scans them in its staging repository and the caller makes "
+            "no scan of its own. A finding, a merge commit among the unpushed commits, or a scanner that is missing "
+            "or cannot be trusted refuses the mirror: see [Checkpoint refs on origin](#checkpoint-refs-on-origin). |"
+        ]
+
+    def test_the_architecture_page_names_the_caller_and_the_one_exception_to_the_request_budget(self) -> None:
+        text = _read(ARCHITECTURE)
+
+        assert (
+            "so the broker never finishes a push after the client has reported a failure; the one exception is a "
+            "checkpoint mirror, which the command stops waiting for after `CHECKPOINT_PUSH_TIMEOUT_SECONDS` and which "
+            "the broker may still complete."
+        ) in text
+
+    def test_the_command_reference_describes_the_snapshot_on_claim_stop_and_block(self) -> None:
+        flat = _one_line(_read(CLI_REFERENCE))
+        link = f"[Checkpoint refs on origin]({CHECKPOINT_LINK})"
+
+        assert (
+            "Before the stash entries are written, `claim` takes one snapshot of the whole checkout to a "
+            "`refs/devbench/checkpoint/<owner-id>` ref per displaced owner (all pointing at the same commit) and, when "
+            "`git_ops.push_checkpoints` is on, mirrors those refs to `origin` through the push broker. A failed or "
+            f"refused mirror is logged and never stops the claim, even when the broker cannot be reached. See {link}."
+        ) in flat
+        assert (
+            "Before that it snapshots the unit's uncommitted work to its checkpoint ref, and as its last step it "
+            f"mirrors that ref to `origin` (see {link}); a failed mirror is logged and never fails the stop."
+        ) in flat
+        assert (
+            "Setting a unit to `blocked` first snapshots the target checkout (one checkpoint ref per unit that owns a "
+            "displaced path, mirrored when `git_ops.push_checkpoints` is on) and then quarantines the residue, when "
+            "the unit file names its checkout with a `Local path:` line and its repository with a `Repo:` line; a "
+            "unit file without a `Local path:` line is not quarantined or checkpointed, and one without a `Repo:` "
+            f"line is quarantined but not checkpointed. See {link}."
+        ) in flat
+        assert "`git_ops.push_checkpoints` has no environment override either." in flat
+
+    def test_the_slack_page_names_the_three_events_and_the_per_kind_window(self) -> None:
+        section = _one_line(_section(_read(SLACK_PAGE), "## Durability warnings"))
+
+        assert "Three events send one: a failed branch push after a deferred commit (`branch-push-failed`;" in section
+        assert "a checkpoint mirror that failed (`checkpoint-mirror-failed`)" in section
+        assert (
+            "a checkpoint mirror that the secret scan refused or could not scan (`checkpoint-mirror-refused`; see "
+            f"[Checkpoint refs on origin]({CHECKPOINT_LINK}))."
+        ) in section
+        assert "(for a mirror, the unit ids separated by commas)" in section
+        assert (
+            "The reason is the text of git or of devbench, cut at 500 characters, and it can name a path on the "
+            "machine that sent the warning."
+        ) in section
+        assert section.startswith("A durability warning tells you")
+        assert "A durability warning is not one of the events above. It has no toggle under" in section
+        assert (
+            "The window is per event kind, so a failed and a refused mirror warn separately, and neither uses up the "
+            "window of a branch-push warning."
+        ) in section
+        assert (
+            "The log line of a failed or refused mirror is not throttled either, nor are the pending comments of a "
+            "refused one."
+        ) in section
+        assert (
+            "never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status` or the "
+            "stop handler of `devbench start`)."
+        ) in section
+        assert "http" not in section
+
+    def test_the_yaml_reference_has_the_block_line_the_paragraph_after_the_other_one_and_the_sender_sentence(
+        self,
+    ) -> None:
+        text = _read(YAML_REFERENCE)
+        section = _section(text, "## `git_ops:` -- git workflow settings")
+        block_lines = section.splitlines()
+        after_commit = next(i for i, line in enumerate(block_lines) if line.startswith("  push_after_commit: true"))
+        paragraphs = section.split("\n\n")
+        first = next(i for i, p in enumerate(paragraphs) if p.startswith("`push_after_commit` has no environment"))
+
+        assert block_lines[after_commit + 1] == (
+            "  push_checkpoints: true        # mirror refs/devbench/checkpoint/<unit-id> snapshots to origin; "
+            "false keeps them local; false under local_only"
+        )
+        assert paragraphs[first + 1] == (
+            "`push_checkpoints` has no environment override and no per-repo override. A snapshot holds the whole "
+            "working tree, including untracked files `.gitignore` does not exclude, so on a public repository anyone "
+            "can read it; set it to `false` where in-progress work must not be exposed. See "
+            f"[Checkpoint refs on origin]({CHECKPOINT_LINK})."
+        )
+        notifications = _one_line(_section(text, "## `notifications:` -- operator-facing Slack / webhook pings"))
+        assert (
+            "it is sent when `enabled` is true and a Slack webhook is set. The checkpoint-mirror warnings are not "
+            "events either and are sent under the same conditions. See "
+            "[Durability warnings](slack-notifications.md#durability-warnings)."
+        ) in notifications
+
+    def test_the_schema_description_and_the_config_docstring_are_the_ruled_text(self) -> None:
+        schema = json.loads(_read("src/devbench/config-schema.json"))
+        docstring = inspect.getdoc(GitOpsConfig) or ""
+
+        assert (
+            schema["properties"]["git_ops"]["properties"]["push_checkpoints"]["description"]
+            == PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION
+        )
+        assert docstring.index("push_after_commit:") < docstring.index("push_checkpoints:")
+        assert docstring.index("defer_pr:") < docstring.index("push_after_commit:")
+
+    def test_the_sample_config_carries_the_key_with_its_comment_after_the_other_key_and_still_loads(self) -> None:
+        path = REPO_ROOT / "sample-config.yaml"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        at = lines.index("  push_after_commit: true")
+
+        assert lines[at + 1] == (
+            "  # Mirror refs/devbench/checkpoint/<unit-id> snapshots of in-progress work to origin. A snapshot holds "
+            "the whole working tree, including untracked files .gitignore does not exclude, so on a public repo anyone "
+            "can read it; false keeps them local. Resolves to false under local_only; true with local_only is a load "
+            "error. No environment override."
+        )
+        assert lines[at + 2] == "  push_checkpoints: true"
+        assert load_runtime_config(path, {}).git_ops.push_checkpoints is True
+
+    def test_the_configure_skill_asks_for_the_key_rejects_it_with_local_only_and_lists_it_in_the_summary(self) -> None:
+        raw = _read(CONFIGURE_SKILL)
+        step = _section(raw, "## Step 7 -- git_ops section")
+        flat = _one_line(step)
+
+        assert (
+            "push_checkpoints -- When true, snapshots of in-progress work (refs/devbench/checkpoint/<unit-id>) are "
+            "mirrored to origin."
+        ) in flat
+        assert (
+            ">                         Checkpoint snapshots hold the whole working tree, including untracked files "
+            ".gitignore does not exclude; on a public repo anyone can read them. Answer false if in-progress work "
+            "must not be exposed."
+        ) in step.splitlines()
+        assert "Resolves to false under local_only. [true/false, default: true]" in flat
+        reject = (
+            "`push_checkpoints: true` (written explicitly) is incompatible with `local_only: true`. Reject with: "
+            '> "[INVALID] push_checkpoints: true is incompatible with local_only: true. Re-enter."'
+        )
+        assert reject in flat
+        assert flat.index("`push_after_commit: true` (written explicitly)") < flat.index(reject)
+        assert (
+            "git_ops: single_branch=<value>, defer_pr=<value>, push_after_commit=<value>, auto_finalize=<value>, "
+            "auto_merge=<value>, push_checkpoints=<value>"
+        ) in _one_line(raw)
+
+    def test_the_skill_page_lists_the_key_and_the_row_that_keeps_checkpoints_local(self) -> None:
+        text = _read(SKILL_PAGE)
+        flat = _one_line(text)
+        rows = text.splitlines()
+
+        assert "`ci_failure_retry`, `local_only`, `push_checkpoints`." in flat
+        row = rows.index("| Keep checkpoints local | `git_ops.push_checkpoints: false` |")
+        assert rows[row - 1] == "| Keep the branch local until finalize | `git_ops.push_after_commit: false` |"

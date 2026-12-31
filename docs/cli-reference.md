@@ -459,6 +459,8 @@ $ git stash apply stash@{0}     # recover it whenever you want
 
 One entry is created per owning unit, so each unit's work stays recoverable as a unit. Paths that no work unit declares are quarantined under the `unattributed` key: they are still outside the claiming unit's scope and would corrupt its commit just the same. The owning unit also receives a `[WORK_QUARANTINED]` audit comment naming the stash.
 
+Before the stash entries are written, `claim` takes one snapshot of the whole checkout to a `refs/devbench/checkpoint/<owner-id>` ref per displaced owner (all pointing at the same commit) and, when `git_ops.push_checkpoints` is on, mirrors those refs to `origin` through the push broker. A failed or refused mirror is logged and never stops the claim, even when the broker cannot be reached. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
+
 Nothing is restored automatically. A blocked unit re-executes from its Changes Manifest when it unblocks, and silently re-injecting a superseded attempt into a later run's tree would recreate the contamination the quarantine removed.
 
 `claim` fails, and does not claim, only when the quarantine itself fails or leaves residue behind. Both mean the checkout was not actually cleared, and proceeding would hand the unit exactly the contaminated tree the quarantine was meant to remove. When the unit's repo has no configured local checkout there is no shared tree to guard; the step is logged as skipped and `git-ops` still fails fast on the same missing configuration at commit time.
@@ -471,6 +473,8 @@ uv run devbench set-status --include "<tokens>" [--exclude "<tokens>"] [--dry-ru
 ```
 
 Force any status on a work unit. Skips the done-gate and other workflow checks. Used for recovery (unblock a stuck unit, resurrect a declined unit) and for orchestrator-internal lifecycle transitions. Accepted values: `draft`, `in-queue`, `in-progress`, `in-review`, `done`, `blocked`, `proposed`, `declined`, `hold`.
+
+Setting a unit to `blocked` first snapshots the target checkout (one checkpoint ref per unit that owns a displaced path, mirrored when `git_ops.push_checkpoints` is on) and then quarantines the residue, when the unit file names its checkout with a `Local path:` line and its repository with a `Repo:` line; a unit file without a `Local path:` line is not quarantined or checkpointed, and one without a `Repo:` line is quarantined but not checkpointed. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
 
 Note: to transition `draft -> in-queue` on one or more units, prefer `devbench promote` (which validates the source status and writes the `[PROMOTED] draft -> in-queue` audit comment). Use `set-status draft` only for ad-hoc recovery or for setting a new work unit's initial state when the default-status config is not sufficient.
 
@@ -1024,7 +1028,7 @@ Send SIGTERM to a running session's orchestrator process, forcing it to exit aft
 
 1. `devbench stop` reads the session's `pid` file.
 2. Sends SIGTERM to the process.
-3. The SIGTERM handler in `cmd_start` intercepts the signal, writes an `[INTERRUPTED_ON_STOP] session=<name>` audit comment to the in-flight work unit, returns the work unit to `in-queue`, and exits with rc=0. The unit is released rather than blocked because a stop is not a dependency problem: the next run claims it again and the claim path restores whatever work was displaced, so an interrupted unit resumes instead of restarting.
+3. The SIGTERM handler in `cmd_start` intercepts the signal, writes an `[INTERRUPTED_ON_STOP] session=<name>` audit comment to the in-flight work unit, returns the work unit to `in-queue`, and exits with rc=0. Before that it snapshots the unit's uncommitted work to its checkpoint ref, and as its last step it mirrors that ref to `origin` (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)); a failed mirror is logged and never fails the stop. The unit is released rather than blocked because a stop is not a dependency problem: the next run claims it again and the claim path restores whatever work was displaced, so an interrupted unit resumes instead of restarting.
 4. The session directory is NOT cleaned up automatically -- run `devbench sessions --cleanup` afterward to remove the stale entry.
 
 **Flags:**
@@ -1467,7 +1471,7 @@ The orchestrator skill ([`plugin/devbench-orchestrate/skills/orchestrate/SKILL.m
 
 The retry budget for rc=2 / rc=3 is shared with the existing review-judge retry budget (`MAX_RETRY_ATTEMPTS`); when exhausted, git-ops returns rc=1 instead of 2/3 and writes a `[CI_FAIL_BLOCKED]` / `[PR_BOT_FAIL_BLOCKED]` marker so the operator sees the full failure surface. rc=4 has its own budget, `SECRET_FIX_MAX_ATTEMPTS` (three attempts); when exhausted, git-ops returns rc=1 and appends `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]`. `git-ops-finalize` never returns 4.
 
-Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`. `git_ops.push_after_commit` has no environment override (YAML > default).
+Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`. `git_ops.push_after_commit` has no environment override (YAML > default). `git_ops.push_checkpoints` has no environment override either.
 
 #### CI-failure retry (issue #115, default on)
 

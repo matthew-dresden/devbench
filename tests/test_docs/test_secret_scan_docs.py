@@ -684,6 +684,16 @@ class TestExecutorSecretScanFeedback:
 
         assert numbered == ["1", "2", "3", "4", "5", "6"]
 
+    def test_the_payload_lists_the_checkpoint_source_and_step_six_names_the_checkpoint_findings_file(self) -> None:
+        section = _section(EXECUTOR_TEXT, self.HEADING)
+        step_six = section.partition("\n6. ")[2].partition("\n\n")[0]
+
+        assert '"source": "staged" | "push-range" | "commit-message" | "checkpoint",' in section
+        assert (
+            "A checkpoint finding's file is `.devbench/secret-findings/<task-id>-checkpoint-<k>.json`, "
+            "with `source` `checkpoint` and `history_rewrite_required` `false`."
+        ) in " ".join(step_six.split())
+
     def test_the_re_entry_list_includes_exit_four_and_keeps_the_pinned_wording(self) -> None:
         section = _section(EXECUTOR_TEXT, "## REVIEW_PASS verdicts are terminal (issue #128)")
 
@@ -1445,13 +1455,14 @@ class TestDocsMatchWhatTheBrokerEnforces:
         assert "cli-reference.md#broker-state-directory" in text
         assert "[BROKER_START_FAILED]" not in text
 
-    def test_the_mirror_checkpoints_row_says_it_has_no_caller_yet(self) -> None:
+    def test_the_mirror_checkpoints_row_names_its_caller(self) -> None:
         row = next(
             line for line in _architecture_broker_section().splitlines() if line.startswith("| `mirror_checkpoints(")
         )
 
-        assert "no caller yet" in row
-        assert "E1-F2-S1-T1" in row
+        assert "`GitOpsService.mirror_checkpoints`, called by the stop, claim and block paths" in row
+        assert "no caller yet" not in row
+        assert "E1-F2-S1-T1" not in row
 
     def test_the_architecture_section_claims_no_agent_unwritable_state_the_code_does_not_enforce(self) -> None:
         section = _architecture_broker_section()

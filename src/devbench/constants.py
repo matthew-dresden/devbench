@@ -1345,8 +1345,9 @@ GITLEAKS_SHA256_LINUX_ARM64: str = "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924
 GITLEAKS_SHA256_DARWIN_X64: str = "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709"
 GITLEAKS_SHA256_DARWIN_ARM64: str = "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5"
 
-# Seconds a gitleaks scan may run (the --timeout flag and the subprocess deadline), except inside a
-# checkpoint deadline.
+# Seconds a gitleaks scan may run (the --timeout flag and the subprocess deadline). A checkpoint mirror's scan runs in
+# the push broker under this same limit, and the mirror call as a whole is abandoned after
+# CHECKPOINT_PUSH_TIMEOUT_SECONDS.
 SECRET_SCAN_TIMEOUT_SECONDS: int = 120
 
 # Seconds `gitleaks version` may run before the scanner counts as unavailable.
@@ -2324,3 +2325,36 @@ DURABILITY_EVENT_PATTERN: str = r"[a-z][a-z0-9-]*"
 
 # The event kind of a failed branch push after a deferred commit.
 DURABILITY_EVENT_BRANCH_PUSH_FAILED: str = "branch-push-failed"
+
+# ---------------------------------------------------------------------------
+# Checkpoint mirroring: the snapshot refs of in-progress work, mirrored to origin through the push broker
+# ---------------------------------------------------------------------------
+
+# Seconds a stop, claim or block waits for the one broker call that mirrors checkpoint refs. It ties to the 30 s
+# wait of stop-instance and bounds that call only: neither the snapshot nor the rest of a stop's shutdown is inside it,
+# and the broker may still finish a push that was abandoned.
+CHECKPOINT_PUSH_TIMEOUT_SECONDS: int = 20
+
+# The log tag of a mirrored checkpoint ref (the INFO line of the success path).
+CHECKPOINT_MIRRORED_TAG: str = "[CHECKPOINT_MIRRORED]"
+
+# The tag of the warning that a checkpoint mirror failed (no network, no token, a rejected push, the time limit, a
+# broker that cannot be reached). The local refs are kept and the next snapshot tries again.
+CHECKPOINT_MIRROR_FAILED_TAG: str = "[CHECKPOINT_MIRROR_FAILED]"
+
+# The tag of the warning that the secret scan refused a checkpoint mirror, or could not scan it. Nothing was pushed
+# and the local refs are kept.
+CHECKPOINT_MIRROR_REFUSED_TAG: str = "[CHECKPOINT_MIRROR_REFUSED]"
+
+# The tag of the audit comment that tells a unit's executor a checkpoint mirror was refused over its files, and where
+# the findings file is. The executor prompt and the docs name the same text.
+SECRET_SCAN_PENDING_TAG: str = "[SECRET_SCAN_PENDING]"
+
+# The `source` of a findings file written for a refused checkpoint mirror, beside the sources the scanner reports, and
+# the stem of that file's name (`<unit-id>-checkpoint-<k>.json`).
+CHECKPOINT_FINDINGS_SOURCE: str = "checkpoint"
+
+# The event kinds of the durability warning that a checkpoint mirror failed, and that the secret scan refused one.
+# Each kind has its own throttle window, so a failed and a refused mirror warn separately.
+DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED: str = "checkpoint-mirror-failed"
+DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED: str = "checkpoint-mirror-refused"

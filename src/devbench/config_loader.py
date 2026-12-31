@@ -290,6 +290,17 @@ class GitOpsConfig:
             under ``local_only: true``; setting it ``True`` alongside
             ``local_only`` is a load error.  Has no environment override and
             no per-repo override.  Defaults to ``True``.
+        push_checkpoints: When ``True`` (the default), every
+            ``refs/devbench/checkpoint/<unit-id>`` snapshot of in-progress
+            work is mirrored to the same ref on ``origin`` through the push
+            broker.  A snapshot holds the whole working tree, including
+            untracked files ``.gitignore`` does not exclude, so anyone who
+            can read the repository can read it; set ``False`` where that
+            exposure is not acceptable.  A failed mirror logs a warning and
+            never fails the unit.  Resolves to ``False`` under
+            ``local_only: true``; setting it ``True`` alongside
+            ``local_only`` is a load error.  Has no environment override and
+            no per-repo override.  Defaults to ``True``.
         pause_before_merge: Issue #101 -- when ``True``, ``cmd_git_ops``
             pushes the PR + waits for green CI, then transitions the
             work unit to ``in-review`` instead of merging. The
@@ -358,6 +369,7 @@ class GitOpsConfig:
     single_branch: str | None = None
     defer_pr: bool = False
     push_after_commit: bool = True
+    push_checkpoints: bool = True
     pause_before_merge: bool | None = None
     inline_orphan_cleanup: bool | None = None
     ci_failure_retry: bool | None = None
@@ -2093,26 +2105,33 @@ def _validate_auto_finalize_auto_merge(
         )
 
 
-def _validate_push_toggles(path: Path, local_only: bool, raw_push_after_commit: bool | None) -> bool:
-    """Resolve ``git_ops.push_after_commit`` against ``git_ops.local_only`` (FR-0) and return the stored value.
+def _validate_push_toggles(
+    path: Path,
+    local_only: bool,
+    raw_push_after_commit: bool | None,
+    raw_push_checkpoints: bool | None,
+) -> tuple[bool, bool]:
+    """Resolve both push toggles against ``git_ops.local_only`` (FR-0) and return the stored values.
 
-    An absent key resolves to ``True``, or to ``False`` under ``local_only: true``, which has no ``origin`` remote to
-    push to. An explicit ``false`` is accepted anywhere. An explicit ``true`` under ``local_only: true`` contradicts
-    it and fails the load with a message naming both keys. The checkpoint toggle joins this function later, by
-    widening its signature, so one validator resolves every push toggle.
+    The values come back in the order ``(push_after_commit, push_checkpoints)``. An absent key resolves to ``True``,
+    or to ``False`` under ``local_only: true``, which has no ``origin`` remote to push to or mirror to. An explicit
+    ``false`` is accepted anywhere. An explicit ``true`` under ``local_only: true`` contradicts it and fails the load
+    with a message naming both keys. ``push_after_commit`` is checked first, so a file with both keys explicitly
+    ``true`` under ``local_only`` fails on the first key.
 
     Raises:
         ValueError: On an explicit ``true`` together with ``local_only: true``.
     """
-    if raw_push_after_commit is None:
-        return not local_only
-    if raw_push_after_commit and local_only:
-        raise ValueError(
-            f"Config file '{path}': git_ops.push_after_commit: true is incompatible with git_ops.local_only: true. "
-            "Local-only repos have no origin remote to push to. Remove git_ops.push_after_commit "
-            "(it resolves to false under local_only) or set it to false."
-        )
-    return raw_push_after_commit
+    resolved: list[bool] = []
+    for key, raw in (("push_after_commit", raw_push_after_commit), ("push_checkpoints", raw_push_checkpoints)):
+        if raw and local_only:
+            raise ValueError(
+                f"Config file '{path}': git_ops.{key}: true is incompatible with git_ops.local_only: true. "
+                f"Local-only repos have no origin remote to push to. Remove git_ops.{key} "
+                "(it resolves to false under local_only) or set it to false."
+            )
+        resolved.append(not local_only if raw is None else raw)
+    return resolved[0], resolved[1]
 
 
 def _schema_error_message(path: Path, exc: jsonschema.ValidationError) -> str:
@@ -2317,7 +2336,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     auto_finalize = bool(git_ops_raw.get("auto_finalize", False))
     auto_merge = bool(git_ops_raw.get("auto_merge", False))
     _validate_auto_finalize_auto_merge(path, defer_pr, local_only, auto_finalize, auto_merge)
-    push_after_commit = _validate_push_toggles(path, local_only, git_ops_raw.get("push_after_commit"))
+    push_after_commit, push_checkpoints = _validate_push_toggles(
+        path, local_only, git_ops_raw.get("push_after_commit"), git_ops_raw.get("push_checkpoints")
+    )
     branch_prefix_raw = _parse_branch_prefix(path, "git_ops.branch_prefix", git_ops_raw.get("branch_prefix"))
     isolate_worktrees = bool(git_ops_raw.get("isolate_worktrees", False))
     git_ops = GitOpsConfig(
@@ -2325,6 +2346,7 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         single_branch=single_branch_raw,
         defer_pr=defer_pr,
         push_after_commit=push_after_commit,
+        push_checkpoints=push_checkpoints,
         pause_before_merge=pause_before_merge,
         inline_orphan_cleanup=bool(inline_cleanup_raw) if inline_cleanup_raw is not None else None,
         ci_failure_retry=bool(ci_failure_retry_raw) if ci_failure_retry_raw is not None else None,

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import inspect
 import json
 import logging
 import subprocess
+import textwrap
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,8 +28,9 @@ from test_integration.conftest import (
 )
 from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
-from devbench import push_broker, secret_scan
-from devbench.constants import DEFAULT_COMMAND_TIMEOUT
+from devbench import git_quarantine, push_broker, secret_scan
+from devbench.constants import CHECKPOINT_PUSH_TIMEOUT_SECONDS, DEFAULT_COMMAND_TIMEOUT
+from devbench.git_quarantine import checkpoint_work_for
 from devbench.github import git_ops as git_ops_module
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
 from devbench.secret_scan import Finding, SecretFindings, SecretScanError
@@ -3944,6 +3948,7 @@ class TestEveryRemoteCallSiteGoesThroughTheBroker:
             "unpushed_range",
             "_fetch_origin",
             "_delete_remote_checkpoint",
+            "mirror_checkpoints",
             "reply_review_thread",
         } <= reaching
 
@@ -4234,6 +4239,322 @@ class TestOneCheckpointIdPattern:
 
         assert delete.called is valid, f"the client guard disagrees about {unit_id!r}"
         assert broker_deleted.called is valid, f"the broker disagrees about {unit_id!r}"
+
+    def test_the_pattern_is_one_object_compiled_in_one_place(self) -> None:
+        """The snapshot, the broker and the delete guard share the one pattern ``git_quarantine`` defines."""
+        assert git_quarantine.CHECKPOINT_UNIT_ID_RE is push_broker.CHECKPOINT_UNIT_ID_RE
+        pattern = git_quarantine.CHECKPOINT_UNIT_ID_RE.pattern
+        compiled_in: list[str] = []
+        for module in (git_quarantine, push_broker):
+            tree = ast.parse(Path(inspect.getsourcefile(module) or "").read_text(encoding="utf-8"))
+            compiled_in += [
+                module.__name__
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "compile"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == pattern
+            ]
+
+        assert compiled_in == ["devbench.git_quarantine"]
+
+    @pytest.mark.parametrize(("unit_id", "valid"), CHECKPOINT_ID_BOUNDARIES)
+    def test_the_snapshot_validation_agrees_with_the_client_guard_and_the_broker(
+        self, unit_id: str, valid: bool
+    ) -> None:
+        """``checkpoint_ref`` accepts and refuses the same ids as the two guards of the test above."""
+        if valid:
+            assert git_quarantine.checkpoint_ref(unit_id) == f"refs/devbench/checkpoint/{unit_id}"
+            return
+        with pytest.raises(ValueError) as raised:
+            git_quarantine.checkpoint_ref(unit_id)
+
+        assert str(raised.value) == (
+            f"checkpoint unit id {unit_id!r} is not a valid ref component; expected ^[A-Za-z0-9][A-Za-z0-9-]*$"
+        )
+
+
+class _BlockingBroker(ScriptedBroker):
+    """A client whose mirror waits until the test releases it, and remembers the thread that called it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.worker: threading.Thread | None = None
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Any, snapshot_sha: str) -> None:
+        self.worker = threading.current_thread()
+        self.entered.set()
+        self.release.wait(timeout=30)
+        super().mirror_checkpoints(repo, unit_ids, snapshot_sha)
+
+
+class _FailingBroker(ScriptedBroker):
+    """A client whose mirror raises the failure the test hands it."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Any, snapshot_sha: str) -> None:
+        raise self.failure
+
+
+class _RecordingThread(threading.Thread):
+    """A thread that remembers how it was built and every ``join`` it was given."""
+
+    instances: ClassVar[list[_RecordingThread]] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.joins: list[float | None] = []
+        _RecordingThread.instances.append(self)
+
+    def join(self, timeout: float | None = None) -> None:
+        self.joins.append(timeout)
+        super().join(timeout)
+
+
+def _checkout_with_two_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, str]:
+    """A real checkout of the test repository holding a ref for unit ``A`` and a different one for unit ``B``."""
+    repo = make_bare_origin(tmp_path).clone
+    (repo / "base.txt").write_text("first\n", encoding="utf-8")
+    first = checkpoint_work_for(repo, ["A"])
+    (repo / "base.txt").write_text("second\n", encoding="utf-8")
+    second = checkpoint_work_for(repo, ["B"])
+    assert first is not None
+    assert second is not None
+    assert first != second
+    monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, repo)
+    return repo, first, second
+
+
+INVALID_MIRROR_IDS = [
+    pytest.param("x:refs/heads/main", id="refspec"),
+    pytest.param("../a", id="parent-directory"),
+    pytest.param("a b", id="space"),
+    pytest.param("abc\n", id="trailing-newline"),
+    pytest.param("", id="empty"),
+    pytest.param("-a", id="leading-hyphen"),
+    pytest.param("a/b", id="slash"),
+]
+
+
+@pytest.mark.unit
+class TestMirrorCheckpoints:
+    """``GitOpsService.mirror_checkpoints``: validate, check the checkout, make one broker call under a deadline."""
+
+    def test_one_broker_call_carries_the_ids_and_the_sha_of_the_first_ids_ref(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-19 by intent: a spy sees exactly one call, with the validated ids and the snapshot sha of the first id."""
+        repo, first, second = _checkout_with_two_refs(tmp_path, monkeypatch)
+
+        mirror: Callable[..., object] = GitOpsService().mirror_checkpoints
+        result = mirror(REMOTE_OPERATIONS_REPO, repo, ["A", "B"])
+
+        assert result is None
+        assert recorded_broker.calls == [("mirror_checkpoints", REMOTE_OPERATIONS_REPO, ["A", "B"], first)]
+        assert first != second
+
+    def test_the_client_is_created_in_the_callers_thread(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        threads: list[int] = []
+        scripted = ScriptedBroker()
+
+        def make_client() -> ScriptedBroker:
+            threads.append(threading.get_ident())
+            return scripted
+
+        monkeypatch.setattr(push_broker, "client", make_client)
+
+        GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"])
+
+        assert threads == [threading.get_ident()]
+        assert len(scripted.calls) == 1
+
+    def test_under_local_only_it_refuses_before_any_client_call_or_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("no subprocess may start")
+
+        monkeypatch.setattr(subprocess, "run", refuse)
+        with patch("devbench.github.git_ops.RUNTIME_CONFIG") as mock_cfg:
+            mock_cfg.git_ops.local_only = True
+            with pytest.raises(
+                RuntimeError, match=r"mirror_checkpoints is not available when git_ops\.local_only is true"
+            ):
+                GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"])
+
+        assert recorded_broker.calls == []
+
+    def test_an_unknown_repository_is_refused_before_any_client_call_or_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("no subprocess may start")
+
+        monkeypatch.setattr(subprocess, "run", refuse)
+
+        with pytest.raises(ValueError, match="is not allowed"):
+            GitOpsService().mirror_checkpoints("example-org/unknown-repo", tmp_path, ["A"])
+
+        assert recorded_broker.calls == []
+
+    @pytest.mark.parametrize("unit_id", INVALID_MIRROR_IDS)
+    def test_an_invalid_id_is_refused_with_the_exact_text_before_any_client_call_or_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_id: str
+    ) -> None:
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("no subprocess may start")
+
+        monkeypatch.setattr(subprocess, "run", refuse)
+
+        with pytest.raises(ValueError) as raised:
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, tmp_path, ["A", unit_id])
+
+        assert str(raised.value) == (
+            f"checkpoint unit id {unit_id!r} is not a valid ref component; expected ^[A-Za-z0-9][A-Za-z0-9-]*$"
+        )
+        assert recorded_broker.calls == []
+
+    def test_an_empty_list_is_refused_before_any_client_call(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="at least one unit id"):
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, tmp_path, [])
+
+        assert recorded_broker.calls == []
+
+    def test_a_path_that_is_no_configured_checkout_is_refused_without_a_client_call(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        """The broker names repositories, never paths."""
+        with pytest.raises(RuntimeError, match="is not a configured checkout"):
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, tmp_path, ["A"])
+
+        assert recorded_broker.calls == []
+
+    def test_the_checkout_of_another_repository_is_refused_without_a_client_call(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, tmp_path / "elsewhere")
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, "example-org/other-repo", repo)
+
+        with pytest.raises(
+            RuntimeError, match=r"is the checkout of example-org/other-repo, not of example-org/git-repo"
+        ):
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"])
+
+        assert recorded_broker.calls == []
+
+    def test_a_missing_ref_for_the_first_id_is_refused_naming_the_id(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+
+        with pytest.raises(RuntimeError, match=r"no checkpoint ref for 'NOPE'"):
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["NOPE", "A"])
+
+        assert recorded_broker.calls == []
+
+    def test_a_broker_that_does_not_answer_in_time_is_abandoned_with_the_exact_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-22 deadline: ``timeout=0`` and a client blocked on an event; no real wait."""
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        broker = _BlockingBroker()
+        monkeypatch.setattr(push_broker, "client", lambda: broker)
+
+        try:
+            with pytest.raises(RuntimeError) as raised:
+                GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"], timeout=0)
+            assert str(raised.value) == (
+                "checkpoint mirror did not finish within 0 s; the broker may still complete the push"
+            )
+            assert broker.entered.wait(timeout=30)
+        finally:
+            broker.release.set()
+            if broker.worker is not None:
+                broker.worker.join(timeout=30)
+
+        assert broker.worker is not None
+        assert not broker.worker.is_alive()
+
+    def test_the_worker_is_a_daemon_thread_joined_once_with_exactly_the_timeout(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"], timeout=7)
+
+        (worker,) = _RecordingThread.instances
+        assert worker.daemon is True
+        assert worker.joins == [7]
+
+    def test_the_default_timeout_is_the_named_constant(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"])
+
+        (worker,) = _RecordingThread.instances
+        assert worker.joins == [CHECKPOINT_PUSH_TIMEOUT_SECONDS]
+        default = inspect.signature(GitOpsService.mirror_checkpoints).parameters["timeout"].default
+        assert default == CHECKPOINT_PUSH_TIMEOUT_SECONDS
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(RuntimeError("git push failed (exit 1): boom"), id="runtime-error"),
+            pytest.param(push_broker.BrokerUnavailableError("/run/x.sock", "refused"), id="broker-unavailable"),
+            pytest.param(push_broker.BrokerRefusedError("mirror_checkpoints", "not valid"), id="broker-refused"),
+            pytest.param(
+                SecretFindings([Finding("github-pat", "a.py", 3, None, "checkpoint")], "checkpoint"), id="findings"
+            ),
+            pytest.param(secret_scan.SecretScanUnavailable("no scanner"), id="scanner-unavailable"),
+            pytest.param(SecretScanError("untrusted result"), id="scanner-error"),
+        ],
+    )
+    def test_what_the_worker_raises_reaches_the_caller_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        repo, _, _ = _checkout_with_two_refs(tmp_path, monkeypatch)
+        monkeypatch.setattr(push_broker, "client", lambda: _FailingBroker(failure))
+
+        with pytest.raises(type(failure)) as raised:
+            GitOpsService().mirror_checkpoints(REMOTE_OPERATIONS_REPO, repo, ["A"])
+
+        assert raised.value is failure
+
+    def test_the_method_builds_no_refspec_and_no_forcing_option(self) -> None:
+        """AC-19: no ``+`` refspec, no ``--force``, ``-f``, ``--mirror``, ``--all``, ``--tags`` or ``--prune``."""
+        tree = ast.parse(textwrap.dedent(inspect.getsource(GitOpsService.mirror_checkpoints)))
+        function = tree.body[0]
+        assert isinstance(function, ast.FunctionDef)
+        body = function.body[1:] if ast.get_docstring(function) else function.body
+        constants = [
+            node.value
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ]
+
+        forbidden = {"--force", "-f", "--mirror", "--all", "--tags", "--prune"}
+        assert not forbidden & set(constants)
+        assert not [text for text in constants if text.startswith("+")]
 
 
 @pytest.mark.unit

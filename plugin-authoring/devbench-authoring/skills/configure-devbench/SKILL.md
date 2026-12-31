@@ -214,6 +214,9 @@ Ask the operator:
 >   push_after_commit  -- When true, git-ops pushes the branch after each commit in defer_pr mode, so only
 >                         the PR waits for git-ops-finalize. Set false to keep the branch local until
 >                         finalize. Resolves to false under local_only. [true/false, default: true]
+>   push_checkpoints   -- When true, snapshots of in-progress work (refs/devbench/checkpoint/<unit-id>) are mirrored to origin.
+>                         Checkpoint snapshots hold the whole working tree, including untracked files .gitignore does not exclude; on a public repo anyone can read them. Answer false if in-progress work must not be exposed.
+>                         Resolves to false under local_only. [true/false, default: true]
 >   auto_finalize      -- When true, orchestrate skill pushes the branch + opens PR automatically
 >                         once all work units are terminal. Requires defer_pr: true. [true/false, default: false]
 >   auto_merge         -- When true, orchestrate skill merges the PR once CI is green.
@@ -247,6 +250,8 @@ Validate incompatible combinations:
   > "[INVALID] local_only: true requires defer_pr: true. Re-enter."
 - `push_after_commit: true` (written explicitly) is incompatible with `local_only: true`. Reject with:
   > "[INVALID] push_after_commit: true is incompatible with local_only: true. Re-enter."
+- `push_checkpoints: true` (written explicitly) is incompatible with `local_only: true`. Reject with:
+  > "[INVALID] push_checkpoints: true is incompatible with local_only: true. Re-enter."
 
 ---
 
@@ -731,7 +736,7 @@ Report:
 >   repos:              <N repos configured>
 >   merge_strategy:     <value>
 >   use_bedrock:        <value>
->   git_ops:            single_branch=<value>, defer_pr=<value>, push_after_commit=<value>, auto_finalize=<value>, auto_merge=<value>
+>   git_ops:            single_branch=<value>, defer_pr=<value>, push_after_commit=<value>, auto_finalize=<value>, auto_merge=<value>, push_checkpoints=<value>
 >   task_factory:       enabled=<value>, auto_accept_proposals=<value>
 >   manifest_amendment: enabled=<value>
 >   backlog:            default_status_for_new_work_units=<value>

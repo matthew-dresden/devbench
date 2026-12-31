@@ -4,19 +4,21 @@ All methods validate the target repository against the allow-list before
 performing any operation.
 
 Nothing leaves the machine unscanned (spec 2 FR-9). :meth:`GitOpsService.scan_before_push`
-scans exactly what a push would upload, and :meth:`GitOpsService._push` is the only method that asks for
-an object-uploading push.
+scans exactly what a push would upload. Two methods ask the broker for an object-uploading push:
+:meth:`GitOpsService._push` (a branch, tag or lease push of one ref) and
+:meth:`GitOpsService.mirror_checkpoints` (the checkpoint refs of the unit ids it is given; the broker scans them).
 
 Every remote git and GitHub operation runs in the push broker (spec 2 FR-15), never in this process:
-:meth:`GitOpsService._push`, :meth:`GitOpsService._gh`, the remote reads and the checkpoint delete all call
-``push_broker.client()``, and :meth:`GitOpsService._git` refuses every remote git subcommand. The scan here
-is early feedback; the broker repeats it in its staging repository with its own verified gitleaks.
+:meth:`GitOpsService._push`, :meth:`GitOpsService._gh`, the remote reads, the checkpoint mirror and the checkpoint
+delete all call ``push_broker.client()``, and :meth:`GitOpsService._git` refuses every remote git subcommand. The scan
+here is early feedback; the broker repeats it in its staging repository with its own verified gitleaks.
 """
 
 import json
 import logging
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
@@ -43,12 +45,13 @@ from devbench.config import (
 from devbench.config_loader import get_configured_default_branch
 from devbench.constants import (
     BROKER_REMOTE_REFS_NAMESPACE,
+    CHECKPOINT_PUSH_TIMEOUT_SECONDS,
     RAW_RESPONSE_PREVIEW_CHARS,
     SECRET_FIX_FORBIDDEN_FILE_NAMES,
     SECRET_FIX_FORBIDDEN_PATH_PREFIX,
     SECRET_SUPPRESSION_MARKER,
 )
-from devbench.git_quarantine import CHECKPOINT_REF_PREFIX
+from devbench.git_quarantine import CHECKPOINT_REF_PREFIX, checkpoint_ref, find_checkpoint
 from devbench.log_setup import _resolve_log_file
 from devbench.utils.process import run_command
 from devbench.verification.commit_check import require_verified_tree
@@ -625,6 +628,83 @@ class GitOpsService:
         _require_valid_branch_name(branch)
         receipt = self.scan_before_push(repo, repo_path, branch)
         self._push(repo, "branch", branch, receipt)
+
+    def mirror_checkpoints(
+        self,
+        repo: str,
+        repo_path: Path,
+        unit_ids: Sequence[str],
+        *,
+        timeout: int = CHECKPOINT_PUSH_TIMEOUT_SECONDS,
+    ) -> None:
+        """Ask the broker to scan and mirror the checkpoint refs of *unit_ids* to the remote.
+
+        The caller has already written the refs with :func:`~devbench.git_quarantine.checkpoint_work_for`, so every
+        id points at the same snapshot. The steps, in this order: refuse under ``git_ops.local_only``, validate the
+        repo and every id, require that *repo_path* is the configured checkout of *repo*, read the snapshot of the
+        first id, then make one broker call under a deadline. The broker fetches the refs from its own checkout,
+        checks that each one holds the snapshot, scans it and pushes ``<snapshot>:<ref>`` for each id to the
+        checkpoint namespace and nowhere else. This method builds no refspec and runs no git push: a client-side push
+        would be a second way to the remote, which the broker exists to prevent.
+
+        *timeout* bounds the one broker call. It does not cover the snapshot, and when it runs out the broker may
+        still finish a push that this method has stopped waiting for; that push is harmless, because it is
+        idempotent.
+
+        Raises:
+            RuntimeError: Under ``local_only``; *repo_path* is not the checkout of *repo*; the first id has no ref;
+                the call outlasts *timeout*; or git or the broker fails.
+            ValueError: *repo* is not in the allow-list, no id is given, or an id is not a valid ref component.
+            BrokerError: The broker refused the request or could not be reached.
+            SecretFindings: The snapshot, or an unpushed commit below it, holds a secret; nothing was pushed.
+            SecretScanProblem: The scanner is unavailable or its result cannot be trusted; nothing was pushed.
+        """
+        self._refuse_if_local_only("mirror_checkpoints")
+        validate_repo(repo)
+        ids = list(unit_ids)
+        if not ids:
+            raise ValueError("mirror_checkpoints needs at least one unit id")
+        for unit_id in ids:
+            checkpoint_ref(unit_id)
+        owner = self._canonical_repo_for(repo_path)
+        if owner != repo:
+            raise RuntimeError(
+                f"{repo_path} is the checkout of {owner}, not of {repo}; the broker names repositories, never paths"
+            )
+        snapshot_sha = find_checkpoint(repo_path, ids[0])
+        if snapshot_sha is None:
+            raise RuntimeError(
+                f"no checkpoint ref for {ids[0]!r} in {repo_path}; take the snapshot before mirroring it"
+            )
+        client = push_broker.client()
+        self._call_within(timeout, lambda: client.mirror_checkpoints(repo, ids, snapshot_sha))
+
+    @staticmethod
+    def _call_within(timeout: int, call: Callable[[], None]) -> None:
+        """Run *call* in a daemon thread and wait at most *timeout* seconds for it.
+
+        An exception the call raises is raised again, unchanged, in the caller. When the call is still running after
+        *timeout* the caller gets a ``RuntimeError`` and the thread is abandoned. A daemon thread, and not an
+        executor, because an executor's threads are joined when the interpreter exits and would hold a stop handler
+        open for as long as the broker takes.
+        """
+        failures: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                call()
+            except BaseException as exc:
+                failures.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise RuntimeError(
+                f"checkpoint mirror did not finish within {timeout} s; the broker may still complete the push"
+            )
+        if failures:
+            raise failures[0]
 
     def commit_local(
         self,
@@ -1711,7 +1791,7 @@ class GitOpsService:
             raise secret_scan.SecretFindings(findings, secret_scan.SOURCE_STAGED)
 
     def _push(self, repo: str, kind: str, ref: str, receipt: ScanReceipt) -> None:
-        """Ask the broker to push *ref*: the only method that requests an object-uploading push.
+        """Ask the broker to push *ref*: one of two methods that request an upload (see :meth:`mirror_checkpoints`).
 
         The broker fetches *ref* from the checkout into its staging repository, requires it to equal the
         object *receipt* scanned (so nothing changes between the scan and the push), repeats the scan there

@@ -1911,12 +1911,14 @@ AGENT_SWEEP_MORE_TEMPLATE: str = "and {count} more GitHub credential findings re
 # proxy, its startup probe, the per-run temp directory and the canary that `start` runs before the SDK.
 # ---------------------------------------------------------------------------
 
-# The probe image: busybox 1.37.0 from the public mirror registry of AWS (no Docker Hub pull limit), pinned by the
-# digest of its OCI image index so that amd64 and arm64 both resolve it (about 2 MB per platform; it has `nc` with `-w`
-# and `-l -p`). Read on 2026-12-30 over HTTPS from the registry's manifest API with an anonymous token; the index of
-# the same tag on Docker Hub, read the same way, has the same sha256.
+# The probe image: the official busybox 1.37.0 from Docker Hub, pinned by the digest of its OCI image index so that
+# amd64 and arm64 both resolve it (about 2 MB per platform; it has `nc` with `-w` and `-l -p`). The daemon pulls it
+# without a registry login. Docker Hub allows 100 such pulls per six hours for each IPv4 address (IPv6 /64), and GitHub
+# states that this limit is not applied to its hosted runners for a public image. The same index digest is served by
+# the AWS public registry, which refused anonymous pulls on some hosted runners (its anonymous data quota is counted by
+# source address, and a hosted runner shares its address with other tenants), so that registry is not used.
 DOCKER_PROBE_IMAGE: str = (
-    "public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
+    "docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
 )
 
 # The cloud metadata address every cloud host answers on, and the seconds the probe's connect attempt may take. The

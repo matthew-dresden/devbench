@@ -105,7 +105,7 @@ class _Message:
 
 _PULL = _Message(
     "the probe image {image} could not be pulled: {reason}",
-    "Check that this machine can reach the image registry, or load the image into the daemon",
+    "Check that this machine can reach Docker Hub, and wait for its pull limit to reset if it refused the pull",
 )
 _CANARY = _Message(
     "a bind of a path outside the allowed roots was not refused", "This is a defect in devbench; report it"

@@ -886,12 +886,20 @@ six checks in this order and stops at the first failure:
 
 | Check | What it shows | If it fails |
 |---|---|---|
-| `image` | the probe image (a small `busybox`, pinned by digest) can be pulled | Check that this machine can reach the image registry, or load the image into the daemon |
+| `image` | the probe image (the official `busybox`, pinned by digest) can be pulled from Docker Hub | Check that this machine can reach Docker Hub, and wait for its pull limit to reset if it refused the pull |
 | `canary-bind` | the proxy refuses a bind of a path outside the allowed roots | This is a defect in devbench; report it |
 | `path-identity` | the daemon sees the workspace at the path devbench uses: a container reads back a marker file bound read-only | Use a daemon that shares that path (docker-in-docker in a devcontainer, or a share that mounts it at the same path), or set agent_docker.daemon_socket to such a daemon |
 | `metadata` | a container cannot connect to the cloud metadata address, and can connect to a loopback control | Add the DOCKER-USER rule for the metadata address ([Linux hosts in the cloud](#linux-hosts-in-the-cloud)) |
 | `environment` | no container carries a credential variable of the agent environment | Remove it from the image or from the daemon's default environment |
 | `buildkit` | a BuildKit step with host networking cannot reach the metadata address either, and the build runs (or the daemon refuses the host-network entitlement) | When the step reached the address: Add the OUTPUT rule for the metadata address ([Linux hosts in the cloud](#linux-hosts-in-the-cloud)). When the build could not run: Install docker buildx system-wide and check that a build works on this daemon |
+
+The `image` check pulls the probe image from Docker Hub without a registry login, each time `start` runs the probe.
+Docker Hub allows 100 such pulls per six hours for each IPv4 address (or IPv6 /64 block) and refuses the rest (the
+daemon prints `toomanyrequests` and "You have reached your pull rate limit"); the probe then fails with the daemon's
+message and Docker is off for agents in that run (see [No Docker](#no-docker)), so start again after the limit resets.
+A machine that shares its address with many people can reach the limit. Loading the image into the daemon from a file
+does not help, because the probe pulls by digest and a pull of an image that is already here still asks the registry.
+See [Docker's pull limits](https://docs.docker.com/docker-hub/usage/pulls/).
 
 A check that runs a container can also fail because the container cannot run. The fix is then: Check that the Docker
 daemon is running and can start a container from the probe image.

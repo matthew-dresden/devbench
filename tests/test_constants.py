@@ -1694,6 +1694,16 @@ class TestDockerAgentConstants:
         assert re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}", DOCKER_PROBE_IMAGE)
 
     @pytest.mark.unit
+    def test_the_probe_image_is_the_official_busybox_on_docker_hub(self) -> None:
+        """The host is the decision of the hosted-CI fix.
+
+        It is Docker Hub, not the AWS registry whose anonymous quota is shared.
+        """
+        from devbench.constants import DOCKER_PROBE_IMAGE
+
+        assert DOCKER_PROBE_IMAGE.startswith("docker.io/library/busybox@sha256:")
+
+    @pytest.mark.unit
     def test_the_probe_checks_are_named_in_the_order_the_probe_runs_them(self) -> None:
         from devbench.constants import DOCKER_PROBE_CHECKS
 

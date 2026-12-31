@@ -108,7 +108,10 @@ cannot start a container that reads a credential, the daemon sockets cannot be r
 cannot touch another's objects, the `docker` CLI reads no registry login, and the startup probe, a container that tries
 the metadata address and a two-service compose project behave as described. A contributor machine needs a Docker daemon
 that your user can reach, `docker` with the buildx and compose plugins installed system-wide, the requirements of
-[The sandbox proof](#the-sandbox-proof), and network access to one image, the probe image. The file fails, and never
+[The sandbox proof](#the-sandbox-proof), and network access to one image, the probe image. The daemon pulls that image
+from Docker Hub, and the file pulls it more than once per run, so Docker Hub's pull limit applies to it (see
+[What the probe checks](zero-to-ready.md#what-the-probe-checks)). GitHub states that Docker Hub's pull limit is not
+applied to its hosted runners for a public image; a self-hosted runner is subject to it. The file fails, and never
 skips, when one of these is missing, and the message names the fix. Run it with:
 
 ```bash

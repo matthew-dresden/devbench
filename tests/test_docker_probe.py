@@ -736,7 +736,7 @@ def script(rig: Rig, **changes: Any) -> None:
 
 CREDENTIAL_NAMES = [*AGENT_CREDENTIAL_ENV_VARS, "VSCODE_GIT_ASKPASS_MAIN"]
 
-IMAGE_FIX = "Check that this machine can reach the image registry, or load the image into the daemon"
+IMAGE_FIX = "Check that this machine can reach Docker Hub, and wait for its pull limit to reset if it refused the pull"
 CANARY_FIX = "This is a defect in devbench; report it"
 IDENTITY_FIX = (
     "Use a daemon that shares that path (docker-in-docker in a devcontainer, or a share that mounts it at the same "

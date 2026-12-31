@@ -238,6 +238,9 @@ class _FakeHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(text)))
         self.send_header("API-Version", FAKE_API_VERSION)
         self.send_header("Ostype", "linux")
+        # dockerd answers a request that asks for Connection: close with the same header. The proxy closes after one
+        # request, and a client that is not told so reuses the connection it is about to close and reads a reset.
+        self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(text)
@@ -638,7 +641,8 @@ class TestAnAgentReachesDockerOnlyThroughTheProxy:
             world,
             "login.sh",
             'printf \'CONFIG %s\\n\' "$(cat "$HOME/.docker/config.json" 2>/dev/null | wc -c)"\n'
-            f'docker pull {PULLED_IMAGE} >"$TMPDIR/pull.log" 2>&1; printf \'PULL %s\\n\' "$?"\n',
+            f'docker pull {PULLED_IMAGE} >"$TMPDIR/pull.log" 2>&1; printf \'PULL %s\\n\' "$?"\n'
+            'tail -n 3 "$TMPDIR/pull.log"\n',
         )
         with contextlib.ExitStack() as stack:
             fake_socket = state / f"fake-{secrets.token_hex(SESSION_ID_BYTES)}.sock"
@@ -657,7 +661,8 @@ class TestAnAgentReachesDockerOnlyThroughTheProxy:
             for seen in fake.seen
             if seen.method == "POST" and seen.path.partition("?")[0].endswith("/images/create")
         ]
-        assert pulls, "the pull did not reach the daemon"
+        requests = [(request.method, request.path.partition("?")[0]) for request in fake.seen]
+        assert pulls, f"the pull did not reach the daemon: lines={lines} requests={requests}"
         assert lines["CONFIG"] == ["0"], "the sandbox read the planted configuration file"
         logins = [base64.urlsafe_b64decode(login) for seen in fake.seen for login in seen.registry_logins]
         assert logins and all(json.loads(login) == {} for login in logins), "a pull carried a registry login"

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -12,6 +14,32 @@ import pytest
 SCRIPT_PATH = (
     Path(__file__).parent.parent.parent / "plugin" / "devbench-orchestrate" / "scripts" / "guard-work-unit-write.sh"
 )
+
+# Bash 4 constructs that stock macOS Bash (3.2) does not have.
+BASH_4_CONSTRUCTS = (
+    r"declare\s+-A",
+    r"\bmapfile\b",
+    r"\breadarray\b",
+    r"\$\{[^}]*,,[^}]*\}",
+    r"\$\{[^}]*\^\^[^}]*\}",
+    r"&>>",
+    r"\[\[\s+-v\s",
+    r"\|&",
+    r"\blocal\s+-n\b",
+    r"\bcoproc\b",
+)
+HEADER_FRAGMENTS = {
+    "the scope": (
+        "the work-unit tree, for an absolute target, is that workspace's own <root>/backlog/ directory and nothing else"
+    ),
+    "the legacy match": (
+        "When DEVBENCH_WORKSPACE_ROOT is unset, empty or only slashes, the hook cannot know the workspace, "
+        "so it matches any path component named backlog, as it always did"
+    ),
+    "the normalisation and its limits": (
+        "without python3 the path is matched as given. Symlinks in the target are not resolved"
+    ),
+}
 
 
 def _run_hook(
@@ -378,3 +406,262 @@ class TestGuardWorkUnitWriteOrchestratorBypass:
         result = _run_hook(payload, extra_env={"DEVBENCH_AGENT_ROLE": "rogue-agent-007"})
         assert result.returncode == 2
         assert "guard-work-unit-write" in result.stderr
+
+
+@pytest.mark.unit
+class TestGuardWorkUnitWriteWorkspaceAnchoring:
+    """With DEVBENCH_WORKSPACE_ROOT naming a workspace, for an absolute path only its backlog/ tree is work-unit space.
+
+    A target repository checked out inside the workspace is not work-unit space, even when a
+    directory on its path is named ``backlog`` (including the workspace root itself).
+    """
+
+    @pytest.fixture(params=["ws", "backlog"])
+    def workspace(self, request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+        """A synthetic workspace; one variant has a root directory literally named backlog."""
+        root = tmp_path / request.param
+        (root / "backlog" / "config").mkdir(parents=True)
+        (root / "checkout" / "docs").mkdir(parents=True)
+        return root
+
+    @staticmethod
+    def _run(root: Path | str | None, path: str, **extra: str) -> subprocess.CompletedProcess:
+        """Run the hook; a root of None leaves DEVBENCH_WORKSPACE_ROOT unset."""
+        env = {"DEVBENCH_AGENT_ROLE": "", "DEVBENCH_ALLOW_BACKLOG_EDIT": ""}
+        if root is not None:
+            env["DEVBENCH_WORKSPACE_ROOT"] = str(root)
+        env.update(extra)
+        return _run_hook(_make_write_payload(path), extra_env=env)
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            "checkout/docs/guide.md",
+            "checkout/README.md",
+            "checkout/backlog/notes.md",
+            "checkout/BACKLOG.md",
+            "checkout/docs/nested/deeper/page.md",
+        ],
+    )
+    def test_repo_markdown_outside_the_backlog_tree_is_allowed(self, workspace: Path, relative: str) -> None:
+        result = self._run(workspace, str(workspace / relative))
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            "backlog/E1/E1-F1/E1-F1-S1/E1-F1-S1-T1.md",
+            "backlog/E1.md",
+            "backlog/nested/deep/path/unit.md",
+        ],
+    )
+    def test_work_unit_files_in_the_workspace_backlog_tree_are_blocked(self, workspace: Path, relative: str) -> None:
+        result = self._run(workspace, str(workspace / relative))
+        assert result.returncode == 2
+        assert "guard-work-unit-write" in result.stderr
+
+    @pytest.mark.parametrize("relative", ["BACKLOG.md", "backlog/BACKLOG.md", "backlog/E1/BACKLOG.md"])
+    def test_workspace_backlog_index_is_blocked(self, workspace: Path, relative: str) -> None:
+        result = self._run(workspace, str(workspace / relative))
+        assert result.returncode == 2
+        assert "guard-backlog" in result.stderr
+
+    def test_workspace_backlog_index_override_still_works(self, workspace: Path) -> None:
+        result = self._run(workspace, str(workspace / "BACKLOG.md"), DEVBENCH_ALLOW_BACKLOG_EDIT="1")
+        assert result.returncode == 0
+
+    def test_config_files_in_the_workspace_are_allowed(self, workspace: Path) -> None:
+        result = self._run(workspace, str(workspace / "backlog" / "config" / "AGENT-INSTRUCTIONS.md"))
+        assert result.returncode == 0
+
+    @pytest.mark.parametrize(
+        "spelling", ["{ws}/backlog/notes.json", "backlog/notes.json"], ids=["absolute", "relative"]
+    )
+    def test_only_markdown_files_under_the_backlog_tree_are_work_units(self, workspace: Path, spelling: str) -> None:
+        result = self._run(workspace, spelling.format(ws=workspace))
+        assert result.returncode == 0, result.stderr
+
+    def test_trailing_slash_on_the_root_is_ignored(self, workspace: Path) -> None:
+        root = f"{workspace}/"
+        assert self._run(root, str(workspace / "checkout" / "docs" / "guide.md")).returncode == 0
+        assert self._run(root, str(workspace / "backlog" / "E1.md")).returncode == 2
+
+    def test_workspace_reached_through_a_symlink_is_still_recognised(self, workspace: Path) -> None:
+        link = workspace.parent / "link-to-workspace"
+        link.symlink_to(workspace, target_is_directory=True)
+        assert self._run(link, str(workspace / "backlog" / "E1.md")).returncode == 2
+        assert self._run(link, str(workspace / "checkout" / "docs" / "guide.md")).returncode == 0
+
+    def test_orchestrator_role_may_edit_anchored_work_unit_files(self, workspace: Path) -> None:
+        result = self._run(workspace, str(workspace / "backlog" / "E1.md"), DEVBENCH_AGENT_ROLE="orchestrator")
+        assert result.returncode == 0
+
+    def test_content_rules_still_apply_to_anchored_work_unit_files(self, workspace: Path) -> None:
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(workspace / "backlog" / "E1.md"), "content": f"a{chr(0x2014)}b\n"},
+        }
+        env = {"DEVBENCH_WORKSPACE_ROOT": str(workspace), "DEVBENCH_AGENT_ROLE": "orchestrator"}
+        result = _run_hook(payload, extra_env=env)
+        assert result.returncode == 2
+        assert "rule 10" in result.stderr
+
+    def test_without_a_workspace_root_any_backlog_component_still_matches(self, tmp_path: Path) -> None:
+        """Fallback: with no workspace known, the legacy path-component match is unchanged."""
+        env = {"DEVBENCH_AGENT_ROLE": ""}
+        result = _run_hook(_make_write_payload(str(tmp_path / "backlog" / "checkout" / "docs" / "guide.md")), env)
+        assert result.returncode == 2
+        assert "guard-work-unit-write" in result.stderr
+
+    @pytest.mark.parametrize("root", [None, "", "/"], ids=["unset", "empty", "filesystem-root"])
+    @pytest.mark.parametrize(
+        ("relative", "code", "marker"),
+        [
+            ("backlog/checkout/docs/guide.md", 2, "guard-work-unit-write"),
+            ("backlog/../checkout/docs/guide.md", 2, "guard-work-unit-write"),
+            ("checkout/BACKLOG.md", 2, "guard-backlog"),
+            ("checkout/backlog/config/AGENT-INSTRUCTIONS.md", 0, ""),
+            ("checkout/docs/guide.md", 0, ""),
+        ],
+    )
+    def test_an_unset_empty_or_filesystem_root_keeps_the_legacy_match(
+        self, tmp_path: Path, root: str | None, relative: str, code: int, marker: str
+    ) -> None:
+        result = self._run(root, f"{tmp_path}/{relative}")
+        assert result.returncode == code, result.stderr
+        assert marker in result.stderr
+
+    @pytest.mark.parametrize("root", ["//", "///", "////"], ids=["two-slashes", "three-slashes", "four-slashes"])
+    def test_a_root_made_only_of_slashes_keeps_the_legacy_match(self, tmp_path: Path, root: str) -> None:
+        result = self._run(root, f"{tmp_path}/backlog/checkout/docs/guide.md")
+        assert result.returncode == 2
+        assert "guard-work-unit-write" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("spelling", "marker"),
+        [
+            ("{ws}/checkout/../backlog/E1.md", "guard-work-unit-write"),
+            ("{ws}//backlog/E1.md", "guard-work-unit-write"),
+            ("{ws}/./backlog/E1.md", "guard-work-unit-write"),
+            ("/{ws}/backlog/E1.md", "guard-work-unit-write"),
+            ("./backlog/E1.md", "guard-work-unit-write"),
+            ("{ws}/backlog/config/../E1.md", "guard-work-unit-write"),
+            ("{ws}/checkout/../BACKLOG.md", "guard-backlog"),
+        ],
+        ids=["dotdot", "double-slash", "dot", "leading-double-slash", "relative-dot", "config-dotdot", "index-dotdot"],
+    )
+    def test_a_spelling_that_lands_in_the_workspace_backlog_tree_is_still_blocked(
+        self, workspace: Path, spelling: str, marker: str
+    ) -> None:
+        result = self._run(workspace, spelling.format(ws=workspace))
+        assert result.returncode == 2
+        assert marker in result.stderr
+
+    @pytest.mark.parametrize(
+        "spelling",
+        ["{ws}/backlog/../checkout/docs/guide.md", "{ws}/checkout/../backlog/config/AGENT-INSTRUCTIONS.md"],
+        ids=["leaves-the-tree", "config-file"],
+    )
+    def test_a_spelling_is_judged_by_where_it_lands(self, workspace: Path, spelling: str) -> None:
+        result = self._run(workspace, spelling.format(ws=workspace))
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize("suffix", ["", "/", "//"])
+    def test_a_root_that_cannot_be_resolved_keeps_only_its_logical_form(self, tmp_path: Path, suffix: str) -> None:
+        root = tmp_path / "absent"
+        blocked = self._run(f"{root}{suffix}", str(root / "backlog" / "E1.md"))
+        index = self._run(f"{root}{suffix}", str(root / "BACKLOG.md"))
+        allowed = self._run(f"{root}{suffix}", str(root / "checkout" / "docs" / "guide.md"))
+        assert (blocked.returncode, index.returncode, allowed.returncode) == (2, 2, 0), allowed.stderr
+        assert "guard-backlog" in index.stderr
+
+    def test_a_symlinked_root_is_recognised_for_a_path_spelled_through_the_link(self, workspace: Path) -> None:
+        link = workspace.parent / "link-to-workspace"
+        link.symlink_to(workspace, target_is_directory=True)
+        assert self._run(link, str(link / "backlog" / "E1.md")).returncode == 2
+        assert self._run(link, str(link / "checkout" / "docs" / "guide.md")).returncode == 0
+
+    def test_the_characters_of_the_root_are_literal(self, tmp_path: Path) -> None:
+        root = tmp_path / "ws [a]"
+        (root / "backlog").mkdir(parents=True)
+        assert self._run(root, str(root / "backlog" / "E1.md")).returncode == 2
+        assert self._run(root, str(tmp_path / "ws a" / "backlog" / "E1.md")).returncode == 0
+
+    @pytest.mark.parametrize(
+        ("path", "code", "marker"),
+        [
+            ("backlog/E1.md", 2, "guard-work-unit-write"),
+            ("BACKLOG.md", 2, "guard-backlog"),
+            ("backlog/config/AGENT-INSTRUCTIONS.md", 0, ""),
+        ],
+    )
+    def test_a_relative_path_is_judged_by_its_own_prefix_whatever_the_root(
+        self, workspace: Path, path: str, code: int, marker: str
+    ) -> None:
+        result = self._run(workspace, path)
+        assert result.returncode == code, result.stderr
+        assert marker in result.stderr
+
+    def test_rule_11_still_applies_to_an_anchored_work_unit_write(self, workspace: Path) -> None:
+        (workspace / "backlog" / "config" / "devbench.yaml").write_text(
+            "repos:\n  org/examplepm:\n    checkout_directory: examplepm\n"
+        )
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": str(workspace / "backlog" / "E1.md"),
+                "content": "## Changes Manifest\n| `examplepm/src/foo.py` | add feature |\n",
+            },
+        }
+        env = {"DEVBENCH_WORKSPACE_ROOT": str(workspace), "DEVBENCH_AGENT_ROLE": "orchestrator"}
+        result = _run_hook(payload, extra_env=env)
+        assert result.returncode == 2
+        assert "rule 11" in result.stderr
+        assert "blocked write to work unit file" not in result.stderr
+
+    def test_the_messages_name_the_path_as_given(self, workspace: Path) -> None:
+        spelling = f"{workspace}/checkout/../backlog/E1.md"
+        blocked = self._run(workspace, spelling)
+        assert blocked.returncode == 2
+        assert f"blocked write to work unit file: {spelling}\n" in blocked.stderr
+        index = f"{workspace}/checkout/../BACKLOG.md"
+        allowed = self._run(workspace, index, DEVBENCH_ALLOW_BACKLOG_EDIT="1")
+        assert allowed.returncode == 0
+        assert f"ALLOWED via DEVBENCH_ALLOW_BACKLOG_EDIT=1: {index}\n" in allowed.stderr
+        payload = {"tool_name": "Write", "tool_input": {"file_path": spelling, "content": f"a{chr(0x2014)}b\n"}}
+        env = {"DEVBENCH_WORKSPACE_ROOT": str(workspace), "DEVBENCH_AGENT_ROLE": "orchestrator"}
+        ruled = _run_hook(payload, extra_env=env)
+        assert ruled.returncode == 2
+        assert f"in proposed content for {spelling}\n" in ruled.stderr
+
+    def test_the_backlog_edit_override_does_not_reach_a_work_unit(self, workspace: Path) -> None:
+        result = self._run(workspace, str(workspace / "backlog" / "E1.md"), DEVBENCH_ALLOW_BACKLOG_EDIT="1")
+        assert result.returncode == 2
+        assert "guard-work-unit-write" in result.stderr
+
+    def test_a_config_folder_nested_in_the_workspace_backlog_tree_is_not_the_config_folder(
+        self, workspace: Path
+    ) -> None:
+        result = self._run(workspace, str(workspace / "backlog" / "nested" / "backlog" / "config" / "E1.md"))
+        assert result.returncode == 2
+        assert "guard-work-unit-write" in result.stderr
+
+
+@pytest.mark.unit
+class TestGuardWorkUnitWriteScriptShape:
+    """The script stays parseable, is free of ten bash 4 constructs and states the scope it enforces in its header."""
+
+    def test_the_script_parses(self) -> None:
+        result = subprocess.run(["bash", "-n", str(SCRIPT_PATH)], capture_output=True, text=True, check=False)
+        assert (result.returncode, result.stderr) == (0, "")
+
+    @pytest.mark.parametrize("construct", BASH_4_CONSTRUCTS)
+    def test_the_script_holds_no_construct_that_bash_3_2_lacks(self, construct: str) -> None:
+        assert re.search(construct, SCRIPT_PATH.read_text(encoding="utf-8")) is None
+
+    @pytest.mark.parametrize("fragment", HEADER_FRAGMENTS.values(), ids=HEADER_FRAGMENTS.keys())
+    def test_the_header_states_the_scope_the_legacy_match_and_the_normalisation_limits(self, fragment: str) -> None:
+        lines = SCRIPT_PATH.read_text(encoding="utf-8").splitlines()[1:]
+        comment_lines = itertools.takewhile(lambda line: line.startswith("#"), lines)
+        header = " ".join(line.removeprefix("#").strip() for line in comment_lines)
+        assert fragment in header

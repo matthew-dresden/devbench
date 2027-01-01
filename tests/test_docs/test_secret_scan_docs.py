@@ -33,6 +33,9 @@ SKIPPED_DIRECTORY_NAMES = {"__pycache__", ".git", ".venv", "node_modules"}
 # The docs name git's hooks-path setting to explain why repo hooks are not the guarantee. The tree guard in
 # tests/unit/test_no_hardcoded_git_identity.py refuses that spelling anywhere under tests/, so it is built here.
 HOOKS_PATH_SETTING = "core" + "." + "hooksPath"
+# The page names the author option of git commit. The same tree guard flags a line of this file that spells that option
+# whole, so it is built here.
+AUTHOR_OPTION = "--" + "author"
 # The one place the operator rules file's required form is stated; every other doc links here instead.
 OPERATOR_RULES_HEADING = "### What a repository cannot change"
 OPERATOR_RULES_ANCHOR = "what-a-repository-cannot-change"
@@ -382,6 +385,41 @@ class TestGitOpsModesDoc:
         assert "backlog/config/gitleaks.toml" in section
         assert f"(#{OPERATOR_RULES_ANCHOR})" in section
         assert "useDefault" not in section
+
+    def test_the_redaction_heading_occurs_once(self) -> None:
+        assert self.TEXT.splitlines().count("### Redaction") == 1
+
+    @pytest.mark.parametrize(
+        "sentence",
+        [
+            pytest.param(
+                "The git wrapper writes none of these values to a log record at any level, DEBUG included.",
+                id="none-of-these-values-reaches-a-record",
+            ),
+            pytest.param(
+                "It logs the text that a git command printed only for `rev-parse`, `rev-list` and `status`, "
+                "which print object ids, branch names and paths, and only the length of what every other "
+                "command printed, so the commit messages that the scan reads and the staged diffs that the "
+                "check for forbidden suppressions reads are not logged.",
+                id="text-for-three-commands-and-lengths-for-the-rest",
+            ),
+            pytest.param(
+                f"It logs the value of `-m`, `--message`, `{AUTHOR_OPTION}` and `--trailer` as its length too, and "
+                "names it the same way in the error text of a failed command.",
+                id="the-message-values-are-lengths",
+            ),
+            pytest.param(
+                "Git's own error text is not filtered: when a git command fails, its standard error is kept "
+                "in the error text and in the reason that some warnings show, so text that a hook or a "
+                "filter of the repository printed can reach a log there.",
+                id="gits-own-error-text-is-not-filtered",
+            ),
+        ],
+    )
+    def test_the_redaction_section_says_what_the_git_wrapper_logs(self, sentence: str) -> None:
+        section = _section(self.TEXT, "### Redaction")
+
+        assert sentence in " ".join(section.split())
 
 
 @pytest.mark.unit

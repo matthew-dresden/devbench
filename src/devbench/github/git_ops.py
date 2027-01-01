@@ -85,6 +85,18 @@ _EXCLUDABLE_OBJECT_TYPES: frozenset[str] = frozenset({"commit", "tag"})
 _LOG_FIELD_SEPARATOR = "\x1f"
 _LOG_RECORD_SEPARATOR = "\x1e"
 
+#: Git subcommands whose output ``GitOpsService._git`` may write to a log. They print object ids, branch names and
+#: paths, and none of them runs a commit, checkout, merge or rebase hook. Of every other subcommand only the length of
+#: each output stream is logged, so what a command prints (a commit message, a diff, the text of a hook) is not in the
+#: ``git exit=`` record, and a subcommand that nobody classified is withheld too.
+_GIT_SUBCOMMANDS_WITH_LOGGED_OUTPUT: frozenset[str] = frozenset({"rev-parse", "rev-list", "status"})
+
+#: The options of a git command whose value is text a person wrote. The argument record and the failure text show the
+#: length of that value, whether it is the next element (``-m <text>``) or part of the same one (``-m<text>``,
+#: ``--message=<text>``).
+_GIT_FREE_TEXT_OPTIONS: frozenset[str] = frozenset({"-m", "--message", "--author", "--trailer"})
+_GIT_FREE_TEXT_ATTACHED_RE = re.compile(r"(-m|--message=|--author=|--trailer=)(.+)", re.DOTALL)
+
 _gate_logger = logging.getLogger(__name__)
 
 
@@ -122,6 +134,32 @@ def _extract_distinct_task_ids(log_text: str) -> list[str]:
             seen.add(task_id)
             distinct.append(task_id)
     return distinct
+
+
+def _git_argv_for_log(argv: Sequence[str]) -> list[str]:
+    """Return *argv* with the value of each free-text option replaced by its length, ``<N chars>``.
+
+    The options are those of :data:`_GIT_FREE_TEXT_OPTIONS`. Options joined in one element (``-am``) are not read.
+    """
+    shown: list[str] = []
+    value_follows = False
+    for element in argv:
+        if value_follows:
+            shown.append(f"<{len(element)} chars>")
+            value_follows = False
+        elif element in _GIT_FREE_TEXT_OPTIONS:
+            shown.append(element)
+            value_follows = True
+        elif attached := _GIT_FREE_TEXT_ATTACHED_RE.fullmatch(element):
+            shown.append(f"{attached[1]}<{len(attached[2])} chars>")
+        else:
+            shown.append(element)
+    return shown
+
+
+def _git_stream_for_log(text: str, *, shown: bool) -> str:
+    """Return one output stream as ``_git`` logs it: its first characters up to the preview limit, or its length."""
+    return repr(text[:RAW_RESPONSE_PREVIEW_CHARS]) if shown else f"<{len(text)} chars>"
 
 
 @dataclass(frozen=True)
@@ -2170,6 +2208,14 @@ class GitOpsService:
         applies. Every command here is local, so none needs a token and each runs with the process environment
         unchanged.
 
+        Each command that runs writes two DEBUG records. ``git cmd=`` shows the argument list with the value of ``-m``,
+        ``--message``, ``--author`` and ``--trailer``, in the separate and the attached form, replaced by its length.
+        ``git exit=`` shows the exit code and, for the subcommands of :data:`_GIT_SUBCOMMANDS_WITH_LOGGED_OUTPUT`, the
+        first ``RAW_RESPONSE_PREVIEW_CHARS`` characters of each stream; for every other subcommand it shows only the
+        length of each stream, because what they print can be a commit message, a diff or the text of a hook. The
+        ``RuntimeError`` of a failed command names the argument list the same way and keeps git's standard error,
+        which callers show as git's reason.
+
         Raises:
             RuntimeError: For a remote subcommand, or a non-zero git exit.
         """
@@ -2189,21 +2235,25 @@ class GitOpsService:
             self._delete_remote_checkpoint(cwd, args[3], timeout=timeout)
             return 0, "", ""
         cmd = ["git"] + args
-        self.logger.debug("git cmd=%r cwd=%s", cmd, cwd)
+        cmd_for_log = _git_argv_for_log(cmd)
+        self.logger.debug("git cmd=%r cwd=%s", cmd_for_log, cwd)
         extra: dict[str, Any] = {}
         if timeout is not None:
             extra["timeout"] = timeout
         if input_text is not None:
             extra["input_text"] = input_text
         rc, stdout, stderr = run_command(cmd, cwd=cwd, **extra)
+        logs_text = subcommand in _GIT_SUBCOMMANDS_WITH_LOGGED_OUTPUT
         self.logger.debug(
-            "git exit=%d stdout=%r stderr=%r",
+            "git exit=%d stdout=%s stderr=%s",
             rc,
-            stdout[:RAW_RESPONSE_PREVIEW_CHARS] if stdout else "",
-            stderr[:RAW_RESPONSE_PREVIEW_CHARS] if stderr else "",
+            _git_stream_for_log(stdout, shown=logs_text),
+            _git_stream_for_log(stderr, shown=logs_text),
         )
         if rc != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed (exit {rc}): {stderr.strip()}")
+            # run_command repeats the whole command line in the text of a command that ran out of time
+            reason = stderr.strip().replace(" ".join(cmd), " ".join(cmd_for_log))
+            raise RuntimeError(f"{' '.join(cmd_for_log)} failed (exit {rc}): {reason}")
         return rc, stdout, stderr
 
     def _gh(

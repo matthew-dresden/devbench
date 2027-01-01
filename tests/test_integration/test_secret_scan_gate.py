@@ -32,7 +32,7 @@ from test_integration.conftest import (
     write_fake_scanner,
 )
 
-from devbench import push_broker, secret_scan
+from devbench import log_setup, push_broker, secret_scan
 from devbench.constants import GITLEAKS_VERSION
 from devbench.github import git_ops
 from devbench.github.git_ops import GitOpsService
@@ -243,6 +243,69 @@ class TestMessagesAreScanned:
 
 
 @pytest.mark.integration
+class TestNoSecretReachesARecordAtDebug:
+    """A secret in a commit message, or on a removed line of a staged fix, reaches no record at an explicit DEBUG."""
+
+    def test_a_token_in_a_commit_message_reaches_no_record_at_debug(
+        self,
+        bare_origin: BareOrigin,
+        pinned_scanner: Path,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        # setup_logging replaces the handlers of the root logger, caplog's among them, so the capture handler is put
+        # back after it: one scan is read through the log records, the log file and standard error.
+        log_file = tmp_path / "orchestrator.log"
+        monkeypatch.setenv("DEVBENCH_LOG_FILE", str(log_file))
+        monkeypatch.setenv("DEVBENCH_LOG_LEVEL", "DEBUG")
+        assert log_setup.setup_logging() == log_file
+        logging.getLogger().addHandler(caplog.handler)
+        caplog.set_level(logging.DEBUG)
+        token = fake_token()
+        _branch(bare_origin)
+        leak = commit_file(bare_origin.clone, "ok.txt", "clean content\n", f"use the credential {token}")
+
+        with pytest.raises(SecretFindings) as raised:
+            GitOpsService().scan_before_push(ALLOWED_REPO, bare_origin.clone, "feature/x")
+
+        (finding,) = raised.value.findings
+        assert finding.commit == leak
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        standard_error = capsys.readouterr().err
+        for channel in (caplog.text, log_file.read_text(encoding="utf-8"), standard_error):
+            assert "git cmd=" in channel
+            assert "git exit=" in channel
+        assert_secret_absent(
+            token,
+            caplog,
+            "",
+            str(raised.value),
+            standard_error + repr(raised.value.findings),
+            None,
+            log_files=[log_file],
+        )
+
+    def test_a_token_on_a_removed_line_of_a_staged_fix_reaches_no_record_at_debug(
+        self, bare_origin: BareOrigin, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        token = fake_token()
+        _branch(bare_origin)
+        clone = bare_origin.clone
+        commit_file(clone, "leak.txt", f"key = {token}\n", "add a credential")
+        (clone / "leak.txt").write_text("key = removed\n", encoding="utf-8")
+        git(clone, "add", "leak.txt")
+
+        assert GitOpsService().staged_secret_suppressions(clone) == []
+
+        assert any("-U0" in message for message in caplog.messages if message.startswith("git cmd="))
+        assert_secret_absent(token, caplog, "", "", "", None)
+
+
+@pytest.mark.integration
 class TestCleanContentIsPushed:
     """Positive controls: the gate lets clean content through and the push really lands."""
 
@@ -437,6 +500,23 @@ class TestRedactionHelper:
 
         with pytest.raises(AssertionError, match="a log record"):
             self._call(caplog)
+
+    def test_fails_when_the_secret_is_in_a_log_file(self, caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+        log_file = tmp_path / "run.log"
+        log_file.write_text(f"git exit=0 stdout={self.LEAKY!r}\n", encoding="utf-8")
+
+        with pytest.raises(AssertionError, match="the secret value reached a log file"):
+            assert_secret_absent(self.TOKEN, caplog, "", "", "", None, log_files=[log_file])
+
+    def test_passes_when_a_log_file_is_clean(self, caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+        log_file = tmp_path / "run.log"
+        log_file.write_text("git exit=0 stdout=<13 chars> stderr=<0 chars>\n", encoding="utf-8")
+
+        assert_secret_absent(self.TOKEN, caplog, "", "", "", None, log_files=[log_file])
+
+    def test_a_log_file_that_does_not_exist_is_an_error(self, caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            assert_secret_absent(self.TOKEN, caplog, "", "", "", None, log_files=[tmp_path / "absent.log"])
 
     def test_fails_when_the_secret_is_in_a_findings_file(
         self, caplog: pytest.LogCaptureFixture, tmp_path: Path

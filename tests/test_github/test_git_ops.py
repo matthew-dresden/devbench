@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import inspect
 import json
 import logging
+import re
 import subprocess
 import textwrap
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -31,7 +33,13 @@ from test_integration.conftest import (
 from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
 from devbench import git_quarantine, push_broker, secret_scan
-from devbench.constants import CHECKPOINT_PUSH_TIMEOUT_SECONDS, DEFAULT_COMMAND_TIMEOUT
+from devbench.constants import (
+    CHECKPOINT_PUSH_TIMEOUT_SECONDS,
+    DEFAULT_COMMAND_TIMEOUT,
+    GIT_FAILURE_REASON_MARKER_PATTERN,
+    GIT_TIMEOUT_REASON_PATTERN,
+    RAW_RESPONSE_PREVIEW_CHARS,
+)
 from devbench.git_quarantine import checkpoint_work_for
 from devbench.github import git_ops as git_ops_module
 from devbench.github.git_ops import CIResult, ConflictingPRError, GitOpsService, ScanReceipt
@@ -1224,20 +1232,6 @@ class TestGitHelper:
         assert "env" not in mock_run.call_args.kwargs
         assert mock_run.call_args.args[0] == ["git", "status"]
 
-    def test_git_debug_log_never_contains_the_command_output_beyond_the_preview_limit(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from devbench.constants import RAW_RESPONSE_PREVIEW_CHARS
-
-        judge = GitOpsService()
-        caplog.set_level(logging.DEBUG, logger="devbench.git_ops")
-        with patch(
-            "devbench.github.git_ops.run_command", return_value=(0, "x" * (RAW_RESPONSE_PREVIEW_CHARS + 50), "")
-        ):
-            judge._git(["status"], tmp_path)
-
-        assert "x" * (RAW_RESPONSE_PREVIEW_CHARS + 1) not in caplog.text
-
     def test_git_local_add_and_commit_succeed_without_any_token(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1274,6 +1268,308 @@ class TestGitHelper:
             check=True,
         )
         assert "add file" in log.stdout
+
+
+#: The subcommands whose output text the wrapper may log, each with the literal options that were reviewed for it.
+TEXT_SUBCOMMAND_OPTIONS: dict[str, frozenset[str]] = {
+    "rev-parse": frozenset({"--abbrev-ref", "--verify", "--git-path"}),
+    "rev-list": frozenset({"--boundary", "--parents", "--stdin"}),
+    "status": frozenset({"--porcelain"}),
+}
+#: The other first words of the call sites: the wrapper logs only the length of their output.
+LENGTH_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"add", "cat-file", "checkout", "commit", "diff", "log", "merge", "rebase", "reset", "stash", "tag"}
+)
+#: Synthetic texts standing for a commit message (41 characters), the two output streams of a command (13 and 20
+#: characters, the second with one character outside ASCII, so that its length in characters is not its length in
+#: bytes) and the text a hook prints.
+MESSAGE_CANARY = "MESSAGE-CANARY-0123456789-0123456789-ABCD"
+STDOUT_CANARY = "STDOUT-CANARY"
+STDERR_CANARY = "STDERR-CANARY-L\u00d6NGER"
+HOOK_CANARY = "HOOK-CANARY"
+#: A first word that is in neither table above: the wrapper withholds the text of its output too.
+UNCLASSIFIED_WORD = "not-a-classified-word"
+#: The author option of ``git commit``, built from two parts: the scan in
+#: ``tests/unit/test_no_hardcoded_git_identity.py`` flags a line of this file that spells it whole.
+AUTHOR_OPTION = "--" + "author"
+
+
+@pytest.mark.unit
+class TestGitOutputLogging:
+    """What ``_git`` writes at DEBUG: the text of an output for the classified commands, its length for the rest."""
+
+    @pytest.mark.parametrize("rc", [0, 1], ids=["exit-0", "exit-1"])
+    @pytest.mark.parametrize("word", [*sorted(TEXT_SUBCOMMAND_OPTIONS), *sorted(LENGTH_SUBCOMMANDS), UNCLASSIFIED_WORD])
+    def test_a_command_logs_the_text_of_its_output_only_when_it_is_classified_so(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, word: str, rc: int
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        failure = ""
+        with patch("devbench.github.git_ops.run_command", return_value=(rc, STDOUT_CANARY, STDERR_CANARY)):
+            try:
+                GitOpsService()._git([word, "x"], tmp_path)
+            except RuntimeError as error:
+                failure = str(error)
+
+        if word in TEXT_SUBCOMMAND_OPTIONS:
+            assert f"git exit={rc} stdout='{STDOUT_CANARY}' stderr='{STDERR_CANARY}'" in caplog.messages
+        else:
+            assert f"git exit={rc} stdout=<13 chars> stderr=<20 chars>" in caplog.messages
+            assert STDOUT_CANARY not in caplog.text
+            assert STDERR_CANARY not in caplog.text
+        assert failure == ("" if rc == 0 else f"git {word} x failed (exit 1): {STDERR_CANARY}")
+
+    @pytest.mark.parametrize("word", sorted(TEXT_SUBCOMMAND_OPTIONS))
+    def test_a_logged_stream_is_cut_at_the_preview_limit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, word: str
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        stdout = "x" * (RAW_RESPONSE_PREVIEW_CHARS + 50)
+        stderr = "y" * (RAW_RESPONSE_PREVIEW_CHARS + 50)
+        with patch("devbench.github.git_ops.run_command", return_value=(0, stdout, stderr)):
+            GitOpsService()._git([word, "x"], tmp_path)
+
+        assert "x" * RAW_RESPONSE_PREVIEW_CHARS in caplog.text
+        assert "x" * (RAW_RESPONSE_PREVIEW_CHARS + 1) not in caplog.text
+        assert "y" * RAW_RESPONSE_PREVIEW_CHARS in caplog.text
+        assert "y" * (RAW_RESPONSE_PREVIEW_CHARS + 1) not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("args", "shown", "leaked"),
+        [
+            pytest.param(
+                ["commit", "-m", MESSAGE_CANARY], ["commit", "-m", "<41 chars>"], MESSAGE_CANARY, id="commit-m"
+            ),
+            pytest.param(
+                ["commit", f"-m{MESSAGE_CANARY}"], ["commit", "-m<41 chars>"], MESSAGE_CANARY, id="commit-m-attached"
+            ),
+            pytest.param(
+                ["commit", "--message", MESSAGE_CANARY],
+                ["commit", "--message", "<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-message",
+            ),
+            pytest.param(
+                ["commit", f"--message={MESSAGE_CANARY}"],
+                ["commit", "--message=<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-message-attached",
+            ),
+            pytest.param(
+                ["commit", AUTHOR_OPTION, MESSAGE_CANARY],
+                ["commit", AUTHOR_OPTION, "<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-author",
+            ),
+            pytest.param(
+                ["commit", f"{AUTHOR_OPTION}={MESSAGE_CANARY}"],
+                ["commit", f"{AUTHOR_OPTION}=<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-author-attached",
+            ),
+            pytest.param(
+                ["commit", "--trailer", MESSAGE_CANARY],
+                ["commit", "--trailer", "<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-trailer",
+            ),
+            pytest.param(
+                ["commit", f"--trailer={MESSAGE_CANARY}"],
+                ["commit", "--trailer=<41 chars>"],
+                MESSAGE_CANARY,
+                id="commit-trailer-attached",
+            ),
+            pytest.param(
+                ["tag", "-a", "v1.0.0", "-m", MESSAGE_CANARY],
+                ["tag", "-a", "v1.0.0", "-m", "<41 chars>"],
+                MESSAGE_CANARY,
+                id="tag-a-m",
+            ),
+            pytest.param(
+                ["merge", "-m", MESSAGE_CANARY, "topic"],
+                ["merge", "-m", "<41 chars>", "topic"],
+                MESSAGE_CANARY,
+                id="merge-m-keeps-the-word-after-the-value",
+            ),
+            pytest.param(
+                ["stash", "push", "--message", MESSAGE_CANARY, "--", "a.py"],
+                ["stash", "push", "--message", "<41 chars>", "--", "a.py"],
+                MESSAGE_CANARY,
+                id="stash-push-message-keeps-the-pathspec",
+            ),
+            pytest.param(
+                ["commit", "-m", "caf\u00e9 \u2603"],
+                ["commit", "-m", "<6 chars>"],
+                "caf\u00e9",
+                id="a-non-ascii-value-counts-characters",
+            ),
+            pytest.param(
+                ["commit", "-mline one\nline two"],
+                ["commit", "-m<17 chars>"],
+                "line one",
+                id="an-attached-value-with-a-line-break",
+            ),
+        ],
+    )
+    def test_the_argument_record_shows_the_length_of_a_free_text_value(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        args: list[str],
+        shown: list[str],
+        leaked: str,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as run:
+            GitOpsService()._git(args, tmp_path)
+
+        assert f"git cmd={['git', *shown]!r} cwd={tmp_path}" in caplog.messages
+        assert leaked not in caplog.text
+        assert run.call_args.args[0] == ["git", *args]
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(["status", "--porcelain"], id="status-porcelain"),
+            pytest.param(["commit", "--fixup=0123abc"], id="commit-fixup"),
+            pytest.param(["checkout", "-b", "x", "origin/x"], id="checkout-b"),
+            pytest.param(["diff", "--cached", "--name-only"], id="diff-name-only"),
+            pytest.param(["commit", "-m"], id="commit-m-without-a-value"),
+        ],
+    )
+    def test_an_argument_record_without_a_free_text_value_is_unchanged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, args: list[str]
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")):
+            GitOpsService()._git(args, tmp_path)
+
+        assert f"git cmd={['git', *args]!r} cwd={tmp_path}" in caplog.messages
+
+    @pytest.mark.parametrize(
+        ("args", "standard_error", "timeout", "expected"),
+        [
+            pytest.param(
+                ["commit", "-m", MESSAGE_CANARY],
+                "fatal: boom",
+                None,
+                "git commit -m <41 chars> failed (exit 1): fatal: boom",
+                id="a-failed-commit",
+            ),
+            pytest.param(
+                ["tag", "-a", "v1", "-m", MESSAGE_CANARY],
+                "fatal: boom",
+                None,
+                "git tag -a v1 -m <41 chars> failed (exit 1): fatal: boom",
+                id="a-failed-tag",
+            ),
+            pytest.param(
+                ["status"],
+                "fatal: boom\n",
+                None,
+                "git status failed (exit 1): fatal: boom",
+                id="a-failed-status-without-a-message",
+            ),
+            pytest.param(
+                ["commit", "-m", MESSAGE_CANARY],
+                "",
+                5,
+                "git commit -m <41 chars> failed (exit 127): git commit -m <41 chars>: timed out after 5s",
+                id="a-commit-that-ran-out-of-time",
+            ),
+            pytest.param(
+                ["tag", "-a", "v1", "-m", MESSAGE_CANARY],
+                "",
+                5,
+                "git tag -a v1 -m <41 chars> failed (exit 127): git tag -a v1 -m <41 chars>: timed out after 5s",
+                id="a-tag-that-ran-out-of-time",
+            ),
+        ],
+    )
+    def test_a_failed_command_names_the_same_argument_list_and_keeps_gits_standard_error(
+        self, tmp_path: Path, args: list[str], standard_error: str, timeout: int | None, expected: str
+    ) -> None:
+        if timeout is None:
+            patched = patch("devbench.github.git_ops.run_command", return_value=(1, "", standard_error))
+        else:
+            # The real run_command runs: it turns the timeout into the text that repeats the command line.
+            patched = patch.object(
+                process_module.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git", *args], timeout)
+            )
+        with patched, pytest.raises(RuntimeError) as raised:
+            GitOpsService()._git(args, tmp_path, timeout=timeout)
+
+        text = str(raised.value)
+        assert text == expected
+        assert MESSAGE_CANARY not in text
+        assert re.search(GIT_FAILURE_REASON_MARKER_PATTERN, text)
+        timed_out = re.search(GIT_TIMEOUT_REASON_PATTERN, text)
+        assert (timed_out.group(1) if timed_out else None) == (str(timeout) if timeout else None)
+
+    def test_the_text_handed_to_git_on_standard_input_is_not_in_a_record(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as run:
+            GitOpsService()._git(["log", "--stdin"], tmp_path, input_text=MESSAGE_CANARY)
+
+        assert run.call_args.kwargs["input_text"] == MESSAGE_CANARY
+        assert any(message.startswith("git cmd=") for message in caplog.messages)
+        assert MESSAGE_CANARY not in caplog.text
+
+    def test_the_checkpoint_delete_form_writes_no_record_and_runs_no_command(
+        self,
+        recorded_broker: ScriptedBroker,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, tmp_path)
+        judge = GitOpsService()
+
+        with patch("devbench.github.git_ops.run_command", return_value=(0, "", "")) as run:
+            judge._git(CHECKPOINT_DELETE, tmp_path)
+            after_the_delete = [r.getMessage() for r in caplog.records if r.name == "devbench.git_ops"]
+            judge._git(["status"], tmp_path)
+
+        assert recorded_broker.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, "E1-F1-S1-T1")]
+        assert after_the_delete == []
+        assert [command.args[0] for command in run.call_args_list] == [["git", "status"]]
+        assert any(message.startswith("git cmd=") for message in caplog.messages)
+
+    def test_a_real_commit_logs_neither_its_subject_nor_the_text_of_a_hook(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        repo = _real_repo(tmp_path)
+        (repo / "added.txt").write_text("added\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "added.txt"], check=True)
+        _write_hook(repo, "pre-commit", f"echo {HOOK_CANARY} >&2")
+        caplog.set_level(logging.DEBUG)
+        real_run_command = git_ops_module.run_command
+        printed: list[tuple[str, str]] = []
+
+        def spy(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+            rc, stdout, stderr = real_run_command(cmd, **kwargs)
+            printed.append((stdout, stderr))
+            return rc, stdout, stderr
+
+        judge = GitOpsService()
+        with patch("devbench.github.git_ops.run_command", side_effect=spy):
+            judge._git(["commit", "-m", MESSAGE_CANARY], repo)
+            _, head, _ = judge._git(["rev-parse", "HEAD"], repo)
+
+        assert MESSAGE_CANARY in printed[0][0]
+        assert HOOK_CANARY in printed[0][1]
+        assert re.search(r"^git exit=0 stdout=<\d+ chars> stderr=<\d+ chars>$", "\n".join(caplog.messages), re.M)
+        assert MESSAGE_CANARY not in caplog.text
+        assert HOOK_CANARY not in caplog.text
+        assert head.strip() in caplog.text
+
+    def test_the_wrapper_has_no_parameter_that_switches_the_logging(self) -> None:
+        parameters = list(inspect.signature(GitOpsService._git).parameters)
+
+        assert parameters == ["self", "args", "cwd", "timeout", "input_text"]
 
 
 class TestGhHelper:
@@ -4089,6 +4385,136 @@ class TestEveryRemoteCallSiteGoesThroughTheBroker:
             GitOpsService()._git(["push", "origin", "--delete", "refs/devbench/checkpoint/E1-F1-S1-T1"], tmp_path)
 
         assert recorded_broker.calls == []
+
+
+class GitSite(NamedTuple):
+    """One ``<anything>._git([...])`` call of the product: its module, its line, its first word and its options."""
+
+    module: str
+    line: int
+    word: str
+    options: tuple[str, ...]
+    exempt: bool
+
+
+def _leading_text(node: ast.expr) -> str | None:
+    """The text a list element starts with: a string constant, or the constant part that opens an f-string."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[0], ast.Constant):
+        return str(node.values[0].value)
+    return None
+
+
+def _git_sites_of(module: str, source: str) -> list[GitSite]:
+    """Every ``<anything>._git(...)`` call of *source*, read by the shape of its first argument.
+
+    The options of a site are the elements that start with a dash, less a bare ``--``; an f-string contributes the
+    constant text it starts with. The checkpoint-ref delete form is marked exempt by its shape.
+
+    Raises:
+        AssertionError: The first argument is not a list literal that starts with a non-empty string.
+    """
+    sites: list[GitSite] = []
+    for node in _call_sites(ast.parse(source), "_git"):
+        argument = node.args[0] if node.args else None
+        if not isinstance(argument, ast.List):
+            raise AssertionError(f"{module}:{node.lineno}: the first argument of _git is not a list literal")
+        texts = [_leading_text(element) for element in argument.elts]
+        if not texts or not texts[0]:
+            raise AssertionError(f"{module}:{node.lineno}: the list given to _git does not start with a word")
+        options = tuple(text for text in texts[1:] if text and text.startswith("-") and text != "--")
+        sites.append(GitSite(module, node.lineno, texts[0], options, _is_the_checkpoint_delete_literal(argument)))
+    return sites
+
+
+@functools.cache
+def _enumerated_git_sites() -> tuple[GitSite, ...]:
+    """The ``_git`` call sites of each module of ``src/devbench`` that holds ``._git(``, parsed once per process."""
+    sites: list[GitSite] = []
+    for path in sorted(SOURCE_ROOT.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "._git(" in source:
+            sites.extend(_git_sites_of(path.relative_to(SOURCE_ROOT).as_posix(), source))
+    return tuple(sites)
+
+
+@pytest.mark.unit
+class TestEveryGitSiteIsClassified:
+    """A call site other than the checkpoint-ref delete form fails here when its first word has no row, when a text
+    command is called with an unreviewed option, or when it passes a one-dash option, other than ``-m``, that holds
+    an ``m``.
+    """
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param(
+                'self._git(["diff", "--cached", "--name-only"], p)',
+                [("diff", ("--cached", "--name-only"))],
+                id="a-plain-list",
+            ),
+            pytest.param(
+                'self._git(["add", "-A", "--", *paths], p)',
+                [("add", ("-A",))],
+                id="a-starred-element-and-the-bare-double-dash",
+            ),
+            pytest.param(
+                'self._git(["commit", f"--fixup={target}"], p)',
+                [("commit", ("--fixup=",))],
+                id="an-f-string-option-reads-as-its-constant-start",
+            ),
+            pytest.param(
+                '_git(["status"], p)\nother.run(["status"], p)',
+                [],
+                id="a-call-that-is-not-an-attribute-call-named-git",
+            ),
+        ],
+    )
+    def test_the_enumerator_reads_the_first_word_and_the_option_prefixes(
+        self, source: str, expected: list[tuple[str, tuple[str, ...]]]
+    ) -> None:
+        assert [(site.word, site.options) for site in _git_sites_of("m.py", source)] == expected
+
+    def test_a_first_argument_that_is_not_a_list_literal_is_reported_with_its_line(self) -> None:
+        with pytest.raises(AssertionError, match=r"m\.py:2: the first argument of _git is not a list literal"):
+            _git_sites_of("m.py", "x = 1\nself._git(args, p)\n")
+
+    def test_every_site_has_a_row_and_every_row_has_a_site(self) -> None:
+        sites = _enumerated_git_sites()
+
+        assert set(TEXT_SUBCOMMAND_OPTIONS).isdisjoint(LENGTH_SUBCOMMANDS)
+        assert {site.word for site in sites if not site.exempt} == set(TEXT_SUBCOMMAND_OPTIONS) | LENGTH_SUBCOMMANDS
+        assert {"cli.py", "github/git_ops.py"} <= {site.module for site in sites}
+
+    def test_the_checkpoint_delete_form_is_the_one_exempt_site(self) -> None:
+        assert [site.module for site in _enumerated_git_sites() if site.exempt] == ["github/git_ops.py"]
+
+    def test_the_wrapper_logs_output_text_for_the_rows_that_say_text_and_no_other(self) -> None:
+        assert set(TEXT_SUBCOMMAND_OPTIONS) == git_ops_module._GIT_SUBCOMMANDS_WITH_LOGGED_OUTPUT
+
+    @pytest.mark.parametrize("word", sorted(TEXT_SUBCOMMAND_OPTIONS))
+    def test_a_text_subcommand_is_called_only_with_reviewed_options(self, word: str) -> None:
+        sites = [site for site in _enumerated_git_sites() if site.word == word]
+
+        assert sites, f"no call site of {word} was found: the enumeration itself is broken"
+        unreviewed = [
+            f"{site.module}:{site.line}: git {word} {option}"
+            for site in sites
+            for option in site.options
+            if option not in TEXT_SUBCOMMAND_OPTIONS[word]
+        ]
+        assert unreviewed == []
+
+    def test_no_site_passes_a_one_dash_option_that_carries_an_m(self) -> None:
+        options = [(site, option) for site in _enumerated_git_sites() for option in site.options]
+
+        assert "-m" in {option for _, option in options}
+        assert [
+            f"{site.module}:{site.line}: {option}"
+            for site, option in options
+            if not option.startswith("--") and option != "-m" and "m" in option[1:]
+        ] == []
 
 
 @pytest.mark.unit

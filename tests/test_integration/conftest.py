@@ -7,7 +7,7 @@
   or another version, so a missing scanner cannot turn the suite green (rule 9).
 * ``fake_token`` and ``assert_secret_absent``: tokens built at runtime from a seeded generator so no
   token-shaped literal is committed (rule 8), and the one place that proves a secret value did not
-  reach a log, an audit comment, stdout, stderr or a findings file (rule 10, AC-41).
+  reach a log record, a log file, an audit comment, stdout, stderr or a findings file (rule 10, AC-41).
 * ``isolated_state_home``, ``ScriptedBroker`` and ``install_scripted_broker``: the private broker state
   directory of the running test, and the one scripted stand-in for ``push_broker.client()`` that the
   unit tests of ``git_ops``, ``security`` and the CLI share.
@@ -352,8 +352,10 @@ def assert_secret_absent(
     stdout: str,
     stderr: str,
     findings_dir: Path | None,
+    *,
+    log_files: Sequence[Path] = (),
 ) -> None:
-    """Assert ``token`` appears in no captured log record, audit comment, stdout, stderr or findings file.
+    """Assert ``token`` appears in no captured log record, log file, audit comment, stdout, stderr or findings file.
 
     Findings files under ``findings_dir`` (when it exists) must also hold only the spec Section 5.7
     keys: a file-level set and, per finding, rule, file, line and commit (AC-41). Every test that
@@ -361,6 +363,7 @@ def assert_secret_absent(
     """
     channels = {
         "a log record": [record.getMessage() for record in caplog.records] + [caplog.text],
+        "a log file": [path.read_text(encoding="utf-8") for path in log_files],
         "an audit comment": [comments] if isinstance(comments, str) else list(comments),
         "stdout": [stdout],
         "stderr": [stderr],

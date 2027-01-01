@@ -690,6 +690,15 @@ A finding carries rule, file, line and commit only. gitleaks runs with `--redact
 output after reading the commit count, so the secret value, the match, the commit message, the author and
 the email never reach a log, an audit comment, stdout, stderr or a file.
 
+The git wrapper writes none of these values to a log record at any level, DEBUG included. It logs the text
+that a git command printed only for `rev-parse`, `rev-list` and `status`, which print object ids, branch
+names and paths, and only the length of what every other command printed, so the commit messages that the
+scan reads and the staged diffs that the check for forbidden suppressions reads are not logged. It logs the
+value of `-m`, `--message`, `--author` and `--trailer` as its length too, and names it the same way in the
+error text of a failed command. Git's own error text is not filtered: when a git command fails, its standard
+error is kept in the error text and in the reason that some warnings show, so text that a hook or a filter
+of the repository printed can reach a log there.
+
 ### Requirements and preflight
 
 `devbench check` and `devbench start` verify, before anything runs, that gitleaks at the pinned version is

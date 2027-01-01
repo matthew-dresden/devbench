@@ -179,16 +179,16 @@ class TestStopSessionFlag:
             "via the session's PID file (spec section 4.4.5, AC-192-9)."
         )
 
-    def test_stop_blocks_in_flight_wu_documented(self) -> None:
-        """The stop section must document that the in-flight WU is marked blocked."""
+    def test_stop_returns_in_flight_wu_to_the_queue_documented(self) -> None:
+        """The stop section must document that the in-flight WU returns to in-queue."""
         text = _read_doc()
         section = _extract_section(text, "### `stop`")
         assert section, "### `stop` section must exist"
-        lower = section.lower()
-        has_blocked = "blocked" in lower or "block" in lower
-        assert has_blocked, (
+        stale = ("is marked `blocked`", "block its in-flight work unit", "blocks its WU")
+        assert "in-queue" in section and not any(phrase in section for phrase in stale), (
             "docs/cli-reference.md '### `stop`' must document that the in-flight work "
-            "unit is marked 'blocked' with an audit comment (spec section 4.4.5, AC-192-9)."
+            "unit returns to 'in-queue' with an audit comment, and must not say it is blocked "
+            "(spec section 4.4.5, AC-192-9)."
         )
 
     def test_stop_audit_comment_documented(self) -> None:

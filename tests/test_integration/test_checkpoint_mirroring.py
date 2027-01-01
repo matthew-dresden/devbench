@@ -13,6 +13,8 @@ Real and scripted parts, class by class:
   hosted broker.
 * ``TestFreshCloneRecovery`` is real from end to end and runs the recovery procedure of ``docs/git-ops-modes.md``
   line by line in a fresh clone.
+* ``TestEveryTddPhaseIsMirrored`` (AC-52, AC-53) runs ``devbench log-tdd`` as a subprocess in the same kind of seeded
+  workspace: the real broker, git and the pinned gitleaks, with a dead broker for the failure row.
 
 Every subprocess run is bounded by ``SUBPROCESS_TIMEOUT_SECONDS``, so a hung command fails the test instead of
 hanging the suite. No test waits for real time or starts a process other than the command or driver under test, git
@@ -519,3 +521,145 @@ class TestAFinishedUnitReleasesItsRemoteRef:
         assert result.stderr.count("[CHECKPOINT_REMOTE_") == 1
         assert f"[CHECKPOINT_REMOTE_DELETED] {UNIT_ID}" in result.stderr
         assert_secret_absent(token, caplog, ws.comments, result.stdout, result.stderr, ws.findings_dir)
+
+
+TDD_SECTION = "## TDD Cycle Log"
+
+
+def _with_tdd_section(unit_file: Path) -> None:
+    """Add the empty ``## TDD Cycle Log`` section before ``## Comments`` when the unit file has none.
+
+    The seeded unit file has no such section, and ``log-tdd`` fails fast without it.
+    """
+    text = unit_file.read_text(encoding="utf-8")
+    if TDD_SECTION not in text:
+        unit_file.write_text(text.replace("## Comments\n", f"{TDD_SECTION}\n\n## Comments\n", 1), encoding="utf-8")
+
+
+def _log_tdd(
+    ws: SeededWorkspace, unit_id: str, phase: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``devbench log-tdd <unit_id> <phase>`` in the workspace, bounded by the shared timeout."""
+    return ws.run("log-tdd", unit_id, phase, f"{phase.lower()} done", env=env, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+
+
+def _assert_the_json_line(result: subprocess.CompletedProcess[str], unit_id: str, phase: str) -> None:
+    """The run exited 0 and printed exactly one line, the JSON object naming the unit as typed and the phase."""
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == json.dumps({"unit_id": unit_id, "phase": phase}) + "\n"
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("pinned_scanner")
+class TestEveryTddPhaseIsMirrored:
+    """``devbench log-tdd`` snapshots the checkout and mirrors the snapshot once its line is printed: AC-52 and AC-53.
+
+    Every test runs the real command as a subprocess in a seeded single-branch workspace, with the push broker the
+    workspace hosts. The processes each test starts are the ``devbench log-tdd`` subprocess (one per run) and git in
+    that subprocess and in the test; the pinned gitleaks scan the broker runs for each push is started only by the
+    tests whose mirror reaches the broker.
+    """
+
+    def test_each_phase_entry_mirrors_the_checkpoint(self, seed_workspace: Callable[..., SeededWorkspace]) -> None:
+        """AC-52: after ``RED``, ``GREEN`` and ``REFACTOR`` the ref of ``origin`` equals the local ref and its tree.
+
+        The ``GREEN`` entry types the unit id in lower case: the output echoes it as typed, and the only checkpoint
+        ref, local and remote, is the one of the id the backlog holds. Each run leaves the checkout's status, its
+        ``HEAD``, its stash and the branches of ``origin`` as they were. The unit file is outside the checkout, so no
+        path of the status is allowed to differ.
+        """
+        ws = seed_workspace(mode="single-branch")
+        _with_tdd_section(ws.unit_file)
+        heads_before = _branch_heads(ws.bare)
+        head_before = git(ws.clone, "rev-parse", "HEAD")
+        phases = (
+            ("RED", UNIT_ID, "value = 1\n"),
+            ("GREEN", UNIT_ID.lower(), "value = 2\n"),
+            ("REFACTOR", UNIT_ID, "value = 3\n"),
+        )
+        snapshots = []
+
+        for phase, typed_id, content in phases:
+            (ws.clone / TRACKED_FILE).write_text(content, encoding="utf-8")
+            status_before = git(ws.clone, "status", "--porcelain")
+
+            result = _log_tdd(ws, typed_id, phase)
+
+            _assert_the_json_line(result, typed_id, phase)
+            local = git(ws.clone, "rev-parse", FIRST_REF)
+            snapshots.append(local)
+            assert git(ws.clone, "for-each-ref", "--format=%(refname)", CHECKPOINT_PREFIX) == FIRST_REF
+            assert _checkpoint_refs(ws.bare) == {FIRST_REF: local}
+            assert git(ws.clone, "show", f"{local}:{TRACKED_FILE}") == content.strip()
+            assert git(ws.clone, "stash", "list") == ""
+            assert git(ws.clone, "status", "--porcelain") == status_before
+            assert git(ws.clone, "rev-parse", "HEAD") == head_before
+            assert _branch_heads(ws.bare) == heads_before
+
+        assert len(set(snapshots)) == len(phases)
+        assert (
+            ws.comments.count("- [RED] ") == ws.comments.count("- [GREEN] ") == ws.comments.count("- [REFACTOR] ") == 1
+        )
+
+    def test_push_checkpoints_false_keeps_the_ref_local(self, seed_workspace: Callable[..., SeededWorkspace]) -> None:
+        """AC-52: with ``push_checkpoints: false`` the local ref holds the current file and ``origin`` has none."""
+        ws = seed_workspace(mode="single-branch", git_ops_extra="  push_checkpoints: false\n")
+        _with_tdd_section(ws.unit_file)
+        (ws.clone / TRACKED_FILE).write_text("value = 1\n", encoding="utf-8")
+
+        result = _log_tdd(ws, UNIT_ID, "RED")
+
+        _assert_the_json_line(result, UNIT_ID, "RED")
+        local = git(ws.clone, "rev-parse", FIRST_REF)
+        assert git(ws.clone, "show", f"{local}:{TRACKED_FILE}") == "value = 1"
+        assert _checkpoint_refs(ws.bare) == {}
+        assert "[CHECKPOINT_MIRROR" not in result.stderr
+
+    def test_a_dead_broker_never_fails_log_tdd(
+        self, seed_workspace: Callable[..., SeededWorkspace], tmp_path: Path
+    ) -> None:
+        """AC-53 (the ``log-tdd`` half): a broker nobody listens to is a warning; the exit code and the line stay.
+
+        The warning names the failure and not the socket. The snapshot is still written locally, and ``origin`` gets
+        nothing.
+        """
+        ws = seed_workspace(mode="single-branch")
+        _with_tdd_section(ws.unit_file)
+        (ws.clone / TRACKED_FILE).write_text("value = 1\n", encoding="utf-8")
+        dead_socket = tmp_path / "nobody-listens.sock"
+
+        result = _log_tdd(ws, UNIT_ID, "RED", env={**ws.env, BROKER_SOCKET_ENV_VAR: str(dead_socket)})
+
+        _assert_the_json_line(result, UNIT_ID, "RED")
+        assert CHECKPOINT_MIRROR_FAILED_TAG in result.stderr
+        assert str(dead_socket) not in result.stderr
+        local = git(ws.clone, "rev-parse", FIRST_REF)
+        assert git(ws.clone, "show", f"{local}:{TRACKED_FILE}") == "value = 1"
+        assert _checkpoint_refs(ws.bare) == {}
+
+    def test_a_repeated_secret_is_reported_once(
+        self, seed_workspace: Callable[..., SeededWorkspace], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC-49 at ``log-tdd`` time: the refusal of an unchanged secret writes one findings file and one comment.
+
+        Two entries with no change of the tree between them are both refused, both exit 0 and print their line, and
+        the token reaches neither an output, the unit file nor the findings file.
+        """
+        token = fake_token(8)
+        ws = seed_workspace(mode="single-branch")
+        _with_tdd_section(ws.unit_file)
+        (ws.clone / TRACKED_FILE).write_text(f'TOKEN = "{token}"\n', encoding="utf-8")
+
+        first = _log_tdd(ws, UNIT_ID, "RED")
+        second = _log_tdd(ws, UNIT_ID, "RED")
+
+        _assert_the_json_line(first, UNIT_ID, "RED")
+        _assert_the_json_line(second, UNIT_ID, "RED")
+        assert CHECKPOINT_MIRROR_REFUSED_TAG in first.stderr
+        assert CHECKPOINT_MIRROR_REFUSED_TAG in second.stderr
+        assert _checkpoint_refs(ws.bare) == {}
+        assert [path.name for path in ws.findings_dir.iterdir()] == [f"{UNIT_ID}-checkpoint-1.json"]
+        assert len([m for m in _messages(ws.unit_file) if m.startswith(SECRET_SCAN_PENDING_TAG)]) == 1
+        assert_secret_absent(
+            token, caplog, ws.comments, first.stdout + second.stdout, first.stderr + second.stderr, ws.findings_dir
+        )

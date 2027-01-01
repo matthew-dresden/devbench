@@ -63,6 +63,7 @@ Pick the doc closest to your role.
 | **A decision-maker** assessing fit | [docs/architecture.md §2 Capabilities](docs/architecture.md#2-capabilities), then skim the ADR list under [docs/adr/](docs/adr/) |
 | **Merging to main or cutting a release** | [docs/releasing.md](docs/releasing.md) |
 | **Secrets and secret scanning** | [docs/secret-scanning.md](docs/secret-scanning.md) |
+| **Upgrading to 0.7.0** | [docs/migration-0.7.0.md](docs/migration-0.7.0.md) |
 
 ## Table of contents
 

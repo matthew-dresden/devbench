@@ -276,14 +276,14 @@ What happens:
 1. Devbench reads the PID from
    `<workspace>/.devbench/sessions/late/pid`.
 2. SIGTERM is sent to that process.
-3. The SIGTERM handler in `cmd_start` forces the in-flight work unit to `blocked`
+3. The SIGTERM handler in `cmd_start` returns the in-flight work unit to `in-queue`
    with an `[INTERRUPTED_ON_STOP] session=late` audit comment.
 4. The orchestrator exits rc=0.
 5. The `late` session's state directory is cleaned up.
 
-The interrupted work unit remains in `blocked` state. Run
-`uv run devbench sync-blocked` after restarting to re-examine whether it can be
-re-queued.
+The interrupted work unit is back in `in-queue`, so the next `devbench start` from
+any session claims it again and the claim restores the work it displaced, or fails
+with the entry intact when the restore is declined (see [`stop`](cli-reference.md#stop)).
 
 ### Step 8 -- Clean up stale sessions
 

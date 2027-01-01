@@ -17,12 +17,14 @@ than exiting with a non-zero code. This behaviour is controlled by the
 2. **Checkpoint.** Before anything else, `_handle_quota_pause` writes a
    `QuotaCheckpoint` to `<workspace>/.devbench/quota_pause.json` (decision
    D-6/D-9: this durability, not `asyncio.shield`, is what survives a
-   SIGTERM mid-wait -- see "No shield" below).
+   SIGTERM mid-wait -- see "No shield" below). This is the quota pause
+   record; it is unrelated to the unit's work checkpoint of step 3.
 3. **Wait.** `[QUOTA_WAITING]` is logged and (when configured)
-   audit-commented onto the active work unit, then `wait_for_reset` polls
-   for recovery. See "Markers" below for the full sequence, including the
-   `[QUOTA_POLLING]` heartbeat that keeps a long wait visibly alive in the
-   log.
+   audit-commented onto the active work unit, then the in-flight unit's work
+   is checkpointed (see "Work checkpoint at the start of a wait" below), and
+   then `wait_for_reset` polls for recovery. See "Markers" below for the full
+   sequence, including the `[QUOTA_POLLING]` heartbeat that keeps a long wait
+   visibly alive in the log.
 4. **Recovery or timeout.** On recovery, `[QUOTA_RESUMED]` is logged, the
    checkpoint is removed, and the configured `resume_strategy` runs. On
    timeout (or a permanently unavailable recovery probe), the configured
@@ -39,13 +41,43 @@ than exiting with a non-zero code. This behaviour is controlled by the
 
 `wait_for_reset` never wraps its wait in `asyncio.shield`. A SIGTERM
 delivered mid-wait propagates naturally: the registered SIGTERM handler
-force-transitions the in-flight work unit to `blocked` (with a
+returns the in-flight work unit to `in-queue` (with a
 `[INTERRUPTED_ON_STOP]` audit line) and the process exits promptly,
 instead of finishing out the wait first. The checkpoint written in step 2
 above is what makes this safe -- a restarted orchestrator (or an operator
 running `devbench quota-watcher`) can see the pause was in progress even
 though the process that owned it is gone. See ADR-24's "Alternatives
 considered > asyncio.shield" for the full rationale.
+
+## Work checkpoint at the start of a wait
+
+When a wait begins, devbench also saves the in-flight work unit's uncommitted
+work, so that work is in a checkpoint ref before a wait that can last hours
+starts (a skipped snapshot, and untracked files that `.gitignore` excludes,
+are not saved). It snapshots the unit's checkout to its
+`refs/devbench/checkpoint/<unit-id>` ref and, with `git_ops.push_checkpoints`
+on, mirrors the ref to `origin` (see
+[Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)). This
+is separate from the pause record of step 2, which only remembers that a wait
+was in progress.
+
+- The snapshot runs after the `[QUOTA_WAITING]` log line (when it is logged),
+  the Slack message and the audit comment, and before the wait starts, so none
+  of them waits behind it, and the time it takes is not counted in
+  `waited_seconds` or in the wait window. It does not depend on
+  `audit_comment_on_wait` or `log_structured_events`.
+- The unit's status is not changed: it stays `in-progress` and its work stays
+  in the tree.
+- With no `in-progress` unit nothing runs. With several, only the first one in
+  backlog order is snapshotted, which with several sessions in one workspace
+  may belong to another session.
+- A snapshot or mirror that fails or is refused is logged
+  (`[CHECKPOINT_SKIPPED]`, `[CHECKPOINT_MIRROR_FAILED]` or
+  `[CHECKPOINT_MIRROR_REFUSED]`) and the wait goes on.
+- A run that ends without waiting (`on_exhaustion: fail`,
+  `on_exhaustion: drain`, or an `on_exhaustion_timeout` exit) takes no snapshot
+  of its own, and a wait that times out takes no second one, so the snapshot
+  from the start of that wait is the last one that wait took.
 
 ## Markers
 
@@ -69,7 +101,7 @@ flag controls.
 
 | Marker | Format | Emitted when | Gated by `log_structured_events`? |
 |--------|--------|-------------|:--:|
-| `[QUOTA_WAITING]` | `[QUOTA_WAITING] reason=<r> reset_at=<ISO\|unknown>` | The pause begins, immediately after the checkpoint is written. | Yes |
+| `[QUOTA_WAITING]` | `[QUOTA_WAITING] reason=<r> reset_at=<ISO\|unknown>` | The pause begins, immediately after the quota pause record is written. | Yes |
 | `[QUOTA_POLLING]` | `[QUOTA_POLLING] elapsed=<s> probe=<n> next_in=<s>` | Once per poll interval on every waiting path -- both the provider-stated `reset_at` wait and the recovery-probe loop -- so a long wait is visibly alive in the log. Best-effort: a logging failure can never break or delay the wait. | Yes |
 | `[QUOTA_RESUMED]` | `[QUOTA_RESUMED] waited_seconds=<N>` | Recovery is confirmed (a known `reset_at` has elapsed, or the recovery probe succeeded). | Yes |
 | `[QUOTA_PROBE_UNAVAILABLE]` | `[QUOTA_PROBE_UNAVAILABLE] reason=<r> detail=<msg>` | The recovery probe cannot run (no or invalid API credential) and no usable `reset_at` is known; the wait stops fast rather than polling for the full `max_wait_seconds`. | Yes |
@@ -151,19 +183,18 @@ quota_handling:
 `devbench stop --session <name>` (or a direct `kill -TERM <pid>`) is safe to
 run at any point during a quota wait, including mid-sleep. Because the wait
 uses no `asyncio.shield`, the SIGTERM is handled immediately: the in-flight
-work unit is force-transitioned to `blocked` with a
+work unit is returned to `in-queue` with a
 `[INTERRUPTED_ON_STOP]` audit line, and the process exits. The quota
 checkpoint on disk is unaffected by the interrupt -- a subsequent
 `devbench quota-watcher` still reports the pause that was in progress, so
 the operator knows a known state (not an ambiguous one) was left behind.
-The interrupted work unit itself is left `blocked` and is **not**
-auto-reclaimed: `BacklogParser.get_parallel_candidates` only treats
-`in-queue` and `in-progress` units as actionable, so `blocked` is skipped.
-Before `devbench start` will pick the unit back up, the operator must
-first return it to `in-queue`, for example:
+The interrupted work unit is back in `in-queue`, which
+`BacklogParser.get_parallel_candidates` treats as actionable, so the next
+`devbench start` claims it again and no `set-status` is needed (see
+[`stop`](cli-reference.md#stop) for why a stop releases the unit instead of
+blocking it):
 
 ```
-$ devbench set-status <unit-id> in-queue
 $ devbench start
 ```
 
@@ -188,8 +219,9 @@ Active work units:
   [In Progress] E1-F1-S1-T1 -- Example task (in-progress for 0:42:11)
 ```
 
-The paused work unit's status is never changed by the wait itself (only a
-SIGTERM force-blocks it), so it continues to appear in the "Active work
+The paused work unit's status is never changed by the wait itself (while the
+wait lasts, only a stop returns it to `in-queue`; `restart_wu` acts after the
+wait), so it continues to appear in the "Active work
 units" panel for the entire pause window -- this is what makes the pause
 visible from a plain `devbench status` call without needing
 `quota-watcher`.

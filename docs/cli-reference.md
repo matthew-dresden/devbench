@@ -1030,7 +1030,7 @@ uv run devbench sessions --cleanup
 uv run devbench stop --session <name>
 ```
 
-Send SIGTERM to a running session's orchestrator process, forcing it to exit after the in-flight work unit is marked `blocked`. The SIGTERM is delivered via the session's `pid` file located at `<workspace>/.devbench/sessions/<name>/pid`.
+Send SIGTERM to a running session's orchestrator process, which returns its in-flight work unit to `in-queue` and exits. The SIGTERM is delivered via the session's `pid` file located at `<workspace>/.devbench/sessions/<name>/pid`.
 
 **What happens when stop runs:**
 
@@ -1056,9 +1056,9 @@ Send SIGTERM to a running session's orchestrator process, forcing it to exit aft
 **Worked example:**
 
 ```bash
-# Stop the session named "alpha" and block its in-flight work unit:
+# Stop the session named "alpha" and return its in-flight work unit to the queue:
 uv run devbench stop --session alpha
-# The orchestrator for session "alpha" receives SIGTERM, blocks its WU, and exits.
+# The orchestrator for session "alpha" receives SIGTERM, returns its WU to in-queue, and exits.
 # The in-flight WU now carries: [INTERRUPTED_ON_STOP] session=alpha
 
 # Clean up the stale session entry:
@@ -1389,6 +1389,8 @@ uv run devbench log-tdd <id> <RED|GREEN|REFACTOR> <message>
 ```
 
 Append a TDD phase entry to the work-unit's `## TDD Cycle Log` section. `devbench.constants.VALID_TDD_PHASES` names five phases -- `RED`, `GREEN`, `REFACTOR`, `RED_OBSERVED`, `GREEN_GREEN_OBSERVED` -- but this agent-facing verb accepts only the agent-writable subset (`devbench.constants.AGENT_WRITABLE_TDD_PHASES`): `RED`, `GREEN`, `REFACTOR` (case-insensitive). The other two are `devbench.constants.ORCHESTRATOR_ONLY_TDD_PHASES`.
+
+On success `log-tdd` prints one JSON line, `{"unit_id": "<id>", "phase": "<PHASE>"}`, and exits 0. After that line is printed it snapshots the unit's checkout to its `refs/devbench/checkpoint/<unit-id>` ref and, with `git_ops.push_checkpoints` on, mirrors the ref to `origin` (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)). The output and the exit code are those of a run without the checkpoint: a snapshot or mirror that fails is logged to stderr and never changes the result. The local ref is written whatever `push_checkpoints` says, and only for a unit that is `in-progress` and has a checkout; `RED_OBSERVED` and `GREEN_GREEN_OBSERVED` never take one.
 
 `RED_OBSERVED` is orchestrator-only. An agent invocation naming `RED_OBSERVED` -- for example `uv run devbench log-tdd <id> RED_OBSERVED <message>` -- is always rejected: `cmd_log_tdd` exits 1 and writes nothing to the `## TDD Cycle Log` section, printing:
 

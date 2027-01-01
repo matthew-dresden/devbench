@@ -1460,7 +1460,11 @@ class TestDocsMatchWhatTheBrokerEnforces:
             line for line in _architecture_broker_section().splitlines() if line.startswith("| `mirror_checkpoints(")
         )
 
-        assert "`GitOpsService.mirror_checkpoints`, called by the stop, claim and block paths" in row
+        assert (
+            "`GitOpsService.mirror_checkpoints`, called wherever devbench writes a checkpoint "
+            "(see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin))"
+        ) in row
+        assert "called by the stop, claim and block paths" not in row
         assert "no caller yet" not in row
         assert "E1-F2-S1-T1" not in row
 

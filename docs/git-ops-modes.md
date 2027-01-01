@@ -45,8 +45,9 @@ commit under its own message.
 
 devbench handles that displacement in three layers, in order:
 
-1. **Checkpoint.** Before work becomes unreachable -- at the stop handler and
-   again before any quarantine -- the checkout is snapshotted to a
+1. **Checkpoint.** Before work becomes unreachable -- at the stop handler,
+   before any quarantine, after each `log-tdd` phase entry and when a quota
+   wait begins -- the checkout is snapshotted to a
    `refs/devbench/checkpoint/<unit-id>` ref. A ref keeps its commit reachable,
    so unlike a stash entry it survives `git stash clear` and garbage
    collection. Inspect one with `git show refs/devbench/checkpoint/<unit-id>`.
@@ -83,7 +84,29 @@ the unit file to name its checkout with a `- **Local path:**` line; a unit file 
 nor checkpointed at block time. It also needs a `- **Repo:**` line that names a configured repository: without one the
 residue is quarantined but not snapshotted. Each unit that owns a displaced path gets its own ref; residue that no unit
 declares is stashed without a snapshot, unless it sits in the same tree as a unit's work, which the snapshot holds
-whole. A clean tree writes no ref.
+whole. A clean tree writes no ref. The same snapshot is also taken after each `log-tdd` entry for the phases `RED`,
+`GREEN` and `REFACTOR`, and when a quota wait begins (see **At each TDD phase and quota wait** below); no timer takes
+one. After a hard crash (a SIGKILL, for example) the ref of the newest snapshot that succeeded still holds the work as
+of that moment; anything written after it is not in a ref.
+
+**At each TDD phase and quota wait.** After `devbench log-tdd` writes a `RED`, `GREEN` or `REFACTOR` entry for an
+in-progress unit, and when a quota wait begins, devbench takes the snapshot of that unit and, with
+`git_ops.push_checkpoints` on, mirrors it. `log-tdd` prints its JSON line before it does this and exits as it always
+did: a snapshot or mirror that fails or is refused is only logged (`[CHECKPOINT_SKIPPED]`, `[CHECKPOINT_MIRROR_FAILED]`
+or `[CHECKPOINT_MIRROR_REFUSED]`), and a quota wait goes on with the unit's status unchanged. The orchestrator-written
+phases (`RED_OBSERVED` and `GREEN_GREEN_OBSERVED`) take no snapshot, and neither does a unit that is not in progress or
+has no checkout. A quota wait snapshots the first in-progress unit only, which with several sessions in one workspace
+may belong to another session, and a run that ends without waiting (`on_exhaustion: fail` or `on_exhaustion: drain`)
+takes none, and a wait that times out takes no second one (see
+[Quota wait-and-resume](quota-handling.md#work-checkpoint-at-the-start-of-a-wait)). The local ref is written whatever
+`git_ops.push_checkpoints` says, so every phase entry that finds changed work adds objects to the clone, and each entry
+waits for the snapshot and the mirror within the limits under **Mirroring** and **When a snapshot is skipped**. A tree
+that still has changes is snapshotted and mirrored at every entry, even if nothing changed since the last one, and
+devbench does not skip, throttle or cap them. A refusal that repeats the owning unit's newest one (the same rules, files
+and lines) writes no new findings file and no new `[SECRET_SCAN_PENDING]` comment, though the log line and the Slack
+warning (at most one per 30 minutes) still go out; the executor reads that comment at the start of its next run, not
+while it is working. Only the unit's newest findings file is compared, so findings that change at every entry (two
+secrets that alternate, or a line that moves) write a new file and a new comment each time.
 
 **What a snapshot holds.** The whole working tree: tracked changes, staged files, and untracked files that
 `.gitignore`, `.git/info/exclude` and your global ignore file do not exclude. An untracked ignored file, such as `.env`,
@@ -121,9 +144,9 @@ covers. Every later mirror refuses the same secret until it is removed. A merge 
 refused as well, with the scanner's reason.
 
 **When a snapshot is skipped.** A repository with no commit yet, no git identity, a git failure, or a git command that
-runs longer than 60 seconds gives `[CHECKPOINT_SKIPPED]`, and the stop, the claim or the block goes on. A very large
-untracked tree can reach that limit, and files that a git filter rewrites (for example Git LFS) are not guaranteed to
-restore as they were.
+runs longer than 60 seconds gives `[CHECKPOINT_SKIPPED]`, and the stop, the claim, the block, the `log-tdd` entry or the
+quota wait goes on. A very large untracked tree can reach that limit, and files that a git filter rewrites (for example
+Git LFS) are not guaranteed to restore as they were.
 
 Refs written by an earlier release (stash-shaped, local only) are never pushed retroactively; only a snapshot written
 after the upgrade is mirrored.
@@ -732,6 +755,8 @@ exceptions are the branch push after a deferred commit, which warns instead (see
 [Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)), and the checkpoint refs on origin: a mirror or a
 delete that fails logs a warning and never stops a claim, a stop, a block or a terminal transition (see
 [Checkpoint refs on origin](#checkpoint-refs-on-origin) and [Checkpoint ref lifecycle](#checkpoint-ref-lifecycle)).
+The same holds for `devbench log-tdd` and for the start of a quota wait: a checkpoint or mirror that fails there is a
+warning in the log and never changes what the command prints, its exit code or the wait.
 Outside a session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
 same operations run in process with your token.
 

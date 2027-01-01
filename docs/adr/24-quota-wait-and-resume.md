@@ -30,6 +30,15 @@ audit markers: `[QUOTA_FAIL_FAST]`,
 `[QUOTA_DRAIN_REQUESTED] phase=<detection|timeout>`,
 `[QUOTA_TIMEOUT_KEEP_WAITING]`.
 
+**Refinement (2027-01-01, stop and work checkpoint):** Decision item 3 and
+the second Negative consequence below say the SIGTERM handler force-blocks
+the in-flight work unit. The handler returns the unit to `in-queue` instead,
+because a stop is not a dependency problem and the next run claims the unit
+again (see [the `stop` command](../cli-reference.md#stop)); those two passages
+keep their original wording as history. When a wait begins, devbench also
+snapshots the in-flight unit's uncommitted work to its checkpoint ref and
+mirrors it (see [Work checkpoint at the start of a wait](../quota-handling.md#work-checkpoint-at-the-start-of-a-wait)).
+
 ## Context
 
 Anthropic subscription accounts have token-rate limits that reset on a fixed

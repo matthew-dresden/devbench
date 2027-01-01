@@ -5737,6 +5737,13 @@ def cmd_log_tdd(unit_id: str, phase: str, message: str) -> int:
     Exits 0 on success, non-zero on any error.  The ``## TDD Cycle Log``
     section must already exist in the work unit file; this command fails fast
     if the section is absent rather than silently creating it.
+
+    After the entry is written and the JSON line is printed, the unit's checkout
+    is snapshotted and the snapshot mirrored (see
+    :func:`_checkpoint_and_mirror_unit`).  A failure that the snapshot or the
+    mirror documents is logged and changes neither the output nor the exit code.
+    The orchestrator-only phases are rejected above, before anything is written,
+    so they never reach it.
     """
     phase_upper = phase.upper()
     if phase_upper not in VALID_TDD_PHASES:
@@ -5777,7 +5784,8 @@ def cmd_log_tdd(unit_id: str, phase: str, message: str) -> int:
         return 1
 
     logger.info("TDD %s entry logged for %s", phase_upper, unit_id)
-    print(json.dumps({"unit_id": unit_id, "phase": phase_upper}))
+    print(json.dumps({"unit_id": unit_id, "phase": phase_upper}), flush=True)
+    _checkpoint_and_mirror_unit(unit, f"{_LOG_TDD_TRIGGER_PREFIX}{phase_upper.lower()}")
     return 0
 
 
@@ -6616,6 +6624,9 @@ def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_sc
         return None
     try:
         pending = sum(1 for message in _unit_comment_messages(wu_file) if message.startswith(SECRET_SCAN_PENDING_TAG))
+        unchanged = _unchanged_pending_findings_path(unit_id, pending, findings)
+        if unchanged is not None:
+            return unchanged
         attempt = pending + 1
         _write_secret_findings_file(
             unit_id,
@@ -6635,6 +6646,125 @@ def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_sc
     except (OSError, ValueError) as exc:
         logger.warning("could not append the checkpoint pending comment of %s: %s", unit_id, exc)
     return relative
+
+
+# What the checkout lookup and the snapshot of a checkpoint trigger document: a missing git binary or a full disk
+# (``OSError``), a bad unit id or an unknown repository (``ValueError``), and a failed or timed-out git command
+# (``RuntimeError``).  Anything else is a defect, and the trigger lets it propagate.
+_CHECKPOINT_SNAPSHOT_FAILURES: tuple[type[Exception], ...] = (OSError, ValueError, RuntimeError)
+
+# A trigger is named for what takes the checkpoint: this prefix and the lower-cased phase for a ``log-tdd`` entry, and
+# one name for the start of a quota wait.
+_LOG_TDD_TRIGGER_PREFIX = "log-tdd-"
+_QUOTA_WAIT_TRIGGER = "quota-wait"
+
+
+def _unchanged_pending_findings_path(unit_id: str, pending: int, findings: Sequence[secret_scan.Finding]) -> str | None:
+    """The relative path of the unit's newest checkpoint findings file when it holds the same findings, else ``None``.
+
+    ``pending`` is the number of ``[SECRET_SCAN_PENDING]`` comments the unit holds, which is also the number of its
+    newest ``<unit_id>-checkpoint-<pending>.json``.  The findings are the same when the sets of ``(rule_id, file,
+    line)`` are equal: the commit is never compared, because every snapshot is a new commit, and neither are the order
+    or the repeats.  The caller then writes neither a new file nor a new comment for that unit, so a secret that stays
+    in the tree adds one file and one comment, and not one of each at every snapshot.
+
+    A missing, unreadable, too deeply nested or non-conforming file means "different" and ``None`` is returned, so a
+    new file is written: the file is agent-writable, so nothing in it is trusted.  It conforms when it is an object
+    whose ``findings`` is a list of objects, each holding a string ``rule_id``, a ``file`` that is a string or ``null``
+    and an integer ``line`` (a ``bool`` is not one).  Only the newest file is read, the content is never logged, and
+    ``pending`` of ``0`` returns ``None``.
+    """
+    if pending < 1:
+        return None
+    relative = _secret_findings_relative_path(unit_id, pending, stem=CHECKPOINT_FINDINGS_SOURCE)
+    try:
+        document = json.loads((WORKSPACE_ROOT / relative).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    entries = document.get("findings") if isinstance(document, dict) else None
+    if not isinstance(entries, list):
+        return None
+    recorded: set[tuple[str, str | None, int]] = set()
+    for entry in entries:
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("rule_id"), str)
+            and "file" in entry
+            and isinstance(entry["file"], str | None)
+            and isinstance(entry.get("line"), int)
+            and not isinstance(entry["line"], bool)
+        ):
+            return None
+        recorded.add((entry["rule_id"], entry["file"], entry["line"]))
+    return relative if recorded == {(finding.rule_id, finding.file, finding.line) for finding in findings} else None
+
+
+def _checkpoint_and_mirror_unit(unit: WorkUnit, trigger: str) -> None:
+    """Snapshot the checkout of an in-progress *unit* to its checkpoint ref and mirror the ref; best effort.
+
+    The one place that composes the three pieces of a checkpoint for a trigger (``trigger`` names the moment, for the
+    log): the checkout lookup (:func:`_checkout_for_checkpoint`), the snapshot
+    (:func:`~devbench.git_quarantine.checkpoint_work_for`) and the mirror wrapper
+    (:func:`_mirror_checkpoints_best_effort`).  The callers are ``cmd_log_tdd`` and the quota wait.  The steps, in
+    this order:
+
+    1. A unit whose status is not ``in-progress`` is a DEBUG skip, so a stray call for a finished unit cannot write a
+       ref that its terminal state has just deleted from the remote.
+    2. A repository with no configured checkout is a DEBUG skip.  A failure in ``_CHECKPOINT_SNAPSHOT_FAILURES`` (an
+       empty or unknown repository, a git error or timeout, a full disk) is one ``[CHECKPOINT_SKIPPED]`` warning, or
+       only a DEBUG record when the unit id is not a valid checkpoint id, so that no text is built from such an id.
+    3. A clean tree writes no ref and nothing above DEBUG.
+    4. Otherwise ``[WORK_CHECKPOINTED]`` is logged at INFO and then the ref is mirrored.  The line comes first because
+       it reports the local snapshot, which is the durable fact, and a mirror that hangs must not hide it.
+
+    The local ref is written whatever ``git_ops.push_checkpoints`` says; only the mirror reads that key.  Every id the
+    function uses is ``unit.id``, as the backlog holds it.  The mirror wrapper never raises for the broker, scanner
+    and git failures it documents.  Any other exception, and ``SystemExit`` and ``KeyboardInterrupt``, propagate: a
+    defect is better seen than hidden for the length of a quota wait.  The function calls neither
+    ``_release_remote_checkpoint`` nor ``delete_remote_checkpoint``.
+    """
+    from devbench.git_quarantine import checkpoint_work_for
+
+    if unit.status is not WorkUnitStatus.IN_PROGRESS:
+        logger.debug("no %s checkpoint for %r: its status is not in-progress", trigger, unit.id)
+        return
+    try:
+        checkout = _checkout_for_checkpoint(unit.repo)
+        if checkout is None:
+            logger.debug("no %s checkpoint for %r: its repository has no configured git checkout", trigger, unit.id)
+            return
+        sha = checkpoint_work_for(checkout[1], [unit.id])
+    except _CHECKPOINT_SNAPSHOT_FAILURES as exc:
+        if CHECKPOINT_UNIT_ID_RE.match(unit.id) is None:
+            logger.debug("no %s checkpoint for %r: its id is not a valid checkpoint id", trigger, unit.id)
+        else:
+            logger.warning("[CHECKPOINT_SKIPPED] %s snapshot failed for %s: %s", trigger, unit.id, exc)
+        return
+    if sha is None:
+        return
+    logger.info("[WORK_CHECKPOINTED] %s snapshot %s covers %s", trigger, sha, [unit.id])
+    _mirror_checkpoints_best_effort(checkout[0], checkout[1], [unit.id])
+
+
+def _checkpoint_before_quota_wait() -> None:
+    """Checkpoint the in-flight work unit, when there is one, at the start of a quota wait; best effort.
+
+    The unit is the first ``in-progress`` unit of the backlog, found as :func:`_append_quota_audit_comment` finds it,
+    which is the single-unit assumption of that comment and of the SIGTERM handler.  With none, nothing runs: no
+    checkout lookup, no snapshot and no broker call.  Otherwise :func:`_checkpoint_and_mirror_unit` does the work under
+    the trigger name ``quota-wait``.  A backlog that cannot be read (``OSError`` or ``ValueError``) is one
+    ``[CHECKPOINT_SKIPPED]`` warning.  The unit's status is never written, whatever ``audit_comment_on_wait`` and
+    ``log_structured_events`` say.  Any other exception propagates: the function is deliberately not wrapped in
+    :func:`_run_quota_side_effect_best_effort`, whose blanket catch would hide a defect for the length of the wait.
+    """
+    try:
+        units = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX).parse_index()
+    except (OSError, ValueError) as exc:
+        logger.warning("[CHECKPOINT_SKIPPED] %s could not read the backlog: %s", _QUOTA_WAIT_TRIGGER, exc)
+        return
+    unit = _find_in_flight_wu(units)
+    if unit is not None:
+        _checkpoint_and_mirror_unit(unit, _QUOTA_WAIT_TRIGGER)
 
 
 def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path, branch: str) -> int:
@@ -9820,7 +9950,9 @@ async def _handle_quota_pause(
        is true) appends the same marker text to the in-flight work unit's
        Comments section -- Slack and the audit comment are UNCONDITIONAL on
        their own toggles regardless of the structured-events flag (FR-2.12,
-       D-10).
+       D-10). Then, before the wait clock starts, checkpoints the in-flight
+       work unit's uncommitted work (``_checkpoint_before_quota_wait``); a
+       failure is logged and the wait proceeds.
     3. Awaits ``wait_for_reset`` with no cancellation-shielding primitive
        (D-9): a SIGTERM must propagate naturally so ``devbench stop`` stays
        responsive. Threads the same structured-events decision through as
@@ -9869,6 +10001,8 @@ async def _handle_quota_pause(
     _fire_quota_waiting_notification(exc.source, reset_at_str)
     if qh_cfg.audit_comment_on_wait:
         _append_quota_audit_comment(f"{_QUOTA_WAITING_AUDIT_PREFIX} reason={exc.source} reset_at={reset_at_str}")
+    # After the operator signals, so none of them waits behind the snapshot, and before the wait clock starts.
+    _checkpoint_before_quota_wait()
 
     wait_start = datetime.now(tz=UTC)
     backoff = BackoffConfig(initial_seconds=qh_cfg.poll_interval_seconds)
@@ -12871,7 +13005,11 @@ def cmd_stop_instance(*argv: str) -> int:
     optionally escalates to SIGKILL with ``--force``.  The orchestrator's
     ``try/finally`` cleanup runs on SIGTERM: the ``orchestrator_stop``
     Slack ping fires (if enabled), atomic writes complete-or-rollback,
-    and the PID file is removed.  Current WU in-flight work is lost.
+    and the PID file is removed.  The stop handler checkpoints the in-flight
+    unit's uncommitted work and returns the unit to ``in-queue``.  A ``--force``
+    kill that interrupts the handler can lose the work since the last
+    checkpoint, and so can a checkpoint that could not be taken (logged as
+    ``[CHECKPOINT_SKIPPED]``).
 
     Args:
         *argv: ``<instance_id_or_pid>`` and optional ``--timeout N`` /
@@ -13214,8 +13352,8 @@ def cmd_sessions(*argv: str) -> int:
 # cmd_stop helpers (E4-F5-S1-T2, issue #192)
 # ---------------------------------------------------------------------------
 
-#: Audit-log prefix written when cmd_start intercepts SIGTERM and forces the
-#: in-flight work unit to ``blocked``.  Format:
+#: Audit-log prefix written when cmd_start intercepts SIGTERM and returns the
+#: in-flight work unit to ``in-queue``.  Format:
 #: ``[INTERRUPTED_ON_STOP] session=<name>``.
 _INTERRUPTED_ON_STOP_AUDIT_PREFIX: str = "[INTERRUPTED_ON_STOP] session="
 
@@ -13506,7 +13644,7 @@ def cmd_stop(*argv: str) -> int:
 
     Reads the PID from ``<workspace>/.devbench/sessions/<name>/pid`` and sends
     ``SIGTERM`` to that process.  The SIGTERM handler registered by ``cmd_start``
-    catches the signal, forces any in-flight work unit to ``blocked`` with a
+    catches the signal, returns any in-flight work unit to ``in-queue`` with a
     ``[INTERRUPTED_ON_STOP] session=<name>`` audit comment, then exits rc=0.
 
     Exit codes:

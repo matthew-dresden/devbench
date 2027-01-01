@@ -210,8 +210,8 @@ its window. The log line and the audit comment of a failed push are not throttle
 mirror is not throttled either, nor are the pending comments of a refused one.
 
 Sending from inside an agent session is best effort: the post may not arrive, and a failure to send prints one `[WARN]`
-line and never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status` or the stop
-handler of `devbench start`).
+line and never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status`, `log-tdd`, the
+stop handler of `devbench start` or its quota wait).
 
 ## Orchestrator stop: stop classes, mention levels, and progress
 

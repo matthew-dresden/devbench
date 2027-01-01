@@ -616,8 +616,8 @@ class TestCheckpointRefsDocs:
             "refused one."
         ) in section
         assert (
-            "never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status` or the "
-            "stop handler of `devbench start`)."
+            "never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status`, "
+            "`log-tdd`, the stop handler of `devbench start` or its quota wait)."
         ) in section
         assert "http" not in section
 
@@ -719,13 +719,17 @@ def _own_section(text: str, heading: str) -> str:
     """The text under *heading* up to the next heading of the same or a higher level.
 
     ``_section`` of the secret-scan tests stops only at a heading of the same level, so a ``###`` section it reads
-    runs on through the ``##`` heading that follows. The lifecycle subsection is the last one before one.
+    runs on through the ``##`` heading that follows. The lifecycle subsection is the last one before one. A line inside
+    a fenced block is never a heading: a shell comment starts with ``#`` too.
     """
     level = len(heading) - len(heading.lstrip("#"))
     lines = text.splitlines()
     start = lines.index(heading)
+    fenced = False
     for index in range(start + 1, len(lines)):
-        match = re.match(r"(#+) ", lines[index])
+        if lines[index].lstrip().startswith("```"):
+            fenced = not fenced
+        match = None if fenced else re.match(r"(#+) ", lines[index])
         if match and len(match.group(1)) <= level:
             return "\n".join(lines[start + 1 : index])
     return "\n".join(lines[start + 1 :])
@@ -957,3 +961,680 @@ class TestCheckpointRefLifecycleDocs:
         assert blocked < mine < note
         assert lines[blocked + 1] == "" == lines[mine - 1]
         assert lines[mine + 1] == "" == lines[note - 1]
+
+
+QUOTA_HANDLING = "docs/quota-handling.md"
+MULTI_SESSION_RUNS = "docs/multi-session-runs.md"
+QUOTA_ADR = "docs/adr/24-quota-wait-and-resume.md"
+QUOTA_ADR_BASE_REFINEMENTS = 2
+CLI_SOURCE = "src/devbench/cli.py"
+
+
+def _anchors_of(page: str) -> list[str]:
+    """The GitHub anchor of every heading of *page*, in order; the lines inside fenced blocks are not headings."""
+    anchors = []
+    fenced = False
+    for line in page.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and re.match(r"#{1,6} ", line):
+            anchors.append(_github_anchor(line))
+    return anchors
+
+
+def _links_to(text: str, page: str) -> list[str]:
+    """The anchors of the links in *text* whose target is *page* (``page#anchor`` or ``../page#anchor``)."""
+    return re.findall(rf"\]\((?:\.\./)?{re.escape(page)}#([a-z0-9_-]+)\)", text)
+
+
+def _methods_of(relative: str, class_name: str) -> set[str]:
+    """The test functions defined in the body of *class_name* in a test file, read as text."""
+    body = re.search(rf"^class {class_name}\b.*?(?=^class |\Z)", _read(relative), flags=re.DOTALL | re.MULTILINE)
+    assert body, f"{relative} has no class {class_name}"
+    return set(re.findall(r"^    def (test_\w+)\(", body.group(0), flags=re.MULTILINE))
+
+
+@pytest.mark.unit
+class TestStopStatementsAreCurrent:
+    """A stop returns the in-flight unit to ``in-queue``: no page, comment or docstring says it forces ``blocked``."""
+
+    def test_the_quota_page_says_a_stop_returns_the_unit_to_the_queue(self) -> None:
+        page = _read(QUOTA_HANDLING)
+        flat = _one_line(page)
+        no_shield = _one_line(_section(page, "## No shield"))
+        interrupting = _one_line(_own_section(page, "### Interrupting a paused orchestrator safely (journey J-2)"))
+        inspecting = _one_line(_own_section(page, "### Inspecting an in-progress pause (journey J-3)"))
+
+        for stale in ("force-transitions the in-flight work unit to", "force-transitioned to", "force-blocks"):
+            assert stale not in flat, stale
+        assert re.search(r"is left\W+blocked", flat) is None
+        assert "returns the in-flight work unit to `in-queue`" in no_shield
+        assert "in-queue" in interrupting
+        assert "devbench set-status" not in interrupting
+        assert (
+            "(while the wait lasts, only a stop returns it to `in-queue`; `restart_wu` acts after the wait)"
+            in inspecting
+        )
+
+    def test_step_7_of_the_multi_session_page_says_the_unit_returns_to_the_queue(self) -> None:
+        section = _one_line(_own_section(_read(MULTI_SESSION_RUNS), "### Step 7 -- Stop a session immediately"))
+
+        assert "blocked" not in section
+        assert "sync-blocked" not in section
+        assert "returns the in-flight work unit to `in-queue`" in section
+        assert "restores the work it displaced, or fails with the entry intact when the restore is declined" in section
+        assert "whatever work was displaced" not in section
+        assert _links_to(section, "cli-reference.md") == ["stop"]
+        assert _anchors_of(_read(CLI_REFERENCE)).count("stop") == 1
+
+    def test_the_stop_section_of_the_reference_says_the_unit_returns_to_the_queue(self) -> None:
+        section = _own_section(_read(CLI_REFERENCE), "### `stop`")
+        flat = _one_line(section)
+        first = _one_line(next(block for block in section.split("\n\n") if block.strip() and "```" not in block))
+        example = flat.partition("**Worked example:**")[2]
+
+        for stale in ("is marked `blocked`", "block its in-flight work unit", "blocks its WU"):
+            assert stale not in flat, stale
+        assert "in-queue" in first
+        assert "in-queue" in example
+
+    def test_the_docstrings_and_the_comment_of_the_source_say_the_unit_returns_to_the_queue(self) -> None:
+        from devbench import cli
+
+        stop = _one_line(inspect.getdoc(cli.cmd_stop) or "")
+        instance = _one_line(inspect.getdoc(cli.cmd_stop_instance) or "")
+        # A comment block is flattened with its ``#:`` markers, so a phrase that wraps inside one is found too.
+        source = re.sub(r"\s+(?:#:?\s+)?", " ", _read(CLI_SOURCE))
+
+        assert "in-queue" in stop
+        assert "blocked" not in stop
+        assert re.search(r"forces (any|the) in-flight work unit to", source) is None
+        assert "in-queue" in instance
+        assert "[CHECKPOINT_SKIPPED]" in instance
+        assert "in-flight work is lost" not in instance
+
+    def test_the_adr_gains_one_dated_refinement_and_keeps_its_history(self) -> None:
+        text = _read(QUOTA_ADR)
+        blocks = text.split("\n\n")
+        refinements = [at for at, block in enumerate(blocks) if block.startswith("**Refinement (")]
+        newest = _one_line(blocks[refinements[-1]])
+
+        assert len(refinements) == QUOTA_ADR_BASE_REFINEMENTS + 1
+        assert refinements[-1] + 1 == blocks.index("## Context")
+        assert re.match(r"\*\*Refinement \(\d{4}-\d{2}-\d{2}, stop and work checkpoint\):\*\*", newest)
+        assert "`in-queue`" in newest
+        assert "(../cli-reference.md#stop)" in newest
+        assert "(../quota-handling.md#work-checkpoint-at-the-start-of-a-wait)" in newest
+        flat = _one_line(text)
+        assert "force-block the in-flight work unit" in flat
+        assert "force-transitioned to" in flat
+
+    def test_the_tests_that_said_blocked_are_renamed_and_their_class_says_the_unit_is_requeued(self) -> None:
+        cli_tests = _methods_of("tests/test_cli.py", "TestCmdStartSigtermHandler")
+        session_tests = _methods_of("tests/test_docs/test_cli_reference_sessions.py", "TestStopSessionFlag")
+
+        assert "test_interrupted_on_stop_audit_constant_defined" in cli_tests
+        assert "test_forced_blocked_on_stop_audit_constant_defined" not in cli_tests
+        assert "SIGTERM handler in cmd_start returns the in-flight WU to the queue." in _read("tests/test_cli.py")
+        assert "test_stop_returns_in_flight_wu_to_the_queue_documented" in session_tests
+        assert "test_stop_blocks_in_flight_wu_documented" not in session_tests
+
+
+QUOTA_SECTION = "## Work checkpoint at the start of a wait"
+TRIGGERS_LEAD = "**At each TDD phase and quota wait.**"
+TAKEN_LEAD = "**When a snapshot is taken.**"
+SKIPPED_LEAD = "**When a snapshot is skipped.**"
+SKIPPED_OLD_CLAUSE = "the stop, the claim or the block goes on"
+SKIPPED_NEW_CLAUSE = "the stop, the claim, the block, the `log-tdd` entry or the quota wait goes on"
+SKIPPED_PARAGRAPH_BEFORE = (
+    "**When a snapshot is skipped.** A repository with no commit yet, no git identity, a git failure, or a git command "
+    "that runs longer than 60 seconds gives `[CHECKPOINT_SKIPPED]`, and the stop, the claim or the block goes on. A "
+    "very large untracked tree can reach that limit, and files that a git filter rewrites (for example Git LFS) are "
+    "not guaranteed to restore as they were."
+)
+README_ROW = "| **Upgrading to 0.7.0** | [docs/migration-0.7.0.md](docs/migration-0.7.0.md) |"
+HARD_CRASH_SENTENCE = (
+    "After a hard crash (a SIGKILL, for example) the ref of the newest snapshot that succeeded still holds the work as "
+    "of that moment; anything written after it is not in a ref."
+)
+NEW_TEXT_FORBIDDEN = ("0.6.0", "only method that asks for an upload", "[BROKER_UNAVAILABLE]", "uv run")
+
+
+def _paragraphs_of(section: str) -> list[str]:
+    """The paragraphs of *section* in order, each flattened to one line."""
+    return [_one_line(block) for block in section.split("\n\n") if block.strip()]
+
+
+def _the_only_link_to(text: str, page: str) -> str:
+    """The anchor of the one link in *text* that targets *page*."""
+    anchors = _links_to(text, page)
+    assert len(anchors) == 1, anchors
+    return anchors[0]
+
+
+@pytest.mark.unit
+class TestCheckpointTriggersDocumented:
+    """The pages name the two new checkpoint moments, each fact once, and every link to them resolves."""
+
+    @staticmethod
+    def _paragraphs() -> list[str]:
+        return _paragraphs_of(_section(_read(GIT_OPS_MODES), CHECKPOINT_SECTION))
+
+    def test_layer_one_of_the_isolation_section_lists_the_two_moments(self) -> None:
+        layer = _one_line(_section(_read(GIT_OPS_MODES), "## Checkout isolation and interrupted work"))
+
+        assert (
+            "at the stop handler, before any quarantine, after each `log-tdd` phase entry and when a quota wait begins"
+        ) in layer
+
+    def test_the_taken_paragraph_says_when_and_what_a_crash_leaves(self) -> None:
+        taken = next(p for p in self._paragraphs() if p.startswith(TAKEN_LEAD))
+
+        assert "after each `log-tdd` entry for the phases `RED`, `GREEN` and `REFACTOR`" in taken
+        assert (
+            "and when a quota wait begins (see **At each TDD phase and quota wait** below); no timer takes one."
+            in taken
+        )
+        assert taken.endswith(HARD_CRASH_SENTENCE)
+        assert "A hard crash (SIGKILL, power loss) loses only the uncommitted work" not in _one_line(
+            _read(GIT_OPS_MODES)
+        )
+
+    def test_the_new_paragraph_is_unique_sits_between_its_neighbours_and_says_what_it_must(self) -> None:
+        paragraphs = self._paragraphs()
+        leads = [p for p in paragraphs if p.startswith(TRIGGERS_LEAD)]
+        at = paragraphs.index(leads[0])
+
+        assert len(leads) == 1
+        assert paragraphs[at - 1].startswith(TAKEN_LEAD)
+        assert paragraphs[at + 1].startswith("**What a snapshot holds.**")
+        for needle in (
+            "`RED_OBSERVED`",
+            "`GREEN_GREEN_OBSERVED`",
+            "`[CHECKPOINT_SKIPPED]`",
+            "`[CHECKPOINT_MIRROR_FAILED]`",
+            "`[CHECKPOINT_MIRROR_REFUSED]`",
+            "first in-progress unit",
+            "no new findings file",
+            "no new `[SECRET_SCAN_PENDING]` comment",
+            "`on_exhaustion: fail`",
+            "(`on_exhaustion: fail` or `on_exhaustion: drain`) takes none, "
+            "and a wait that times out takes no second one",
+            "so every phase entry that finds changed work adds objects to the clone",
+            "A tree that still has changes is snapshotted and mirrored at every entry, "
+            "even if nothing changed since the last one, and devbench does not skip, throttle or cap them",
+            "Only the unit's newest findings file is compared, so findings that change at every entry "
+            "(two secrets that alternate, or a line that moves) write a new file and a new comment each time",
+        ):
+            assert needle in leads[0], needle
+        assert "or a timeout) takes none" not in leads[0]
+        assert _the_only_link_to(leads[0], "quota-handling.md") == _github_anchor(QUOTA_SECTION)
+        assert _anchors_of(_read(QUOTA_HANDLING)).count(_github_anchor(QUOTA_SECTION)) == 1
+        assert not any(word in leads[0] for word in NEW_TEXT_FORBIDDEN)
+
+    def test_the_section_gains_no_heading_and_the_skipped_paragraph_gains_one_clause(self) -> None:
+        text = _read(GIT_OPS_MODES)
+        section = _section(text, CHECKPOINT_SECTION)
+        subheadings = [line for line in section.splitlines() if line.startswith("### ")]
+        skipped = next(p for p in self._paragraphs() if p.startswith(SKIPPED_LEAD))
+
+        assert subheadings == ["### Exposure", "### Recovering work in a fresh clone", "### Checkpoint ref lifecycle"]
+        assert SKIPPED_NEW_CLAUSE in skipped
+        assert SKIPPED_OLD_CLAUSE not in _one_line(text)
+        assert skipped.replace(SKIPPED_NEW_CLAUSE, SKIPPED_OLD_CLAUSE) == SKIPPED_PARAGRAPH_BEFORE
+
+    def test_who_can_push_extends_the_exception_to_log_tdd_and_the_quota_wait(self) -> None:
+        section = _one_line(_own_section(_read(GIT_OPS_MODES), "### Who can push"))
+
+        assert "a mirror or a delete that fails logs a warning" in section
+        assert (
+            "The same holds for `devbench log-tdd` and for the start of a quota wait: a checkpoint or mirror that "
+            "fails there is a warning in the log and never changes what the command prints, its exit code or the wait."
+        ) in section
+
+    def test_the_fact_that_a_repeated_refusal_writes_no_new_findings_file_has_one_home(self) -> None:
+        pages = [*sorted((REPO_ROOT / "docs").rglob("*.md")), REPO_ROOT / "README.md"]
+        holders = [
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in pages
+            if "no new findings file" in _one_line(path.read_text(encoding="utf-8"))
+        ]
+
+        assert holders == [GIT_OPS_MODES]
+
+    def test_the_log_tdd_section_of_the_reference_describes_the_checkpoint(self) -> None:
+        section = _one_line(_own_section(_read(CLI_REFERENCE), "### `log-tdd`"))
+        remove = _one_line(_own_section(_read(CLI_REFERENCE), "### `remove`"))
+
+        for needle in (
+            "prints one JSON line",
+            "`refs/devbench/checkpoint/<unit-id>`",
+            "whatever `push_checkpoints` says",
+            "never take one",
+            "The output and the exit code are those of a run without the checkpoint",
+        ):
+            assert needle in section, needle
+        assert _the_only_link_to(section, "git-ops-modes.md") == CHECKPOINT_ANCHOR
+        assert _anchors_of(_read(GIT_OPS_MODES)).count(CHECKPOINT_ANCHOR) == 1
+        assert "checkpoint ref on `origin`" in remove
+        assert "whatever the unit's status" in remove
+
+    def test_the_quota_page_has_the_section_in_place_and_its_five_bullets(self) -> None:
+        page = _read(QUOTA_HANDLING)
+        headings = [line for line in page.splitlines() if line.startswith("## ")]
+        section = _one_line(_section(page, QUOTA_SECTION))
+        chunks = re.split(r"\n(?=- )", _section(page, QUOTA_SECTION))
+        bullets = [chunk for chunk in chunks if chunk.startswith("- ")]
+
+        assert headings.count(QUOTA_SECTION) == 1
+        assert headings.index("## No shield") + 1 == headings.index(QUOTA_SECTION) == headings.index("## Markers") - 1
+        assert len(bullets) == 5
+        for needle in (
+            "status is not changed",
+            "first one in backlog order",
+            "`[CHECKPOINT_SKIPPED]`",
+            "`audit_comment_on_wait`",
+            "`on_exhaustion: fail`",
+            "so that work is in a checkpoint ref before a wait that can last hours starts "
+            "(a skipped snapshot, and untracked files that `.gitignore` excludes, are not saved)",
+        ):
+            assert needle in section, needle
+        assert "loses only" not in section
+        assert (
+            "takes no snapshot of its own, and a wait that times out takes no second one, so the snapshot from the "
+            "start of that wait is the last one that wait took."
+        ) in _one_line(bullets[-1])
+        assert _the_only_link_to(section, "git-ops-modes.md") == CHECKPOINT_ANCHOR
+        assert not any(word in section for word in NEW_TEXT_FORBIDDEN)
+
+    def test_the_lifecycle_and_the_marker_row_say_which_checkpoint_is_which(self) -> None:
+        page = _read(QUOTA_HANDLING)
+        lifecycle = _one_line(_section(page, "## Pause lifecycle"))
+        row = next(line for line in page.splitlines() if line.startswith("| `[QUOTA_WAITING]` |"))
+
+        assert "This is the quota pause record; it is unrelated to the unit's work checkpoint of step 3." in lifecycle
+        assert (
+            'then the in-flight unit\'s work is checkpointed (see "Work checkpoint at the start of a wait" below)'
+        ) in lifecycle
+        assert "The pause begins, immediately after the quota pause record is written." in row
+        assert "immediately after the checkpoint is written" not in row
+
+    def test_the_architecture_row_names_every_caller_by_link(self) -> None:
+        row = next(line for line in _read(ARCHITECTURE).splitlines() if line.startswith("| `mirror_checkpoints("))
+
+        assert "called wherever devbench writes a checkpoint" in row
+        assert _the_only_link_to(row, "git-ops-modes.md") == CHECKPOINT_ANCHOR
+        assert "called by the stop, claim and block paths" not in row
+
+    def test_the_slack_page_lists_log_tdd_and_the_quota_wait_once(self) -> None:
+        section = _one_line(_section(_read(SLACK_PAGE), "## Durability warnings"))
+
+        assert (
+            "never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status`, "
+            "`log-tdd`, the stop handler of `devbench start` or its quota wait)."
+        ) in section
+        assert "`set-status` or the stop handler of `devbench start`)." not in section
+        assert section.count("never changes the exit code of the command that tried to send") == 1
+
+    def test_the_readme_row_is_the_last_of_the_table_and_the_only_line_naming_the_page(self) -> None:
+        lines = _read("README.md").splitlines()
+        table = lines[lines.index("### Where to go next") :]
+        rows = [line for line in table[: table.index("## Table of contents")] if line.startswith("| ")]
+
+        assert [line for line in lines if "docs/migration-0.7.0.md" in line] == [README_ROW]
+        assert rows[-1] == README_ROW
+        assert len([row for row in rows if "docs/releasing.md" in row]) == 1
+        assert len([row for row in rows if "docs/secret-scanning.md" in row]) == 1
+
+    @pytest.mark.parametrize("page", [GIT_OPS_MODES, CLI_REFERENCE, QUOTA_HANDLING, ARCHITECTURE, "README.md"])
+    def test_no_page_of_the_unit_holds_an_em_dash(self, page: str) -> None:
+        assert chr(0x2014) not in _read(page)
+
+    def test_the_slack_section_the_unit_edits_holds_no_em_dash(self) -> None:
+        """The page holds older em dashes elsewhere; the unit edits only the durability warnings section."""
+        assert chr(0x2014) not in _section(_read(SLACK_PAGE), "## Durability warnings")
+
+
+MIGRATION_PAGE = "docs/migration-0.7.0.md"
+MIGRATION_TITLE = "# Migration: devbench 0.6.x -> 0.7.0"
+MIGRATION_GROUPS = (
+    ("## Before you upgrade", (1, 2, 3)),
+    ("## What changes without any setting", (4, 5, 6, 7, 8, 9, 10, 11, 12, 13)),
+    ("## New and optional", (14,)),
+)
+# One row per numbered item: its number, its exact title, the words its text must hold and the links it holds, in order.
+MIGRATION_ROWS = (
+    (
+        1,
+        "gitleaks and git 2.44",
+        (
+            "make print-gitleaks-version",
+            "make install-gitleaks",
+            "`git_ops.local_only` set to `true` nothing is pushed",
+            "devbench check",
+            "devbench start",
+        ),
+        (
+            "zero-to-ready.md#install-gitleaks",
+            "git-ops-modes.md#requirements-and-preflight",
+            "secret-scanning.md#the-runtime-layer",
+        ),
+    ),
+    (
+        2,
+        "Linux sandbox requirements",
+        ("bubblewrap", "socat", "Node.js", "srt", "after a reboot"),
+        ("zero-to-ready.md#agent-sandbox-on-linux",),
+    ),
+    (
+        3,
+        "A GitHub token to start",
+        ("devbench start", "GH_TOKEN", "keyring", "`git_ops.local_only` set to `true` no broker starts"),
+        ("cli-reference.md#github-token",),
+    ),
+    (
+        4,
+        "The branch is pushed after every commit",
+        (
+            "defer_pr",
+            "git_ops.push_after_commit",
+            "git_ops.push_checkpoints",
+            "git-ops-finalize",
+            "for one of the reasons the first section linked below lists "
+            "(an unreachable or rejecting `origin`, a missing token, a timeout) "
+            "is logged and reported but never blocks the unit",
+            "a secret found by the push is item 5",
+        ),
+        (
+            "git-ops-modes.md#branch-pushes-in-deferred-mode",
+            "devbench-yaml-reference.md#default-semantics-for-new-and-changed-keys",
+        ),
+    ),
+    (
+        5,
+        "Pushes and commits can be refused for a secret",
+        (
+            "`git-ops`",
+            "exits `4`",
+            "three attempts",
+            "no setting",
+            "When the scan of staged files or of the commits about to be pushed finds a secret, `git-ops` exits `4`",
+            "turns the scan off for a push",
+        ),
+        ("git-ops-modes.md#secret-scan-before-every-push", "git-ops-modes.md#when-a-secret-is-found"),
+    ),
+    (
+        6,
+        "In-progress work is mirrored to origin",
+        ("git_ops.push_checkpoints", "git_ops.local_only", "public repository", "earlier release"),
+        ("git-ops-modes.md#checkpoint-refs-on-origin", "git-ops-modes.md#exposure"),
+    ),
+    (
+        7,
+        "More checkpoints",
+        (
+            "log-tdd",
+            "quota wait",
+            "git_ops.push_checkpoints",
+            "for an in-progress unit with changed work, after each `log-tdd` entry",
+        ),
+        (
+            "git-ops-modes.md#checkpoint-refs-on-origin",
+            "cli-reference.md#log-tdd",
+            "quota-handling.md#work-checkpoint-at-the-start-of-a-wait",
+        ),
+    ),
+    (
+        8,
+        "Finished and removed units delete their checkpoint ref",
+        ("devbench remove", "whatever the unit's status", "done", "declined", "Task that has a local checkpoint ref"),
+        ("git-ops-modes.md#checkpoint-ref-lifecycle",),
+    ),
+    (
+        9,
+        "Agents never push",
+        (
+            "devbench merge-batch-pr",
+            "devbench pr-reply",
+            "Under `devbench start`, agent sessions hold no GitHub credential",
+            "the limits that remain are listed under Who can push",
+        ),
+        (
+            "git-ops-modes.md#agents-never-push",
+            "cli-reference.md#merge-batch-pr",
+            "cli-reference.md#pr-reply",
+        ),
+    ),
+    (
+        10,
+        "The agent sandbox",
+        ("agent_sandbox.allow_write", "Under `devbench start`, agent sessions run in an operating-system sandbox"),
+        ("devbench-yaml-reference.md#agent_sandbox----extra-writable-paths-for-agent-sessions",),
+    ),
+    (
+        11,
+        "The credential sweep",
+        (
+            "VS Code Dev Containers",
+            "`git_ops.local_only` set to `true` the sweep does not run",
+            "checks the places that Who can push lists for a GitHub credential an agent could read",
+        ),
+        ("git-ops-modes.md#who-can-push",),
+    ),
+    (
+        12,
+        "Sockets on Linux",
+        (
+            "SSH_AUTH_SOCK",
+            "canary",
+            "cannot be carried out",
+            "also under `git_ops.local_only`",
+            "hides the sockets in the temp directories it gives empty views of "
+            "and the sockets that three environment variables name",
+            "proves with canary sockets before an agent runs that the private views hold "
+            "and that the `SSH_AUTH_SOCK` socket cannot be reached, also under `git_ops.local_only`",
+        ),
+        ("git-ops-modes.md#who-can-push", "zero-to-ready.md#agent-sandbox-on-linux"),
+    ),
+    (
+        13,
+        "Docker through a proxy",
+        ("agent_docker.allow_mounts", "agent_docker.daemon_socket"),
+        (
+            "devbench-yaml-reference.md#agent_docker----docker-for-agent-sessions",
+            "zero-to-ready.md#docker-for-agents",
+        ),
+    ),
+    (
+        14,
+        "Verification, off by default",
+        (
+            "off until you enable it",
+            "no command runs and no file is written before then",
+            "are listed at the top of its page",
+        ),
+        ("verification.md#migration",),
+    ),
+)
+# What the page may not hold, each with the name the failing row shows: no tracker, ruling or unit id, no issue
+# number, no bracketed log tag, no fenced block, no URL and no em dash.
+MIGRATION_FORBIDDEN_PATTERNS = {
+    "epic-and-feature-id": r"E\d+-F\d+",
+    "requirement-or-ruling-id": r"\b(?:B|FR|AC|D|P|Q|R\d|A|F)-\d+\b",
+    "numbered-ruling-id": r"\b[A-Z]{1,2}\d+-\d+\b",
+    "unit-id": r"\bU\d+\b",
+    "issue-number": r"#\d+",
+    "bracketed-log-tag": r"\[[A-Z][A-Z_]{3,}\]",
+    "fenced-block": r"^\s*(?:```|~~~)",
+    "url": r"https?:",
+    "em-dash": chr(0x2014),
+}
+# Text with a home elsewhere: the state directory and the token variable belong to the pages that describe them, the
+# last release number of the old line would go stale, and the Node.js minimum lives on the linked sandbox page only.
+MIGRATION_FORBIDDEN_TEXT = {
+    "state-directory": "~/.local/state",
+    "token-file-variable": "DEVBENCH_GH_TOKEN_FILE",
+    "old-release-number": "0.6.0",
+    "node-minimum": "20.11",
+}
+MIGRATION_LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+
+
+def _migration_items(text: str) -> list[tuple[int, str, str]]:
+    """The numbered items of the page as (number, title, text), each text flattened to one line."""
+    items: list[list[str]] = []
+    current: list[str] | None = None
+    for line in text.splitlines():
+        if re.match(r"\d+\. \*\*", line):
+            current = [line]
+            items.append(current)
+        elif current is not None and line.strip() and not line.startswith("#"):
+            current.append(line)
+        else:
+            current = None
+    parsed = []
+    for lines in items:
+        flat = _one_line(" ".join(lines))
+        head = re.match(r"(\d+)\. \*\*(.+?)\.\*\*", flat)
+        assert head, flat
+        parsed.append((int(head.group(1)), head.group(2), flat))
+    return parsed
+
+
+def _code_spans(text: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", _one_line(text))
+
+
+def _schema_has_path(dotted: str) -> bool:
+    node = json.loads(_read("src/devbench/config-schema.json"))
+    for key in dotted.split("."):
+        node = node.get("properties", {}).get(key)
+        if node is None:
+            return False
+    return True
+
+
+@pytest.mark.unit
+class TestMigrationDocument:
+    """``docs/migration-0.7.0.md`` lists the fourteen upgrade topics, and every link of it lands on one heading."""
+
+    @staticmethod
+    def _page() -> str:
+        return _read(MIGRATION_PAGE)
+
+    def test_the_page_opens_with_its_title_and_has_its_three_groups_in_order(self) -> None:
+        text = self._page()
+
+        assert text.splitlines()[0] == MIGRATION_TITLE
+        assert re.findall(r"^#{1,6} .+$", text, flags=re.MULTILINE) == [
+            MIGRATION_TITLE,
+            *[heading for heading, _ in MIGRATION_GROUPS],
+        ]
+
+    def test_the_introduction_says_an_existing_file_loads_unchanged_and_which_machines_upgrade_first(self) -> None:
+        intro = _one_line(self._page().split("\n## ", 1)[0])
+
+        assert "An existing `devbench.yaml` loads unchanged: nothing is removed or rejected." in intro
+        assert (
+            "Upgrade every machine that reads a `devbench.yaml` before you write a new key in it, because an older "
+            "devbench rejects a key it does not know."
+        ) in intro
+
+    def test_the_items_are_numbered_one_to_fourteen_with_their_titles_each_once_in_its_group(self) -> None:
+        text = self._page()
+        items = _migration_items(text)
+
+        assert [(number, title) for number, title, _ in items] == [(row[0], row[1]) for row in MIGRATION_ROWS]
+        for _, title, _ in items:
+            assert text.count(f"**{title}.**") == 1, title
+        groups = re.split(r"^(?=## )", text, flags=re.MULTILINE)[1:]
+        assert [[number for number, _, _ in _migration_items(group)] for group in groups] == [
+            list(numbers) for _, numbers in MIGRATION_GROUPS
+        ]
+
+    @pytest.mark.parametrize(
+        ("number", "title", "words", "links"),
+        MIGRATION_ROWS,
+        ids=[f"item-{row[0]}" for row in MIGRATION_ROWS],
+    )
+    def test_each_item_holds_its_words_and_links_its_owning_sections(
+        self, number: int, title: str, words: tuple[str, ...], links: tuple[str, ...]
+    ) -> None:
+        text = next(flat for at, _, flat in _migration_items(self._page()) if at == number)
+
+        for word in words:
+            assert word in text, word
+        assert [target for _, target in MIGRATION_LINK.findall(text)] == list(links)
+
+    def test_every_link_of_the_page_names_a_page_beside_it_and_exactly_one_heading_of_that_page(self) -> None:
+        links = [target for _, target in MIGRATION_LINK.findall(_one_line(self._page()))]
+
+        assert sorted(set(links)) == sorted({target for row in MIGRATION_ROWS for target in row[3]})
+        for target in links:
+            page, _, anchor = target.partition("#")
+            assert (REPO_ROOT / "docs" / page).is_file(), target
+            assert anchor, target
+            assert _anchors_of(_read(f"docs/{page}")).count(anchor) == 1, target
+
+    @pytest.mark.parametrize("name", sorted(MIGRATION_FORBIDDEN_PATTERNS))
+    def test_the_page_holds_no_id_no_issue_number_no_log_tag_no_fence_no_url_and_no_em_dash(self, name: str) -> None:
+        assert re.search(MIGRATION_FORBIDDEN_PATTERNS[name], self._page(), flags=re.MULTILINE) is None
+
+    @pytest.mark.parametrize("pin", ["GITLEAKS_VERSION", "SANDBOX_RUNTIME_VERSION"])
+    def test_the_page_repeats_neither_pinned_version(self, pin: str) -> None:
+        from devbench import constants
+
+        assert getattr(constants, pin) not in self._page()
+
+    @pytest.mark.parametrize("name", sorted(MIGRATION_FORBIDDEN_TEXT))
+    def test_the_page_names_no_state_path_no_token_variable_and_no_number_that_has_a_home_elsewhere(
+        self, name: str
+    ) -> None:
+        assert MIGRATION_FORBIDDEN_TEXT[name] not in self._page()
+
+    def test_every_dotted_key_in_inline_code_is_a_path_of_the_schema(self) -> None:
+        # A file name such as ``devbench.yaml`` has the same shape as a key, and ends in an extension.
+        keys = {
+            span
+            for span in _code_spans(self._page())
+            if re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)+", span) and not span.endswith((".yaml", ".json", ".md"))
+        }
+
+        assert keys == {
+            "git_ops.local_only",
+            "git_ops.push_after_commit",
+            "git_ops.push_checkpoints",
+            "agent_sandbox.allow_write",
+            "agent_docker.allow_mounts",
+            "agent_docker.daemon_socket",
+        }
+        for key in keys:
+            assert _schema_has_path(key), key
+
+    def test_every_make_target_in_inline_code_is_a_target_of_the_makefile(self) -> None:
+        targets = set(re.findall(r"^([A-Za-z][\w-]*)\s*:(?!=)", _read("Makefile"), flags=re.MULTILINE))
+        named = {span.split()[1] for span in _code_spans(self._page()) if re.fullmatch(r"make \S+", span)}
+
+        assert named == {"print-gitleaks-version", "install-gitleaks"}
+        assert named <= targets
+
+    def test_every_devbench_command_in_inline_code_is_a_command_of_the_cli(self) -> None:
+        from devbench import cli
+
+        named = {span.split()[1] for span in _code_spans(self._page()) if re.fullmatch(r"devbench [a-z][a-z-]*", span)}
+
+        assert named == {"check", "start", "remove", "merge-batch-pr", "pr-reply"}
+        assert named <= set(cli._COMMANDS)
+
+    def test_the_readme_row_links_the_page_that_exists(self) -> None:
+        row = next(line for line in _read("README.md").splitlines() if "docs/migration-0.7.0.md" in line)
+
+        assert row == README_ROW
+        assert (REPO_ROOT / MIGRATION_PAGE).is_file()
+
+    def test_the_sockets_paragraph_of_the_push_page_names_both_refusals_item_twelve_relies_on(self) -> None:
+        section = _own_section(_read(GIT_OPS_MODES), "### Who can push")
+        paragraph = next(p for p in _paragraphs_of(section) if p.startswith("**Sockets on Linux.**"))
+
+        assert "refuses to run when one connects" in paragraph
+        assert "when the proof cannot run" in paragraph

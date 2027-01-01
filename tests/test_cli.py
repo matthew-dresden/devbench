@@ -24057,10 +24057,10 @@ class TestCmdStopIntegration:
 
 
 class TestCmdStartSigtermHandler:
-    """SIGTERM handler in cmd_start forces in-flight WU to blocked."""
+    """SIGTERM handler in cmd_start returns the in-flight WU to the queue."""
 
     @pytest.mark.unit
-    def test_forced_blocked_on_stop_audit_constant_defined(self) -> None:
+    def test_interrupted_on_stop_audit_constant_defined(self) -> None:
         """_INTERRUPTED_ON_STOP_AUDIT_PREFIX constant must be defined in cli."""
         assert hasattr(cli, "_INTERRUPTED_ON_STOP_AUDIT_PREFIX")
         prefix = cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX
@@ -35037,3 +35037,1217 @@ class TestTheFourOtherCommandsDeleteTheRemoteRef:
         for hidden in (str(socket), str(tmp_path), key):
             assert hidden not in message
         notify_durability.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: the shared helper and the log-tdd trigger
+# ---------------------------------------------------------------------------
+
+TRIGGER_UNIT_ID = "E231-F2-S1-T1"
+TRIGGER_REPO = "example-org/devbench"
+TRIGGER_SHA = "abc123"
+TRIGGER_NAMES = ["log-tdd-red", "log-tdd-green", "log-tdd-refactor", "quota-wait"]
+SNAPSHOT_FAILURES = [
+    pytest.param(OSError("No space left on device"), id="os-error"),
+    pytest.param(ValueError("not a valid ref component"), id="value-error"),
+    pytest.param(RuntimeError("quarantine: git add -A failed"), id="runtime-error"),
+]
+NOT_IN_PROGRESS = [status for status in WorkUnitStatus if status is not WorkUnitStatus.IN_PROGRESS]
+
+
+def _trigger_unit(
+    *, unit_id: str = TRIGGER_UNIT_ID, status: WorkUnitStatus = WorkUnitStatus.IN_PROGRESS, repo: str = TRIGGER_REPO
+) -> WorkUnit:
+    """A Task with the given id, status and repository, for the rows of the checkpoint helper."""
+    return WorkUnit(
+        id=unit_id,
+        title="TDD Test",
+        status=status,
+        unit_type=WorkUnitType.TASK,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo=repo,
+        dependencies=[],
+    )
+
+
+class _EventLog(logging.Handler):
+    """Append each record of the logger it is attached to to a shared ``events`` list, in call order."""
+
+    def __init__(self, events: list[tuple[Any, ...]]) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.events = events
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.events.append(("log", record.levelno, record.getMessage()))
+
+
+@contextlib.contextmanager
+def _logged_into(events: list[tuple[Any, ...]]) -> Iterator[None]:
+    """Record every record of the ``devbench.cli`` logger into *events*, down to DEBUG, for the block."""
+    cli_logger = logging.getLogger("devbench.cli")
+    handler = _EventLog(events)
+    previous = cli_logger.level
+    cli_logger.setLevel(logging.DEBUG)
+    cli_logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        cli_logger.removeHandler(handler)
+        cli_logger.setLevel(previous)
+
+
+class _CheckpointDoubles:
+    """Recording doubles of the three pieces a trigger composes; every call and log record lands in ``events``."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.checkout: tuple[str, Path] | None = (TRIGGER_REPO, Path("checkout"))
+        self.checkout_failure: BaseException | None = None
+        self.sha: str | None = TRIGGER_SHA
+        self.snapshot_failure: BaseException | None = None
+        self.mirror_failure: BaseException | None = None
+        self.mirrored = True
+
+    def checkout_for(self, repo: str) -> tuple[str, Path] | None:
+        self.events.append(("checkout", repo))
+        if self.checkout_failure is not None:
+            raise self.checkout_failure
+        return self.checkout
+
+    def snapshot(self, repo_path: Path, unit_ids: Sequence[str]) -> str | None:
+        self.events.append(("snapshot", repo_path, list(unit_ids)))
+        if self.snapshot_failure is not None:
+            raise self.snapshot_failure
+        return self.sha
+
+    def mirror(self, canonical_repo: str, repo_path: Path, unit_ids: Sequence[str]) -> bool:
+        self.events.append(("mirror", canonical_repo, repo_path, list(unit_ids)))
+        if self.mirror_failure is not None:
+            raise self.mirror_failure
+        return self.mirrored
+
+    def calls(self, name: str) -> list[tuple[Any, ...]]:
+        """The recorded calls of one double: ``checkout``, ``snapshot`` or ``mirror``."""
+        return [event for event in self.events if event[0] == name]
+
+    def records(self, at_least: int = logging.DEBUG) -> list[tuple[int, str]]:
+        """The ``(level, message)`` of every log record at *at_least* or above, in order."""
+        return [(event[1], event[2]) for event in self.events if event[0] == "log" and event[1] >= at_least]
+
+    def position(self, kind: str, *, level: int | None = None) -> int:
+        """The index in ``events`` of the first call (or log record, with its level) of *kind*."""
+        return next(
+            index
+            for index, event in enumerate(self.events)
+            if event[0] == kind and (level is None or event[1] == level)
+        )
+
+
+def _installed_doubles(
+    monkeypatch: pytest.MonkeyPatch, *, checkout: bool = True, snapshot: bool = True
+) -> Iterator[_CheckpointDoubles]:
+    """Patch the checkout helper, the snapshot and the mirror wrapper (each on request) and record the logs."""
+    doubles = _CheckpointDoubles()
+    if checkout:
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+    if snapshot:
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+    monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+    with _logged_into(doubles.events):
+        yield doubles
+
+
+@pytest.fixture
+def checkpoint_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The checkout helper, the snapshot and the wrapper are doubles, so nothing starts a process."""
+    yield from _installed_doubles(monkeypatch)
+
+
+@pytest.fixture
+def real_checkout_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The snapshot and the wrapper are doubles; the checkout helper is the real one."""
+    yield from _installed_doubles(monkeypatch, checkout=False)
+
+
+@pytest.fixture
+def real_snapshot_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The checkout helper and the wrapper are doubles; the snapshot function is the real one."""
+    yield from _installed_doubles(monkeypatch, snapshot=False)
+
+
+def _skipped(trigger: str, unit_id: str, reason: object) -> str:
+    return f"[CHECKPOINT_SKIPPED] {trigger} snapshot failed for {unit_id}: {reason}"
+
+
+@pytest.mark.unit
+class TestCheckpointAndMirrorUnit:
+    """The one helper both triggers call: gate, checkout, snapshot, log, mirror (AC-52, AC-53 failure rows)."""
+
+    @pytest.mark.parametrize("status", NOT_IN_PROGRESS, ids=lambda status: status.name)
+    def test_a_unit_that_is_not_in_progress_is_skipped_with_one_debug_record(
+        self, checkpoint_doubles: _CheckpointDoubles, status: WorkUnitStatus
+    ) -> None:
+        unit = _trigger_unit(status=status)
+
+        cli._checkpoint_and_mirror_unit(unit, "log-tdd-red")
+
+        assert [event for event in checkpoint_doubles.events if event[0] != "log"] == []
+        ((level, message),) = checkpoint_doubles.records()
+        assert level == logging.DEBUG
+        assert "log-tdd-red" in message
+        assert repr(unit.id) in message
+
+    def test_a_repository_with_no_checkout_is_skipped_with_one_debug_record_and_no_warning(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.checkout = None
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "quota-wait")
+
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+        ((level, message),) = checkpoint_doubles.records()
+        assert level == logging.DEBUG
+        assert "quota-wait" in message
+        assert repr(TRIGGER_UNIT_ID) in message
+
+    def test_a_configured_path_with_no_git_directory_is_a_debug_skip_and_nothing_more(
+        self, tmp_path: Path, real_checkout_doubles: _CheckpointDoubles
+    ) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {TRIGGER_REPO: tmp_path}, clear=True):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-green")
+
+        assert real_checkout_doubles.calls("snapshot") == []
+        assert real_checkout_doubles.calls("mirror") == []
+        ((level, message),) = real_checkout_doubles.records()
+        assert level == logging.DEBUG
+        assert "log-tdd-green" in message
+
+    @pytest.mark.parametrize("trigger", ["log-tdd-red", "quota-wait"])
+    @pytest.mark.parametrize("repo", ["", "nowhere/unknown"])
+    def test_an_empty_or_unknown_repository_is_one_warning_and_nothing_else(
+        self, real_checkout_doubles: _CheckpointDoubles, repo: str, trigger: str
+    ) -> None:
+        with pytest.raises(ValueError, match="is not recognised") as refusal:
+            cli._checkout_for_checkpoint(repo)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(repo=repo), trigger)
+
+        assert real_checkout_doubles.calls("snapshot") == []
+        assert real_checkout_doubles.calls("mirror") == []
+        assert real_checkout_doubles.records() == [(logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, refusal.value))]
+
+    def test_a_clean_tree_writes_nothing_above_debug_and_mirrors_nothing(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.sha = None
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-refactor")
+
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+        assert checkpoint_doubles.calls("mirror") == []
+        assert checkpoint_doubles.records(logging.INFO) == []
+
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_snapshot_is_logged_first_and_then_mirrored_once_for_the_unit_id_the_backlog_holds(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str
+    ) -> None:
+        checkpoint_doubles.checkout = (TRIGGER_REPO, Path("the-checkout"))
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.calls("snapshot") == [("snapshot", Path("the-checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"[WORK_CHECKPOINTED] {trigger} snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']")
+        ]
+        assert checkpoint_doubles.calls("mirror") == [("mirror", TRIGGER_REPO, Path("the-checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.position("log", level=logging.INFO) < checkpoint_doubles.position("mirror")
+        assert checkpoint_doubles.records(logging.WARNING) == []
+
+    @pytest.mark.parametrize("failure", SNAPSHOT_FAILURES)
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_snapshot_that_fails_is_one_warning_with_no_info_and_no_mirror(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str, failure: BaseException
+    ) -> None:
+        checkpoint_doubles.snapshot_failure = failure
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, failure))
+        ]
+        assert checkpoint_doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("failure", SNAPSHOT_FAILURES)
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_checkout_that_cannot_be_resolved_is_one_warning_with_no_snapshot_and_no_mirror(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str, failure: BaseException
+    ) -> None:
+        checkpoint_doubles.checkout_failure = failure
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, failure))
+        ]
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("stage", ["checkout", "snapshot", "mirror"])
+    def test_a_defect_in_any_of_the_three_pieces_propagates(
+        self, checkpoint_doubles: _CheckpointDoubles, stage: str
+    ) -> None:
+        setattr(checkpoint_doubles, f"{stage}_failure", TypeError("a defect"))
+
+        with pytest.raises(TypeError, match="a defect"):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-red")
+
+        assert not [message for level, message in checkpoint_doubles.records() if "[CHECKPOINT_SKIPPED]" in message]
+
+    def test_a_wrapper_that_reports_failure_is_not_an_error_and_the_helper_adds_no_log_of_its_own(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.mirrored = False
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-green")
+
+        assert len(checkpoint_doubles.calls("mirror")) == 1
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"[WORK_CHECKPOINTED] log-tdd-green snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']")
+        ]
+
+    @pytest.mark.parametrize("unit_id", ["", "../x", "a b", "-x", "x\ny"])
+    def test_an_invalid_unit_id_is_one_debug_record_and_never_a_warning_or_a_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_snapshot_doubles: _CheckpointDoubles, unit_id: str
+    ) -> None:
+        def no_process(*args: object, **kwargs: object) -> None:
+            raise AssertionError("an invalid unit id started a process")
+
+        real_snapshot_doubles.checkout = (TRIGGER_REPO, tmp_path)
+        monkeypatch.setattr("devbench.git_quarantine.subprocess.run", no_process)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(unit_id=unit_id), "log-tdd-red")
+
+        assert real_snapshot_doubles.calls("mirror") == []
+        ((level, message),) = real_snapshot_doubles.records()
+        assert level == logging.DEBUG
+        assert "\n" not in message
+        assert repr(unit_id) in message
+
+    def test_an_os_error_from_the_first_git_calls_is_a_skipped_warning_and_not_a_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_snapshot_doubles: _CheckpointDoubles
+    ) -> None:
+        def no_git(*args: object, **kwargs: object) -> None:
+            raise FileNotFoundError("git")
+
+        real_snapshot_doubles.checkout = (TRIGGER_REPO, tmp_path)
+        monkeypatch.setattr("devbench.git_quarantine.subprocess.run", no_git)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "quota-wait")
+
+        assert real_snapshot_doubles.calls("mirror") == []
+        assert real_snapshot_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped("quota-wait", TRIGGER_UNIT_ID, FileNotFoundError("git")))
+        ]
+
+    @pytest.mark.parametrize(
+        "interrupt", [SystemExit(0), KeyboardInterrupt()], ids=["system-exit", "keyboard-interrupt"]
+    )
+    def test_an_interrupt_in_the_snapshot_is_not_a_failure(
+        self, checkpoint_doubles: _CheckpointDoubles, interrupt: BaseException
+    ) -> None:
+        checkpoint_doubles.snapshot_failure = interrupt
+
+        with pytest.raises(type(interrupt)):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-red")
+
+        assert checkpoint_doubles.records(logging.INFO) == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    def test_no_configured_checkout_of_the_test_session_is_a_git_work_tree(self) -> None:
+        """The premise behind the rows of the existing log-tdd and quota tests that stay unedited."""
+        holding = sorted(repo for repo, path in cli.REPO_LOCAL_PATHS.items() if (path / ".git").exists())
+
+        assert holding == []
+
+
+class _LogTddRig:
+    """A unit file with a TDD Cycle Log section (or without), its index row and a parser double, for ``log-tdd``."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        unit: WorkUnit | None = None,
+        units: list[WorkUnit] | None = None,
+        tdd_section: bool = True,
+    ) -> None:
+        self.tmp_path = tmp_path
+        if tdd_section:
+            self.wu_file, self.index = _setup_tdd_unit_and_index(tmp_path, TRIGGER_UNIT_ID)
+        else:
+            backlog_dir = tmp_path / "backlog"
+            backlog_dir.mkdir()
+            self.wu_file = backlog_dir / f"{TRIGGER_UNIT_ID}.md"
+            self.wu_file.write_text(f"# {TRIGGER_UNIT_ID}\n\n## Status: in-progress\n\n## Comments\n", encoding="utf-8")
+            self.index = _make_backlog_index_for_tdd(tmp_path, TRIGGER_UNIT_ID, self.wu_file)
+        self.units = units if units is not None else [unit if unit is not None else _make_tdd_test_work_unit()]
+
+    def run(
+        self, typed_id: str, phase: str, message: str = "Tests: test_foo.py. Command: make test-unit. Exit: 1."
+    ) -> int:
+        parser = MagicMock()
+        parser.parse_index.return_value = self.units
+        with (
+            patch("devbench.cli.BacklogParser", return_value=parser),
+            patch("devbench.cli.BACKLOG_ROOT", self.tmp_path),
+            patch("devbench.cli.WORKSPACE_ROOT", self.tmp_path),
+            patch("devbench.cli.BACKLOG_INDEX", self.index),
+        ):
+            return cli.cmd_log_tdd(typed_id, phase, message)
+
+    def text(self) -> str:
+        return self.wu_file.read_text(encoding="utf-8")
+
+
+def _json_line(unit_id: str, phase: str) -> str:
+    return json.dumps({"unit_id": unit_id, "phase": phase}) + "\n"
+
+
+class _RecordingStdout:
+    """A stand-in for ``sys.stdout`` that appends each write and each flush to a shared ``events`` list."""
+
+    def __init__(self, events: list[tuple[Any, ...]]) -> None:
+        self.events = events
+
+    def write(self, text: str) -> int:
+        self.events.append(("write", text))
+        return len(text)
+
+    def flush(self) -> None:
+        self.events.append(("flush",))
+
+
+@pytest.mark.unit
+class TestLogTddCheckpointTrigger:
+    """``log-tdd`` takes the checkpoint after the entry is written and its JSON line is out (AC-52, AC-53)."""
+
+    @pytest.mark.parametrize("phase", ["RED", "GREEN", "REFACTOR", "red"])
+    def test_an_agent_phase_calls_the_helper_once_after_the_entry_is_written(self, tmp_path: Path, phase: str) -> None:
+        rig = _LogTddRig(tmp_path)
+        seen: list[tuple[WorkUnit, str, str]] = []
+
+        def helper(unit: WorkUnit, trigger: str) -> None:
+            seen.append((unit, trigger, rig.text()))
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit", side_effect=helper):
+            rc = rig.run(TRIGGER_UNIT_ID, phase)
+
+        assert rc == 0
+        ((unit, trigger, text),) = seen
+        assert unit is rig.units[0]
+        assert trigger == f"log-tdd-{phase.lower()}"
+        assert f"[{phase.upper()}]" in text.partition("## TDD Cycle Log")[2]
+
+    @pytest.mark.parametrize("phase", ["RED_OBSERVED", "GREEN_GREEN_OBSERVED", "BLUE"])
+    def test_a_machine_or_unknown_phase_is_rejected_before_any_write_and_never_reaches_the_helper(
+        self, tmp_path: Path, phase: str
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        before = rig.text()
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit") as helper:
+            rc = rig.run(TRIGGER_UNIT_ID, phase)
+
+        assert rc == 1
+        helper.assert_not_called()
+        assert rig.text() == before
+
+    @pytest.mark.parametrize(
+        ("rig_options", "typed_id", "message"),
+        [
+            pytest.param({"units": []}, TRIGGER_UNIT_ID, "Tests: test_foo.py.", id="unit-not-found"),
+            pytest.param({"tdd_section": False}, TRIGGER_UNIT_ID, "Tests: test_foo.py.", id="no-tdd-section"),
+            pytest.param({}, TRIGGER_UNIT_ID, "forged [RED_OBSERVED] tag", id="rejected-message"),
+        ],
+    )
+    def test_a_failed_write_or_lookup_exits_one_and_never_reaches_the_helper(
+        self, tmp_path: Path, rig_options: dict[str, Any], typed_id: str, message: str
+    ) -> None:
+        rig = _LogTddRig(tmp_path, **rig_options)
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit") as helper:
+            rc = rig.run(typed_id, "RED", message)
+
+        assert rc == 1
+        helper.assert_not_called()
+
+    def test_the_json_line_is_written_and_flushed_before_the_helper_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        events: list[tuple[Any, ...]] = []
+        monkeypatch.setattr("sys.stdout", _RecordingStdout(events))
+
+        with patch(
+            "devbench.cli._checkpoint_and_mirror_unit",
+            side_effect=lambda unit, trigger: events.append(("trigger", trigger)),
+        ):
+            rc = rig.run(TRIGGER_UNIT_ID, "RED")
+
+        assert rc == 0
+        at = events.index(("trigger", "log-tdd-red"))
+        assert "".join(event[1] for event in events if event[0] == "write") == _json_line(TRIGGER_UNIT_ID, "RED")
+        assert [event for event in events[at:] if event[0] != "trigger"] == []
+        assert ("flush",) in events[:at]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [OSError("No space left on device"), RuntimeError("quarantine: git add -A failed"), None],
+        ids=["os-error", "runtime-error", "clean-tree"],
+    )
+    def test_the_output_and_the_exit_code_are_those_of_a_run_without_the_checkpoint(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        checkpoint_doubles: _CheckpointDoubles,
+        failure: BaseException | None,
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        with patch("devbench.cli._checkpoint_and_mirror_unit"):
+            bare_rc = rig.run(TRIGGER_UNIT_ID, "RED")
+        bare_out = capsys.readouterr().out
+        checkpoint_doubles.snapshot_failure = failure
+        checkpoint_doubles.sha = None if failure is None else TRIGGER_SHA
+
+        checked_rc = rig.run(TRIGGER_UNIT_ID, "RED")
+
+        checked_out = capsys.readouterr().out
+        assert (bare_rc, bare_out) == (0, _json_line(TRIGGER_UNIT_ID, "RED"))
+        assert (checked_rc, checked_out) == (bare_rc, bare_out)
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+
+    def test_a_defect_in_the_helper_propagates_after_the_line_is_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit", side_effect=TypeError("a defect")):
+            with pytest.raises(TypeError, match="a defect"):
+                rig.run(TRIGGER_UNIT_ID, "RED")
+
+        assert capsys.readouterr().out == _json_line(TRIGGER_UNIT_ID, "RED")
+
+    def test_a_unit_that_is_not_in_progress_keeps_its_entry_and_takes_no_snapshot(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        rig = _LogTddRig(tmp_path, unit=_trigger_unit(status=WorkUnitStatus.DONE))
+
+        rc = rig.run(TRIGGER_UNIT_ID, "GREEN")
+
+        assert rc == 0
+        assert "[GREEN]" in rig.text()
+        assert capsys.readouterr().out == _json_line(TRIGGER_UNIT_ID, "GREEN")
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    def test_a_unit_id_typed_in_another_case_is_checkpointed_under_the_id_the_backlog_holds(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        typed = TRIGGER_UNIT_ID.lower()
+        rig = _LogTddRig(tmp_path)
+
+        rc = rig.run(typed, "red")
+
+        assert rc == 0
+        assert "[RED]" in rig.text()
+        assert capsys.readouterr().out == _json_line(typed, "RED")
+        assert checkpoint_doubles.calls("snapshot") == [("snapshot", Path("checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.calls("mirror") == [("mirror", TRIGGER_REPO, Path("checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"TDD RED entry logged for {typed}"),
+            (logging.INFO, f"[WORK_CHECKPOINTED] log-tdd-red snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']"),
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: the quota trigger
+# ---------------------------------------------------------------------------
+
+
+def _parsed_backlog(units: list[WorkUnit]) -> MagicMock:
+    """A ``BacklogParser`` class double whose instances parse to *units*."""
+    parser_class = MagicMock()
+    parser_class.return_value.parse_index.return_value = units
+    return parser_class
+
+
+@pytest.mark.unit
+class TestCheckpointBeforeQuotaWait:
+    """The quota entry point: the first in-progress unit of the backlog, or nothing (AC-53)."""
+
+    def test_with_no_in_progress_unit_nothing_runs_and_nothing_is_logged_above_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        backlog = [
+            _trigger_unit(status=WorkUnitStatus.DONE),
+            _trigger_unit(unit_id="E1-F1-S1-T2", status=WorkUnitStatus.IN_QUEUE),
+        ]
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog(backlog)),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == []
+        assert _infos_of_the_cli(caplog) == []
+
+    def test_one_in_progress_unit_is_checkpointed_under_the_quota_wait_trigger(self) -> None:
+        unit = _trigger_unit()
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog([unit])),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_called_once_with(unit, "quota-wait")
+
+    def test_with_two_in_progress_units_the_first_of_the_backlog_is_the_one_used(self) -> None:
+        first = _trigger_unit(unit_id="E1-F1-S1-T1")
+        second = _trigger_unit(unit_id="E1-F1-S1-T2")
+        queued = _trigger_unit(unit_id="E1-F1-S1-T0", status=WorkUnitStatus.IN_QUEUE)
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog([queued, first, second])),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_called_once_with(first, "quota-wait")
+
+    @pytest.mark.parametrize("failure", [FileNotFoundError("BACKLOG.md is missing"), ValueError("bad index row")])
+    @pytest.mark.parametrize("where", ["constructor", "parse"])
+    def test_a_backlog_that_cannot_be_read_is_one_warning_and_the_wait_is_left_alone(
+        self, caplog: pytest.LogCaptureFixture, where: str, failure: Exception
+    ) -> None:
+        parser_class = MagicMock()
+        if where == "constructor":
+            parser_class.side_effect = failure
+        else:
+            parser_class.return_value.parse_index.side_effect = failure
+
+        with (
+            patch("devbench.cli.BacklogParser", parser_class),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == [
+            f"[CHECKPOINT_SKIPPED] quota-wait could not read the backlog: {failure}"
+        ]
+
+    def test_a_defect_while_reading_the_backlog_propagates(self) -> None:
+        parser_class = MagicMock()
+        parser_class.return_value.parse_index.side_effect = TypeError("a defect")
+
+        with patch("devbench.cli.BacklogParser", parser_class), pytest.raises(TypeError, match="a defect"):
+            cli._checkpoint_before_quota_wait()
+
+
+class _PauseRig:
+    """``_handle_quota_pause`` with every collaborator replaced by a recorder that appends to one ``events`` list.
+
+    The clock is a stub whose ``now`` appends ``("now",)`` and returns a fixed aware time, so the rows read the order of
+    the two clock reads (the start of the pause and the start of the wait) without reading the real clock.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, real_trigger: bool = False) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.tmp_path = tmp_path
+        self.wait_result = True
+        self.wait_failure: BaseException | None = None
+        self.structured = True
+        events = self.events
+        monkeypatch.setattr(cli, "save_checkpoint", lambda checkpoint, root: events.append(("checkpoint",)))
+        monkeypatch.setattr(cli, "_quota_structured_events_enabled", lambda: self.structured)
+        monkeypatch.setattr(cli, "_fire_quota_waiting_notification", lambda reason, reset_at: events.append(("slack",)))
+        monkeypatch.setattr(cli, "_fire_quota_resumed_notification", lambda waited: events.append(("resumed-slack",)))
+        monkeypatch.setattr(cli, "_apply_resume_strategy", lambda strategy, root: events.append(("resume-strategy",)))
+        monkeypatch.setattr(cli, "_append_quota_audit_comment", lambda message: events.append(("audit", message)))
+        if not real_trigger:
+            monkeypatch.setattr(cli, "_checkpoint_before_quota_wait", lambda: events.append(("trigger",)))
+        monkeypatch.setattr(cli, "wait_for_reset", self._wait)
+        monkeypatch.setattr(cli, "datetime", types.SimpleNamespace(now=self._now))
+
+    def _now(self, tz: object = None) -> datetime:
+        self.events.append(("now",))
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def _wait(self, **kwargs: object) -> bool:
+        self.events.append(("wait",))
+        if self.wait_failure is not None:
+            raise self.wait_failure
+        return self.wait_result
+
+    def run(self, *, audit_comment_on_wait: bool = True) -> bool:
+        from devbench.config_loader import QuotaHandlingConfig
+        from devbench.quota import SubscriptionRateLimitError
+
+        exc = SubscriptionRateLimitError(reset_at=None, raw_error="raw", source="anthropic-api")
+        qh_cfg = QuotaHandlingConfig(audit_comment_on_wait=audit_comment_on_wait)
+        return asyncio.run(
+            cli._handle_quota_pause(exc=exc, qh_cfg=qh_cfg, workspace_root=self.tmp_path, session_name="s1")
+        )
+
+    def index(self, *event: Any) -> int:
+        return self.events.index(event)
+
+    def nth(self, event: tuple[Any, ...], n: int) -> int:
+        return [i for i, seen in enumerate(self.events) if seen == event][n]
+
+
+@pytest.fixture
+def pause_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_PauseRig]:
+    """The pause coroutine with the trigger as a recorder; the log records of ``devbench.cli`` join ``events``."""
+    rig = _PauseRig(monkeypatch, tmp_path)
+    with _logged_into(rig.events):
+        yield rig
+
+
+@pytest.fixture
+def real_trigger_pause_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_PauseRig]:
+    """The pause coroutine with the real trigger; the log records of ``devbench.cli`` join ``events``."""
+    rig = _PauseRig(monkeypatch, tmp_path, real_trigger=True)
+    with _logged_into(rig.events):
+        yield rig
+
+
+@pytest.mark.unit
+class TestHandleQuotaPauseCheckpoint:
+    """The checkpoint sits after the operator signals and before the wait clock starts (AC-53)."""
+
+    def test_the_trigger_follows_the_marker_the_slack_message_and_the_audit_comment_and_precedes_the_wait_clock(
+        self, pause_rig: _PauseRig
+    ) -> None:
+        assert pause_rig.run(audit_comment_on_wait=True) is True
+
+        marker = next(i for i, e in enumerate(pause_rig.events) if e[0] == "log" and "[QUOTA_WAITING]" in e[2])
+        audit = next(i for i, e in enumerate(pause_rig.events) if e[0] == "audit" and "[QUOTA_WAITING]" in e[1])
+        trigger = pause_rig.index("trigger")
+        assert marker < pause_rig.index("slack") < audit < trigger
+        assert trigger < pause_rig.nth(("now",), 1) < pause_rig.index("wait")
+        assert pause_rig.events.count(("trigger",)) == 1
+
+    @pytest.mark.parametrize("structured", [True, False])
+    @pytest.mark.parametrize("audit", [True, False])
+    def test_the_trigger_runs_whatever_the_audit_and_structured_event_toggles_say(
+        self, pause_rig: _PauseRig, audit: bool, structured: bool
+    ) -> None:
+        pause_rig.structured = structured
+
+        pause_rig.run(audit_comment_on_wait=audit)
+
+        assert pause_rig.events.count(("trigger",)) == 1
+        assert pause_rig.events.count(("slack",)) == 1
+        assert pause_rig.index("trigger") < pause_rig.index("wait")
+
+    @pytest.mark.parametrize("wait_result", [True, False])
+    @pytest.mark.parametrize("failure", [*SNAPSHOT_FAILURES, pytest.param(None, id="mirror-reports-failure")])
+    def test_a_checkpoint_that_fails_is_logged_and_the_wait_is_awaited_once_with_its_result_returned(
+        self,
+        real_trigger_pause_rig: _PauseRig,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: BaseException | None,
+        wait_result: bool,
+    ) -> None:
+        doubles = _CheckpointDoubles()
+        doubles.events = real_trigger_pause_rig.events
+        doubles.snapshot_failure = failure
+        doubles.mirrored = False
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+        real_trigger_pause_rig.wait_result = wait_result
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([_trigger_unit()])):
+            result = real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert result is wait_result
+        assert real_trigger_pause_rig.events.count(("wait",)) == 1
+        warnings = [message for level, message in doubles.records(logging.WARNING) if level == logging.WARNING]
+        if failure is None:
+            assert warnings == []
+            assert len(doubles.calls("mirror")) == 1
+        else:
+            assert warnings == [_skipped("quota-wait", TRIGGER_UNIT_ID, failure)]
+            assert doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("defect", [TypeError("a defect"), SystemExit(0)], ids=["defect", "system-exit"])
+    def test_a_defect_or_an_interrupt_in_the_snapshot_propagates_and_the_wait_is_never_awaited(
+        self, real_trigger_pause_rig: _PauseRig, monkeypatch: pytest.MonkeyPatch, defect: BaseException
+    ) -> None:
+        doubles = _CheckpointDoubles()
+        doubles.events = real_trigger_pause_rig.events
+        doubles.snapshot_failure = defect
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([_trigger_unit()])), pytest.raises(type(defect)):
+            real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert ("wait",) not in real_trigger_pause_rig.events
+
+    def test_the_unit_file_is_byte_equal_and_no_status_function_of_the_manager_is_called(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        from devbench.backlog.manager import BacklogManager
+
+        wu_file = _seed_wu_file(tmp_path, TRIGGER_UNIT_ID)
+        unit = _trigger_unit()
+        unit.file_path = wu_file
+        before = wu_file.read_bytes()
+
+        def refused(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the quota trigger reached the backlog manager")
+
+        for name in (
+            "__init__",
+            "force_status",
+            "mark_done",
+            "mark_blocked",
+            "mark_declined",
+            "mark_held",
+            "unmark_held",
+            "bulk_set_status",
+            "_set_status",
+            "_append_agent_comment",
+        ):
+            monkeypatch.setattr(BacklogManager, name, refused)
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([unit])):
+            cli._checkpoint_before_quota_wait()
+
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+        assert wu_file.read_bytes() == before
+
+
+def _references_in_source(source: str, name: str) -> list[str]:
+    """The enclosing function of each reference to *name* (a name or an attribute), bare ones and calls alike."""
+    import ast
+
+    found: list[str] = []
+
+    def walk(node: ast.AST, function: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if (isinstance(node, ast.Name) and node.id == name) or (isinstance(node, ast.Attribute) and node.attr == name):
+            found.append(function)
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(ast.parse(source), "<module>")
+    return found
+
+
+def _names_referenced_in_function(source: str, function: str, names: Sequence[str]) -> list[str]:
+    """The *names* that the body of the function called *function* refers to, in the order they are named."""
+    import ast
+
+    return [
+        name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function
+        for name in names
+        if _references_in_source(ast.unparse(node), name)
+    ]
+
+
+@pytest.mark.unit
+class TestCheckpointTriggerCallers:
+    """The helper has two callers, is never passed around, and never reaches the remote delete (AC-54)."""
+
+    def test_the_reference_walker_finds_a_bare_reference_a_call_and_an_attribute(self) -> None:
+        source = (
+            "def first():\n    run(partial(_helper, unit))\n\n"
+            "def second():\n    _helper(unit)\n\n"
+            "def third():\n    module._helper(unit)\n\n"
+            "registry = [_helper]\n"
+        )
+
+        assert _references_in_source(source, "_helper") == ["first", "second", "third", "<module>"]
+
+    def test_the_body_walker_finds_the_release_helper_and_the_primitive(self) -> None:
+        source = (
+            "def _helper(unit):\n    _release_remote_checkpoint(unit)\n    ops.delete_remote_checkpoint(a, b, c)\n\n"
+            "def other(unit):\n    _release_remote_checkpoint(unit)\n"
+        )
+
+        assert _names_referenced_in_function(
+            source, "_helper", ("_release_remote_checkpoint", "delete_remote_checkpoint")
+        ) == ["_release_remote_checkpoint", "delete_remote_checkpoint"]
+        assert _names_referenced_in_function(source, "_helper", ("nothing_here",)) == []
+
+    def test_exactly_the_log_tdd_command_and_the_quota_entry_call_the_helper(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        callers = _callers_in(package_sources, "_checkpoint_and_mirror_unit")
+
+        assert callers == [("cli.py", "_checkpoint_before_quota_wait"), ("cli.py", "cmd_log_tdd")]
+
+    def test_nothing_refers_to_the_helper_as_a_value_or_from_another_function(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        referenced = sorted(
+            (name, function)
+            for name, source in package_sources.items()
+            for function in _references_in_source(source, "_checkpoint_and_mirror_unit")
+        )
+
+        assert referenced == [("cli.py", "_checkpoint_before_quota_wait"), ("cli.py", "cmd_log_tdd")]
+
+    def test_the_helper_never_refers_to_the_release_helper_or_the_remote_delete(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        names = _names_referenced_in_function(
+            package_sources["cli.py"],
+            "_checkpoint_and_mirror_unit",
+            ("_release_remote_checkpoint", "delete_remote_checkpoint"),
+        )
+
+        assert names == []
+
+
+@pytest.mark.unit
+class TestQuotaWaitRealCheckpoint:
+    """The one real-git row: the quota entry writes the real ref before the wait starts, and touches nothing else."""
+
+    @staticmethod
+    def _git(checkout: Path, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(checkout), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        return result.stdout
+
+    def test_the_wait_starts_only_after_the_snapshot_ref_holds_the_edited_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_trigger_pause_rig: _PauseRig
+    ) -> None:
+        checkout = _git_checkout(tmp_path)
+        (checkout / "src/own.py").write_text("edited while the quota was exhausted\n", encoding="utf-8")
+        status_before = self._git(checkout, "status", "--porcelain")
+        unit = _trigger_unit(unit_id=STOP_UNIT, repo=MIRROR_REPO)
+        ref = f"refs/devbench/checkpoint/{STOP_UNIT}"
+        seen_at_wait: list[str] = []
+        mirrored: list[tuple[str, Path, list[str]]] = []
+
+        async def wait(**kwargs: object) -> bool:
+            seen_at_wait.append(self._git(checkout, "show", f"{ref}:src/own.py"))
+            return False
+
+        def mirror(canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+            mirrored.append((canonical_repo, repo_path, list(ids)))
+            return True
+
+        monkeypatch.setattr(cli, "wait_for_reset", wait)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", mirror)
+
+        with (
+            patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: checkout}, clear=True),
+            patch("devbench.cli.BacklogParser", _parsed_backlog([unit])),
+        ):
+            result = real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert result is False
+        assert seen_at_wait == ["edited while the quota was exhausted\n"]
+        assert mirrored == [(MIRROR_REPO, checkout, [STOP_UNIT])]
+        assert self._git(checkout, "status", "--porcelain") == status_before
+        assert self._git(checkout, "stash", "list") == ""
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: a refusal that repeats is reported once
+# ---------------------------------------------------------------------------
+
+
+def _findings_listing(workspace: Path) -> list[str]:
+    """The names of the files in the findings directory of *workspace*, sorted; empty when there is no directory."""
+    directory = workspace / ".devbench" / "secret-findings"
+    return sorted(path.name for path in directory.iterdir()) if directory.exists() else []
+
+
+def _write_checkpoint_findings(workspace: Path, unit_id: str, attempt: int, findings: list[Any]) -> None:
+    """Write the findings file of a refused checkpoint mirror as the product writes it."""
+    with patch("devbench.cli.WORKSPACE_ROOT", workspace):
+        cli._write_secret_findings_file(
+            unit_id,
+            attempt,
+            secret_scan.SecretFindings(findings, "checkpoint"),
+            history_rewrite_required=False,
+            stem="checkpoint",
+        )
+
+
+def _unchanged_path(workspace: Path, unit_id: str, pending: int, findings: list[Any]) -> str | None:
+    with patch("devbench.cli.WORKSPACE_ROOT", workspace):
+        return cli._unchanged_pending_findings_path(unit_id, pending, findings)
+
+
+def _loose_finding(rule: Any, file: Any, line: Any) -> Any:
+    """A finding whose fields need not have the types the scanner gives them, to match a malformed file entry."""
+    return secret_scan.Finding(rule, file, line, None, "push-range")
+
+
+OLD_COMMIT = "a1b2c3d"
+NEW_COMMIT = "e5f6a7b"
+ONE_FINDING = [("rule-a", "src/a.py", 1)]
+MALFORMED_ENTRIES = [
+    pytest.param('{"file": "src/a.py", "line": 1}', _loose_finding(None, "src/a.py", 1), id="no-rule-id"),
+    pytest.param('{"rule_id": 7, "file": "src/a.py", "line": 1}', _loose_finding(7, "src/a.py", 1), id="rule-id-int"),
+    pytest.param('{"rule_id": "r", "file": 3, "line": 1}', _loose_finding("r", 3, 1), id="file-int"),
+    pytest.param('{"rule_id": "r", "line": 1}', _loose_finding("r", None, 1), id="no-file-key"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": "1"}', _loose_finding("r", "f", "1"), id="line-string"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": 1.0}', _loose_finding("r", "f", 1), id="line-float"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": true}', _loose_finding("r", "f", 1), id="line-bool"),
+    pytest.param('{"rule_id": "r", "file": "f"}', _loose_finding("r", "f", None), id="no-line"),
+    pytest.param('"text"', _loose_finding("r", "f", 1), id="entry-is-a-string"),
+]
+MALFORMED_DOCUMENTS = [
+    pytest.param("not json at all", id="invalid-json"),
+    pytest.param("[]", id="array"),
+    pytest.param('{"unit_id": "A"}', id="no-findings-key"),
+    pytest.param('{"findings": {"rule_id": "r"}}', id="findings-not-a-list"),
+    pytest.param("", id="empty-file"),
+    pytest.param("[" * 200_000, id="nested-arrays"),
+    pytest.param(
+        '{"findings": [{"rule_id": "rule-a", "file": "src/a.py", "line": 1}], "extra": '
+        + "[" * 200_000
+        + "]" * 200_000
+        + "}",
+        id="valid-findings-and-a-deeply-nested-extra-key",
+    ),
+]
+
+
+@pytest.mark.unit
+class TestUnchangedPendingFindings:
+    """``_unchanged_pending_findings_path``: the newest findings file of an owner against the new findings."""
+
+    def _rule_file_line(self, *triples: tuple[str, str | None, int], commit: str | None = None) -> list[Any]:
+        return [secret_scan.Finding(rule, file, line, commit, "push-range") for rule, file, line in triples]
+
+    @pytest.mark.parametrize("pending", [1, 2, 5])
+    def test_the_same_findings_in_new_commits_give_the_path_of_the_newest_file(
+        self, tmp_path: Path, pending: int
+    ) -> None:
+        triples = [("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7)]
+        _write_checkpoint_findings(tmp_path, "A", pending, self._rule_file_line(*triples, commit=OLD_COMMIT))
+
+        found = _unchanged_path(tmp_path, "A", pending, self._rule_file_line(*triples, commit=NEW_COMMIT))
+
+        assert found == f".devbench/secret-findings/A-checkpoint-{pending}.json"
+
+    @pytest.mark.parametrize(
+        "new",
+        [
+            pytest.param([("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7), ("rule-c", "src/c.py", 2)], id="added"),
+            pytest.param([("rule-a", "src/a.py", 1)], id="removed"),
+            pytest.param([("rule-a", "src/a.py", 2), ("rule-b", "src/b.py", 7)], id="line-moved-by-one"),
+            pytest.param([("rule-z", "src/a.py", 1), ("rule-b", "src/b.py", 7)], id="rule-changed"),
+            pytest.param([("rule-a", "src/z.py", 1), ("rule-b", "src/b.py", 7)], id="file-changed"),
+            pytest.param([], id="empty-against-a-non-empty-file"),
+        ],
+    )
+    def test_any_change_of_the_set_gives_none(self, tmp_path: Path, new: list[tuple[str, str | None, int]]) -> None:
+        old = self._rule_file_line(("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7))
+        _write_checkpoint_findings(tmp_path, "A", 1, old)
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*new)) is None
+
+    def test_order_and_repeats_do_not_matter(self, tmp_path: Path) -> None:
+        triples = [("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7)]
+        _write_checkpoint_findings(tmp_path, "A", 1, self._rule_file_line(*triples))
+
+        reordered = self._rule_file_line(*reversed(triples))
+        repeated = self._rule_file_line(*triples, triples[0])
+
+        assert _unchanged_path(tmp_path, "A", 1, reordered) == ".devbench/secret-findings/A-checkpoint-1.json"
+        assert _unchanged_path(tmp_path, "A", 1, repeated) == ".devbench/secret-findings/A-checkpoint-1.json"
+
+    def test_a_finding_with_no_file_equals_the_same_finding_read_back(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(("rule-m", None, 4), ("rule-a", "src/a.py", 1))
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 1, findings) == ".devbench/secret-findings/A-checkpoint-1.json"
+
+    def test_with_no_pending_comment_there_is_nothing_to_compare(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(*ONE_FINDING)
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 0, findings) is None
+
+    def test_a_missing_newest_file_is_different_and_an_older_file_does_not_count(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(*ONE_FINDING)
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 2, findings) is None
+
+    def test_only_the_newest_file_is_read(self, tmp_path: Path) -> None:
+        _write_checkpoint_findings(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING))
+        _write_checkpoint_findings(tmp_path, "A", 2, self._rule_file_line(("rule-other", "src/a.py", 9)))
+
+        assert _unchanged_path(tmp_path, "A", 2, self._rule_file_line(*ONE_FINDING)) is None
+
+    def test_the_file_of_another_owner_is_never_read(self, tmp_path: Path) -> None:
+        _write_checkpoint_findings(tmp_path, "B", 1, self._rule_file_line(*ONE_FINDING))
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    @pytest.mark.parametrize(("entry", "finding"), MALFORMED_ENTRIES)
+    def test_an_entry_of_the_wrong_shape_means_different_even_when_a_lenient_reader_would_match(
+        self, tmp_path: Path, entry: str, finding: Any
+    ) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(f'{{"findings": [{entry}]}}', encoding="utf-8")
+
+        assert _unchanged_path(tmp_path, "A", 1, [finding]) is None
+
+    @pytest.mark.parametrize(("entry", "_finding"), MALFORMED_ENTRIES)
+    def test_one_entry_of_the_wrong_shape_among_matching_entries_means_different(
+        self, tmp_path: Path, entry: str, _finding: Any
+    ) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f'{{"findings": [{{"rule_id": "rule-a", "file": "src/a.py", "line": 1}}, {entry}]}}', encoding="utf-8"
+        )
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    @pytest.mark.parametrize("text", MALFORMED_DOCUMENTS)
+    def test_a_document_of_the_wrong_shape_means_different_and_never_raises(self, tmp_path: Path, text: str) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    def test_a_directory_in_place_of_the_file_means_different_and_never_raises(self, tmp_path: Path) -> None:
+        (tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json").mkdir(parents=True)
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+
+@pytest.mark.unit
+class TestRefusedMirrorDedupe:
+    """A refusal that repeats an owner's newest one writes no new findings file and no new comment."""
+
+    @staticmethod
+    def _refused_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [
+            message for message in _warnings_of_the_cli(caplog) if message.startswith("[CHECKPOINT_MIRROR_REFUSED]")
+        ]
+
+    def test_the_first_refusal_writes_the_file_and_the_comment(self, refused_workspace: Path) -> None:
+        assert _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, OLD_COMMIT)], ids=("A",)) is False
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+
+    def test_the_same_findings_in_a_new_commit_write_nothing_and_still_warn_notify_and_refuse(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, OLD_COMMIT)], ids=("A",))
+        caplog.clear()
+        notify_durability.reset_mock()
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, NEW_COMMIT)], ids=("A",))
+
+        assert mirrored is False
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        reason = "secret scan found 1 finding(s); see .devbench/secret-findings/A-checkpoint-1.json"
+        assert self._refused_warnings(caplog) == [f"[CHECKPOINT_MIRROR_REFUSED] ['A']: {reason}"]
+        notify_durability.assert_called_once_with("A", "checkpoint-mirror-refused", reason)
+
+    def test_a_finding_moved_by_a_line_writes_the_next_file_and_comment_and_lists_the_new_path(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        caplog.clear()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 2)], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+        assert self._refused_warnings(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-2.json"
+        ]
+
+    def test_the_rule_applies_per_owner_and_each_new_file_takes_its_number_from_its_own_comments(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        a_finding = _finding("rule-a", "src/a.py", 1)
+        _refuse(refused_workspace, [a_finding], ids=("A", "B"))
+        _add_audit_comments(refused_workspace / "B.md", FINDINGS_PENDING_TAG, FINDINGS_PENDING_TAG)
+        caplog.clear()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, NEW_COMMIT), _finding("rule-b", "src/b.py", 2)])
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "B-checkpoint-3.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        assert len(_comment_messages(refused_workspace / "B.md")) == 3
+        assert self._refused_warnings(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 2 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-3.json"
+        ]
+
+    def test_a_newest_file_deleted_between_refusals_is_written_again_with_a_comment(
+        self, refused_workspace: Path
+    ) -> None:
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").unlink()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+
+    def test_a_newest_file_replaced_by_deeply_nested_json_is_written_again_and_never_raises(
+        self, refused_workspace: Path
+    ) -> None:
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        newest = refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        newest.write_text("[" * 200_000, encoding="utf-8")
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        assert mirrored is False
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+
+    def test_fix_loop_comments_do_not_move_the_count_the_rule_reads(self, refused_workspace: Path) -> None:
+        _add_audit_comments(
+            refused_workspace / "A.md", *(f"[SECRET_SCAN_FAIL] attempt={n}/3 source=staged" for n in (1, 2, 3))
+        )
+        finding = _finding("rule-a", "src/a.py", 1)
+
+        _refuse(refused_workspace, [finding], ids=("A",))
+        _refuse(refused_workspace, [finding], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        pending = [m for m in _comment_messages(refused_workspace / "A.md") if m.startswith(FINDINGS_PENDING_TAG)]
+        assert len(pending) == 1

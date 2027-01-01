@@ -229,7 +229,7 @@ graph LR
 | Operation | Called by | Content check |
 | --- | --- | --- |
 | `push(repo, kind, ref, expected_sha)`, `kind` is `branch`, `tag` or `lease` | the `git_ops` push paths (`GitOpsService._push`) | secret scan in the staging repository, and for a tag the message of the annotated tag and of every tag it points to, even when the commit at the end is already published; the broker pushes the object id it scanned, so a ref that moves after the scan changes nothing; `lease` is `--force-with-lease` against the value the broker last saw for the branch (its last `fetch`, or its own last push of it), or against no branch at all when it has never seen one, so a commit pushed to the branch since that fetch is never overwritten |
-| `mirror_checkpoints(repo, unit_ids, snapshot_sha)` | `GitOpsService.mirror_checkpoints`, called by the stop, claim and block paths | secret scan |
+| `mirror_checkpoints(repo, unit_ids, snapshot_sha)` | `GitOpsService.mirror_checkpoints`, called wherever devbench writes a checkpoint (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)) | secret scan |
 | `delete_checkpoint(repo, unit_id)` | the checkpoint ref delete in `GitOpsService._git` | none (no objects) |
 | `fetch(repo, ref)` and `ls_remote(repo, patterns)` | `GitOpsService._fetch_origin` and the push scan | none; fetched objects land in staging and the CLI fetches from there over the file protocol |
 | `gh(op, params)` | every `GitOpsService._gh` site, the preflight's three reads (`repo_default_branch`, `repo_push_permission` and `list_open_prs`) and `security._gh_api` | a fixed table maps each `op` to its exact `gh` argv; free text (a PR title and body) goes through `gitleaks stdin` first |

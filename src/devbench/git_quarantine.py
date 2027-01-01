@@ -407,10 +407,11 @@ def _snapshot_commit(repo_path: Path, owners: Sequence[str]) -> str | None:
 def checkpoint_work_for(repo_path: Path, unit_ids: Sequence[str]) -> str | None:
     """Snapshot the checkout once and point one checkpoint ref per owner at that snapshot.
 
-    Called at the boundaries where in-flight work is about to become unreachable -- the stop handler, and the
-    quarantine paths -- so that an interrupted unit has a durable copy of what it had produced. A stash entry alone
-    is not durable enough to be the only copy: it lives on a stack any later ``git stash clear`` or mis-indexed
-    ``git stash drop`` can discard, and an interrupted executor turn is expensive enough to be worth a ref of its own.
+    Called at the boundaries where in-flight work is about to become unreachable -- the stop handler and the
+    quarantine paths -- and after each ``log-tdd`` phase entry and when a quota wait begins, so that an interrupted
+    unit has a durable copy of what it had produced. A stash entry alone is not durable enough to be the only copy: it
+    lives on a stack any later ``git stash clear`` or mis-indexed ``git stash drop`` can discard, and an interrupted
+    executor turn is expensive enough to be worth a ref of its own.
 
     The snapshot is one commit whose parent is ``HEAD`` and whose tree holds the whole working tree, untracked files
     included; an untracked file that the ignore rules exclude is left out, and a tracked file, or one staged with

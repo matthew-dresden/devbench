@@ -2330,9 +2330,10 @@ DURABILITY_EVENT_BRANCH_PUSH_FAILED: str = "branch-push-failed"
 # Checkpoint mirroring: the snapshot refs of in-progress work, mirrored to origin through the push broker
 # ---------------------------------------------------------------------------
 
-# Seconds a stop, claim or block waits for the one broker call that mirrors checkpoint refs. It ties to the 30 s
-# wait of stop-instance and bounds that call only: neither the snapshot nor the rest of a stop's shutdown is inside it,
-# and the broker may still finish a push that was abandoned.
+# Seconds a stop, claim or block waits for the one broker call that mirrors checkpoint refs, and a terminal status
+# change or a removal waits for the one broker call that deletes one. It ties to the 30 s wait of stop-instance and
+# bounds that call only: neither the snapshot nor the rest of a stop's shutdown is inside it, and the broker may still
+# finish a push that was abandoned.
 CHECKPOINT_PUSH_TIMEOUT_SECONDS: int = 20
 
 # The log tag of a mirrored checkpoint ref (the INFO line of the success path).
@@ -2358,3 +2359,23 @@ CHECKPOINT_FINDINGS_SOURCE: str = "checkpoint"
 # Each kind has its own throttle window, so a failed and a refused mirror warn separately.
 DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED: str = "checkpoint-mirror-failed"
 DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED: str = "checkpoint-mirror-refused"
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete: the ref on origin is removed when its unit is finished or removed
+# ---------------------------------------------------------------------------
+
+# The log tag of a checkpoint ref deleted from origin (the INFO line of the success path), also when the ref was
+# already absent.
+CHECKPOINT_REMOTE_DELETED_TAG: str = "[CHECKPOINT_REMOTE_DELETED]"
+
+# The tag of the warning that a delete of a checkpoint ref on origin failed (no broker, a refusal, an unreachable
+# origin, a rejected push, the time limit, a lookup that could not answer). The ref stays until it is removed by hand,
+# and the warning carries the command for that.
+CHECKPOINT_REMOTE_DELETE_FAILED_TAG: str = "[CHECKPOINT_REMOTE_DELETE_FAILED]"
+
+# Git's words when a delete names a ref that origin does not hold. The delete counts the ref as deleted then.
+REMOTE_REF_ABSENT_MARKER: str = "remote ref does not exist"
+
+# The statuses that finish a unit for good: done and declined. Moving a unit to one of them releases the unit's
+# checkpoint ref on origin, and no other status does.
+TERMINAL_STATUSES: frozenset[str] = frozenset({STATUS_DONE, STATUS_DECLINED})

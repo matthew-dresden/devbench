@@ -19,12 +19,14 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from git_identity import ensure_identity
 from test_integration.conftest import (
+    SUBPROCESS_TIMEOUT_SECONDS,
     ScriptedBroker,
     commit_file,
     empty_origin_clone,
     git,
     install_scripted_broker,
     make_bare_origin,
+    remote_refs,
 )
 from test_integration.test_secret_fix_loop import FORBIDDEN_ARGUMENTS
 
@@ -2587,12 +2589,23 @@ def _push_literal_contexts(source: str) -> set[str]:
     return contexts
 
 
+def _push_literal_count(source: str, function: str) -> int:
+    """How many times the string constant "push" appears in the body of the function or method named *function*."""
+    return sum(
+        1
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function
+        for child in ast.walk(node)
+        if isinstance(child, ast.Constant) and child.value == "push"
+    )
+
+
 @pytest.mark.unit
 class TestPushLiteralStructure:
-    """AC-34: the string "push" appears only in the set of remote subcommands ``_git`` refuses."""
+    """AC-34: the string "push" appears only in the refusal and in the one checkpoint-delete argv."""
 
     SOURCE_PATH: ClassVar[Path] = Path(__file__).resolve().parents[2] / "src" / "devbench" / "github" / "git_ops.py"
-    ALLOWED: ClassVar[set[str]] = {"_REMOTE_GIT_SUBCOMMANDS"}
+    ALLOWED: ClassVar[set[str]] = {"_REMOTE_GIT_SUBCOMMANDS", "delete_remote_checkpoint"}
 
     def test_the_push_literal_is_confined_to_the_refusal(self) -> None:
         contexts = _push_literal_contexts(self.SOURCE_PATH.read_text(encoding="utf-8"))
@@ -2600,7 +2613,24 @@ class TestPushLiteralStructure:
         assert contexts <= self.ALLOWED, (
             f"the string 'push' appears outside the refusal: {sorted(contexts - self.ALLOWED)}"
         )
-        assert contexts == {"_REMOTE_GIT_SUBCOMMANDS"}
+        assert contexts == {"_REMOTE_GIT_SUBCOMMANDS", "delete_remote_checkpoint"}
+
+    def test_the_delete_method_holds_the_push_literal_exactly_once(self) -> None:
+        source = self.SOURCE_PATH.read_text(encoding="utf-8")
+
+        assert _push_literal_count(source, "delete_remote_checkpoint") == 1
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param('def f():\n    return ["push", "origin"]\n', 1, id="one-literal"),
+            pytest.param('def f():\n    a = "push"\n    return ["push", a]\n', 2, id="two-literals"),
+            pytest.param('def g():\n    return "push"\n', 0, id="another-function"),
+            pytest.param('def f():\n    return "git push"\n', 0, id="substring"),
+        ],
+    )
+    def test_the_counter_counts_the_literals_of_the_named_function_only(self, source: str, expected: int) -> None:
+        assert _push_literal_count(source, "f") == expected
 
     @pytest.mark.parametrize(
         ("source", "expected"),
@@ -3896,6 +3926,42 @@ def _literals_passed_to(tree: ast.AST, callee: str, position: int, *, inside: st
     return found
 
 
+def _is_the_checkpoint_delete_literal(node: ast.List) -> bool:
+    """Whether *node* is exactly ``["push", "origin", "--delete", checkpoint_ref(<something>)]``."""
+    last = node.elts[-1] if node.elts else None
+    return (
+        len(node.elts) == 4
+        and [e.value if isinstance(e, ast.Constant) else None for e in node.elts[:3]] == ["push", "origin", "--delete"]
+        and isinstance(last, ast.Call)
+        and isinstance(last.func, ast.Name)
+        and last.func.id == "checkpoint_ref"
+    )
+
+
+@pytest.mark.unit
+class TestTheCheckpointDeleteLiteralShape:
+    """The one remote-looking argv of ``git_ops.py`` is pinned by shape, so the exemption cannot grow into a push."""
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param('["push", "origin", "--delete", checkpoint_ref(unit_id)]', True, id="the-delete-argv"),
+            pytest.param('["push", "--delete", "origin", checkpoint_ref(unit_id)]', False, id="another-order"),
+            pytest.param('["push", "origin", "--delete", checkpoint_ref(a), "x"]', False, id="an-extra-word"),
+            pytest.param('["push", "origin", "--force", checkpoint_ref(unit_id)]', False, id="a-force"),
+            pytest.param('["push", "origin", "--delete", "refs/heads/main"]', False, id="a-constant-ref"),
+            pytest.param('["push", "origin", "--delete", branch_ref(unit_id)]', False, id="another-ref-builder"),
+            pytest.param('["push", "origin", "--delete", ref]', False, id="a-name"),
+            pytest.param('["push", "origin", "--delete"]', False, id="no-ref"),
+            pytest.param("[]", False, id="empty"),
+        ],
+    )
+    def test_the_shape_check_accepts_only_the_delete_argv(self, source: str, expected: bool) -> None:
+        literal = ast.parse(source, mode="eval").body
+        assert isinstance(literal, ast.List)
+        assert _is_the_checkpoint_delete_literal(literal) is expected
+
+
 @pytest.mark.unit
 class TestEveryRemoteCallSiteGoesThroughTheBroker:
     """AC-60: a structural test enumerates every remote call site and asserts each goes through the client."""
@@ -3957,11 +4023,13 @@ class TestEveryRemoteCallSiteGoesThroughTheBroker:
 
         The one exception is ``GitOpsService._fetch_from_staging``: it fetches from the local staging path the
         broker returned, over the file protocol, with no credential. The test pins that its source is that
-        ``staging`` variable and not a URL.
+        ``staging`` variable and not a URL. The other is the one argv of ``GitOpsService.delete_remote_checkpoint``,
+        which ``_git`` routes to the broker and never runs; the test pins its shape.
         """
         remote_subcommands = {"push", "fetch", "pull", "ls-remote", "clone"}
         offenders: list[str] = []
         staging_fetches: list[ast.List] = []
+        delete_literals: list[ast.List] = []
         for path in sorted(SOURCE_ROOT.rglob("*.py")):
             if path.name == "push_broker.py":
                 continue
@@ -3984,11 +4052,16 @@ class TestEveryRemoteCallSiteGoesThroughTheBroker:
                 if path == self.GIT_OPS and owner.get(id(node)) == "_fetch_from_staging":
                     staging_fetches.append(node)
                     continue
+                if path == self.GIT_OPS and owner.get(id(node)) == "delete_remote_checkpoint":
+                    delete_literals.append(node)
+                    continue
                 offenders.append(f"{path.relative_to(SOURCE_ROOT)}:{node.lineno}: {words[:4]}")
 
         assert offenders == [], f"remote work outside push_broker.py: {offenders}"
         assert len(staging_fetches) == 1
         assert any(isinstance(e, ast.Name) and e.id == "staging" for e in staging_fetches[0].elts)
+        assert len(delete_literals) == 1
+        assert _is_the_checkpoint_delete_literal(delete_literals[0])
 
     @pytest.mark.parametrize("subcommand", ["push", "fetch", "pull", "ls-remote", "clone"])
     def test_git_refuses_a_remote_subcommand_and_never_runs_it(self, tmp_path: Path, subcommand: str) -> None:
@@ -4724,3 +4797,436 @@ class TestPushPathsDoNotDependOnThePushAfterCommitToggle:
         assert broker_push.call_args_list == [call(REMOTE_OPERATIONS_REPO, "branch", "feature/x", tip)]
         assert not any("force" in word for argv in git_calls for word in argv)
         assert git(remote.bare, "rev-parse", "refs/heads/feature/x") == tip
+
+
+class _BlockingDeleteBroker(ScriptedBroker):
+    """A client whose delete waits until the test releases it, and remembers the thread that called it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.worker: threading.Thread | None = None
+
+    def delete_checkpoint(self, repo: str, unit_id: str) -> None:
+        self.worker = threading.current_thread()
+        self.entered.set()
+        self.release.wait(timeout=30)
+        super().delete_checkpoint(repo, unit_id)
+
+
+class _FailingDeleteBroker(ScriptedBroker):
+    """A client whose delete raises the failure the test hands it."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def delete_checkpoint(self, repo: str, unit_id: str) -> None:
+        raise self.failure
+
+
+INVALID_DELETE_IDS = [
+    *INVALID_MIRROR_IDS,
+    pytest.param("../../escape-T1", id="leading-dots"),
+    pytest.param("E1/../../escape-T1", id="dots-after-a-valid-segment"),
+    pytest.param("A\n", id="trailing-line-break"),
+]
+
+DELETE_UNIT_ID = "E1-F1-S1-T1"
+OTHER_DELETE_UNIT_ID = "E1-F1-S1-T2"
+DELETE_DEADLINE_TEXT = "checkpoint delete did not finish within 0 s; the broker may still complete the push"
+
+
+def _forbid_subprocesses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make any subprocess that starts during the test fail it."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("no subprocess may start")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+
+
+@pytest.mark.unit
+class TestDeleteRemoteCheckpoint:
+    """``GitOpsService.delete_remote_checkpoint``: validate, check the checkout, delete one ref through ``_git``."""
+
+    @staticmethod
+    def _checkout(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, REMOTE_OPERATIONS_REPO, path)
+
+    def test_one_git_call_carries_the_literal_argv_the_checkout_and_the_named_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            delete: Callable[..., object] = GitOpsService().delete_remote_checkpoint
+            result = delete(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        assert result is None
+        assert git_call.mock_calls == [call(CHECKPOINT_DELETE, tmp_path, timeout=CHECKPOINT_PUSH_TIMEOUT_SECONDS)]
+
+    def test_an_explicit_timeout_reaches_the_git_call(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._checkout(monkeypatch, tmp_path)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID, timeout=7)
+
+        assert git_call.mock_calls == [call(CHECKPOINT_DELETE, tmp_path, timeout=7)]
+
+    def test_the_timeout_is_keyword_only_and_defaults_to_the_named_constant(self) -> None:
+        parameter = inspect.signature(GitOpsService.delete_remote_checkpoint).parameters["timeout"]
+
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default == CHECKPOINT_PUSH_TIMEOUT_SECONDS
+
+    def test_through_the_real_route_one_request_reaches_the_client_and_no_command_runs(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+
+        with patch("devbench.github.git_ops.run_command") as run:
+            GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        run.assert_not_called()
+        assert recorded_broker.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, DELETE_UNIT_ID)]
+
+    def test_under_local_only_it_refuses_before_git_the_client_or_any_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        _forbid_subprocesses(monkeypatch)
+
+        with patch.object(GitOpsService, "_git") as git_call, patch("devbench.github.git_ops.RUNTIME_CONFIG") as cfg:
+            cfg.git_ops.local_only = True
+            with pytest.raises(RuntimeError, match=r"delete_remote_checkpoint is not available .*local_only"):
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    def test_an_unknown_repository_is_refused_before_git_the_client_or_any_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _forbid_subprocesses(monkeypatch)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            with pytest.raises(ValueError, match="is not allowed"):
+                GitOpsService().delete_remote_checkpoint("example-org/unknown-repo", tmp_path, DELETE_UNIT_ID)
+
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    @pytest.mark.parametrize("unit_id", INVALID_DELETE_IDS)
+    def test_an_invalid_id_is_refused_with_the_exact_text_before_git_the_client_or_any_subprocess(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_id: str
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        _forbid_subprocesses(monkeypatch)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            with pytest.raises(ValueError) as raised:
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, unit_id)
+
+        assert str(raised.value) == (
+            f"checkpoint unit id {unit_id!r} is not a valid ref component; expected ^[A-Za-z0-9][A-Za-z0-9-]*$"
+        )
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    def test_the_id_is_validated_before_the_checkout_is_looked_up(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        with patch.object(GitOpsService, "_git") as git_call:
+            with pytest.raises(ValueError, match="is not a valid ref component"):
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, "x:refs/heads/main")
+
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    @pytest.mark.parametrize(("unit_id", "valid"), CHECKPOINT_ID_BOUNDARIES)
+    def test_the_git_call_is_reached_if_and_only_if_the_id_is_valid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_id: str, valid: bool
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            with contextlib.suppress(ValueError):
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, unit_id)
+
+        assert git_call.called is valid, f"the primitive disagrees about {unit_id!r}"
+
+    def test_a_path_that_is_no_configured_checkout_is_refused_without_git_or_a_client_call(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path
+    ) -> None:
+        with patch.object(GitOpsService, "_git") as git_call:
+            with pytest.raises(RuntimeError, match="is not a configured checkout"):
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    def test_the_checkout_of_another_repository_is_refused_without_git_or_a_client_call(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path / "elsewhere")
+        monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, "example-org/other-repo", tmp_path)
+
+        with patch.object(GitOpsService, "_git") as git_call:
+            with pytest.raises(
+                RuntimeError, match=r"is the checkout of example-org/other-repo, not of example-org/git-repo"
+            ):
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        git_call.assert_not_called()
+        assert recorded_broker.calls == []
+
+    def test_a_broker_that_does_not_answer_in_time_is_abandoned_with_the_delete_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``timeout=0`` and a client blocked on an event: the deadline is real and nothing waits for real time."""
+        self._checkout(monkeypatch, tmp_path)
+        broker = _BlockingDeleteBroker()
+        monkeypatch.setattr(push_broker, "client", lambda: broker)
+
+        try:
+            with pytest.raises(RuntimeError) as raised:
+                GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID, timeout=0)
+            assert str(raised.value) == DELETE_DEADLINE_TEXT
+            assert broker.entered.wait(timeout=30)
+        finally:
+            broker.release.set()
+            if broker.worker is not None:
+                broker.worker.join(timeout=30)
+
+        assert broker.worker is not None
+        assert not broker.worker.is_alive()
+
+    def test_the_git_route_with_a_zero_timeout_is_a_deadline_and_not_the_absence_of_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        broker = _BlockingDeleteBroker()
+        monkeypatch.setattr(push_broker, "client", lambda: broker)
+
+        try:
+            with pytest.raises(RuntimeError) as raised:
+                GitOpsService()._git(CHECKPOINT_DELETE, tmp_path, timeout=0)
+            assert str(raised.value) == DELETE_DEADLINE_TEXT
+            assert broker.entered.wait(timeout=30)
+        finally:
+            broker.release.set()
+            if broker.worker is not None:
+                broker.worker.join(timeout=30)
+
+        assert broker.worker is not None
+        assert not broker.worker.is_alive()
+
+    def test_the_client_is_created_in_the_callers_thread(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        threads: list[int] = []
+        scripted = ScriptedBroker()
+
+        def make_client() -> ScriptedBroker:
+            threads.append(threading.get_ident())
+            return scripted
+
+        monkeypatch.setattr(push_broker, "client", make_client)
+
+        GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        assert threads == [threading.get_ident()]
+        assert scripted.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, DELETE_UNIT_ID)]
+
+    def test_a_client_that_cannot_be_created_fails_in_the_caller_and_starts_no_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        failure = push_broker.BrokerUnavailableError("/run/x.sock", "refused")
+        threads: list[int] = []
+
+        def make_client() -> ScriptedBroker:
+            threads.append(threading.get_ident())
+            raise failure
+
+        monkeypatch.setattr(push_broker, "client", make_client)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        with pytest.raises(push_broker.BrokerUnavailableError) as raised:
+            GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID, timeout=5)
+
+        assert raised.value is failure
+        assert threads == [threading.get_ident()]
+        assert _RecordingThread.instances == []
+
+    def test_the_worker_is_a_daemon_thread_joined_once_with_exactly_the_timeout(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID, timeout=7)
+
+        (worker,) = _RecordingThread.instances
+        assert worker.daemon is True
+        assert worker.joins == [7]
+
+    def test_the_default_timeout_bounds_the_call_with_the_named_constant(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        (worker,) = _RecordingThread.instances
+        assert worker.joins == [CHECKPOINT_PUSH_TIMEOUT_SECONDS]
+
+    def test_the_git_route_without_a_timeout_starts_no_thread_and_calls_the_client_directly(
+        self, recorded_broker: ScriptedBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        monkeypatch.setattr(_RecordingThread, "instances", [])
+        monkeypatch.setattr(git_ops_module.threading, "Thread", _RecordingThread)
+
+        result = GitOpsService()._git(CHECKPOINT_DELETE, tmp_path)
+
+        assert result == (0, "", "")
+        assert _RecordingThread.instances == []
+        assert recorded_broker.calls == [("delete_checkpoint", REMOTE_OPERATIONS_REPO, DELETE_UNIT_ID)]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(RuntimeError("git push failed (exit 1): boom"), id="runtime-error"),
+            pytest.param(ValueError("not valid"), id="value-error"),
+            pytest.param(OSError("No space left on device"), id="os-error"),
+            pytest.param(push_broker.BrokerUnavailableError("/run/x.sock", "refused"), id="broker-unavailable"),
+            pytest.param(push_broker.BrokerRefusedError("delete_checkpoint", "not valid"), id="broker-refused"),
+        ],
+    )
+    def test_what_the_worker_raises_reaches_the_caller_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        self._checkout(monkeypatch, tmp_path)
+        monkeypatch.setattr(push_broker, "client", lambda: _FailingDeleteBroker(failure))
+
+        with pytest.raises(type(failure)) as raised:
+            GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, tmp_path, DELETE_UNIT_ID)
+
+        assert raised.value is failure
+
+    def test_a_real_delete_removes_only_that_ref_scans_nothing_and_keeps_the_local_ref(
+        self, remote: SimpleNamespace, scanner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two units share one snapshot on ``origin``; deleting the first leaves every other ref as it was."""
+        clone = remote.clone
+        ensure_identity(clone)
+        (clone / "base.txt").write_text("in flight\n", encoding="utf-8")
+        snapshot = checkpoint_work_for(clone, [DELETE_UNIT_ID, OTHER_DELETE_UNIT_ID])
+        assert snapshot is not None
+        first, second = (f"refs/devbench/checkpoint/{unit}" for unit in (DELETE_UNIT_ID, OTHER_DELETE_UNIT_ID))
+        for ref in (first, second):
+            subprocess.run(
+                ["git", "-C", str(clone), "push", "--quiet", str(remote.bare), f"{ref}:{ref}"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            )
+        self._checkout(monkeypatch, clone)
+        before = remote_refs(remote.bare)
+        assert before[first] == before[second] == snapshot
+
+        with (
+            patch.object(GitOpsService, "scan_before_push") as scan,
+            patch.object(GitOpsService, "_push") as push,
+        ):
+            GitOpsService().delete_remote_checkpoint(REMOTE_OPERATIONS_REPO, clone, DELETE_UNIT_ID)
+
+        assert remote_refs(remote.bare) == {ref: sha for ref, sha in before.items() if ref != first}
+        assert git(clone, "rev-parse", "--verify", first) == snapshot
+        scan.assert_not_called()
+        push.assert_not_called()
+        for stub in vars(scanner).values():
+            stub.assert_not_called()
+
+    def test_deleting_a_ref_that_is_already_absent_changes_nothing_and_returns(
+        self, remote: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._checkout(monkeypatch, remote.clone)
+        before = remote_refs(remote.bare)
+
+        delete: Callable[..., object] = GitOpsService().delete_remote_checkpoint
+        result = delete(REMOTE_OPERATIONS_REPO, remote.clone, DELETE_UNIT_ID)
+
+        assert result is None
+        assert remote_refs(remote.bare) == before
+
+
+def _imported_modules(source: str) -> set[str]:
+    """Every module a source file imports, with each ``from m import n`` also counted as ``m.n``."""
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+            modules.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return modules
+
+
+def _forbidden_imports(source: str, forbidden: tuple[str, ...]) -> list[str]:
+    """The imported modules that are one of *forbidden* or lie inside one of them."""
+    return sorted(
+        module
+        for module in _imported_modules(source)
+        if any(module == name or module.startswith(f"{name}.") for name in forbidden)
+    )
+
+
+@pytest.mark.unit
+class TestTheBacklogManagerStaysFreeOfGitAndSubprocess:
+    """The backlog manager never runs git or a subprocess, so a delete of a remote ref cannot start inside its lock."""
+
+    FORBIDDEN = (
+        "subprocess",
+        "devbench.utils.process",
+        "devbench.github",
+        "devbench.git_quarantine",
+        "devbench.git_worktree",
+        "devbench.git_orphans",
+        "devbench.push_broker",
+    )
+
+    def test_the_manager_module_imports_none_of_them(self) -> None:
+        source = (SOURCE_ROOT / "backlog" / "manager.py").read_text(encoding="utf-8")
+
+        assert _forbidden_imports(source, self.FORBIDDEN) == []
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param("import subprocess\n", ["subprocess"], id="import-subprocess"),
+            pytest.param("import subprocess as sp\n", ["subprocess"], id="aliased-import"),
+            pytest.param("from subprocess import run\n", ["subprocess", "subprocess.run"], id="from-subprocess"),
+            pytest.param(
+                "from devbench import push_broker\n", ["devbench.push_broker"], id="from-package-import-module"
+            ),
+            pytest.param("from devbench.utils import process\n", ["devbench.utils.process"], id="process-helper"),
+            pytest.param(
+                "from devbench.github.git_ops import GitOpsService\n",
+                ["devbench.github.git_ops", "devbench.github.git_ops.GitOpsService"],
+                id="github-module",
+            ),
+            pytest.param("from devbench.utils.io import atomic_write_text\n", [], id="an-allowed-helper"),
+            pytest.param("import subprocessing\n", [], id="a-name-that-only-starts-alike"),
+            pytest.param("def f():\n    import subprocess\n", ["subprocess"], id="a-function-local-import"),
+        ],
+    )
+    def test_the_checker_finds_exactly_the_forbidden_imports(self, source: str, expected: list[str]) -> None:
+        assert _forbidden_imports(source, self.FORBIDDEN) == sorted(expected)

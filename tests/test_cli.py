@@ -29,6 +29,7 @@ from test_integration.conftest import (
     install_scripted_broker,
     isolated_state_home,
     make_bare_origin,
+    remote_refs,
 )
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
@@ -33316,3 +33317,1723 @@ class TestBlockingMirrorsBeforeItQuarantines:
         assert (repo / "src/sibling.py").read_text(encoding="utf-8") == "baseline\n"
         (warning,) = [w for w in _warnings_of_the_cli(caplog) if w.startswith(FAILED_MIRROR_TAG)]
         assert warning.startswith(f"{FAILED_MIRROR_TAG} ['{BLOCKING_UNIT}']: ")
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): the gated helper and its outcomes
+# ---------------------------------------------------------------------------
+
+RELEASE_UNIT = "E1-F1-S1-T9"
+RELEASE_DEADLINE_TEXT = "checkpoint delete did not finish within 20 s; the broker may still complete the push"
+
+
+def _task_to_release(
+    unit_id: str = RELEASE_UNIT, *, unit_type: WorkUnitType = WorkUnitType.TASK, repo: str = MIRROR_REPO
+) -> WorkUnit:
+    """A finished unit of the given type, whose repository is *repo*."""
+    return WorkUnit(
+        id=unit_id,
+        title="Finished",
+        status=WorkUnitStatus.DONE,
+        unit_type=unit_type,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo=repo,
+    )
+
+
+def _release(unit: Any) -> object:
+    """Run the helper and return what it returned."""
+    release: Callable[[Any], object] = cli._release_remote_checkpoint
+    return release(unit)
+
+
+def _release_warning(reason: str, unit_id: str = RELEASE_UNIT) -> str:
+    """The whole text of the warning of a failed delete, with the manual command it ends with."""
+    return (
+        f"[CHECKPOINT_REMOTE_DELETE_FAILED] {unit_id}: {reason}. "
+        f"Remove it with: git push origin --delete refs/devbench/checkpoint/{unit_id}"
+    )
+
+
+def _records_at_info_or_above(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+    """Every log record of INFO and above, whichever logger wrote it, as ``(logger, level, message)``."""
+    return [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.levelno >= logging.INFO]
+
+
+class _ReleaseRecorder:
+    """The doubles of one release and what each was asked, in call order."""
+
+    def __init__(self, checkout: Path, real_checkout: Callable[[str], tuple[str, Path] | None]) -> None:
+        self.checkout = checkout
+        self.real_checkout = real_checkout
+        self.real_find: Callable[[Path, str], str | None] | None = None
+        self.calls: list[tuple[Any, ...]] = []
+        self.found: str | None = "abc123"
+        self.checkout_failure: Exception | None = None
+        self.find_failure: Exception | None = None
+        self.delete_failure: Exception | None = None
+        self.ops_class = MagicMock()
+        self.ops_class.return_value.delete_remote_checkpoint.side_effect = self.delete
+
+    def lookup_checkout(self, repo: str) -> tuple[str, Path] | None:
+        self.calls.append(("checkout", repo))
+        if self.checkout_failure is not None:
+            raise self.checkout_failure
+        return self.real_checkout(repo)
+
+    def find(self, repo_path: Path, unit_id: str) -> str | None:
+        self.calls.append(("find", repo_path, unit_id))
+        if self.find_failure is not None:
+            raise self.find_failure
+        return self.found
+
+    def delete(self, repo: str, repo_path: Path, unit_id: str) -> None:
+        self.calls.append(("delete", repo, repo_path, unit_id))
+        if self.delete_failure is not None:
+            raise self.delete_failure
+
+
+@pytest.fixture
+def release_doubles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ReleaseRecorder:
+    """The toggle on, a configured checkout with a ``.git`` entry, and recorders for the lookups and the primitive."""
+    from devbench import git_quarantine
+
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    recorder = _ReleaseRecorder(checkout, cli._checkout_for_checkpoint)
+    recorder.real_find = git_quarantine.find_checkpoint
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+    monkeypatch.setattr(cli, "_checkout_for_checkpoint", recorder.lookup_checkout)
+    monkeypatch.setattr(git_quarantine, "find_checkpoint", recorder.find)
+    monkeypatch.setattr(cli, "GitOpsService", recorder.ops_class)
+    return recorder
+
+
+INVALID_RELEASE_IDS = [
+    pytest.param("bad id", id="space"),
+    pytest.param("x:refs/heads/main", id="refspec"),
+    pytest.param("../../escape-T1", id="leading-dots"),
+    pytest.param("E1/../../escape-T1", id="dots-after-a-valid-segment"),
+    pytest.param("A\n", id="trailing-line-break"),
+]
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseGates:
+    """The four gates of ``_release_remote_checkpoint``, in order; a closed gate is one DEBUG record and no more."""
+
+    @staticmethod
+    def _closed_gate(
+        recorder: _ReleaseRecorder, unit: Any, caplog: pytest.LogCaptureFixture, calls: list[tuple[Any, ...]]
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        assert _release(unit) is None
+
+        assert recorder.calls == calls
+        recorder.ops_class.assert_not_called()
+        records = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert [r.levelno for r in records] == [logging.DEBUG]
+        assert unit.id in records[0].getMessage()
+        assert _records_at_info_or_above(caplog) == []
+
+    def test_with_the_toggle_off_nothing_else_is_consulted(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [])
+
+    def test_the_toggle_is_asked_before_the_type_of_the_unit(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False)
+
+        self._closed_gate(release_doubles, _task_to_release(unit_type=WorkUnitType.STORY), caplog, [])
+
+        (record,) = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert "git_ops.push_checkpoints is off" in record.getMessage()
+
+    @pytest.mark.parametrize("unit_type", [WorkUnitType.STORY, WorkUnitType.FEATURE, WorkUnitType.EPIC])
+    def test_a_unit_that_is_not_a_task_consults_nothing_after_the_type(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, unit_type: WorkUnitType
+    ) -> None:
+        self._closed_gate(release_doubles, _task_to_release(unit_type=unit_type), caplog, [])
+
+    def test_a_unit_that_only_claims_to_be_a_task_does_not_reach_the_checkout_lookup(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        unit = MagicMock()
+        unit.id = RELEASE_UNIT
+        unit.is_task.return_value = True
+
+        self._closed_gate(release_doubles, unit, caplog, [])
+
+    def test_an_unknown_repository_is_silent_and_finds_no_ref(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        unit = _task_to_release(repo="no-such-org/none")
+
+        self._closed_gate(release_doubles, unit, caplog, [("checkout", "no-such-org/none")])
+
+    def test_a_repository_with_no_configured_path_is_silent_and_finds_no_ref(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.delitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [("checkout", MIRROR_REPO)])
+
+    def test_a_checkout_without_a_git_entry_is_silent_and_finds_no_ref(
+        self,
+        release_doubles: _ReleaseRecorder,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, plain)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [("checkout", MIRROR_REPO)])
+
+    def test_a_unit_with_no_local_checkpoint_ref_is_silent_and_calls_no_primitive(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        release_doubles.found = None
+
+        self._closed_gate(
+            release_doubles,
+            _task_to_release(),
+            caplog,
+            [("checkout", MIRROR_REPO), ("find", release_doubles.checkout, RELEASE_UNIT)],
+        )
+
+    @pytest.mark.parametrize("unit_id", INVALID_RELEASE_IDS)
+    def test_an_invalid_id_is_silent_at_the_real_lookup_and_starts_no_subprocess(
+        self,
+        release_doubles: _ReleaseRecorder,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        unit_id: str,
+    ) -> None:
+        from devbench import git_quarantine
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("no subprocess may start")
+
+        monkeypatch.setattr(git_quarantine, "find_checkpoint", release_doubles.real_find)
+        monkeypatch.setattr(subprocess, "run", refuse)
+
+        self._closed_gate(release_doubles, _task_to_release(unit_id), caplog, [("checkout", MIRROR_REPO)])
+
+
+RELEASE_FAILURES = [
+    pytest.param(
+        RuntimeError("git push --quiet x --delete y failed (exit 1): To x\n ! [remote rejected] y"),
+        "To x ! [remote rejected] y",
+        id="git-rejection-on-two-lines",
+    ),
+    pytest.param(RuntimeError(RELEASE_DEADLINE_TEXT), RELEASE_DEADLINE_TEXT, id="deadline"),
+    pytest.param(
+        RuntimeError("git push --quiet x --delete y failed (exit 127): the command line : timed out after 600s"),
+        "git timed out after 600s",
+        id="git-timeout",
+    ),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(ValueError("not a valid ref component"), "not a valid ref component", id="value-error"),
+    pytest.param(OSError("No space left on device"), "No space left on device", id="os-error"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("delete_checkpoint", "the request is not valid"),
+        "[BROKER_REFUSED] delete_checkpoint: the request is not valid",
+        id="broker-refused",
+    ),
+    pytest.param(
+        subprocess.TimeoutExpired(["git", "rev-parse"], 60),
+        "Command '['git', 'rev-parse']' timed out after 60 seconds",
+        id="a-command-that-timed-out",
+    ),
+    pytest.param(RuntimeError("git push failed (exit 1): " + "x" * 600), "x" * 500, id="reason-cut-at-500"),
+    pytest.param(RuntimeError("git push failed (exit 1): rejected."), "rejected", id="reason-ends-in-a-full-stop"),
+    pytest.param(
+        OSError("error: unable to delete 'x': remote ref does not exist"),
+        "error: unable to delete 'x': remote ref does not exist",
+        id="the-absent-text-in-an-os-error-is-a-failure",
+    ),
+]
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseOutcomes:
+    """What ``_release_remote_checkpoint`` logs and returns when every gate is open: one record, never an exception."""
+
+    @staticmethod
+    def _run(recorder: _ReleaseRecorder, caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        assert _release(_task_to_release()) is None
+
+        return _records_at_info_or_above(caplog)
+
+    def test_a_delete_that_succeeds_is_one_primitive_call_and_one_info_line(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        records = self._run(release_doubles, caplog)
+
+        checkout = release_doubles.checkout
+        assert release_doubles.calls == [
+            ("checkout", MIRROR_REPO),
+            ("find", checkout, RELEASE_UNIT),
+            ("delete", MIRROR_REPO, checkout, RELEASE_UNIT),
+        ]
+        release_doubles.ops_class.assert_called_once_with()
+        assert records == [("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")]
+        notify_durability.assert_not_called()
+
+    def test_a_ref_that_git_reports_as_absent_counts_as_deleted_with_the_suffix(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        release_doubles.delete_failure = RuntimeError(
+            f"git push --quiet x --delete refs/devbench/checkpoint/{RELEASE_UNIT} failed (exit 1): "
+            f"error: unable to delete '{RELEASE_UNIT}': remote ref does not exist"
+        )
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT} (already absent)")
+        ]
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), RELEASE_FAILURES)
+    def test_a_failure_is_one_warning_with_the_reason_and_the_manual_command_and_raises_nothing(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        release_doubles.delete_failure = failure
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning(reason))]
+        assert "\n" not in records[0][2]
+        notify_durability.assert_not_called()
+
+    def test_the_token_file_path_is_shown_as_redacted(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench.config import GH_TOKEN_FILE
+
+        release_doubles.delete_failure = RuntimeError(f"git push failed (exit 1): cannot read {GH_TOKEN_FILE} here")
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning("cannot read [redacted] here"))]
+
+    @pytest.mark.parametrize(
+        ("where", "failure", "reason"),
+        [
+            pytest.param("checkout", OSError("Input/output error"), "Input/output error", id="checkout-os-error"),
+            pytest.param("find", OSError("Input/output error"), "Input/output error", id="lookup-os-error"),
+            pytest.param(
+                "find",
+                subprocess.TimeoutExpired(["git", "rev-parse"], 60),
+                "Command '['git', 'rev-parse']' timed out after 60 seconds",
+                id="lookup-timeout",
+            ),
+        ],
+    )
+    def test_a_lookup_that_cannot_answer_is_a_warning_and_calls_no_primitive(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        where: str,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        setattr(release_doubles, f"{where}_failure", failure)
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning(reason))]
+        looked_up = ["checkout"] if where == "checkout" else ["checkout", "find"]
+        assert [call[0] for call in release_doubles.calls] == looked_up
+        release_doubles.ops_class.assert_not_called()
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize("unit_id", INVALID_RELEASE_IDS)
+    def test_a_lookup_that_cannot_answer_for_an_invalid_id_is_one_debug_record_and_never_a_warning(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        unit_id: str,
+    ) -> None:
+        release_doubles.checkout_failure = OSError("Input/output error")
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        assert _release(_task_to_release(unit_id)) is None
+
+        assert _records_at_info_or_above(caplog) == []
+        (record,) = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert record.levelno == logging.DEBUG
+        assert record.getMessage() == f"no remote checkpoint delete for {unit_id}: its id is not a valid checkpoint id"
+        assert release_doubles.calls == [("checkout", MIRROR_REPO)]
+        release_doubles.ops_class.assert_not_called()
+        notify_durability.assert_not_called()
+
+    def test_a_defect_is_not_swallowed(self, release_doubles: _ReleaseRecorder, notify_durability: MagicMock) -> None:
+        release_doubles.delete_failure = KeyError("defect")
+
+        with pytest.raises(KeyError, match="defect"):
+            _release(_task_to_release())
+
+        notify_durability.assert_not_called()
+
+
+def _hosted_delete_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    origin: Any,
+    *,
+    token: str,
+    remote_url: Callable[[str], str] | None = None,
+) -> push_broker.Broker:
+    """Route ``push_broker.client()`` to an in-process broker that pushes to *origin*'s bare repository."""
+    broker = push_broker.Broker(
+        repos={MIRROR_REPO: origin.clone},
+        token=token,
+        state_home=tmp_path / "state",
+        workspace_root=tmp_path / "workspace",
+        remote_url=remote_url or (lambda _repo: str(origin.bare)),
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
+
+
+def _point_both_bindings_at(monkeypatch: pytest.MonkeyPatch, checkout: Path) -> None:
+    """Make the CLI and the git operations module both read *checkout* as the checkout of the mirror repository.
+
+    Each module binds ``REPO_LOCAL_PATHS`` at import, and four test files reload ``devbench.config``, so after one
+    of them the two dictionaries differ.
+    """
+    from devbench.github import git_ops as git_ops_module
+
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+    monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+
+
+def _snapshot_to_local_refs(origin: Any, *unit_ids: str) -> str:
+    """Snapshot the clone's work to one local checkpoint ref per unit; return the snapshot sha."""
+    from devbench.git_quarantine import checkpoint_work_for
+
+    ensure_identity(origin.clone)
+    (origin.clone / "base.txt").write_text("in flight\n", encoding="utf-8")
+    sha = checkpoint_work_for(origin.clone, list(unit_ids))
+    assert sha is not None
+    return sha
+
+
+def _seed_remote_checkpoints(origin: Any, *unit_ids: str) -> str:
+    """Write the local ref of each unit and put every ref on the bare origin; return the snapshot sha."""
+    sha = _snapshot_to_local_refs(origin, *unit_ids)
+    for unit_id in unit_ids:
+        ref = f"refs/devbench/checkpoint/{unit_id}"
+        subprocess.run(
+            ["git", "-C", str(origin.clone), "push", "--quiet", str(origin.bare), f"{ref}:{ref}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    return sha
+
+
+def _local_ref_of(origin: Any, unit_id: str) -> str:
+    """The commit the clone's local checkpoint ref of *unit_id* resolves to."""
+    return subprocess.run(
+        ["git", "-C", str(origin.clone), "rev-parse", "--verify", f"refs/devbench/checkpoint/{unit_id}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    ).stdout.strip()
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseThroughARealBroker:
+    """The real helper, the real primitive and an in-process broker over a real bare origin."""
+
+    def test_a_delete_removes_only_that_ref_and_keeps_the_local_ref_and_a_second_delete_logs_the_plain_line(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        other = "E1-F1-S1-T8"
+        sha = _seed_remote_checkpoints(origin, RELEASE_UNIT, other)
+        _hosted_delete_broker(monkeypatch, tmp_path, origin, token=fake_token(3))
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+
+        assert _release(_task_to_release()) is None
+
+        first = f"refs/devbench/checkpoint/{RELEASE_UNIT}"
+        assert remote_refs(origin.bare) == {ref: value for ref, value in before.items() if ref != first}
+        assert _local_ref_of(origin, RELEASE_UNIT) == sha
+        assert _records_at_info_or_above(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")
+        ]
+
+        caplog.clear()
+        assert _release(_task_to_release()) is None
+
+        assert remote_refs(origin.bare) == {ref: value for ref, value in before.items() if ref != first}
+        assert _records_at_info_or_above(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")
+        ]
+
+    def test_the_token_reaches_neither_the_log_nor_stdout_nor_stderr_when_the_delete_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        token = fake_token(5)
+        origin = make_bare_origin(tmp_path)
+        _snapshot_to_local_refs(origin, RELEASE_UNIT)
+        _hosted_delete_broker(
+            monkeypatch,
+            tmp_path,
+            origin,
+            token=token,
+            remote_url=lambda _repo: str(tmp_path / token / "no-repository.git"),
+        )
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        assert _release(_task_to_release()) is None
+
+        ((name, level, message),) = _records_at_info_or_above(caplog)
+        assert (name, level) == ("devbench.cli", logging.WARNING)
+        assert message.startswith(f"[CHECKPOINT_REMOTE_DELETE_FAILED] {RELEASE_UNIT}: ")
+        assert message.endswith(f"Remove it with: git push origin --delete refs/devbench/checkpoint/{RELEASE_UNIT}")
+        assert cli.BROKER_REDACTION_MARKER in message
+        captured = capsys.readouterr()
+        for channel in (caplog.text, captured.out, captured.err, message):
+            assert token not in channel
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): the six commands that call the helper
+# ---------------------------------------------------------------------------
+
+RELEASED_FIRST = "E1-F1-S1-T1"
+RELEASED_SECOND = "E1-F1-S1-T2"
+RELEASED_STORY = "E1-F1-S1"
+RELEASED_FEATURE = "E1-F1"
+RELEASED_EPIC = "E1"
+RELEASED_STATUSES = ["in-queue", "in-progress", "in-review", "blocked", "proposed", "hold", "draft", "done", "declined"]
+TERMINAL_RELEASED_STATUSES = ["done", "declined"]
+MERGED_PR = {"number": 42, "state": "MERGED", "mergedAt": "2026-05-07T00:00:00Z", "url": "u"}
+
+
+class _LockProbe:
+    """Tries to take the backlog lock through its own open file description and records whether it was held."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self.readings: list[str] = []
+
+    def read(self) -> str:
+        import fcntl
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                reading = "held"
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                reading = "free"
+        finally:
+            os.close(descriptor)
+        self.readings.append(reading)
+        return reading
+
+
+class _ReleaseDouble:
+    """Stands in for ``_release_remote_checkpoint``: records each call and the unit it was given."""
+
+    def __init__(self, calls: list[tuple[Any, ...]]) -> None:
+        self.calls = calls
+        self.units: list[WorkUnit] = []
+        self.probe: _LockProbe | None = None
+
+    def __call__(self, unit: WorkUnit) -> None:
+        self.calls.append(("release", unit.id))
+        self.units.append(unit)
+        if self.probe is not None:
+            self.probe.read()
+
+
+@pytest.fixture
+def release_double(monkeypatch: pytest.MonkeyPatch) -> _ReleaseDouble:
+    """Replace the helper the six commands call with a recording double."""
+    double = _ReleaseDouble([])
+    monkeypatch.setattr(cli, "_release_remote_checkpoint", double)
+    return double
+
+
+def _record_the_manager(
+    monkeypatch: pytest.MonkeyPatch, calls: list[tuple[Any, ...]], *, call_through: Sequence[str]
+) -> None:
+    """Make each write and comment method of the backlog manager append its name to *calls*.
+
+    Only the outermost wrapped call is recorded, so the comment a write appends itself is not listed. A method named
+    in *call_through* runs, so the files are written; any other is recorded and does not run.
+    """
+    from devbench.backlog.manager import BacklogManager
+
+    depth: list[int] = []
+    for name in (
+        "mark_done",
+        "mark_declined",
+        "force_status",
+        "bulk_set_status",
+        "remove_unit",
+        "_append_agent_comment",
+    ):
+        original = getattr(BacklogManager, name)
+
+        def recorder(self: Any, *args: Any, _name: str = name, _original: Any = original, **kwargs: Any) -> Any:
+            if not depth:
+                calls.append((_name,))
+            depth.append(1)
+            try:
+                return _original(self, *args, **kwargs) if _name in call_through else None
+            finally:
+                depth.pop()
+
+        monkeypatch.setattr(BacklogManager, name, recorder)
+
+
+class _ReleaseWorkspace:
+    """A backlog on disk, with the paths the CLI reads pointed at it: an index and one unit file per unit."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, units: Sequence[tuple[str, str, str]]) -> None:
+        from devbench.constants import ALL_REQUIRED_JUDGE_NAMES
+
+        self.root = root
+        self.index = root / "BACKLOG.md"
+        self.backlog = root / "backlog"
+        self.backlog.mkdir(parents=True, exist_ok=True)
+        rows = "".join(
+            f"| {unit_id} | Test | {kind} | {status} | None | {MIRROR_REPO} | `backlog/{unit_id}.md` |\n"
+            for unit_id, status, kind in units
+        )
+        self.index.write_text(
+            "# Backlog\n\n## Full Work Unit Index\n\n"
+            "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
+            "|----|-------|------|--------|--------------|------|-----------|\n" + rows,
+            encoding="utf-8",
+        )
+        judges = "".join(
+            f"[2026-01-01 00:00 UTC] [judge/{j}] [REVIEW_PASS] ok\n" for j in sorted(ALL_REQUIRED_JUDGE_NAMES)
+        )
+        for unit_id, status, _kind in units:
+            (self.backlog / f"{unit_id}.md").write_text(
+                f"# {unit_id}: Test\n\n## Status: {status}\n\n## Task Type: test-only\n\n"
+                f"- **Repo:** `{MIRROR_REPO}`\n\n## Description\n\nx\n\n## TDD Cycle Log\n\n## Comments\n\n{judges}",
+                encoding="utf-8",
+            )
+        monkeypatch.setattr(cli, "BACKLOG_ROOT", self.backlog)
+        monkeypatch.setattr(cli, "BACKLOG_INDEX", self.index)
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", root)
+        self.lock = root / ".devbench" / "BACKLOG.lock"
+
+    def unit_file(self, unit_id: str) -> Path:
+        return self.backlog / f"{unit_id}.md"
+
+    def status(self, unit_id: str) -> str:
+        return _status_of(self.unit_file(unit_id))
+
+    def comments(self, unit_id: str) -> list[str]:
+        return _comment_messages(self.unit_file(unit_id))
+
+
+TWO_TASKS = [(RELEASED_FIRST, "in-review", "Task"), (RELEASED_SECOND, "in-review", "Task")]
+
+
+def _merged_pull_request(monkeypatch: pytest.MonkeyPatch, unit: WorkUnit) -> None:
+    """Make ``check-merge`` find *unit* with a merged pull request, without a repository or a host."""
+    monkeypatch.setattr(cli, "_resolve_git_ops_context", lambda _unit_id: (unit, MIRROR_REPO, Path()))
+    monkeypatch.setattr(cli, "_check_merge_fetch_pr_state", lambda *_args: (0, [MERGED_PR]))
+
+
+@pytest.mark.unit
+class TestTheSixSitesRelease:
+    """Each of the six commands calls the helper once its write and comment are done, with the unit it parsed."""
+
+    def test_the_nine_statuses_of_the_tables_are_the_valid_statuses(self) -> None:
+        from devbench.constants import TERMINAL_STATUSES, VALID_STATUSES
+
+        assert sorted(RELEASED_STATUSES) == sorted(VALID_STATUSES)
+        assert sorted(TERMINAL_RELEASED_STATUSES) == sorted(TERMINAL_STATUSES)
+
+    def test_mark_done_releases_after_the_write_and_the_comment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_done", "_append_agent_comment"))
+
+        rc = cli.cmd_mark_done(RELEASED_SECOND)
+
+        assert rc == 0
+        assert release_double.calls == [("mark_done",), ("_append_agent_comment",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == "done"
+        assert ws.status(RELEASED_FIRST) == "in-review"
+
+    def test_check_merge_releases_after_the_write_and_the_comment_with_the_unit_it_holds(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        unit = _task_to_release(RELEASED_SECOND)
+        _merged_pull_request(monkeypatch, unit)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_done", "_append_agent_comment"))
+
+        rc = cli.cmd_check_merge(RELEASED_SECOND)
+
+        assert rc == 0
+        assert release_double.calls == [("mark_done",), ("_append_agent_comment",), ("release", RELEASED_SECOND)]
+        assert release_double.units == [unit]
+        assert release_double.units[0] is unit
+        assert json.loads(capsys.readouterr().out) == {
+            "unit_id": RELEASED_SECOND,
+            "status": "done",
+            "pr_number": 42,
+            "pr_url": "u",
+        }
+        assert ws.status(RELEASED_SECOND) == "done"
+
+    def test_decline_releases_after_the_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_declined", "_append_agent_comment"))
+
+        rc = cli.cmd_decline(RELEASED_SECOND, "--reason", "scope determined unnecessary")
+
+        assert rc == 0
+        assert release_double.calls == [("mark_declined",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == "declined"
+
+    @pytest.mark.parametrize("status", ["done", "declined", "Done", "DECLINED"])
+    def test_set_status_of_one_unit_releases_after_the_write_in_any_case(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("force_status",))
+
+        rc = cli.cmd_set_status(RELEASED_SECOND, status)
+
+        assert rc == 0
+        assert release_double.calls == [("force_status",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == status.lower()
+        assert ws.status(RELEASED_FIRST) == "in-review"
+
+    def test_a_bulk_set_status_releases_each_written_unit_after_the_one_batch_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("bulk_set_status",))
+
+        rc = cli.cmd_set_status("--include", "E1", "--yes", "done")
+
+        assert rc == 0
+        assert release_double.calls == [
+            ("bulk_set_status",),
+            ("release", RELEASED_FIRST),
+            ("release", RELEASED_SECOND),
+        ]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [
+            (RELEASED_FIRST, WorkUnitType.TASK),
+            (RELEASED_SECOND, WorkUnitType.TASK),
+        ]
+        assert (ws.status(RELEASED_FIRST), ws.status(RELEASED_SECOND)) == ("done", "done")
+
+    @pytest.mark.parametrize(
+        ("status", "parsed_status"),
+        [("in-progress", WorkUnitStatus.IN_PROGRESS), ("done", WorkUnitStatus.DONE)],
+    )
+    def test_remove_releases_after_the_removal_whatever_the_status_with_the_unit_it_parsed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        status: str,
+        parsed_status: WorkUnitStatus,
+    ) -> None:
+        ws = _ReleaseWorkspace(
+            tmp_path, monkeypatch, [(RELEASED_FIRST, "in-review", "Task"), (RELEASED_SECOND, status, "Task")]
+        )
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("remove_unit",))
+
+        rc = cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded")
+
+        assert rc == 0
+        assert release_double.calls == [("remove_unit",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type, unit.status) for unit in release_double.units] == [
+            (RELEASED_SECOND, WorkUnitType.TASK, parsed_status)
+        ]
+        assert not ws.unit_file(RELEASED_SECOND).exists()
+        assert ws.unit_file(RELEASED_FIRST).exists()
+
+    def test_check_merge_calls_the_helper_outside_the_handler_of_a_refused_done_gate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _merged_pull_request(monkeypatch, _task_to_release(RELEASED_SECOND))
+
+        def defect(_unit: WorkUnit) -> None:
+            raise RuntimeError("a defect of the helper")
+
+        monkeypatch.setattr(cli, "_release_remote_checkpoint", defect)
+
+        with pytest.raises(RuntimeError, match="a defect of the helper"):
+            cli.cmd_check_merge(RELEASED_SECOND)
+
+        assert ws.status(RELEASED_SECOND) == "done"
+
+    def test_remove_calls_the_helper_outside_the_handler_of_a_refused_removal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def defect(_unit: WorkUnit) -> None:
+            raise ValueError("a defect of the helper")
+
+        monkeypatch.setattr(cli, "_release_remote_checkpoint", defect)
+
+        with pytest.raises(ValueError, match="a defect of the helper"):
+            cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded")
+
+        assert not ws.unit_file(RELEASED_SECOND).exists()
+
+
+def _mark_done_is_refused(_unit: WorkUnit | None = None, *_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("not all required judges passed")
+
+
+NOTHING_WRITTEN_BY_MARK_DONE = [
+    pytest.param({}, lambda: cli.cmd_mark_done("NO-SUCH-ID"), id="unknown-unit"),
+    pytest.param(
+        {"devbench.cli._resolve_unit_file": lambda _unit: None},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="unit-file-not-found",
+    ),
+    pytest.param(
+        {"devbench.cli._outstanding_rejection_categories": lambda _unit_id, _wu_file: [("code_review", "BAD")]},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="outstanding-rejection-categories",
+    ),
+    pytest.param(
+        {"devbench.backlog.manager.BacklogManager.mark_done": _mark_done_is_refused},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="the-write-is-refused",
+    ),
+]
+
+
+def _check_merge_with(*records: dict[str, Any], **patches: Any) -> dict[str, Any]:
+    """The patches of a ``check-merge`` of the second unit whose pull request query answers *records*."""
+    return {
+        "devbench.cli._resolve_git_ops_context": lambda _unit_id: (
+            _task_to_release(RELEASED_SECOND),
+            MIRROR_REPO,
+            Path(),
+        ),
+        "devbench.cli._check_merge_fetch_pr_state": lambda *_args: (0, list(records)),
+        **patches,
+    }
+
+
+NOTHING_WRITTEN_BY_CHECK_MERGE = [
+    pytest.param(
+        _check_merge_with(MERGED_PR, **{"devbench.cli._resolve_unit_file": lambda _unit: None}),
+        0,
+        id="no-unit-file",
+    ),
+    pytest.param(
+        _check_merge_with(MERGED_PR, **{"devbench.backlog.manager.BacklogManager.mark_done": _mark_done_is_refused}),
+        1,
+        id="the-done-gate-refuses",
+    ),
+    pytest.param(
+        _check_merge_with(
+            {"number": 42, "state": "CLOSED", "mergedAt": None, "url": "u"},
+            **{"devbench.backlog.manager.BacklogManager.mark_blocked": lambda *_args, **_kwargs: None},
+        ),
+        0,
+        id="closed-without-merge",
+    ),
+    pytest.param(_check_merge_with({"number": 42, "state": "OPEN", "mergedAt": None, "url": "u"}), 0, id="still-open"),
+    pytest.param(_check_merge_with(), 0, id="no-pull-request-found"),
+]
+
+
+@pytest.mark.unit
+class TestNothingIsReleasedWhenNothingWasWritten:
+    """A command that stops before its write, or whose write is refused, calls the helper never."""
+
+    @pytest.mark.parametrize(("patches", "run"), NOTHING_WRITTEN_BY_MARK_DONE)
+    def test_mark_done(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        patches: dict[str, Any],
+        run: Callable[[], int],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert run() == 1
+        assert release_double.calls == []
+
+    @pytest.mark.parametrize(("patches", "expected"), NOTHING_WRITTEN_BY_CHECK_MERGE)
+    def test_check_merge(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        capsys: pytest.CaptureFixture[str],
+        patches: dict[str, Any],
+        expected: int,
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_check_merge(RELEASED_SECOND) == expected
+        assert release_double.calls == []
+        assert ws.status(RELEASED_SECOND) == "in-review"
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        ("argv", "patches"),
+        [
+            pytest.param((RELEASED_SECOND,), {}, id="no-reason"),
+            pytest.param((RELEASED_SECOND, "--reason", "bad" + chr(0x2014) + "reason"), {}, id="em-dash"),
+            pytest.param((RELEASED_SECOND, "--reason", "already-satisfied elsewhere"), {}, id="no-citation"),
+            pytest.param(("NO-SUCH-ID", "--reason", "n/a"), {}, id="unknown-unit"),
+            pytest.param(
+                (RELEASED_SECOND, "--reason", "n/a"),
+                {"devbench.cli._resolve_unit_file": lambda _unit: None},
+                id="no-file",
+            ),
+        ],
+    )
+    def test_decline(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        argv: tuple[str, ...],
+        patches: dict[str, Any],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_decline(*argv) == 1
+        assert release_double.calls == []
+
+    def test_a_refused_decline_write_propagates_and_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise ValueError("cannot be declined")
+
+        monkeypatch.setattr("devbench.backlog.manager.BacklogManager.mark_declined", refuse)
+
+        with pytest.raises(ValueError, match="cannot be declined"):
+            cli.cmd_decline(RELEASED_SECOND, "--reason", "n/a")
+
+        assert release_double.calls == []
+
+    @pytest.mark.parametrize(
+        ("argv", "patches"),
+        [
+            pytest.param((RELEASED_SECOND, "bogus"), {}, id="invalid-status"),
+            pytest.param(("NO-SUCH-ID", "done"), {}, id="unknown-unit"),
+            pytest.param((RELEASED_STORY, "draft"), {}, id="draft-on-a-story"),
+            pytest.param(
+                (RELEASED_SECOND, "done"), {"devbench.cli._resolve_unit_file": lambda _unit: None}, id="no-file"
+            ),
+        ],
+    )
+    def test_set_status_of_one_unit(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        argv: tuple[str, ...],
+        patches: dict[str, Any],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, [*TWO_TASKS, (RELEASED_STORY, "in-queue", "Story")])
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_set_status(*argv) == 1
+        assert release_double.calls == []
+
+    def test_remove_without_a_reason_or_for_an_unknown_unit_or_a_missing_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_remove(RELEASED_SECOND) == 1
+        assert cli.cmd_remove("NO-SUCH-ID", "--reason", "n/a") == 1
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: None)
+        assert cli.cmd_remove(RELEASED_SECOND, "--reason", "n/a") == 1
+
+        assert release_double.calls == []
+
+    def test_remove_refused_by_the_manager_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise ValueError("no BACKLOG.md row matches")
+
+        monkeypatch.setattr("devbench.backlog.manager.BacklogManager.remove_unit", refuse)
+
+        assert cli.cmd_remove(RELEASED_SECOND, "--reason", "n/a") == 1
+        assert release_double.calls == []
+        assert ws.unit_file(RELEASED_SECOND).exists()
+
+    def test_a_bulk_set_status_that_matches_nothing_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "ZZ", "--yes", "done") == 1
+        assert release_double.calls == []
+
+    def test_a_bulk_set_status_whose_files_are_all_missing_still_writes_once_and_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: None)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("bulk_set_status",))
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+        assert release_double.calls == [("bulk_set_status",)]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(FileNotFoundError("a unit file is gone"), id="file-not-found"),
+            pytest.param(ValueError("Invalid status"), id="invalid-status"),
+            pytest.param(TimeoutError("BACKLOG.lock"), id="lock-timeout"),
+        ],
+    )
+    def test_a_bulk_write_that_fails_midway_propagates_and_releases_no_unit_already_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, failure: Exception
+    ) -> None:
+        from devbench.backlog.manager import BacklogManager
+
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def write_one_then_fail(
+            self: BacklogManager,
+            unit_ids: list[tuple[str, Path]],
+            new_status: str,
+            index: Path,
+            *_args: object,
+            **_kw: object,
+        ) -> int:
+            first_id, first_file = unit_ids[0]
+            self._set_status(first_file, index, first_id, new_status)
+            raise failure
+
+        monkeypatch.setattr(BacklogManager, "bulk_set_status", write_one_then_fail)
+
+        with pytest.raises(type(failure)) as raised:
+            cli.cmd_set_status("--include", "E1", "--yes", "done")
+
+        assert raised.value is failure
+        assert ws.status(RELEASED_FIRST) == "done"
+        assert release_double.calls == []
+
+
+@pytest.mark.unit
+class TestOnlyTheTerminalStatusesRelease:
+    """Of the nine statuses, ``done`` and ``declined`` release the unit and no other does, one unit or many."""
+
+    @pytest.mark.parametrize("status", RELEASED_STATUSES)
+    def test_set_status_of_one_unit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        cleaned: list[str] = []
+
+        def clean_target_repo(_wu_file: Path, unit_id: str) -> int:
+            cleaned.append(unit_id)
+            return 0
+
+        monkeypatch.setattr(cli, "_clean_target_repo_on_block", clean_target_repo)
+
+        assert cli.cmd_set_status(RELEASED_SECOND, status) == 0
+
+        released = status in TERMINAL_RELEASED_STATUSES
+        assert release_double.calls == ([("release", RELEASED_SECOND)] if released else [])
+        assert cleaned == ([RELEASED_SECOND] if status == "blocked" else [])
+
+    @pytest.mark.parametrize("status", RELEASED_STATUSES)
+    def test_a_bulk_set_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", status) == 0
+
+        released = status in TERMINAL_RELEASED_STATUSES
+        assert release_double.calls == ([("release", RELEASED_FIRST), ("release", RELEASED_SECOND)] if released else [])
+
+    @pytest.mark.parametrize("status", ["Done", "DECLINED"])
+    def test_a_bulk_set_status_in_any_case(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", status) == 0
+
+        assert release_double.calls == [("release", RELEASED_FIRST), ("release", RELEASED_SECOND)]
+        assert (ws.status(RELEASED_FIRST), ws.status(RELEASED_SECOND)) == (status.lower(), status.lower())
+
+    def test_a_bulk_set_status_releases_the_written_units_and_not_the_one_whose_file_is_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        third = "E1-F1-S1-T3"
+        _ReleaseWorkspace(tmp_path, monkeypatch, [*TWO_TASKS, (third, "in-review", "Task")])
+        real_resolve = cli._resolve_unit_file
+        monkeypatch.setattr(
+            cli, "_resolve_unit_file", lambda unit: None if unit.id == RELEASED_SECOND else real_resolve(unit)
+        )
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "declined") == 0
+
+        assert release_double.calls == [("release", RELEASED_FIRST), ("release", third)]
+
+    def test_a_bulk_done_over_units_of_every_type_asks_the_helper_about_each(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        units = [
+            (RELEASED_FIRST, "in-review", "Task"),
+            (RELEASED_STORY, "in-queue", "Story"),
+            (RELEASED_FEATURE, "in-queue", "Feature"),
+            (RELEASED_EPIC, "in-queue", "Epic"),
+        ]
+        _ReleaseWorkspace(tmp_path, monkeypatch, units)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+
+        assert sorted(release_double.calls) == sorted(
+            ("release", unit_id) for unit_id in (RELEASED_FIRST, RELEASED_STORY, RELEASED_FEATURE, RELEASED_EPIC)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): nothing else changes, the lock is free, no other path deletes
+# ---------------------------------------------------------------------------
+
+
+def _nothing_to_set_up(_monkeypatch: pytest.MonkeyPatch) -> None:
+    """The setup of a command that needs none."""
+
+
+def _the_second_unit_has_a_merged_pull_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merged_pull_request(monkeypatch, _task_to_release(RELEASED_SECOND))
+
+
+SIX_COMMANDS = [
+    pytest.param(_nothing_to_set_up, lambda: cli.cmd_mark_done(RELEASED_SECOND), [RELEASED_SECOND], id="mark-done"),
+    pytest.param(
+        _the_second_unit_has_a_merged_pull_request,
+        lambda: cli.cmd_check_merge(RELEASED_SECOND),
+        [RELEASED_SECOND],
+        id="check-merge",
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_decline(RELEASED_SECOND, "--reason", "scope determined unnecessary"),
+        [RELEASED_SECOND],
+        id="decline",
+    ),
+    pytest.param(
+        _nothing_to_set_up, lambda: cli.cmd_set_status(RELEASED_SECOND, "done"), [RELEASED_SECOND], id="set-status"
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_set_status("--include", "E1", "--yes", "done"),
+        [RELEASED_FIRST, RELEASED_SECOND],
+        id="bulk-set-status",
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+        [RELEASED_SECOND],
+        id="remove",
+    ),
+]
+
+RELEASE_OUTCOMES = [
+    pytest.param(
+        None, logging.INFO, lambda unit_id: f"[CHECKPOINT_REMOTE_DELETED] {unit_id}", id="the-delete-succeeds"
+    ),
+    pytest.param(
+        RuntimeError("git push failed (exit 1): rejected"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("rejected", unit_id),
+        id="a-runtime-error",
+    ),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("[BROKER_UNAVAILABLE] connection refused", unit_id),
+        id="the-broker-is-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("delete_checkpoint", "the request is not valid"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("[BROKER_REFUSED] delete_checkpoint: the request is not valid", unit_id),
+        id="the-broker-refuses",
+    ),
+]
+
+
+def _build_a_checkout_with_two_checkpoints(directory: Path) -> None:
+    """Fill a template directory with a checkout that holds a local checkpoint ref of each of the first two units."""
+    from devbench.git_quarantine import checkpoint_work_for
+
+    base = suite_support.TEMPLATES.get("cli-claim-quarantine", TestCmdClaimQuarantinesForeignWork._build_git_repo)
+    repo = suite_support.copy_repository_template(base, directory / "repo")
+    (repo / "src/sibling.py").write_text("work in flight\n", encoding="utf-8")
+    assert checkpoint_work_for(repo, [RELEASED_FIRST, RELEASED_SECOND]) is not None
+
+
+class _MatrixCheckout:
+    """A real checkout with one local checkpoint ref per unit, the toggle on and a double for the primitive."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        template = suite_support.TEMPLATES.get("cli-release-checkpoints", _build_a_checkout_with_two_checkpoints)
+        self.path = suite_support.copy_repository_template(template / "repo", tmp_path / "checkout")
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, self.path)
+        self.ops_class = MagicMock()
+        monkeypatch.setattr(cli, "GitOpsService", self.ops_class)
+
+    @property
+    def delete(self) -> MagicMock:
+        return self.ops_class.return_value.delete_remote_checkpoint
+
+    def state(self) -> dict[str, str]:
+        """The stash list and the index of the checkout."""
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(self.path), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            ).stdout
+
+        return {"stash": git("stash", "list"), "index": git("ls-files", "-s")}
+
+
+def _observation(ws: _ReleaseWorkspace, rc: int, captured: Any) -> dict[str, Any]:
+    """What a command leaves behind: exit code, output, each unit file's status and comments, the files, the index."""
+    return {
+        "rc": rc,
+        "stdout": captured.out,
+        "stderr": captured.err,
+        "units": {path.stem: (_status_of(path), _comment_messages(path)) for path in sorted(ws.backlog.glob("*.md"))},
+        "files": sorted(str(path.relative_to(ws.root)) for path in ws.root.rglob("*") if path.is_file()),
+        "index": ws.index.read_text(encoding="utf-8"),
+    }
+
+
+@pytest.mark.unit
+class TestTheDeleteChangesNothingTheCommandDoes:
+    """Whether the delete succeeds or fails, the six commands print, return and write what they do without it."""
+
+    @pytest.mark.parametrize(("failure", "level", "message_of"), RELEASE_OUTCOMES)
+    @pytest.mark.parametrize(("setup", "run", "unit_ids"), SIX_COMMANDS)
+    def test_the_output_the_exit_code_and_the_files_equal_those_of_a_no_op_helper(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        notify_durability: MagicMock,
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        unit_ids: list[str],
+        failure: Exception | None,
+        level: int,
+        message_of: Callable[[str], str],
+    ) -> None:
+        checkout = _MatrixCheckout(tmp_path, monkeypatch)
+        checkout.delete.side_effect = failure
+        before = checkout.state()
+        caplog.set_level(logging.INFO)
+        real_helper = cli._release_remote_checkpoint
+        runs: dict[str, tuple[dict[str, Any], list[tuple[str, int, str]]]] = {}
+        for name, helper in (("no-op", lambda _unit: None), ("real", real_helper)):
+            monkeypatch.setattr(cli, "_release_remote_checkpoint", helper)
+            ws = _ReleaseWorkspace(tmp_path / name, monkeypatch, TWO_TASKS)
+            setup(monkeypatch)
+            caplog.clear()
+            rc = run()
+            records = [
+                (logger_name, level_no, message.replace(str(ws.root), "<workspace>"))
+                for logger_name, level_no, message in _records_at_info_or_above(caplog)
+            ]
+            runs[name] = (_observation(ws, rc, capsys.readouterr()), records)
+
+        (no_op, no_op_records), (real, real_records) = runs["no-op"], runs["real"]
+        assert no_op["rc"] == 0
+        assert real == no_op
+        released = [record for record in real_records if record[2].startswith("[CHECKPOINT_REMOTE_")]
+        assert released == [("devbench.cli", level, message_of(unit_id)) for unit_id in unit_ids]
+        assert [record for record in real_records if record not in released] == no_op_records
+        assert [call.args for call in checkout.delete.call_args_list] == [
+            (MIRROR_REPO, checkout.path, unit_id) for unit_id in unit_ids
+        ]
+        assert checkout.state() == before
+        notify_durability.assert_not_called()
+
+
+@pytest.mark.unit
+class TestTheHelperRunsOutsideTheBacklogLock:
+    """The six commands call the helper once the backlog lock is released, so a slow delete blocks no other writer."""
+
+    def test_the_probe_sees_the_lock_when_it_is_held_and_when_it_is_free(self, tmp_path: Path) -> None:
+        from devbench.session import flock_backlog
+
+        probe = _LockProbe(tmp_path / ".devbench" / "BACKLOG.lock")
+
+        assert probe.read() == "free"
+        with flock_backlog(tmp_path):
+            assert probe.read() == "held"
+        assert probe.read() == "free"
+
+    @pytest.mark.parametrize(("setup", "run", "unit_ids"), SIX_COMMANDS)
+    def test_the_lock_is_free_at_each_call(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        unit_ids: list[str],
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        setup(monkeypatch)
+        probe = _LockProbe(ws.lock)
+        release_double.probe = probe
+
+        assert run() == 0
+
+        assert release_double.calls == [("release", unit_id) for unit_id in unit_ids]
+        assert probe.readings == ["free"] * len(unit_ids)
+
+    def test_the_lock_is_held_while_the_bulk_write_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        """The control inside the real command: the same probe reads "held" during the batch write itself."""
+        from devbench.backlog.manager import BacklogManager
+
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        probe = _LockProbe(ws.lock)
+        real_set_status = BacklogManager._set_status
+
+        def set_status(self: BacklogManager, *args: Any, **kwargs: Any) -> Any:
+            probe.read()
+            return real_set_status(self, *args, **kwargs)
+
+        monkeypatch.setattr(BacklogManager, "_set_status", set_status)
+        release_double.probe = probe
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+
+        assert probe.readings == ["held", "held", "free", "free"]
+
+
+def _called_name(function: Any) -> str:
+    """The name a call goes to: ``f`` for ``f(...)`` and ``f`` for ``anything.f(...)``."""
+    import ast
+
+    if isinstance(function, ast.Name):
+        return function.id
+    if isinstance(function, ast.Attribute):
+        return function.attr
+    return ""
+
+
+def _calls_in_source(source: str, callee: str) -> list[tuple[str, bool]]:
+    """Each call of *callee* in *source* as ``(enclosing function, inside a flock_backlog block)``, lexically."""
+    import ast
+
+    found: list[tuple[str, bool]] = []
+
+    def walk(node: ast.AST, function: str, locked: bool) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if isinstance(node, ast.With) and any(
+            isinstance(item.context_expr, ast.Call) and _called_name(item.context_expr.func) == "flock_backlog"
+            for item in node.items
+        ):
+            locked = True
+        if isinstance(node, ast.Call) and _called_name(node.func) == callee:
+            found.append((function, locked))
+        for child in ast.iter_child_nodes(node):
+            walk(child, function, locked)
+
+    walk(ast.parse(source), "<module>", False)
+    return found
+
+
+def _callers_in(sources: dict[str, str], callee: str) -> list[tuple[str, str]]:
+    """The ``(file, function)`` of each call of *callee* in *sources*, sorted."""
+    return sorted(
+        (name, function) for name, source in sources.items() for function, _locked in _calls_in_source(source, callee)
+    )
+
+
+@pytest.fixture(scope="module")
+def package_sources() -> dict[str, str]:
+    """The text of every module of the ``devbench`` package, by path relative to the package."""
+    root = Path(cli.__file__).parent
+    return {str(path.relative_to(root)): path.read_text(encoding="utf-8") for path in sorted(root.rglob("*.py"))}
+
+
+SIX_RELEASING_FUNCTIONS = [
+    "_apply_bulk_set_status",
+    "_check_merge_handle_merged",
+    "_cmd_set_status_single",
+    "cmd_decline",
+    "cmd_mark_done",
+    "cmd_remove",
+]
+
+
+@pytest.mark.unit
+class TestWhoMayCallTheHelperAndThePrimitive:
+    """The structure that keeps the delete to the six commands: the helper's callers and the primitive's caller."""
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param("def f():\n    release()\n", [("f", False)], id="outside-a-lock"),
+            pytest.param("release()\n", [("<module>", False)], id="at-module-level"),
+            pytest.param("def f():\n    with flock_backlog(root):\n        release()\n", [("f", True)], id="inside"),
+            pytest.param(
+                "def f():\n    with session.flock_backlog(root):\n        release()\n", [("f", True)], id="by-attribute"
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        if x:\n            for y in z:\n"
+                "                release()\n",
+                [("f", True)],
+                id="deeper-in-the-block",
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        def g():\n            release()\n",
+                [("g", True)],
+                id="in-a-function-defined-in-the-block",
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        pass\n    release()\n", [("f", False)], id="after"
+            ),
+            pytest.param(
+                "def f():\n    with other(root):\n        release()\n", [("f", False)], id="another-context-manager"
+            ),
+            pytest.param("def f():\n    thing.release(x)\n", [("f", False)], id="a-method-of-that-name"),
+            pytest.param("def f():\n    other()\n", [], id="no-call"),
+        ],
+    )
+    def test_the_walker_finds_each_call_and_whether_a_lock_block_holds_it(
+        self, source: str, expected: list[tuple[str, bool]]
+    ) -> None:
+        assert _calls_in_source(source, "release") == expected
+
+    def test_the_walker_names_the_function_and_the_file_of_an_extra_caller(self) -> None:
+        sources = {
+            "cli.py": "def cmd_mark_done():\n    _release_remote_checkpoint(unit)\n",
+            "other.py": "def cmd_extra():\n    _release_remote_checkpoint(unit)\n",
+        }
+
+        assert _callers_in(sources, "_release_remote_checkpoint") == [
+            ("cli.py", "cmd_mark_done"),
+            ("other.py", "cmd_extra"),
+        ]
+
+    def test_the_helper_is_never_called_inside_a_flock_backlog_block_in_cli(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        calls = _calls_in_source(package_sources["cli.py"], "_release_remote_checkpoint")
+
+        assert [function for function, locked in calls if locked] == []
+        assert len(calls) == len(SIX_RELEASING_FUNCTIONS)
+
+    def test_the_helper_has_exactly_the_six_callers_and_each_calls_it_once(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        callers = _callers_in(package_sources, "_release_remote_checkpoint")
+
+        extra = [caller for caller in callers if caller[1] not in SIX_RELEASING_FUNCTIONS or caller[0] != "cli.py"]
+        assert extra == [], f"only the six commands may call the helper; these also do: {extra}"
+        assert callers == [("cli.py", function) for function in SIX_RELEASING_FUNCTIONS]
+
+    def test_the_helper_is_the_only_caller_of_the_primitive(self, package_sources: dict[str, str]) -> None:
+        callers = _callers_in(package_sources, "delete_remote_checkpoint")
+
+        assert callers == [("cli.py", "_release_remote_checkpoint")], f"callers of the primitive: {callers}"
+
+
+@pytest.fixture
+def release_recorders(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """The toggle on, and the helper and the primitive replaced by recorders; return the list they record into."""
+    from devbench.github.git_ops import GitOpsService
+
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    monkeypatch.setattr(cli, "_release_remote_checkpoint", lambda unit: calls.append(("release", unit.id)))
+    monkeypatch.setattr(
+        GitOpsService, "delete_remote_checkpoint", lambda self, *args, **kwargs: calls.append(("delete", *args))
+    )
+    return calls
+
+
+@pytest.mark.unit
+class TestNoOtherPathDeletesARemoteRef:
+    """With the toggle on, a stop, a claim and a block mirror a snapshot and delete nothing from the remote."""
+
+    def test_a_stop_requeue(self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123")
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment", "mirror"]
+        assert release_recorders == []
+
+    def test_a_claim_that_quarantines_foreign_work(
+        self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        result = TestTheClaimMirrorsBeforeItQuarantines._claim_with_doubles(
+            tmp_path, recorder, {"B": ["src/b.py"], "A": ["src/a.py"]}
+        )
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["snapshot", "mirror", "quarantine"]
+        assert release_recorders == []
+
+    def test_a_block_that_quarantines_the_tree(self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]) -> None:
+        recorder = _OrderRecorder()
+
+        rc = TestBlockingMirrorsBeforeItQuarantines._block_with_doubles(tmp_path, recorder)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["snapshot", "mirror", "quarantine"]
+        assert release_recorders == []
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): four commands against a real bare origin, and a dead broker
+# ---------------------------------------------------------------------------
+
+RELEASED_THIRD = "E1-F1-S1-T3"
+RELEASED_OTHER_EPIC = "E2-F1-S1-T1"
+FOUR_UNITS = [
+    (RELEASED_FIRST, "in-review", "Task"),
+    (RELEASED_SECOND, "in-review", "Task"),
+    (RELEASED_THIRD, "in-review", "Task"),
+    (RELEASED_OTHER_EPIC, "in-review", "Task"),
+]
+FOUR_UNITS_WITH_THE_SECOND_IN_PROGRESS = [
+    (RELEASED_FIRST, "in-review", "Task"),
+    (RELEASED_SECOND, "in-progress", "Task"),
+    (RELEASED_THIRD, "in-review", "Task"),
+    (RELEASED_OTHER_EPIC, "in-review", "Task"),
+]
+MERGED_OUTPUT = f'{{"unit_id": "{RELEASED_SECOND}", "status": "done", "pr_number": 42, "pr_url": "u"}}\n'
+REMOVED_OUTPUT = f'{{"task_id": "{RELEASED_SECOND}", "status": "removed", "reason": "superseded"}}\n'
+
+
+@pytest.fixture
+def asked_to_delete(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the unit id of each delete the in-process broker is asked for, and let the delete run."""
+    asked: list[str] = []
+    real_delete = push_broker.Broker.delete_checkpoint
+
+    def delete_checkpoint(self: push_broker.Broker, repo: str, unit_id: str) -> None:
+        asked.append(unit_id)
+        real_delete(self, repo, unit_id)
+
+    monkeypatch.setattr(push_broker.Broker, "delete_checkpoint", delete_checkpoint)
+    return asked
+
+
+def _checkpoint_records(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+    """The records of the delete: every record at INFO and above whose message starts with the tag family."""
+    return [record for record in _records_at_info_or_above(caplog) if record[2].startswith("[CHECKPOINT_REMOTE_")]
+
+
+@pytest.mark.unit
+class TestTheFourOtherCommandsDeleteTheRemoteRef:
+    """Four commands, the real helper, the real primitive, an in-process broker and a real bare origin.
+
+    ``set-status`` of one unit and ``decline`` are proved as processes in the integration suite.
+    """
+
+    @pytest.mark.parametrize(
+        ("setup", "run", "units", "stdout", "removed"),
+        [
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_mark_done(RELEASED_SECOND),
+                FOUR_UNITS,
+                f"Marked {RELEASED_SECOND} as done\n",
+                [RELEASED_SECOND],
+                id="mark-done",
+            ),
+            pytest.param(
+                _the_second_unit_has_a_merged_pull_request,
+                lambda: cli.cmd_check_merge(RELEASED_SECOND),
+                FOUR_UNITS,
+                MERGED_OUTPUT,
+                [RELEASED_SECOND],
+                id="check-merge",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_set_status("--include", "E1", "--yes", "done"),
+                FOUR_UNITS,
+                "Bulk set-status: updated 3 work unit(s) to 'done' (--include='E1' --exclude='')\n",
+                [RELEASED_FIRST, RELEASED_SECOND],
+                id="bulk-set-status",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+                FOUR_UNITS,
+                REMOVED_OUTPUT,
+                [RELEASED_SECOND],
+                id="remove",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+                FOUR_UNITS_WITH_THE_SECOND_IN_PROGRESS,
+                REMOVED_OUTPUT,
+                [RELEASED_SECOND],
+                id="remove-of-a-unit-in-progress",
+            ),
+        ],
+    )
+    def test_only_the_refs_of_the_written_units_leave_the_remote(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        asked_to_delete: list[str],
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        units: list[tuple[str, str, str]],
+        stdout: str,
+        removed: list[str],
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        _seed_remote_checkpoints(origin, RELEASED_FIRST, RELEASED_SECOND, RELEASED_OTHER_EPIC)
+        _hosted_delete_broker(monkeypatch, tmp_path, origin, token=fake_token(7))
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        _ReleaseWorkspace(tmp_path / "backlog-workspace", monkeypatch, units)
+        setup(monkeypatch)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+        kept_locally = {unit_id: _local_ref_of(origin, unit_id) for unit_id in (RELEASED_FIRST, RELEASED_SECOND)}
+
+        assert run() == 0
+
+        gone = {f"refs/devbench/checkpoint/{unit_id}" for unit_id in removed}
+        assert remote_refs(origin.bare) == {ref: sha for ref, sha in before.items() if ref not in gone}
+        assert {unit_id: _local_ref_of(origin, unit_id) for unit_id in kept_locally} == kept_locally
+        assert asked_to_delete == removed
+        assert capsys.readouterr().out == stdout
+        assert _checkpoint_records(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {unit_id}") for unit_id in removed
+        ]
+
+    def test_a_dead_broker_changes_neither_what_the_command_prints_nor_returns_nor_writes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        notify_durability: MagicMock,
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        sha = _seed_remote_checkpoints(origin, RELEASED_SECOND)
+        socket = tmp_path / "no-broker.sock"
+        key = fake_token(9)
+        monkeypatch.setenv(push_broker.BROKER_SOCKET_ENV_VAR, str(socket))
+        monkeypatch.setenv(push_broker.BROKER_KEY_ENV_VAR, key)
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        ws = _ReleaseWorkspace(tmp_path / "backlog-workspace", monkeypatch, TWO_TASKS)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+
+        rc = cli.cmd_set_status(RELEASED_SECOND, "done")
+
+        captured = capsys.readouterr()
+        assert (rc, captured.out, captured.err) == (0, f"Set {RELEASED_SECOND} to done\n", "")
+        assert ws.status(RELEASED_SECOND) == "done"
+        assert remote_refs(origin.bare) == before
+        assert _local_ref_of(origin, RELEASED_SECOND) == sha
+        ((name, level, message),) = _checkpoint_records(caplog)
+        assert (name, level) == ("devbench.cli", logging.WARNING)
+        assert message.startswith(f"[CHECKPOINT_REMOTE_DELETE_FAILED] {RELEASED_SECOND}: [BROKER_UNAVAILABLE] ")
+        assert message.endswith(f"Remove it with: git push origin --delete refs/devbench/checkpoint/{RELEASED_SECOND}")
+        for hidden in (str(socket), str(tmp_path), key):
+            assert hidden not in message
+        notify_durability.assert_not_called()

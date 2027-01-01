@@ -197,7 +197,9 @@ class TestPushAfterCommitDocs:
         assert 'prints `"push": "failed"` and exits 0' in section
         assert (
             "This is one of two places where a command that cannot reach the broker does not exit 1; the other is "
-            "the checkpoint mirror (see [Checkpoint refs on origin](#checkpoint-refs-on-origin))."
+            "the checkpoint refs on `origin`, where a mirror or a delete that cannot reach the broker logs a warning "
+            f"instead (see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR}) and "
+            "[Checkpoint ref lifecycle](#checkpoint-ref-lifecycle))."
         ) in section
         assert "**Keeping the branch local.** Set `git_ops.push_after_commit: false`" in section
         assert "**Outside an agent session.**" in section
@@ -216,9 +218,10 @@ class TestPushAfterCommitDocs:
 
         assert (
             "The two exceptions are the branch push after a deferred commit, which warns instead "
-            f"(see [Branch pushes in deferred mode](#{SUBSECTION_ANCHOR})), and the checkpoint mirror, which logs a "
-            "warning and never stops a claim, a stop or a block "
-            f"(see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR}))."
+            f"(see [Branch pushes in deferred mode](#{SUBSECTION_ANCHOR})), and the checkpoint refs on origin: a "
+            "mirror or a delete that fails logs a warning and never stops a claim, a stop, a block or a terminal "
+            f"transition (see [Checkpoint refs on origin](#{CHECKPOINT_ANCHOR}) and "
+            "[Checkpoint ref lifecycle](#checkpoint-ref-lifecycle))."
         ) in section
 
     def test_the_local_only_bullet_says_the_push_toggle_resolves_to_false(self) -> None:
@@ -394,7 +397,7 @@ def recovery_block_lines(page: str) -> list[str]:
 class TestCheckpointRefsDocs:
     """The documentation of ``git_ops.push_checkpoints`` and of the checkpoint mirror (spec 2 FR-12, AC-22, AC-23)."""
 
-    def test_the_new_section_sits_between_the_isolation_section_and_the_decision_tree_with_its_two_subsections(
+    def test_the_new_section_sits_between_the_isolation_section_and_the_decision_tree_with_its_three_subsections(
         self,
     ) -> None:
         text = _read(GIT_OPS_MODES)
@@ -407,7 +410,11 @@ class TestCheckpointRefsDocs:
             "## Decision tree",
         ]
         subheadings = [line for line in _section(text, CHECKPOINT_SECTION).splitlines() if line.startswith("### ")]
-        assert subheadings == ["### Exposure", "### Recovering work in a fresh clone"]
+        assert subheadings == [
+            "### Exposure",
+            "### Recovering work in a fresh clone",
+            "### Checkpoint ref lifecycle",
+        ]
 
     def test_the_recovery_marker_is_followed_by_a_fence_of_exactly_the_five_lines(self) -> None:
         assert recovery_block_lines(_read(GIT_OPS_MODES)) == RECOVERY_BLOCK
@@ -552,13 +559,13 @@ class TestCheckpointRefsDocs:
             "or cannot be trusted refuses the mirror: see [Checkpoint refs on origin](#checkpoint-refs-on-origin). |"
         ]
 
-    def test_the_architecture_page_names_the_caller_and_the_one_exception_to_the_request_budget(self) -> None:
+    def test_the_architecture_page_names_the_caller_and_the_exceptions_to_the_request_budget(self) -> None:
         text = _read(ARCHITECTURE)
 
         assert (
-            "so the broker never finishes a push after the client has reported a failure; the one exception is a "
-            "checkpoint mirror, which the command stops waiting for after `CHECKPOINT_PUSH_TIMEOUT_SECONDS` and which "
-            "the broker may still complete."
+            "so the broker never finishes a push after the client has reported a failure; the exceptions are a "
+            "checkpoint mirror and a checkpoint delete, which the command stops waiting for after "
+            "`CHECKPOINT_PUSH_TIMEOUT_SECONDS` and which the broker may still complete."
         ) in text
 
     def test_the_command_reference_describes_the_snapshot_on_claim_stop_and_block(self) -> None:
@@ -700,3 +707,253 @@ class TestCheckpointRefsDocs:
         assert "`ci_failure_retry`, `local_only`, `push_checkpoints`." in flat
         row = rows.index("| Keep checkpoints local | `git_ops.push_checkpoints: false` |")
         assert rows[row - 1] == "| Keep the branch local until finalize | `git_ops.push_after_commit: false` |"
+
+
+LIFECYCLE_HEADING = "### Checkpoint ref lifecycle"
+LIFECYCLE_ANCHOR = _github_anchor(LIFECYCLE_HEADING)
+LIFECYCLE_SEE = f"See [Checkpoint ref lifecycle]({GIT_OPS_MODES.removeprefix('docs/')}#{LIFECYCLE_ANCHOR})."
+LIFECYCLE_COMMANDS = ("mark-done", "decline", "check-merge", "remove", "set-status")
+
+
+def _own_section(text: str, heading: str) -> str:
+    """The text under *heading* up to the next heading of the same or a higher level.
+
+    ``_section`` of the secret-scan tests stops only at a heading of the same level, so a ``###`` section it reads
+    runs on through the ``##`` heading that follows. The lifecycle subsection is the last one before one.
+    """
+    level = len(heading) - len(heading.lstrip("#"))
+    lines = text.splitlines()
+    start = lines.index(heading)
+    for index in range(start + 1, len(lines)):
+        match = re.match(r"(#+) ", lines[index])
+        if match and len(match.group(1)) <= level:
+            return "\n".join(lines[start + 1 : index])
+    return "\n".join(lines[start + 1 :])
+
+
+@pytest.mark.unit
+class TestCheckpointRefLifecycleDocs:
+    """The remote delete of a checkpoint ref is described once, in ``docs/git-ops-modes.md``, and linked elsewhere."""
+
+    @staticmethod
+    def _lifecycle() -> str:
+        return _own_section(_read(GIT_OPS_MODES), LIFECYCLE_HEADING)
+
+    def test_the_anchor_is_the_slug_of_the_heading(self) -> None:
+        assert LIFECYCLE_ANCHOR == "checkpoint-ref-lifecycle"
+
+    def test_the_heading_is_the_last_subsection_of_the_checkpoint_section_before_the_decision_tree(self) -> None:
+        text = _read(GIT_OPS_MODES)
+        headings = [line for line in text.splitlines() if line.startswith("#") and not line.startswith("#!")]
+        at = headings.index(LIFECYCLE_HEADING)
+
+        assert headings.count(LIFECYCLE_HEADING) == 1
+        assert headings[at - 1] == "### Recovering work in a fresh clone"
+        assert headings[at : at + 4] == [
+            LIFECYCLE_HEADING,
+            "#### When a delete fails",
+            "#### Manual cleanup",
+            "## Decision tree",
+        ]
+        assert LIFECYCLE_HEADING in _section(text, CHECKPOINT_SECTION).splitlines()
+
+    def test_the_table_has_the_five_stages_in_order(self) -> None:
+        rows = [line for line in self._lifecycle().splitlines() if line.startswith("| ")]
+
+        assert rows[0] == "| Stage | What happens |"
+        assert [row.split(" | ")[0].removeprefix("| ") for row in rows[1:]] == [
+            "Written",
+            "Mirrored",
+            "Deleted",
+            "Kept",
+            "Local ref",
+        ]
+
+    def test_the_table_says_what_deletes_what_keeps_and_that_the_local_ref_stays(self) -> None:
+        flat = _one_line(self._lifecycle())
+
+        assert (
+            "| Deleted | With the key on, when a Task that has a local checkpoint ref becomes `done` or `declined`, "
+            "or is removed with `devbench remove`, the ref is deleted from `origin`. |"
+        ) in flat
+        assert (
+            "| Kept | The ref stays on `origin` when the delete fails, when the key is off at that moment, or when the "
+            "unit has no local checkpoint ref. |"
+        ) in flat
+        assert (
+            "| Local ref | devbench never deletes the local ref. It stays in the clone after the ref on `origin` is "
+            "gone. |"
+        ) in flat
+
+    def test_the_rules_of_the_delete_are_stated(self) -> None:
+        flat = _one_line(self._lifecycle())
+
+        for needle in (
+            "The delete is one `git push origin --delete refs/devbench/checkpoint/<unit id>` made through the push "
+            "broker, so the token stays with the broker like every other push.",
+            "It uploads nothing, so no secret scan runs, and it removes only that ref: no branch and no other ref is "
+            "touched.",
+            "It runs once the change is written and, for a command that appends a comment, once the comment is "
+            "appended, never while the backlog lock is held, and it gives up after 20 seconds.",
+            "A ref that is already absent counts as deleted.",
+        ):
+            assert needle in flat, needle
+
+    def test_the_commands_and_the_two_limits_of_the_rule_are_stated(self) -> None:
+        flat = _one_line(self._lifecycle())
+
+        for needle in (
+            "These commands delete the ref of a Task that has a local checkpoint ref: `mark-done`, `check-merge` (when "
+            "it finds the pull request merged), `decline`, `set-status` to `done` or `declined` (one unit, or the "
+            "bulk form with `--include` and `--exclude`), and `remove`.",
+            "`remove` deletes the ref whatever the unit's status, so removing an in-progress Task leaves the local "
+            "ref as the only copy of its saved work.",
+            "A bulk `set-status` deletes after the whole batch is written, one unit after the other.",
+            "Moving a unit to any other status never deletes its ref, and none of these commands deletes anything for "
+            "a unit that is not a Task.",
+        ):
+            assert needle in flat, needle
+
+    def test_a_failed_delete_never_stops_the_command_and_the_bulk_rules_are_stated(self) -> None:
+        flat = _one_line(self._lifecycle())
+
+        for needle in (
+            "A delete that cannot finish (the broker is not running or refuses the request, `origin` is unreachable, "
+            "the push is rejected, or the 20 seconds pass) never stops the command.",
+            "The status change stays written, the command prints what it printed before and exits as before, and a "
+            "warning is logged:",
+            "`[CHECKPOINT_REMOTE_DELETE_FAILED] <unit id>: <reason>. Remove it with: git push origin --delete "
+            "refs/devbench/checkpoint/<unit id>`.",
+            "A success is logged as `[CHECKPOINT_REMOTE_DELETED] <unit id>`.",
+            "Each unit of a bulk run gets its own delete and its own 20 seconds, so an unreachable `origin` can delay "
+            "a bulk run by up to 20 seconds for every unit that has a local ref.",
+            "If the bulk write itself fails partway, no delete runs, and the refs of the units already written stay "
+            "until you remove them yourself.",
+        ):
+            assert needle in flat, needle
+
+    def test_each_log_tag_is_written_once_on_the_page(self) -> None:
+        text = _read(GIT_OPS_MODES)
+
+        assert text.count("[CHECKPOINT_REMOTE_DELETED]") == 1
+        assert text.count("[CHECKPOINT_REMOTE_DELETE_FAILED]") == 1
+
+    def test_the_manual_cleanup_is_a_numbered_list_of_inline_commands(self) -> None:
+        section = _own_section(_read(GIT_OPS_MODES), "#### Manual cleanup")
+        numbered = [line for line in section.splitlines() if re.match(r"\d\. ", line)]
+        flat = _one_line(section)
+
+        assert [line[:3] for line in numbered] == ["1. ", "2. ", "3. "]
+        assert "`git ls-remote origin 'refs/devbench/checkpoint/*'`" in numbered[0]
+        assert "`git push origin --delete refs/devbench/checkpoint/<unit id>`" in numbered[1]
+        assert "(turning the key off does not remove refs already on `origin`)" in flat
+        assert "devbench's broker is not involved (see [Who can push](#who-can-push))" in flat
+        assert "[Recovering work in a fresh clone](#recovering-work-in-a-fresh-clone)" in flat
+
+    def test_the_subsection_adds_no_fence_no_broker_tag_and_no_uv_line(self) -> None:
+        lifecycle = self._lifecycle()
+
+        assert "```" not in lifecycle
+        assert "[BROKER_UNAVAILABLE]" not in lifecycle
+        assert "uv run" not in lifecycle
+        assert chr(0x2014) not in lifecycle
+
+    def test_the_links_of_the_subsection_resolve_to_headings_of_the_page(self) -> None:
+        text = _read(GIT_OPS_MODES)
+        anchors = {_github_anchor(line) for line in text.splitlines() if re.match(r"#{1,6} ", line)}
+        links = re.findall(r"\]\(#([a-z0-9_-]+)\)", self._lifecycle())
+
+        assert set(links) == {"who-can-push", "recovering-work-in-a-fresh-clone"}
+        assert set(links) <= anchors
+
+    def test_who_can_push_and_exposure_and_the_mirror_paragraph_and_the_deferred_paragraph_point_at_the_lifecycle(
+        self,
+    ) -> None:
+        text = _read(GIT_OPS_MODES)
+        link = f"[Checkpoint ref lifecycle](#{LIFECYCLE_ANCHOR})"
+
+        assert "a mirror or a delete that fails logs a warning" in _one_line(_section(text, "### Who can push"))
+        exposure = _one_line(_section(text, "### Exposure"))
+        assert (
+            f"Turning the key off does not remove refs that are already on `origin`. The manual cleanup is in {link}."
+            in exposure
+        )
+        mirror = _one_line(_section(text, CHECKPOINT_SECTION))
+        assert (
+            "A failed delete of a finished unit's ref is also logged and never fails the command, but nothing retries "
+            f"it by itself (see {link})."
+        ) in mirror
+        assert (
+            "This is the second place where a command that cannot reach the broker does not exit 1; the first is "
+            f"[Branch pushes in deferred mode](#{SUBSECTION_ANCHOR})."
+        ) in mirror
+        assert "(`[BROKER_REFUSED]`) is also a warning here, unlike the branch push, where it exits 1." in mirror
+        assert f"{link})." in _one_line(_section(text, SUBSECTION))
+
+    def test_the_guarded_methods_of_local_only_mode_name_the_delete(self) -> None:
+        flat = _one_line(_section(_read(GIT_OPS_MODES), "## Local-only mode"))
+
+        assert (
+            "`commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`, `delete_remote_checkpoint`, "
+            "`rebase_and_force_push` and `mirror_checkpoints` are guarded"
+        ) in flat
+
+    @pytest.mark.parametrize("command", LIFECYCLE_COMMANDS)
+    def test_each_command_section_of_the_reference_says_it_and_links_the_lifecycle(self, command: str) -> None:
+        page = _read(CLI_REFERENCE)
+        section = _one_line(_section(page, f"### `{command}`"))
+        target = _read(GIT_OPS_MODES)
+        anchors = {_github_anchor(line) for line in target.splitlines() if re.match(r"#{1,6} ", line)}
+
+        assert "checkpoint ref on `origin`" in section
+        assert LIFECYCLE_SEE in section
+        assert LIFECYCLE_ANCHOR in anchors
+
+    def test_the_remove_section_deletes_whatever_the_status_of_the_unit(self) -> None:
+        section = _one_line(_section(_read(CLI_REFERENCE), "### `remove`"))
+
+        assert (
+            "It also deletes the unit's checkpoint ref on `origin`, whatever the unit's status, when the unit is a "
+            "Task with a local checkpoint ref and `git_ops.push_checkpoints` is on; a failed delete logs a warning and "
+            "does not change the output or the exit code."
+        ) in section
+
+    def test_the_other_sections_state_the_condition_and_that_a_failed_delete_changes_nothing(self) -> None:
+        page = _read(CLI_REFERENCE)
+        quiet = "a failed delete logs a warning and does not change the output or the exit code."
+
+        mark_done = _one_line(_section(page, "### `mark-done`"))
+        decline = _one_line(_section(page, "### `decline`"))
+        check_merge = _one_line(_section(page, "### `check-merge`"))
+        set_status = _one_line(_section(page, "### `set-status`"))
+        assert (
+            "When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes "
+            f"the unit's checkpoint ref on `origin` once the unit is marked done; {quiet}"
+        ) in mark_done
+        assert (
+            "When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes "
+            f"the unit's checkpoint ref on `origin` once the unit is declined; {quiet}"
+        ) in decline
+        assert (
+            "When it finds the pull request merged and moves the unit to done, it also deletes the unit's checkpoint "
+            "ref on `origin`, as `mark-done` does."
+        ) in check_merge
+        assert (
+            "Setting a Task to `done` or `declined`, one unit or many with `--include` and `--exclude`, also deletes "
+            "each written unit's checkpoint ref on `origin` once the status is written and the backlog lock is "
+            "released, when the unit has a local checkpoint ref and `git_ops.push_checkpoints` is on; any other status "
+            "leaves the ref alone, and "
+            f"{quiet}"
+        ) in set_status
+
+    def test_the_new_set_status_paragraph_sits_between_the_blocked_paragraph_and_the_promote_note(self) -> None:
+        lines = _section(_read(CLI_REFERENCE), "### `set-status`").splitlines()
+        blocked = next(
+            i for i, line in enumerate(lines) if line.startswith("Setting a unit to `blocked` first snapshots")
+        )
+        note = next(i for i, line in enumerate(lines) if line.startswith("Note: to transition `draft -> in-queue`"))
+        mine = next(i for i, line in enumerate(lines) if line.startswith("Setting a Task to `done` or `declined`"))
+
+        assert blocked < mine < note
+        assert lines[blocked + 1] == "" == lines[mine - 1]
+        assert lines[mine + 1] == "" == lines[note - 1]

@@ -679,14 +679,51 @@ class GitOpsService:
         client = push_broker.client()
         self._call_within(timeout, lambda: client.mirror_checkpoints(repo, ids, snapshot_sha))
 
+    def delete_remote_checkpoint(
+        self,
+        repo: str,
+        repo_path: Path,
+        unit_id: str,
+        *,
+        timeout: int = CHECKPOINT_PUSH_TIMEOUT_SECONDS,
+    ) -> None:
+        """Ask the broker to delete the checkpoint ref of *unit_id* from the remote, and nothing else.
+
+        The steps, in this order: refuse under ``git_ops.local_only``, validate the repo and the id, require that
+        *repo_path* is the configured checkout of *repo*, then delete the one ref through :meth:`_git`, which routes
+        the exact delete form to the broker. A delete uploads no objects, so there is no secret scan and no
+        :meth:`_push`; only ``refs/devbench/checkpoint/<unit_id>`` is removed, and the local ref is never touched.
+        A ref that is not on the remote is not a failure.
+
+        *timeout* bounds the one broker call. When it runs out the broker may still finish a delete that this method
+        has stopped waiting for; that delete is harmless, because it is idempotent.
+
+        Raises:
+            RuntimeError: Under ``local_only``; *repo_path* is not the checkout of *repo*; the call outlasts
+                *timeout*; or git or the broker fails.
+            ValueError: *repo* is not in the allow-list, or *unit_id* is not a valid ref component.
+            BrokerError: The broker refused the request or could not be reached.
+        """
+        self._refuse_if_local_only("delete_remote_checkpoint")
+        validate_repo(repo)
+        checkpoint_ref(unit_id)
+        owner = self._canonical_repo_for(repo_path)
+        if owner != repo:
+            raise RuntimeError(
+                f"{repo_path} is the checkout of {owner}, not of {repo}; the broker names repositories, never paths"
+            )
+        self._git(["push", "origin", "--delete", checkpoint_ref(unit_id)], repo_path, timeout=timeout)
+
     @staticmethod
-    def _call_within(timeout: int, call: Callable[[], None]) -> None:
+    def _call_within(timeout: int, call: Callable[[], None], *, operation: str = "mirror") -> None:
         """Run *call* in a daemon thread and wait at most *timeout* seconds for it.
 
         An exception the call raises is raised again, unchanged, in the caller. When the call is still running after
         *timeout* the caller gets a ``RuntimeError`` and the thread is abandoned. A daemon thread, and not an
         executor, because an executor's threads are joined when the interpreter exits and would hold a stop handler
         open for as long as the broker takes.
+
+        *operation* names what is bounded in the deadline text: ``mirror`` (the default) or ``delete``.
         """
         failures: list[BaseException] = []
 
@@ -701,7 +738,7 @@ class GitOpsService:
         worker.join(timeout)
         if worker.is_alive():
             raise RuntimeError(
-                f"checkpoint mirror did not finish within {timeout} s; the broker may still complete the push"
+                f"checkpoint {operation} did not finish within {timeout} s; the broker may still complete the push"
             )
         if failures:
             raise failures[0]
@@ -2071,10 +2108,21 @@ class GitOpsService:
                 return repo
         raise RuntimeError(f"{repo_path} is not a configured checkout; the broker names repositories, never paths")
 
-    def _delete_remote_checkpoint(self, repo_path: Path, ref: str) -> None:
-        """Ask the broker to delete the checkpoint *ref* of the repository checked out at *repo_path*."""
+    def _delete_remote_checkpoint(self, repo_path: Path, ref: str, *, timeout: int | None = None) -> None:
+        """Ask the broker to delete the checkpoint *ref* of the repository checked out at *repo_path*.
+
+        The client is created here, in the caller's thread, so that a failure to create it surfaces to the caller.
+        With a *timeout* only the one broker call is bounded (``0`` is a deadline, not the absence of one); the
+        broker's own work is not, and may still finish after the call was abandoned. Without one the client's own
+        limit applies.
+        """
         repo = self._canonical_repo_for(repo_path)
-        push_broker.client().delete_checkpoint(repo, ref.removeprefix(f"{CHECKPOINT_REF_PREFIX}/"))
+        unit_id = ref.removeprefix(f"{CHECKPOINT_REF_PREFIX}/")
+        client = push_broker.client()
+        if timeout is None:
+            client.delete_checkpoint(repo, unit_id)
+            return
+        self._call_within(timeout, lambda: client.delete_checkpoint(repo, unit_id), operation="delete")
 
     def reply_review_thread(self, repo: str, pr_number: int, thread_id: str, body: str) -> None:
         """Post *body* as a reply on a pull-request review thread, through the broker.
@@ -2117,8 +2165,10 @@ class GitOpsService:
         so a caller that reaches for ``_git`` cannot push anything (spec 2 FR-9).
 
         *timeout* overrides the default command timeout and *input_text* is written to the child's
-        standard input; both are forwarded to :func:`run_command` only when given. Every command here is
-        local, so none needs a token and each runs with the process environment unchanged.
+        standard input; both are forwarded to :func:`run_command` only when given. The delete form honours
+        *timeout* too: the broker call is abandoned after that many seconds, and omitted, the client's own limit
+        applies. Every command here is local, so none needs a token and each runs with the process environment
+        unchanged.
 
         Raises:
             RuntimeError: For a remote subcommand, or a non-zero git exit.
@@ -2136,7 +2186,7 @@ class GitOpsService:
             )
             if not is_checkpoint_delete:
                 raise RuntimeError(f"git {subcommand} must go through push_broker.client()")
-            self._delete_remote_checkpoint(cwd, args[3])
+            self._delete_remote_checkpoint(cwd, args[3], timeout=timeout)
             return 0, "", ""
         cmd = ["git"] + args
         self.logger.debug("git cmd=%r cwd=%s", cmd, cwd)

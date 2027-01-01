@@ -476,6 +476,8 @@ Force any status on a work unit. Skips the done-gate and other workflow checks. 
 
 Setting a unit to `blocked` first snapshots the target checkout (one checkpoint ref per unit that owns a displaced path, mirrored when `git_ops.push_checkpoints` is on) and then quarantines the residue, when the unit file names its checkout with a `Local path:` line and its repository with a `Repo:` line; a unit file without a `Local path:` line is not quarantined or checkpointed, and one without a `Repo:` line is quarantined but not checkpointed. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
 
+Setting a Task to `done` or `declined`, one unit or many with `--include` and `--exclude`, also deletes each written unit's checkpoint ref on `origin` once the status is written and the backlog lock is released, when the unit has a local checkpoint ref and `git_ops.push_checkpoints` is on; any other status leaves the ref alone, and a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
+
 Note: to transition `draft -> in-queue` on one or more units, prefer `devbench promote` (which validates the source status and writes the `[PROMOTED] draft -> in-queue` audit comment). Use `set-status draft` only for ad-hoc recovery or for setting a new work unit's initial state when the default-status config is not sufficient.
 
 **Range variant (bulk updates):**
@@ -554,6 +556,8 @@ Mark the unit as `done`. Enforces the done-gate: all four review judges (`code_r
 
 This invariant check is deliberately implemented once in `BacklogManager.mark_done` -- not in a CLI-layer wrapper -- so every caller inherits it identically; see `check-merge` below.
 
+When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes the unit's checkpoint ref on `origin` once the unit is marked done; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
+
 ### `decline`
 
 ```
@@ -563,6 +567,8 @@ uv run devbench decline <id> --reason "<message>" [--citation <commit-hash-or-ta
 Mark a work unit `declined`: it will never be done. Used when the operator decides the unit's scope is being removed, the functionality is being deleted instead, or a different task delivered the same outcome. Declined children count as terminal-complete for parent rollup. See [ADR-05](adr/05-declined-status.md).
 
 **`--citation` (FR-4.5, E4-F4-S1-T2).** When `--reason` contains the routing keyword `already-satisfied` (case-insensitive), an already-satisfied decline is an unfalsifiable claim without proof it was checked, so `--citation <value>` is REQUIRED too. `<value>` must be either a 7-40 character lowercase hex commit hash or a canonical work-unit id (validated by `BacklogManager.is_valid_citation`); an uncited already-satisfied decline is rejected (rc=1) with a message naming all three FR-4.5 remedies. On success the citation is folded into the persisted `[DECLINED]` comment as `"... (citing <value>)"`, which `validate-backlog` check 22 re-verifies independently on read (see [backlog-contract.md](backlog-contract.md)).
+
+When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes the unit's checkpoint ref on `origin` once the unit is declined; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 ### `hold`
 
@@ -589,6 +595,8 @@ uv run devbench remove <id> --reason "<message>"
 Remove a work unit through the managed path (db-303): deletes the work-unit `.md` file and its `BACKLOG.md` index row under a single `flock(BACKLOG.lock)`, re-rolls the `## Status Summary` table, and appends a `[WU_REMOVED] <id> -- <reason>` line to the workspace audit log (`BacklogManager.remove_unit`). Unlike `decline`, which keeps a unit visible with a terminal `declined` status, `remove` is the managed path to make a superseded unit disappear from the backlog entirely. `BACKLOG.md` is otherwise protected by `guard-work-unit-write.sh`: a raw `Write`/`Edit` to it is blocked by default (see [architecture.md](architecture.md#9-hooks-layer)) unless the operator sets `DEVBENCH_ALLOW_BACKLOG_EDIT=1`, so `remove` -- which writes through Python I/O, not the `Write`/`Edit` tools -- is the normal path to drop a unit.
 
 The `--reason` is REQUIRED (rc=1 with no write when missing); em-dashes in the reason text are rejected at the input boundary, same as `hold`/`unhold`/`decline`. An unknown `<id>` fails fast with rc=1 before any file is touched -- the index row is only deleted after the id is confirmed to exist, and the row delete itself raises before the work-unit file delete runs, so there is no partial-removal state.
+
+It also deletes the unit's checkpoint ref on `origin`, whatever the unit's status, when the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 **Exit codes:**
 
@@ -1575,6 +1583,8 @@ Issue #101 reconciliation step for `pause_before_merge: true` workspaces. Querie
 - **No PR found for branch**: prints `{"pr_state": "no-pr-found"}` and returns 0; the orchestrator treats it the same as "still open".
 
 Returns rc=0 in every normal case; rc=1 only on hard failure (gh API failure, malformed JSON, done-gate refusal). Output is a single JSON line so the orchestrator skill's step 1b reconciliation can parse it.
+
+When it finds the pull request merged and moves the unit to done, it also deletes the unit's checkpoint ref on `origin`, as `mark-done` does. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 **Same task-type invariant as `mark-done` (FR-4.5/FR-4.6, E4-F4-S1-T2).** The merged-PR path promotes through the identical `BacklogManager.mark_done` call `cmd_mark_done` uses -- not a separate, possibly-divergent status write -- so a gated task (`behavior-fix` / `feature`) merged externally with no `RED_OBSERVED` record, or a `refactor` task merged with no `GREEN_GREEN_OBSERVED` record, is refused (rc=1) exactly as `mark-done` would refuse it. See `mark-done` above for the full invariant.
 

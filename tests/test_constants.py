@@ -2164,3 +2164,83 @@ class TestCheckpointMirrorConstants:
         import devbench.constants as constants_module
 
         assert re.fullmatch(constants_module.DURABILITY_EVENT_PATTERN, getattr(constants_module, name)) is not None
+
+
+CHECKPOINT_REMOTE_DELETE_NAMES_AND_VALUES = [
+    ("CHECKPOINT_REMOTE_DELETED_TAG", "[CHECKPOINT_REMOTE_DELETED]"),
+    ("CHECKPOINT_REMOTE_DELETE_FAILED_TAG", "[CHECKPOINT_REMOTE_DELETE_FAILED]"),
+    ("REMOTE_REF_ABSENT_MARKER", "remote ref does not exist"),
+]
+
+
+class TestCheckpointRemoteDeleteConstants:
+    """The remote delete's two log tags and git's text for an absent ref are named constants, defined once."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), CHECKPOINT_REMOTE_DELETE_NAMES_AND_VALUES)
+    def test_the_values_of_the_checkpoint_remote_delete_names(self, name: str, value: object) -> None:
+        import devbench.constants as constants_module
+
+        assert getattr(constants_module, name) == value
+        assert type(getattr(constants_module, name)) is type(value)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [name for name, _ in CHECKPOINT_REMOTE_DELETE_NAMES_AND_VALUES])
+    def test_each_checkpoint_remote_delete_name_is_defined_exactly_once_as_an_annotated_assignment(
+        self, name: str
+    ) -> None:
+        assert len(TestCheckpointMirrorConstants._definitions(name)) == 1
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("name", "value"), CHECKPOINT_REMOTE_DELETE_NAMES_AND_VALUES)
+    def test_each_value_has_the_type_its_annotation_names(self, name: str, value: object) -> None:
+        import ast
+
+        (definition,) = TestCheckpointMirrorConstants._definitions(name)
+        assert isinstance(definition, ast.AnnAssign)
+        assert ast.unparse(definition.annotation) == type(value).__name__
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", ["CHECKPOINT_REMOTE_DELETED_TAG", "CHECKPOINT_REMOTE_DELETE_FAILED_TAG"])
+    def test_each_log_tag_is_wrapped_in_square_brackets(self, name: str) -> None:
+        import devbench.constants as constants_module
+
+        tag = getattr(constants_module, name)
+        assert tag.startswith("[")
+        assert tag.endswith("]")
+
+
+class TestTerminalStatuses:
+    """``TERMINAL_STATUSES`` is the one definition of the statuses that release a unit's remote checkpoint ref."""
+
+    @pytest.mark.unit
+    def test_it_is_defined_exactly_once_as_an_annotated_assignment(self) -> None:
+        assert len(TestCheckpointMirrorConstants._definitions("TERMINAL_STATUSES")) == 1
+
+    @pytest.mark.unit
+    def test_its_annotation_is_a_frozenset_of_strings(self) -> None:
+        import ast
+
+        (definition,) = TestCheckpointMirrorConstants._definitions("TERMINAL_STATUSES")
+        assert isinstance(definition, ast.AnnAssign)
+        assert ast.unparse(definition.annotation) == "frozenset[str]"
+
+    @pytest.mark.unit
+    def test_it_is_a_frozenset_of_done_and_declined(self) -> None:
+        from devbench.constants import TERMINAL_STATUSES
+
+        assert type(TERMINAL_STATUSES) is frozenset
+        assert frozenset({"done", "declined"}) == TERMINAL_STATUSES
+
+    @pytest.mark.unit
+    def test_every_member_is_a_valid_status(self) -> None:
+        from devbench.constants import TERMINAL_STATUSES, VALID_STATUSES
+
+        assert set(VALID_STATUSES) >= TERMINAL_STATUSES
+
+    @pytest.mark.unit
+    def test_it_equals_the_terminal_set_the_backlog_manager_rolls_parents_up_with(self) -> None:
+        from devbench.backlog.manager import _TERMINAL_CHILD_STATUSES
+        from devbench.constants import TERMINAL_STATUSES
+
+        assert TERMINAL_STATUSES == _TERMINAL_CHILD_STATUSES

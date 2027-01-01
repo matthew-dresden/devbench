@@ -262,6 +262,8 @@ from devbench.constants import (
     CHECKPOINT_MIRROR_FAILED_TAG,
     CHECKPOINT_MIRROR_REFUSED_TAG,
     CHECKPOINT_MIRRORED_TAG,
+    CHECKPOINT_REMOTE_DELETE_FAILED_TAG,
+    CHECKPOINT_REMOTE_DELETED_TAG,
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
     COMMENTS_SECTION_HEADER,
@@ -314,6 +316,7 @@ from devbench.constants import (
     RED_OBSERVED_RECORD_MISSING_FIELD_TEMPLATE,
     RED_OBSERVED_RECORD_WHITESPACE_TEST_NODE_ID_TEMPLATE,
     RED_OBSERVED_RECORD_ZERO_EXIT_CODE_MESSAGE,
+    REMOTE_REF_ABSENT_MARKER,
     SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT,
     SANDBOX_CANARY_LIST_SEPARATOR,
     SANDBOX_CANARY_PASSED_LOG_FORMAT,
@@ -350,6 +353,7 @@ from devbench.constants import (
     TDD_PHASE_GREEN_GREEN_OBSERVED,
     TDD_PHASE_ORCHESTRATOR_ONLY_MESSAGE_TEMPLATE,
     TDD_PHASE_RED_OBSERVED,
+    TERMINAL_STATUSES,
     VALID_TDD_PHASES,
     VERIFICATION_ABORT_STATE_CHANGED,
     VERIFICATION_AUDIT_CLAUSE,
@@ -394,6 +398,7 @@ from devbench.constants import (
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
 from devbench.git_quarantine import (
+    CHECKPOINT_REF_PREFIX,
     CHECKPOINT_UNIT_ID_RE,
     UNATTRIBUTED_OWNER,
     QuarantineRecord,
@@ -1870,6 +1875,10 @@ def cmd_set_status(*argv: str) -> int:
 def _cmd_set_status_single(unit_id: str, new_status: str) -> int:
     """Set the status of a single work unit by ID.
 
+    Setting a unit to ``done`` or ``declined`` also deletes its checkpoint ref on ``origin`` once the status is written,
+    when the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the
+    exit code.
+
     Args:
         unit_id: The work-unit identifier.
         new_status: Target status string (CLI form or title-case).
@@ -1920,6 +1929,9 @@ def _cmd_set_status_single(unit_id: str, new_status: str) -> int:
         rc = _clean_target_repo_on_block(wu_file, unit_id)
         if rc != 0:
             print(f"WARNING: target repo cleanup failed for '{unit_id}' (exit {rc})", file=sys.stderr)
+
+    if new_status.lower() in TERMINAL_STATUSES:
+        _release_remote_checkpoint(target)
 
     print(f"Set {unit_id} to {new_status}")
     return 0
@@ -2165,8 +2177,13 @@ def _apply_bulk_set_status(
             timeout (propagated from :meth:`bulk_set_status`).
         OSError: An unexpected OS error from ``fcntl.flock`` or file I/O
             (propagated from :meth:`bulk_set_status`).
+
+    When the new status is ``done`` or ``declined`` each written unit's checkpoint ref on ``origin`` is deleted after
+    ``bulk_set_status`` returns, once the lock is released, when the push-checkpoints setting is on; a delete that
+    fails is a warning for that unit and changes neither the output nor the exit code.
     """
     unit_ids: list[tuple[str, Path]] = []
+    written_units: list[WorkUnit] = []
     for unit in matched:
         wu_file = _resolve_unit_file(unit)
         if wu_file is None:
@@ -2177,12 +2194,17 @@ def _apply_bulk_set_status(
             )
             continue
         unit_ids.append((unit.id, wu_file))
+        written_units.append(unit)
 
     audit_log_path = WORKSPACE_ROOT / RUNTIME_CONFIG.backlog.bulk_update_audit_path
     audit_meta = f"--include={include_str!r} --exclude={exclude_str!r}"
 
     mgr = BacklogManager()
     updated = mgr.bulk_set_status(unit_ids, new_status, BACKLOG_INDEX, audit_log_path, audit_meta=audit_meta)
+
+    if new_status.lower() in TERMINAL_STATUSES:
+        for written in written_units:
+            _release_remote_checkpoint(written)
 
     print(
         f"Bulk set-status: updated {updated} work unit(s) to '{new_status}' "
@@ -2330,6 +2352,10 @@ def cmd_mark_done(unit_id: str) -> int:
 
     This function catches that ``RuntimeError`` and reports it on stderr
     with exit code 1; it performs no invariant checking of its own.
+
+    Once the unit is done and its ``[DONE]`` comment is written it deletes the unit's checkpoint ref on ``origin`` when
+    the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the exit
+    code.
     """
     parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
     units = parser.parse_index()
@@ -2376,6 +2402,7 @@ def cmd_mark_done(unit_id: str) -> int:
     mgr._append_agent_comment(wu_file, "orchestrator", f"[DONE] Work unit {unit_id} completed")
 
     logger.info("Marked %s as done", unit_id)
+    _release_remote_checkpoint(target)
     print(f"Marked {unit_id} as done")
     return 0
 
@@ -2401,6 +2428,9 @@ def cmd_decline(*argv: str) -> int:
     reason (``"... (citing <value>)"``) so ``BacklogManager``'s
     comment-format check (which re-reads the persisted ``[DECLINED]``
     comment, not this command's argv) can verify it independently.
+
+    Once the unit is declined it deletes the unit's checkpoint ref on ``origin`` when the push-checkpoints setting is
+    on; a delete that fails is a warning and changes neither the output nor the exit code.
     """
     parsed = _parse_decline_argv(argv)
     if isinstance(parsed, int):
@@ -2428,6 +2458,7 @@ def cmd_decline(*argv: str) -> int:
 
     BacklogManager().mark_declined(wu_file, BACKLOG_INDEX, task_id, persisted_reason)
     logger.info("Declined %s: %s", task_id, persisted_reason)
+    _release_remote_checkpoint(target)
     print(json.dumps({"task_id": task_id, "status": "declined", "reason": persisted_reason}))
     return 0
 
@@ -3301,6 +3332,9 @@ def cmd_remove(*argv: str) -> int:
     normal path to drop a superseded unit. The ``--reason`` is REQUIRED so
     the removal leaves an audit trail; em-dashes are rejected at the input
     boundary. An unknown ``<id>`` fails fast before any file is touched.
+
+    Once the unit is removed it deletes the unit's checkpoint ref on ``origin`` when the push-checkpoints setting is on,
+    whatever the unit's status was; a delete that fails is a warning and changes neither the output nor the exit code.
     """
     parsed = _parse_id_and_reason(argv, "remove")
     if isinstance(parsed, int):
@@ -3326,6 +3360,7 @@ def cmd_remove(*argv: str) -> int:
         return 1
 
     logger.info("Removed %s: %s", task_id, reason)
+    _release_remote_checkpoint(target)
     print(json.dumps({"task_id": task_id, "status": "removed", "reason": reason}))
     return 0
 
@@ -6440,6 +6475,88 @@ def _mirror_checkpoints_best_effort(canonical_repo: str, repo_path: Path, unit_i
     return False
 
 
+# What the delete of a finished unit's checkpoint ref may meet: everything a mirror may meet, and a git lookup of the
+# local ref that ran out of time.  The transition is already written when the delete runs, so none of these may change
+# the exit code of the command.  Built from the mirror's tuple so that the two cannot drift apart.
+_CHECKPOINT_DELETE_FAILURES: tuple[type[Exception], ...] = (*_CHECKPOINT_MIRROR_FAILURES, subprocess.TimeoutExpired)
+
+
+def _remote_checkpoint_target(unit: WorkUnit) -> tuple[str, Path] | None:
+    """Return the canonical repository and the checkout whose remote checkpoint ref of *unit* is to be deleted.
+
+    Four gates, in order; a closed gate is one DEBUG record naming the unit and nothing after it is consulted.  The
+    toggle ``git_ops.push_checkpoints`` is read when the function runs; the unit must be a Task (an identity test of
+    ``unit_type``); its repository must resolve to a configured git checkout; and that checkout must hold a local
+    checkpoint ref of the unit.  An unknown repository and an invalid unit id are answers ("no"), so they close a gate
+    silently.
+
+    Raises:
+        OSError: The checkout could not be resolved or the local ref could not be looked up.
+        subprocess.TimeoutExpired: The lookup of the local ref ran out of time.
+    """
+    from devbench.config import PUSH_CHECKPOINTS
+    from devbench.git_quarantine import find_checkpoint
+
+    if not PUSH_CHECKPOINTS:
+        logger.debug("no remote checkpoint delete for %s: git_ops.push_checkpoints is off", unit.id)
+        return None
+    if unit.unit_type is not WorkUnitType.TASK:
+        logger.debug("no remote checkpoint delete for %s: it is not a Task", unit.id)
+        return None
+    try:
+        checkout = _checkout_for_checkpoint(unit.repo)
+        if checkout is None:
+            logger.debug("no remote checkpoint delete for %s: its repository has no configured git checkout", unit.id)
+            return None
+        if find_checkpoint(checkout[1], unit.id) is None:
+            logger.debug("no remote checkpoint delete for %s: it has no local checkpoint ref", unit.id)
+            return None
+    except ValueError as exc:
+        logger.debug("no remote checkpoint delete for %s: %s", unit.id, exc)
+        return None
+    return checkout
+
+
+def _release_remote_checkpoint(unit: WorkUnit) -> None:
+    """Delete the checkpoint ref of a finished or removed *unit* from the remote, best effort.
+
+    Called once the change is written (and its comment, for a command that appends one), and outside the backlog lock.
+    The gates are those of :func:`_remote_checkpoint_target`: when one is closed nothing is built, called or logged
+    above DEBUG.  Otherwise one :meth:`~devbench.github.git_ops.GitOpsService.delete_remote_checkpoint` call is made
+    and ``[CHECKPOINT_REMOTE_DELETED]`` is logged at INFO, with `` (already absent)`` when git says the remote did not
+    hold the ref.
+
+    A failure in ``_CHECKPOINT_DELETE_FAILURES`` is one ``[CHECKPOINT_REMOTE_DELETE_FAILED]`` warning that carries the
+    reason and the command that removes the ref by hand, and nothing is raised: a delete that cannot finish never
+    changes the output or the exit code of the command, because the transition it follows is already written.  That
+    includes a lookup that could not answer (a git timeout or an OS error), which is not a "no".  A unit whose id is
+    not a valid checkpoint id is a "no" all the same: a failed lookup for it is one DEBUG record and never a warning,
+    so no command is printed for such an id.  Any other exception, a defect, propagates.  The local ref is never
+    touched and no notification is sent.
+    """
+    try:
+        target = _remote_checkpoint_target(unit)
+        if target is None:
+            return
+        GitOpsService().delete_remote_checkpoint(target[0], target[1], unit.id)
+    except _CHECKPOINT_DELETE_FAILURES as exc:
+        if CHECKPOINT_UNIT_ID_RE.match(unit.id) is None:
+            logger.debug("no remote checkpoint delete for %s: its id is not a valid checkpoint id", unit.id)
+        elif isinstance(exc, RuntimeError) and REMOTE_REF_ABSENT_MARKER in str(exc):
+            logger.info("%s %s (already absent)", CHECKPOINT_REMOTE_DELETED_TAG, unit.id)
+        else:
+            logger.warning(
+                "%s %s: %s. Remove it with: git push origin --delete %s/%s",
+                CHECKPOINT_REMOTE_DELETE_FAILED_TAG,
+                unit.id,
+                _branch_push_failure_reason(exc),
+                CHECKPOINT_REF_PREFIX,
+                unit.id,
+            )
+    else:
+        logger.info("%s %s", CHECKPOINT_REMOTE_DELETED_TAG, unit.id)
+
+
 def _report_refused_checkpoint_findings(
     canonical_repo: str, unit_ids: Sequence[str], exc: secret_scan.SecretFindings
 ) -> str:
@@ -8201,12 +8318,18 @@ def _check_merge_fetch_pr_state(
 def _check_merge_handle_merged(
     *,
     unit_id: str,
+    unit: WorkUnit,
     pr_number: object,
     pr_url: str,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
-    """Promote a merged-PR work unit to done via the done-gate."""
+    """Promote a merged-PR work unit to done via the done-gate.
+
+    Once the unit is done and its ``[PR_MERGED]`` comment is written, the unit's checkpoint ref on ``origin`` is deleted
+    when the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the
+    exit code.
+    """
     if wu_file is not None:
         try:
             mgr.mark_done(wu_file, BACKLOG_INDEX, unit_id)
@@ -8221,6 +8344,7 @@ def _check_merge_handle_merged(
                 file=sys.stderr,
             )
             return 1
+        _release_remote_checkpoint(unit)
     print(json.dumps({"unit_id": unit_id, "status": STATUS_DONE, "pr_number": pr_number, "pr_url": pr_url}))
     return 0
 
@@ -8276,7 +8400,9 @@ def cmd_check_merge(unit_id: str) -> int:
     pr_url = str(pr.get("url") or "")
 
     if pr_merged:
-        return _check_merge_handle_merged(unit_id=unit_id, pr_number=pr_number, pr_url=pr_url, wu_file=wu_file, mgr=mgr)
+        return _check_merge_handle_merged(
+            unit_id=unit_id, unit=unit, pr_number=pr_number, pr_url=pr_url, wu_file=wu_file, mgr=mgr
+        )
 
     if pr_state == "CLOSED":
         if wu_file is not None:

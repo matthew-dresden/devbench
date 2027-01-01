@@ -108,7 +108,9 @@ a claim or a block. The next snapshot tries again. This is the second place wher
 does not exit 1; the first is [Branch pushes in deferred mode](#branch-pushes-in-deferred-mode). A request the broker
 itself refuses (`[BROKER_REFUSED]`) is also a warning here, unlike the branch push, where it exits 1. If the scan itself
 runs past the 20 seconds, a secret it finds afterwards is not reported to the unit: that mirror is logged as failed with
-the time limit as its reason, nothing is pushed, and the next snapshot tries again.
+the time limit as its reason, nothing is pushed, and the next snapshot tries again. A failed delete of a finished unit's
+ref is also logged and never fails the command, but nothing retries it by itself (see
+[Checkpoint ref lifecycle](#checkpoint-ref-lifecycle)).
 
 **When a mirror is refused.** If the secret scan finds a secret in the snapshot or in an unpushed commit below it, or the
 scanner is missing or cannot be trusted, nothing is pushed and devbench logs `[CHECKPOINT_MIRROR_REFUSED]`. For a finding
@@ -135,7 +137,7 @@ fetched: deletion is not erasure. An untracked ignored file is never uploaded; a
 that is tracked, is uploaded with the snapshot whatever the ignore rules say. To keep in-progress work off `origin`, set
 `git_ops.push_checkpoints: false`; because unpushed work also reaches `origin` through the branch, set
 `git_ops.push_after_commit: false` as well and do not run `git-ops-finalize`. Turning the key off does not remove refs
-that are already on `origin`.
+that are already on `origin`. The manual cleanup is in [Checkpoint ref lifecycle](#checkpoint-ref-lifecycle).
 
 ### Recovering work in a fresh clone
 
@@ -164,6 +166,53 @@ workspace itself (`backlog/`) is out of scope.
 | `switch` fails with "invalid reference" | the fetch did not bring the ref | rerun the fetch line; check the unit ID's case |
 | `switch` fails because `<branch>` exists | the branch already exists in this clone | `git -C <dir> switch <branch>`, then run the restore line |
 | The ref was written by an earlier release (stash-shaped) | its first parent is still `HEAD` and its tree is the tracked worktree | the same procedure works; untracked files were never captured |
+
+### Checkpoint ref lifecycle
+
+The table follows a checkpoint ref from its writing to its deletion. The first two rows are described in the sections above.
+
+| Stage | What happens |
+|---|---|
+| Written | devbench saves a unit's unfinished work as the local ref `refs/devbench/checkpoint/<unit id>` in the clone, at the moments listed above. |
+| Mirrored | With `git_ops.push_checkpoints` on, the same ref is copied to `origin` through the push broker. |
+| Deleted | With the key on, when a Task that has a local checkpoint ref becomes `done` or `declined`, or is removed with `devbench remove`, the ref is deleted from `origin`. |
+| Kept | The ref stays on `origin` when the delete fails, when the key is off at that moment, or when the unit has no local checkpoint ref. |
+| Local ref | devbench never deletes the local ref. It stays in the clone after the ref on `origin` is gone. |
+
+The delete is one `git push origin --delete refs/devbench/checkpoint/<unit id>` made through the push broker, so the token
+stays with the broker like every other push. It uploads nothing, so no secret scan runs, and it removes only that ref: no
+branch and no other ref is touched. It runs once the change is written and, for a command that appends a comment, once
+the comment is appended, never while the backlog lock is held, and it gives up after 20 seconds. A ref that is already
+absent counts as deleted.
+
+These commands delete the ref of a Task that has a local checkpoint ref: `mark-done`, `check-merge` (when it finds the
+pull request merged), `decline`, `set-status` to `done` or `declined` (one unit, or the bulk form with `--include` and
+`--exclude`), and `remove`. `remove` deletes the ref whatever the unit's status, so removing an in-progress Task leaves
+the local ref as the only copy of its saved work. A bulk `set-status` deletes after the whole batch is written, one unit
+after the other. Moving a unit to any other status never deletes its ref, and none of these commands deletes anything
+for a unit that is not a Task.
+
+#### When a delete fails
+
+A delete that cannot finish (the broker is not running or refuses the request, `origin` is unreachable, the push is
+rejected, or the 20 seconds pass) never stops the command. The status change stays written, the command prints what it
+printed before and exits as before, and a warning is logged:
+`[CHECKPOINT_REMOTE_DELETE_FAILED] <unit id>: <reason>. Remove it with: git push origin --delete refs/devbench/checkpoint/<unit id>`.
+A success is logged as `[CHECKPOINT_REMOTE_DELETED] <unit id>`. Each unit of a bulk run gets its own delete and its own
+20 seconds, so an unreachable `origin` can delay a bulk run by up to 20 seconds for every unit that has a local ref. If the
+bulk write itself fails partway, no delete runs, and the refs of the units already written stay until you remove them
+yourself.
+
+#### Manual cleanup
+
+A ref can stay on `origin` after a failed delete, after a period when `git_ops.push_checkpoints` was on and is now off
+(turning the key off does not remove refs already on `origin`), or for a unit whose delete never ran. Run these in your own
+shell, in a clone whose `origin` you can push to; devbench's broker is not involved (see [Who can push](#who-can-push)):
+
+1. List the refs on `origin`: `git ls-remote origin 'refs/devbench/checkpoint/*'`.
+2. For each unit that is `done`, `declined` or removed, delete its ref: `git push origin --delete refs/devbench/checkpoint/<unit id>`.
+3. Leave the refs of units still in progress: a fresh clone recovers their saved work from them (see
+   [Recovering work in a fresh clone](#recovering-work-in-a-fresh-clone)).
 
 ## Decision tree
 
@@ -250,7 +299,9 @@ it also sends one warning per 30 minutes (see [Durability warnings](slack-notifi
 next unit's push, or `git-ops-finalize`, carries the commit; `git-ops-finalize` fails loudly if `origin` is still
 unreachable. A failure here is an unreachable or rejecting `origin`, a missing token, a timeout, no `origin` remote, or
 a broker that cannot be reached. This is one of two places where a command that cannot reach the broker does not exit
-1; the other is the checkpoint mirror (see [Checkpoint refs on origin](#checkpoint-refs-on-origin)).
+1; the other is the checkpoint refs on `origin`, where a mirror or a delete that cannot reach the broker logs a warning
+instead (see [Checkpoint refs on origin](#checkpoint-refs-on-origin) and
+[Checkpoint ref lifecycle](#checkpoint-ref-lifecycle)).
 These are not push failures and keep their own routes: a secret found by the push (exit 4, or 1 when the fix budget is
 spent; nothing is pushed and `[COMMIT_DEFERRED]` is not written), a scanner problem (exit 1, `[SECRET_SCAN_ERROR]`) and
 a refused request (exit 1, `[BROKER_REFUSED]`). A unit with no output that fails to push ends with
@@ -428,7 +479,7 @@ What changes vs. single-branch + defer-PR mode:
   (`refs/heads/<default_branch>`).
 - `git-ops` commits locally only -- no push (`push_after_commit` resolves to
   `false` under `local_only`), no PR, no CI wait, no `git-ops-finalize` step.
-- `commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`,
+- `commit_and_push`, `push_branch`, `create_tag`, `checkout_default_branch`, `delete_remote_checkpoint`,
   `rebase_and_force_push` and `mirror_checkpoints` are guarded -- calling any of them under
   `local_only: true` raises a clear `RuntimeError`. Defense-in-depth
   against future refactors.
@@ -678,9 +729,10 @@ A push is safe against what an agent can plant in the checkout it writes:
 Inside an agent session `DEVBENCH_BROKER_SOCKET` is set, and a command that cannot reach the broker exits 1
 with `[BROKER_UNAVAILABLE] <socket>: <reason>`; nothing falls back to a direct `git` or `gh` call. The two
 exceptions are the branch push after a deferred commit, which warns instead (see
-[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)), and the checkpoint mirror, which logs a warning
-and never stops a claim, a stop or a block (see [Checkpoint refs on origin](#checkpoint-refs-on-origin)). Outside a
-session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
+[Branch pushes in deferred mode](#branch-pushes-in-deferred-mode)), and the checkpoint refs on origin: a mirror or a
+delete that fails logs a warning and never stops a claim, a stop, a block or a terminal transition (see
+[Checkpoint refs on origin](#checkpoint-refs-on-origin) and [Checkpoint ref lifecycle](#checkpoint-ref-lifecycle)).
+Outside a session (your own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker) the
 same operations run in process with your token.
 
 **Agent sessions hold no push credential.** `devbench start` runs every agent tier (the orchestrator, the executor,

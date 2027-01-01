@@ -449,3 +449,73 @@ class TestFreshCloneRecovery:
         assert git(recovered, "rev-parse", "HEAD") == unpushed
         assert git(recovered, "rev-parse", "--abbrev-ref", "HEAD") == "recovered"
         assert _branch_heads(ws.bare) == heads_before
+
+
+def _seed_remote_checkpoints(ws: SeededWorkspace, *unit_ids: str) -> dict[str, str]:
+    """Write one local checkpoint ref per unit from the checkout's work and push each to ``origin``.
+
+    Returns the checkpoint refs ``origin`` holds afterwards. Only git runs: the commands under test are not involved.
+    """
+    ensure_identity(ws.clone)
+    (ws.clone / TRACKED_FILE).write_text("work of A\n", encoding="utf-8")
+    assert checkpoint_work_for(ws.clone, list(unit_ids)) is not None
+    for unit_id in unit_ids:
+        ref = f"{CHECKPOINT_PREFIX}{unit_id}"
+        subprocess.run(
+            ["git", "-C", str(ws.clone), "push", "--quiet", str(ws.bare), f"{ref}:{ref}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    return _checkpoint_refs(ws.bare)
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("pinned_scanner")
+class TestAFinishedUnitReleasesItsRemoteRef:
+    """The two commands that are proved as processes: ``set-status <id> done`` and ``decline``.
+
+    Each runs the real command against a seeded workspace whose ``origin`` holds the checkpoint refs of two units.
+    The line of the delete is read from standard error, where the CLI writes its log.
+    """
+
+    @pytest.mark.parametrize(
+        ("argv", "status", "stdout"),
+        [
+            pytest.param(("set-status", UNIT_ID, "done"), "done", f"Set {UNIT_ID} to done\n", id="set-status-done"),
+            pytest.param(
+                ("decline", UNIT_ID, "--reason", "scope determined unnecessary"),
+                "declined",
+                json.dumps({"task_id": UNIT_ID, "status": "declined", "reason": "scope determined unnecessary"}) + "\n",
+                id="decline",
+            ),
+        ],
+    )
+    def test_only_the_ref_of_the_finished_unit_leaves_origin_and_the_local_ref_stays(
+        self,
+        seed_workspace: Callable[..., SeededWorkspace],
+        caplog: pytest.LogCaptureFixture,
+        argv: tuple[str, ...],
+        status: str,
+        stdout: str,
+    ) -> None:
+        token = fake_token(6)
+        ws = seed_workspace(mode="single-branch")
+        _add_second_unit(ws)
+        before = _seed_remote_checkpoints(ws, UNIT_ID, SECOND_UNIT_ID)
+        heads_before = _branch_heads(ws.bare)
+        local = git(ws.clone, "rev-parse", FIRST_REF)
+
+        result = ws.run(*argv, env={**ws.env, "GH_TOKEN": token}, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout == stdout
+        assert f"## Status: {status}" in ws.comments
+        assert set(before) == {FIRST_REF, f"{CHECKPOINT_PREFIX}{SECOND_UNIT_ID}"}
+        assert _checkpoint_refs(ws.bare) == {ref: sha for ref, sha in before.items() if ref != FIRST_REF}
+        assert _branch_heads(ws.bare) == heads_before
+        assert git(ws.clone, "rev-parse", "--verify", FIRST_REF) == local
+        assert result.stderr.count("[CHECKPOINT_REMOTE_") == 1
+        assert f"[CHECKPOINT_REMOTE_DELETED] {UNIT_ID}" in result.stderr
+        assert_secret_absent(token, caplog, ws.comments, result.stdout, result.stderr, ws.findings_dir)

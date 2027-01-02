@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest.mock import patch as _patch
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench.backlog.manifest import (
     EM_DASH,
@@ -440,8 +441,7 @@ class TestAppendRows:
 
 def _init_repo_with_file(path: _Path, filename: str, contents: str = "x") -> None:
     _subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True)
-    _subprocess.run(["git", "config", "user.email", "t@ex.com"], cwd=path, check=True, capture_output=True)
-    _subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True, capture_output=True)
+    ensure_identity(path)
     (path / filename).parent.mkdir(parents=True, exist_ok=True)
     (path / filename).write_text(contents)
 

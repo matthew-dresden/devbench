@@ -70,8 +70,12 @@ Provide the path, e.g.: `spec/my-project.md`
    spec FR into a 4-level hierarchy with no skipped levels, balanced distribution
    (no epic holds more than 70% of tasks), and a validated DAG (no cycles).
 5. **Authors task files one at a time** (iterate-until-perfect granularity 2) --
-   writes each leaf task file with all 15 canonical sections and scores it against a
-   10-item per-task rubric. Revises until the rubric score is zero.
+   writes each leaf task file with all 15 canonical sections and scores it against
+   the per-task rubric. Revises until the rubric score is zero. When `verification` is
+   enabled for a task's repository, the last Approach step and one Definition of Done
+   item refer to the workspace's declared full tier instead of a literal suite command;
+   Step 5a of the skill gives the wording, and a repository without verification is
+   written as before. See [docs/verification.md](../verification.md).
 6. **Runs `validate-backlog`** after each task file (iterate-until-perfect
    granularity 3) -- fixes any errors immediately before moving to the next task.
 7. **Writes BACKLOG.md** -- Status Summary table + Full Work Unit Index with counts

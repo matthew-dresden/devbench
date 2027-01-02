@@ -14,6 +14,7 @@ script body itself is byte-for-byte identical to the pre-split version.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -41,15 +42,20 @@ class TestWorkUnitWriteBlockMessage:
 
     def test_blocks_with_exact_message(self, tmp_path: Path) -> None:
         # Construct a fake workspace + work-unit file path so the guard
-        # has a backlog/*.md target to reject.
+        # has a backlog/*.md target to reject. The workspace is declared
+        # explicitly: the guard treats only <workspace>/backlog/ as work-unit
+        # space, so the process-wide test workspace must not stand in for it.
         fake_path = tmp_path / "backlog" / "E0-F1-S1-T1.md"
         payload = '{"tool_name":"Write","tool_input":{"file_path":"' + str(fake_path) + '"}}'
+        env = {k: v for k, v in os.environ.items() if k != "DEVBENCH_AGENT_ROLE"}
+        env["DEVBENCH_WORKSPACE_ROOT"] = str(tmp_path)
         result = subprocess.run(
             ["bash", str(GUARD_SCRIPT)],
             input=payload,
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
         assert result.returncode == 2, (
             f"guard-work-unit-write.sh must exit 2 on a backlog/*.md write; "

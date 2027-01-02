@@ -22,11 +22,9 @@ Raises:
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import shutil
-import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -41,6 +39,7 @@ from devbench.constants import (
     SESSION_REGISTRY_PATH,
     SESSION_REGISTRY_TMP_SUFFIX,
 )
+from devbench.utils.locking import acquire_flock
 
 # ---------------------------------------------------------------------------
 # ClaimRaceError
@@ -380,8 +379,8 @@ def flock_backlog(
     directory is created if absent.  The lock is released when the context
     manager exits (normal or exceptional).
 
-    The implementation uses a non-blocking ``LOCK_EX | LOCK_NB`` attempt
-    inside a poll loop with sleeps of at most
+    The wait is :func:`devbench.utils.locking.acquire_flock`: a non-blocking
+    ``LOCK_EX | LOCK_NB`` attempt inside a poll loop with sleeps of at most
     :data:`~devbench.constants.SESSION_FLOCK_POLL_INTERVAL_SECONDS` so that
     ``timeout_seconds`` is a hard upper bound on how long the caller waits.
 
@@ -408,25 +407,15 @@ def flock_backlog(
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / SESSION_BACKLOG_LOCK_NAME
 
-    with lock_path.open("w") as lock_fd:
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            try:
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Could not acquire BACKLOG.lock within {timeout_seconds}s. "
-                        f"Another devbench session is holding the lock at "
-                        f"{lock_path}. Retry or investigate the holding process."
-                    ) from None
-                time.sleep(min(SESSION_FLOCK_POLL_INTERVAL_SECONDS, remaining))
-        try:
-            yield None
-        finally:
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    with acquire_flock(
+        lock_path,
+        timeout_seconds,
+        SESSION_FLOCK_POLL_INTERVAL_SECONDS,
+        f"Could not acquire BACKLOG.lock within {timeout_seconds}s. "
+        f"Another devbench session is holding the lock at "
+        f"{lock_path}. Retry or investigate the holding process.",
+    ):
+        yield None
 
 
 # ---------------------------------------------------------------------------

@@ -37,7 +37,12 @@ corrupt its commit just the same.
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,8 +93,21 @@ class RestoreRecord:
     stash_message: str
 
 
-def _git(repo_path: Path, args: list[str]) -> str:
+def _git(
+    repo_path: Path,
+    args: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    input_text: str | None = None,
+) -> str:
     """Run a git command in ``repo_path`` and return stdout.
+
+    Args:
+        repo_path: Directory git runs in (``git -C``).
+        args: The git arguments after ``-C <repo_path>``.
+        env: Variables added to a copy of this process's environment for this one command, never replacing it
+            (git still needs ``PATH`` and ``HOME``). ``None`` leaves the environment unchanged.
+        input_text: Text written to git's standard input, for commands such as ``update-ref --stdin``.
 
     Raises:
         RuntimeError: If git times out or exits non-zero. Quarantine failures
@@ -105,6 +123,8 @@ def _git(repo_path: Path, args: list[str]) -> str:
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT,
+            env={**os.environ, **env} if env is not None else None,
+            input=input_text,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"quarantine: git {printable} timed out in {repo_path}") from exc
@@ -325,28 +345,112 @@ def restore_quarantine(repo_path: Path, owner_id: str, manifest_paths: set[str])
 # drop`, and garbage collection.
 CHECKPOINT_REF_PREFIX = "refs/devbench/checkpoint"
 
+# A checkpoint owner id: the ref component ``refs/devbench/checkpoint/<id>`` is built from it. The snapshot, the
+# push broker's mirror and delete operations and the CLI's delete guard all use this one pattern. ``\Z`` and not
+# ``$``, which would also accept a trailing line break.
+CHECKPOINT_UNIT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
+
 
 def checkpoint_ref(unit_id: str) -> str:
-    """Return the full ref name holding ``unit_id``'s latest checkpoint."""
+    """Return the full ref name holding ``unit_id``'s latest checkpoint.
+
+    Raises:
+        ValueError: If ``unit_id`` is not a valid ref component (:data:`CHECKPOINT_UNIT_ID_RE`), so no id that
+            could carry a refspec, a path or an option ever reaches a git argument.
+    """
+    if CHECKPOINT_UNIT_ID_RE.match(unit_id) is None:
+        raise ValueError(
+            f"checkpoint unit id {unit_id!r} is not a valid ref component; expected ^[A-Za-z0-9][A-Za-z0-9-]*$"
+        )
     return f"{CHECKPOINT_REF_PREFIX}/{unit_id}"
+
+
+def _snapshot_commit(repo_path: Path, owners: Sequence[str]) -> str | None:
+    """Commit the whole working tree on top of ``HEAD`` through a temporary index and return the commit id.
+
+    The tree is built in a private directory inside the git directory, from a copy of the real index when there is
+    one, so the real index, the working tree and the stash list are never touched and a repository with no index
+    file yet works. ``git add -A`` there takes every tracked change and every untracked file that the ignore rules
+    (``.gitignore``, ``.git/info/exclude`` and the global excludes file) do not exclude. The directory is removed on
+    the way out, which also removes the ``index.lock`` that a killed ``git add`` leaves.
+
+    Returns:
+        The commit id, or ``None`` when the tree equals ``HEAD``'s, which is a clean checkout.
+
+    Raises:
+        RuntimeError: If a git invocation fails, including an unborn ``HEAD``, or the private directory cannot be
+            created or filled (a full disk), so that a caller needs to pass over one exception type only.
+    """
+    head_tree = _git(repo_path, ["rev-parse", "--verify", "HEAD^{tree}"]).strip()
+    git_dir = Path(_git(repo_path, ["rev-parse", "--absolute-git-dir"]).strip())
+    real_index = repo_path / _git(repo_path, ["rev-parse", "--git-path", "index"]).strip()
+    scratch: Path | None = None
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="devbench-checkpoint-", dir=git_dir))
+        temporary_index = scratch / "index"
+        if real_index.exists():
+            shutil.copyfile(real_index, temporary_index)
+        env = {"GIT_INDEX_FILE": str(temporary_index)}
+        _git(repo_path, ["add", "-A"], env=env)
+        tree = _git(repo_path, ["write-tree"], env=env).strip()
+        if tree == head_tree:
+            return None
+        message = f"devbench-checkpoint:{','.join(owners)}"
+        return _git(repo_path, ["commit-tree", tree, "-p", "HEAD", "-m", message]).strip()
+    except OSError as exc:
+        raise RuntimeError(f"quarantine: cannot prepare the snapshot of {repo_path}: {exc}") from exc
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def checkpoint_work_for(repo_path: Path, unit_ids: Sequence[str]) -> str | None:
+    """Snapshot the checkout once and point one checkpoint ref per owner at that snapshot.
+
+    Called at the boundaries where in-flight work is about to become unreachable -- the stop handler and the
+    quarantine paths -- and after each ``log-tdd`` phase entry and when a quota wait begins, so that an interrupted
+    unit has a durable copy of what it had produced. A stash entry alone is not durable enough to be the only copy: it
+    lives on a stack any later ``git stash clear`` or mis-indexed ``git stash drop`` can discard, and an interrupted
+    executor turn is expensive enough to be worth a ref of its own.
+
+    The snapshot is one commit whose parent is ``HEAD`` and whose tree holds the whole working tree, untracked files
+    included; an untracked file that the ignore rules exclude is left out, and a tracked file, or one staged with
+    ``git add -f``, is in it whatever the ignore rules say (see :func:`_snapshot_commit`). One snapshot covers every
+    owner because it cannot be split by path: each owner gets its own ref and every ref points at the same commit. The
+    refs are written in one ``update-ref --stdin`` transaction, so either every owner has the new ref or none does. A
+    ref is force-updated: the newest snapshot of a unit supersedes its older ones, and keeping a chain of them would
+    grow without bound across a long run.
+
+    Args:
+        repo_path: Local repo root to snapshot.
+        unit_ids: Work-unit IDs the snapshot belongs to. They are validated before git runs, then de-duplicated and
+            sorted.
+
+    Returns:
+        The commit SHA written to every ref, or ``None`` when the checkout is clean and there is therefore nothing
+        to checkpoint (no ref is written).
+
+    Raises:
+        ValueError: If ``unit_ids`` is empty or one id is not a valid ref component. Nothing has run by then.
+        RuntimeError: If a git invocation fails.
+    """
+    if not unit_ids:
+        raise ValueError("checkpoint_work_for needs at least one unit id")
+    owners = sorted(set(unit_ids))
+    refs = [checkpoint_ref(owner) for owner in owners]
+    sha = _snapshot_commit(repo_path, owners)
+    if sha is None:
+        # A clean checkout produces no commit. Nothing in flight, nothing lost.
+        return None
+    _git(repo_path, ["update-ref", "--stdin"], input_text="".join(f"update {ref} {sha}\n" for ref in refs))
+    return sha
 
 
 def checkpoint_work(repo_path: Path, unit_id: str) -> str | None:
     """Snapshot the checkout's current state to ``unit_id``'s checkpoint ref.
 
-    Called at the boundaries where in-flight work is about to become
-    unreachable -- the stop handler, and the quarantine path -- so that an
-    interrupted unit has a durable copy of what it had produced. A stash entry
-    alone is not durable enough to be the only copy: it lives on a stack any
-    later ``git stash clear`` or mis-indexed ``git stash drop`` can discard,
-    and an interrupted executor turn is expensive enough to be worth a ref of
-    its own.
-
-    ``git stash create`` builds the commit object without touching the stash
-    stack, the index, or the worktree, so this is safe to call at any point
-    including immediately before the process exits. The ref is force-updated:
-    the newest snapshot of a unit supersedes its older ones, and keeping a
-    chain of them would grow without bound across a long run.
+    The single-owner form of :func:`checkpoint_work_for`, which says what the snapshot holds and why it is safe to
+    take at any point, including immediately before the process exits.
 
     Args:
         repo_path: Local repo root to snapshot.
@@ -357,14 +461,10 @@ def checkpoint_work(repo_path: Path, unit_id: str) -> str | None:
         clean and there is therefore nothing to checkpoint.
 
     Raises:
+        ValueError: If ``unit_id`` is not a valid ref component.
         RuntimeError: If a git invocation fails.
     """
-    sha = _git(repo_path, ["stash", "create", f"devbench-checkpoint:{unit_id}"]).strip()
-    if not sha:
-        # A clean checkout produces no commit. Nothing in flight, nothing lost.
-        return None
-    _git(repo_path, ["update-ref", checkpoint_ref(unit_id), sha])
-    return sha
+    return checkpoint_work_for(repo_path, [unit_id])
 
 
 def find_checkpoint(repo_path: Path, unit_id: str) -> str | None:

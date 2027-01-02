@@ -183,6 +183,36 @@ Every event toggle, when it fires, and what's in the payload:
 | `quota_waiting` | The orchestrator detected a quota limit and began waiting for it to reset. The call site is `_fire_quota_waiting_notification`, invoked from `_handle_quota_pause` in `src/devbench/cli.py` (added by E2-F4-S2-T1); it wraps `notify_quota_waiting`. `_handle_quota_pause` is wired into `cmd_start`'s dispatch loop (via `_drive_orchestrate_with_quota_resume` / `_dispatch_quota_detection`, landed by E2-F4-S3-T1), so this event fires on every quota pause in a real run. | `reason`, `reset_at`. |
 | `quota_resumed` | The quota recovered and the run resumed. The call site is `_fire_quota_resumed_notification`, invoked from `_handle_quota_pause` in `src/devbench/cli.py` (added by E2-F4-S2-T1); it wraps `notify_quota_resumed`. `_handle_quota_pause` is wired into `cmd_start`'s dispatch loop (via `_drive_orchestrate_with_quota_resume` / `_dispatch_quota_detection`, landed by E2-F4-S3-T1), so this event fires on every quota recovery in a real run. | `waited_seconds`. |
 
+## Durability warnings
+
+A durability warning tells you that work is safe on this machine but not yet on `origin`. Three events send one: a
+failed branch push after a deferred commit (`branch-push-failed`; see
+[Branch pushes in deferred mode](git-ops-modes.md#branch-pushes-in-deferred-mode)), a checkpoint mirror that failed
+(`checkpoint-mirror-failed`) and a checkpoint mirror that the secret scan refused or could not scan
+(`checkpoint-mirror-refused`; see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)). The message
+carries the work unit (for a mirror, the unit ids separated by commas), the event name and the reason, with the token
+already removed. The reason is the text of git or of devbench, cut at 500 characters, and it can name a path on the
+machine that sent the warning.
+
+A durability warning is not one of the events above. It has no toggle under `notifications.events`, so it does not
+appear in the Event reference table, and the check of three switches under Troubleshooting does not apply to it. It is
+sent whenever the master switch `notifications.enabled` is `true` and a Slack endpoint is enabled with a webhook URL;
+with notifications off or no webhook set, nothing is sent.
+
+At most one warning goes out per event kind in any 30 minutes, so a remote that stays down does not turn every work
+unit into a message. The window is per event kind, so a failed and a refused mirror warn separately, and neither uses up
+the window of a branch-push warning. The time of the last send is kept in a marker file named after the event kind,
+under `.devbench/notify-throttle/` in the workspace; delete the file to be warned again at once. The marker is written
+after a send was tried, whether or not the post arrived, so a webhook that is down cannot turn every failed push into a
+request. When notifications are off or no webhook is set, nothing is tried and no marker is written. The marker is
+advisory: anything that can write the workspace can write it, and a marker written beforehand silences the warning for
+its window. The log line and the audit comment of a failed push are not throttled. The log line of a failed or refused
+mirror is not throttled either, nor are the pending comments of a refused one.
+
+Sending from inside an agent session is best effort: the post may not arrive, and a failure to send prints one `[WARN]`
+line and never changes the exit code of the command that tried to send (`git-ops`, `claim`, `set-status`, `log-tdd`, the
+stop handler of `devbench start` or its quota wait).
+
 ## Orchestrator stop: stop classes, mention levels, and progress
 
 Unlike every other event in this guide, `orchestrator_stop` does not

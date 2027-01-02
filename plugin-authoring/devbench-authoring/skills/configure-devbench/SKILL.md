@@ -197,7 +197,11 @@ After collecting values, validate the executor_model and judge_model choices aga
 
 ## Step 7 -- git_ops section
 
-The `git_ops:` section controls the git workflow. Sub-fields:
+The `git_ops:` section controls the git workflow.
+
+Prerequisite to tell the operator: every mode except `local_only` pushes, and every push is scanned with gitleaks at the pinned version, so the scanner must be installed (`make print-gitleaks-version` prints the version, `make install-gitleaks` installs it, `devbench check` verifies it). The scan has no key in `devbench.yaml`: it is not configurable and cannot be turned off. Under `local_only: true` nothing is pushed, so the scanner is not required. Every mode except `local_only` also needs a GitHub token (`docs/cli-reference.md#github-token`).
+
+Sub-fields:
 
 Ask the operator:
 
@@ -205,8 +209,14 @@ Ask the operator:
 >
 >   single_branch      -- Use one branch for all work units (blank = per-unit backlog/<id> branches).
 >                         Example: feat/my-feature
->   defer_pr           -- When true, git-ops commits locally only; PR opens via git-ops-finalize.
->                         Required when single_branch is set. [true/false, default: false]
+>   defer_pr           -- When true, git-ops defers only the PR to git-ops-finalize; the branch is still
+>                         pushed after each commit. Required when single_branch is set. [true/false, default: false]
+>   push_after_commit  -- When true, git-ops pushes the branch after each commit in defer_pr mode, so only
+>                         the PR waits for git-ops-finalize. Set false to keep the branch local until
+>                         finalize. Resolves to false under local_only. [true/false, default: true]
+>   push_checkpoints   -- When true, snapshots of in-progress work (refs/devbench/checkpoint/<unit-id>) are mirrored to origin.
+>                         Checkpoint snapshots hold the whole working tree, including untracked files .gitignore does not exclude; on a public repo anyone can read them. Answer false if in-progress work must not be exposed.
+>                         Resolves to false under local_only. [true/false, default: true]
 >   auto_finalize      -- When true, orchestrate skill pushes the branch + opens PR automatically
 >                         once all work units are terminal. Requires defer_pr: true. [true/false, default: false]
 >   auto_merge         -- When true, orchestrate skill merges the PR once CI is green.
@@ -238,6 +248,10 @@ Validate incompatible combinations:
   > "[INVALID] auto_merge: true requires auto_finalize: true AND defer_pr: true. Re-enter."
 - `local_only: true` requires `defer_pr: true`. Reject with:
   > "[INVALID] local_only: true requires defer_pr: true. Re-enter."
+- `push_after_commit: true` (written explicitly) is incompatible with `local_only: true`. Reject with:
+  > "[INVALID] push_after_commit: true is incompatible with local_only: true. Re-enter."
+- `push_checkpoints: true` (written explicitly) is incompatible with `local_only: true`. Reject with:
+  > "[INVALID] push_checkpoints: true is incompatible with local_only: true. Re-enter."
 
 ---
 
@@ -443,7 +457,103 @@ Validate each provided `report.models.<id>` entry requires both `input` and `out
 
 ---
 
-## Step 17 -- Final validation and write
+## Step 17 -- verification section (optional)
+
+The `verification:` section is off by default, and a workspace that declares nothing behaves exactly as it did before. When it is on, devbench runs each declared verification tier once per code state and keeps the result as a record. `docs/verification.md` describes the feature and `docs/devbench-yaml-reference.md` describes every key once; this step only asks for the values. A record is audit evidence, not tamper-proof: see docs/verification.md.
+
+If Step 1 read a config that already holds a `verification:` block, show that block to the operator before the question and say that answering no removes it from the written file; the default stays no.
+
+Ask the operator first, and treat any answer other than an explicit yes as no:
+
+> "Section: verification (optional)
+>
+>   Run each declared verification tier once per code state, and require a passing
+>   full-tier record before every commit? A record is audit evidence, not
+>   tamper-proof: see docs/verification.md.
+>   [yes | no, default: no]"
+
+If the answer is no, write nothing for this section: no `verification:` key, not even `enabled: false`. Go to the next step.
+
+If the answer is yes, ask for each value below, one at a time. Write `enabled: true` only now.
+
+> "verification.tiers.full.commands -- required. The commands of one full verification, one per
+>   line, run in order in the repository checkout; the first non-zero exit ends the tier. Each
+>   command is split by shell quoting rules and run without a shell; declare a pipeline as
+>   sh -c '...'.
+> verification.tiers.full.timeout_seconds -- optional integer >= 1 [default: the timeouts.test setting]
+> A fast tier is optional (answer no to skip it):
+>   verification.tiers.fast.commands -- one per line; a command may hold the token {selected}
+>     as one whole argument of its own
+>   verification.tiers.fast.timeout_seconds -- optional integer >= 1 [default: the timeouts.test setting]
+>   verification.tiers.fast.select -- optional command that reads the changed paths on standard
+>     input and prints one selector per line; only when a fast command holds {selected}
+>   verification.tiers.fast.select_timeout_seconds -- only with select [default: 60]
+> verification.key_files -- optional list of repository-relative files whose contents join the
+>   code-state key; no absolute path, no .., no glob [default: none]
+> verification.exclude -- optional git pathspec globs; untracked files and unstaged changes under
+>   them are left out of the key [default: none]
+> verification.escalate_paths -- optional git pathspec globs; a changed path that matches one
+>   makes a fast request run the full tier [default: none]
+> verification.suite_wait_warning_share -- optional number above 0 and up to 1, project level
+>   only [default: no warning]
+> verification.canary_every_n_units -- optional integer >= 1, project level only [default: no canary]
+> Does any configured repository differ? [yes | no, default: no] For each one that does, ask for
+>   its verification.repos.<org/repo> entry with the keys enabled, tiers, key_files, exclude and
+>   escalate_paths. A list or a tier given there replaces the project's, a tier it does not name
+>   is inherited, and its enabled overrides the project value."
+
+Offer no default command and name no runner, package manager or application: the commands are the operator's strings. Re-prompt until the full tier has at least one command, or the operator changes the answer to no.
+
+Validate with the validation protocol above, in a snippet that holds the `repos` entries of Step 2 as well as the `verification` block: the loader checks that every repository with verification on has a `full` tier, and `repos` is the only key the schema requires. On a loader error, show its message verbatim and re-prompt only the key it names.
+
+---
+
+## Step 18 -- agent_sandbox section (optional)
+
+`devbench start` runs every agent session in an operating system sandbox with a fixed policy. The `agent_sandbox:` section has one key, `allow_write`; no key turns the sandbox off, and none makes a path readable or adds a socket or a domain. See `docs/git-ops-modes.md#who-can-push` and `docs/devbench-yaml-reference.md`.
+
+Ask the operator:
+
+> "Section: agent_sandbox
+>
+>   Do tests in your target repositories write outside the workspace, the repository checkouts, the temp
+>   directory and the tool caches (~/.cache, ~/.npm, ~/.cargo, ~/go, ~/.asdf, ~/.local/share/uv)? If so, list the
+>   absolute paths they write.
+>   allow_write -- [list of absolute paths, default: none]"
+
+- The default is none. A blank answer, or an answer that names no path, writes nothing: leave the `agent_sandbox:` key out.
+- Each path must be absolute and hold no `*`, `?`, `[` or `]`. Reject a relative path, one that starts with `~` or one with a wildcard character and ask again.
+- Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of Step 2 and the `agent_sandbox:` block. If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location (a credential location, the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`). Ask for another path or none.
+- Never copy a path from `sample-config.yaml` into the assembled config; its `allow_write: []` is the default.
+
+---
+
+## Step 19 -- agent_docker section (optional)
+
+`devbench start` lets agent sessions use Docker only through a filtering proxy that runs for the whole session; no key turns the filter off. The `agent_docker:` section has two keys, `daemon_socket` and `allow_mounts`. See `docs/zero-to-ready.md#docker-for-agents` and `docs/devbench-yaml-reference.md`.
+
+Ask the operator:
+
+> "Section: agent_docker
+>
+>   Which Docker daemon should agent sessions use? Leave this blank to use the first default socket of your
+>   platform that answers (Docker Desktop, Colima, OrbStack or Rancher Desktop on macOS; the rootless or
+>   rootful socket on Linux). A devcontainer names its daemon here.
+>   daemon_socket -- [absolute path, default: platform default]
+>
+>   Do tests in your target repositories bind-mount directories other than the workspace, the repository
+>   checkouts and the per-run temp directory? If so, list the absolute paths.
+>   allow_mounts -- [list of absolute paths, default: none]"
+
+- The default is blank and none. A blank answer, or an answer that names no path, writes nothing: leave the `agent_docker:` key out when both answers are blank.
+- Each path must be absolute. Reject a relative path or one that starts with `~` and ask again.
+- Never accept `/`, the home directory or the system temp directory as a mount path.
+- Validate the answer with the loader before the final step: a snippet that holds the `repos` entries of Step 2 and the `agent_docker:` block. If the loader raises a `ValueError`, show it: it names the path that overlaps a hidden location (a credential location, a Docker daemon socket, the broker's state directory, the system temp directory, `~/.gitconfig` or `~/.ssh`). Ask for another path or none.
+- Never copy a path from `sample-config.yaml` into the assembled config; its `allow_mounts: []` is the default.
+
+---
+
+## Step 20 -- Final validation and write
 
 > **`orchestrate.*` transport-restart knobs -- what to tell the operator.**
 > These are emitted at their built-in defaults like every other FR-3.6 tuning
@@ -476,10 +586,12 @@ Assemble the complete YAML from all collected sections. In addition to the opera
 
 Source every emitted default value and its comment from `sample-config.yaml` (ref) -- copy the value and comment verbatim; never restate a number by hand from memory. Written values must equal built-in defaults exactly; any drift between an emitted value and the corresponding built-in default in `src/devbench/constants.py` / `config_loader.py` is a defect (FR-3.6 error handling).
 
+`verification` is not a tuning section: never emit it at a default, and never copy the commented `verification:` example of `sample-config.yaml` into the assembled config, because that example sets `enabled: true`. Emit the block exactly as Step 17 collected it, or nothing when the answer was no.
+
 Trim the following inert blocks from the emission even though they are technically part of the full-default surface:
 - `bedrock_region` -- trim when `use_bedrock` is `false` (the field has no effect while Bedrock routing is off).
 - `agents:` entries -- trim any entry whose value equals that agent's frontmatter default; keep only entries the operator actually overrode away from frontmatter.
-- Disabled sub-block trim: trim any sub-block whose own `enabled` toggle (or equivalent master switch) resolves to `false` -- for example `git_ops.pr_review_resolution` when `pr_review_resolution.enabled: false`, and `notifications` entirely when `notifications.enabled: false`. A sub-block that defaults to enabled (e.g. `quota_handling`) is NOT trimmed by this rule.
+- Disabled sub-block trim: trim any sub-block whose own `enabled` toggle (or equivalent master switch) resolves to `false` -- for example `git_ops.pr_review_resolution` when `pr_review_resolution.enabled: false`, `notifications` entirely when `notifications.enabled: false`, and `verification` entirely when the operator answered no in Step 17 or `verification.enabled` is `false`. A sub-block that defaults to enabled (e.g. `quota_handling`) is NOT trimmed by this rule.
 
 Run the full validation round-trip:
 
@@ -526,11 +638,11 @@ from devbench import config
 from devbench.constants import ALL_REQUIRED_JUDGE_NAMES
 
 # One constant per FR-3.6-resolved section (timeouts, limits, stop_hook,
-# hook_tail, orchestrate, report, max_executor_retries). backlog, validate
-# and skills carry concrete (non-None) defaults directly on RuntimeConfig
-# with no downstream config.py resolution layer, so they are compared
-# directly off RUNTIME_CONFIG below. log_file is compared via the same
-# _resolve_log_file() helper setup_logging/report use.
+# hook_tail, orchestrate, report, max_executor_retries). backlog, validate,
+# skills and verification carry concrete (non-None) defaults directly on
+# RuntimeConfig with no downstream config.py resolution layer, so they are
+# compared directly off RUNTIME_CONFIG below. log_file is compared via the
+# same _resolve_log_file() helper setup_logging/report use.
 #
 # max_executor_retries_per_judge is deliberately NOT compared as a raw
 # dict: its built-in RuntimeConfig default is {} (config_loader.py's
@@ -571,7 +683,7 @@ def _ser(obj):
     return repr(obj)
 
 out = {name: _ser(getattr(config, name)) for name in _MODULE_CONSTANTS}
-for name in (\"backlog\", \"validate\", \"skills\"):
+for name in (\"backlog\", \"validate\", \"skills\", \"verification\"):
     out[f\"RUNTIME_CONFIG.{name}\"] = _ser(getattr(config.RUNTIME_CONFIG, name))
 per_judge = config.RUNTIME_CONFIG.max_executor_retries_per_judge
 for judge in sorted(ALL_REQUIRED_JUDGE_NAMES):
@@ -608,6 +720,8 @@ print('EQUIVALENT')
 
 If this exits non-zero, the emitted full-default config resolves to different runtime behavior than a minimal config -- this is a defect, never an acceptable output. Fail loudly, report every `MISMATCH: differing field ...` line verbatim to the operator, fix the emission instructions for that field's default value, and re-run this check before writing the file.
 
+Both dicts carry the operator's `verification` block from Step 17 unchanged, because it is an operator choice and not a default; when the answer was no, neither carries one. The dump compares `RUNTIME_CONFIG.verification`, so a block that only one of them holds is reported as a `MISMATCH` and is a defect of the emission.
+
 On `VALID` and `EQUIVALENT`, write the assembled config to `backlog/config/devbench.yaml`:
 
 ```
@@ -622,11 +736,12 @@ Report:
 >   repos:              <N repos configured>
 >   merge_strategy:     <value>
 >   use_bedrock:        <value>
->   git_ops:            single_branch=<value>, defer_pr=<value>, auto_finalize=<value>, auto_merge=<value>
+>   git_ops:            single_branch=<value>, defer_pr=<value>, push_after_commit=<value>, auto_finalize=<value>, auto_merge=<value>, push_checkpoints=<value>
 >   task_factory:       enabled=<value>, auto_accept_proposals=<value>
 >   manifest_amendment: enabled=<value>
 >   backlog:            default_status_for_new_work_units=<value>
 >   notifications:      enabled=<value>, events=<comma-separated list of enabled events>
+>   verification:       <enabled=true, full commands=<N>, fast tier=<yes or no> | not configured>
 >   stop_hook:          max_blocks=<value>, window_seconds=<value>
 >   report:             default_model=input <value>/output <value>, N models priced, fast_mode_multiplier=<value>
 >

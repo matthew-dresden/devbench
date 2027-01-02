@@ -54,7 +54,9 @@ plugin/devbench-orchestrate/
     │                              marker `devbench claim` writes (issue #336); enforcement only while the resolved unit
     │                              is `## Status: in-progress`
     ├── guard-work-unit-write.sh ← blocks Write/Edit to work unit .md files
-    ├── guard-destructive-git.sh ← blocks direct destructive git operations from non-git-ops agents
+    ├── guard-destructive-git.sh ← blocks direct destructive git operations from non-git-ops agents, and refuses
+    │                              every agent `git push` (no override, not even DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1);
+    │                              pushes belong to `devbench git-ops`, which scans them for secrets first
     ├── guard-review-supervisor-scope.sh
     │                            ← enforces read-only, non-spawning scope on the review-supervisor agent.
     │                              Blocks Bash mutations (git commit/push, rm, sed -i, > redirection, etc.)
@@ -62,6 +64,10 @@ plugin/devbench-orchestrate/
     │                              (ADR-33: review-supervisor never spawns the judges itself). Issue #118
     │                              -- closes the loophole where the supervisor escalated to repo-mutation
     │                              rights via subagent spawn.
+    ├── guard-verification-evidence.sh
+    │                            ← blocks Write/Edit, and write-shaped Bash commands, that target
+    │                              `.devbench/verification-records/` (audit evidence, no override; registered
+    │                              whether verification is on or off). See docs/verification.md
     └── assert-tests-pass.sh     ← enforces test suite passes after Bash
 ```
 
@@ -157,19 +163,22 @@ The current `hooks.json` registers ten hook event types. Below shows the structu
           {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-comment-format.sh"},
           {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-git-stage.sh"},
           {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-destructive-git.sh"},
-          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-review-supervisor-scope.sh"}
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-review-supervisor-scope.sh"},
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-verification-evidence.sh"}
         ]
       },
       {
         "matcher": "Write",
         "hooks": [
-          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-work-unit-write.sh"}
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-work-unit-write.sh"},
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-verification-evidence.sh"}
         ]
       },
       {
         "matcher": "Edit",
         "hooks": [
-          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-work-unit-write.sh"}
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-work-unit-write.sh"},
+          {"type": "command", "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/guard-verification-evidence.sh"}
         ]
       }
     ],
@@ -229,23 +238,26 @@ Agents never know how repo paths are resolved. Multi-repo routing is invisible t
 |---------|---------|
 | `devbench next` | Find next actionable unit, mark in-progress, return JSON `{id, repo_path}` |
 | `devbench claim <id>` | Claim a unit (set to in-progress) |
-| `devbench read-unit <id>` | Return JSON: work unit content + resolved `repo_path` + `unit_id` |
+| `devbench read-unit [--strip-comments] <id>` | Return JSON: work unit content + resolved `repo_path` + `unit_id`; with verification on, both forms add a read-only `verification` key, and the plain form adds `guidance` when a fast tier is declared |
 | `devbench get-diff <id>` | Run `git diff` in correct repo cwd, return output |
-| `devbench run-tests <id>` | Run test suite in correct repo cwd, return output |
+| `devbench run-tests <id> [--tier fast\|full] [--no-cache]` | Run test suite in correct repo cwd, return output; with verification on, serve the record of the exact code state instead; `--tier fast` is resolved by the fast tier policy and may run the full tier |
+| `devbench run-verification <id> --tier fast\|full [--no-cache]` | With verification on, run a declared tier once per code state of the unit's repo, or read the record of a run that already happened; with it off for the repo the command refuses with exit 1 |
 | `devbench log-verdict <judge> <id> <pass\|fail> [msg]` | Append structured verdict to work unit Comments |
 | `devbench log-comment <agent> <id> <message>` | Append agent comment to work unit Comments |
 | `devbench log-tdd <id> <RED\|GREEN\|REFACTOR> <message>` | Append TDD phase entry to work unit. `VALID_TDD_PHASES` has two orchestrator-only phases: `RED_OBSERVED` (written by `write_red_observed_entry`) and `GREEN_GREEN_OBSERVED` (written by `devbench green-green-check`); an agent-facing invocation naming either is rejected with exit 1 |
 | `devbench green-green-check <id> <test_node_id> [...]` | Orchestrator-only: machine-observe that the named test(s) PASS before and after a `refactor` task's production change; writes `GREEN_GREEN_OBSERVED` on success |
 | `devbench mark-done <id>` | Done-gate verification + status update |
 | `devbench git-ops <id>` | Deterministic: branch → commit → push → PR → CI wait → merge |
+| `devbench merge-batch-pr <repo>` | Single-branch mode: merge the open batch PR through the push broker |
+| `devbench pr-reply <id> <thread-id> --message <text>` | Reply to a PR review thread through the push broker, after a secret scan |
 | `devbench validate-backlog` | Check backlog integrity before each cycle |
 
 ---
 
 ## Interactive vs Automated Gap
 
-With the plugin model, both modes load the same filesystem artifacts. The only difference is the
-session entry point:
+With the plugin model, both modes load the same filesystem artifacts. The differences are the
+session entry point and, by default, which Claude Code settings sources the session loads:
 
 | Concern | Interactive | Automated SDK | Gap |
 |---------|-------------|---------------|-----|
@@ -253,37 +265,47 @@ session entry point:
 | Agent/skill/hook behavior | Loaded from same filesystem artifacts | Same | None |
 | Repo context resolution | `uv run devbench` CLI via env vars | Same | None |
 | Safety hooks | `hooks/hooks.json` fires automatically | Same file fires when plugin loaded | None |
-| CLAUDE.md standards | Loaded via `settingSources` | Loaded via `settingSources` | None |
+| CLAUDE.md standards | Loaded via `settingSources` | Not loaded by default: `devbench start` isolates the session (`setting_sources=[]`); `orchestrate.inherit_user_settings: true` loads user, project and local sources | Intentional isolation default, see [`devbench-yaml-reference.md`](devbench-yaml-reference.md) |
 | Target repo CLAUDE.md | Executor agent reads it explicitly via `repo_path` | Same | None |
+| Push broker | None: no broker and no sandbox; commands act in process with the token they read | Hosted by `devbench start`; commands in the session call it over a Unix socket; agent commands run in the sandbox and hold no GitHub credential ([Who can push](git-ops-modes.md#who-can-push)) | The broker is part of `devbench start` only; see [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) |
 
 ---
 
 ## SDK Bootstrap
 
 `uv run devbench start` (or `make start`) runs the orchestrate skill non-interactively via the
-Agent SDK:
+Agent SDK. The sketch below shows the options that decide what the session loads and which model
+it runs on; the real call is in `cmd_start` (`src/devbench/cli.py`) and also passes
+`permission_mode`, `env`, `effort` and `max_thinking_tokens`:
 
 ```python
-"""Thin SDK entry point for automated devbench execution."""
+"""Sketch of the SDK entry point for automated devbench execution."""
 import asyncio
 from pathlib import Path
 from claude_agent_sdk import query, ClaudeAgentOptions
 
 PLUGIN_PATH = Path(__file__).parent.parent.parent.parent / "plugin" / "devbench"
 
-async def run() -> None:
+async def run(model: str, inherit_user_settings: bool) -> None:
+    # Isolated by default: no settings source is loaded. Inheriting means
+    # leaving setting_sources out so the SDK default (user, project, local) applies.
+    settings_options = {} if inherit_user_settings else {"setting_sources": []}
     async for message in query(
-        prompt="Run the devbench:orchestrate skill to process the backlog until complete",
+        prompt="Run the devbench-orchestrate:orchestrate skill to process the backlog until complete",
         options=ClaudeAgentOptions(
-            setting_sources=["project"],
             plugins=[{"type": "local", "path": str(PLUGIN_PATH)}],
+            model=model,  # DEVBENCH_CLAUDE_MODEL, always passed explicitly
+            **settings_options,
         ),
     ):
         pass
-
-if __name__ == "__main__":
-    asyncio.run(run())
 ```
+
+`model` is `DEVBENCH_CLAUDE_MODEL` and `inherit_user_settings` is `orchestrate.inherit_user_settings`
+(default `false`, environment variable `DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS`). The devbench plugin
+loads in both modes because it is passed through `plugins=`, not through a settings source. The isolation
+default, what it removes and keeps, and the guard trade-off are described once in
+[`devbench-yaml-reference.md`](devbench-yaml-reference.md).
 
 The orchestrate skill and executor agent handle the full backlog lifecycle; no separate
 orchestrator or executor Python modules exist.

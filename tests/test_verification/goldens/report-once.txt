@@ -1,0 +1,55 @@
+exit: 0
+--- stdout ---
+[ORCHESTRATOR NOT RUNNING] no pid file and no activity recorded
+
+┌──────────────────────────────────────────────────────────────┬──────────────────────┬─────────────────────┐
+│ Metric                                                       │ All-time MM-DD hh:mm │ Session MM-DD hh:mm │
+├──────────────────────────────────────────────────────────────┼──────────────────────┼─────────────────────┤
+│ BACKLOG STATE                                                                                             │
+│ Tasks completed                                              │          0 of 1 (0%) │                     │
+│ Work units done (tasks + auto-rolled stories/features/epics) │          0 of 1 (0%) │                     │
+│ Tasks in-progress                                            │                    1 │                     │
+│ Tasks draft                                                  │                    0 │                     │
+│ Tasks proposed                                               │                    0 │                     │
+│ Tasks declined                                               │                    0 │                     │
+│ Tasks blocked                                                │                    0 │                     │
+│ Tasks remaining (total)                                      │                    1 │                     │
+│ Stories / Features / Epics auto-rolled to done               │            0 / 0 / 0 │                     │
+├──────────────────────────────────────────────────────────────┼──────────────────────┼─────────────────────┤
+│ THROUGHPUT                                                                                                │
+│ Time span                                                    │                0.0 h │               0.0 h │
+│ Tasks completed in window                                    │                    0 │                   0 │
+│ Average time per task                                        │                  n/a │                 n/a │
+│ Recent pace (last 10 tasks)                                  │                                        n/a │
+│ Est. time to complete remaining                              │                                        n/a │
+│ Est. completion date/time                                    │                                        n/a │
+├──────────────────────────────────────────────────────────────┼──────────────────────┼─────────────────────┤
+│ API USAGE                                                                                                 │
+│ API processing time                                          │                0.0 h │               0.0 h │
+│ API utilization                                              │                  n/a │                 n/a │
+├──────────────────────────────────────────────────────────────┼──────────────────────┼─────────────────────┤
+│ TOKENS                                                                                                    │
+│ Tokens consumed                                              │                    0 │                   0 │
+│   ├─ input (uncached)                                        │                    0 │                   0 │
+│   ├─ cache reads                                             │                    0 │                   0 │
+│   ├─ cache writes 5-min                                      │                    0 │                   0 │
+│   ├─ cache writes 1-hour                                     │                    0 │                   0 │
+│   └─ output                                                  │                    0 │                   0 │
+│ Input / output share (measured)                              │                  n/a │                 n/a │
+│ Cache hit rate                                               │                  n/a │                 n/a │
+│ Avg tokens per task                                          │                  n/a │                 n/a │
+├──────────────────────────────────────────────────────────────┼──────────────────────┼─────────────────────┤
+│ COST                                                                                                      │
+│ Estimated cost so far                                        │               ~$0.00 │              ~$0.00 │
+│ Estimated total cost at completion                           │                                        n/a │
+└──────────────────────────────────────────────────────────────┴──────────────────────┴─────────────────────┘
+
+1 active task(s) remaining. (Not enough completed tasks for a pace estimate.)
+
+In-progress tasks:
+  - EX-F1-S1-T1: Sample Task (in-progress, timer unavailable)
+
+EX-F1-S1-T1 active; nothing else can start yet. 0 blocked.
+
+--- stderr ---
+

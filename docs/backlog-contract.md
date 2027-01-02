@@ -563,7 +563,11 @@ A Task may declare whether executing it is expected to produce a commit:
 | Value | Lifecycle |
 |-------|-----------|
 | `commit` | **Default when the section is absent.** git-ops commits, pushes, opens a PR, waits for CI, and merges. |
-| `none` | git-ops completes the Task with no commit, push, PR, CI wait, or merge. The Task records its evidence in `## Comments`. |
+| `none` | git-ops completes the Task with no commit, PR, CI wait, or merge of its own. The Task records its evidence in `## Comments`. |
+
+In deferred mode (`git_ops.defer_pr: true`) a pending branch push still runs for such a Task, unless
+`git_ops.push_after_commit` is `false`; see
+[Branch pushes in deferred mode](git-ops-modes.md#branch-pushes-in-deferred-mode).
 
 Because an absent section resolves to `commit`, every backlog authored before
 this section existed keeps its current lifecycle exactly -- there is no

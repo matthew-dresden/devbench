@@ -3,7 +3,30 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 unexport VIRTUAL_ENV
 
-.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
+# Test gate settings: docs/testing.md describes each one.
+TEST_WORKERS ?= auto
+TEST_WORKERS_MAX ?= 18
+TEST_BUDGET_SECONDS ?= 300
+VALIDATE_JOBS ?= 8
+SHARD :=
+PYTEST_ARGS ?=
+
+PYTEST_PARALLEL := -n $(TEST_WORKERS) --dist worksteal $(if $(filter auto,$(TEST_WORKERS)),$(if $(TEST_WORKERS_MAX),--maxprocesses $(TEST_WORKERS_MAX)))
+PYTEST_BUDGET := --time-budget $(TEST_BUDGET_SECONDS)
+PYTEST_SHARD := $(if $(SHARD),--shard $(SHARD))
+
+# make validate and make pre-push-check run their prerequisites concurrently (docs/testing.md).
+ifneq ($(filter validate pre-push-check,$(MAKECMDGOALS)),)
+ifneq ($(SHARD),)
+$(error SHARD runs part of the suite and drops the coverage floor: run make test-coverage SHARD=I/N for each shard, then make test-coverage-combine)
+endif
+MAKEFLAGS += -j$(VALIDATE_JOBS)
+ifneq ($(filter output-sync,$(.FEATURES)),)
+MAKEFLAGS += --output-sync=target
+endif
+endif
+
+.PHONY: help install install-hook-deps install-hooks plugin-install plugin-uninstall lint lint-ruff lint-bandit lint-no-duplicates format format-check typecheck test test-unit test-coverage test-coverage-combine validate clean start start-interactive report report-session pre-commit-check pre-push-check watch watch-live print-gitleaks-version install-gitleaks install-sandbox-runtime print-python-versions print-lowest-python lock-check check-title lint-workflows test-release-tools release-dry-run release-version
 
 ## help: Show available targets
 help:
@@ -42,11 +65,11 @@ plugin-uninstall:
 
 ## lint-ruff: Run ruff linter
 lint-ruff:
-	uv run ruff check .
+	uv run --locked ruff check .
 
 ## lint-bandit: Run bandit security scan
 lint-bandit:
-	uv run bandit -r . -ll --exclude ./tests,./.venv
+	uv run --locked bandit -r . -ll --exclude ./tests,./.venv
 
 ## lint-no-duplicates: Fail if any "* (1).*" leftover-download files exist in the working tree.
 ## Uses find (not git ls-files) so the guard catches the duplicates even though they are
@@ -80,26 +103,33 @@ format:
 
 ## format-check: Check formatting without modifying files
 format-check:
-	uv run ruff format --check .
+	uv run --locked ruff format --check .
 
 ## typecheck: Run mypy type checking
 typecheck:
-	uv run mypy .
+	uv run --locked mypy .
 
 ## test-unit: Run unit tests
 test-unit:
-	uv run pytest tests/ -v --tb=short -q
+	uv run --locked pytest tests/ -v --tb=short -q $(PYTEST_PARALLEL) $(PYTEST_BUDGET) $(PYTEST_SHARD) $(PYTEST_ARGS)
 
-## test-coverage: Run tests with coverage report (fails below 98%)
+## test-coverage: Run tests with coverage report (fails below 98%, without SHARD)
 ## --cov-precision=2 so the fail-under compares the real value (e.g. 97.70 < 98)
 ## instead of the default precision=0 which rounds 97.70 -> 98 and never fails.
+# A shard writes its own coverage file and neither reports nor enforces a floor; test-coverage-combine does both.
+test-coverage: export COVERAGE_FILE := $(if $(SHARD),.coverage.shard.$(subst /,of,$(SHARD)),.coverage.main)
 test-coverage:
-	uv run pytest tests/ --cov=devbench --cov-report=term-missing --cov-fail-under=98 --cov-precision=2
+	uv run --locked pytest tests/ --cov=devbench $(if $(SHARD),--cov-report=,--cov-report=term-missing --cov-fail-under=98 --cov-precision=2) $(PYTEST_PARALLEL) $(PYTEST_BUDGET) $(PYTEST_SHARD) $(PYTEST_ARGS)
+
+## test-coverage-combine: Combine the coverage files of the SHARD runs of test-coverage and enforce the 98% floor
+test-coverage-combine:
+	uv run --locked coverage combine --data-file=.coverage.main .coverage.shard.*
+	uv run --locked coverage report --data-file=.coverage.main --fail-under=98 --precision=2
 
 ## test: Run all tests
 test: test-unit
 
-## validate: Full validation (all checks -- identical to CI and pre-push)
+## validate: Local gate: the lints, format and type checks, tests with the 98% floor, workflow lint and release tools tests, run together (CI runs more)
 validate: lint-ruff lint-bandit lint-no-duplicates format-check typecheck test-coverage lint-workflows test-release-tools
 	@echo "All validations passed"
 
@@ -107,7 +137,7 @@ validate: lint-ruff lint-bandit lint-no-duplicates format-check typecheck test-c
 pre-commit-check: lint-ruff format-check
 	@echo "Pre-commit checks passed"
 
-## pre-push-check: Checks that run before push (full -- identical to CI)
+## pre-push-check: Checks that run before push: the same local gate as validate (CI runs more)
 pre-push-check: validate
 	@echo "Pre-push checks passed"
 
@@ -178,6 +208,19 @@ release-version:
 print-gitleaks-version:
 	@uv run --locked --quiet python tools/read_constant.py GITLEAKS_VERSION
 
+GITLEAKS_DEST ?= $(HOME)/.local/bin
+
+## install-gitleaks: Install the pinned gitleaks release into GITLEAKS_DEST (default ~/.local/bin) after verifying its SHA-256
+install-gitleaks:
+	GITLEAKS_DEST="$(GITLEAKS_DEST)" ./scripts/install-gitleaks.sh
+
+## install-sandbox-runtime: Install the pinned sandbox runtime into .sandbox-runtime with npm (needs node and npm, no sudo)
+install-sandbox-runtime:
+	@command -v node >/dev/null || { echo "install-sandbox-runtime: node is not on PATH; install Node.js and run this again" >&2; exit 1; }
+	@command -v npm >/dev/null || { echo "install-sandbox-runtime: npm is not on PATH; install npm with Node.js and run this again" >&2; exit 1; }
+	version="$$(uv run --locked --quiet python tools/read_constant.py SANDBOX_RUNTIME_VERSION)" || exit 1; \
+	npm install --no-save --ignore-scripts --no-audit --no-fund --prefix .sandbox-runtime @anthropic-ai/sandbox-runtime@"$$version"
+
 ## print-python-versions: Print the supported Python versions declared in pyproject.toml as a JSON list (read by CI)
 print-python-versions:
 	@uv run --locked --quiet python tools/python_versions.py --format json
@@ -205,7 +248,8 @@ lint-workflows:
 	uvx --exclude-newer $(UVX_EXCLUDE_NEWER) yamllint==$(YAMLLINT_VERSION) -s -c .github/yamllint.yml .github
 
 ## test-release-tools: Release tooling tests with 100% line and branch coverage of tools/conventional_title.py, tools/release_ops.py, tools/read_constant.py and tools/python_versions.py
+test-release-tools: export COVERAGE_FILE := .coverage.tools
 test-release-tools:
 	uv run --locked pytest tests/unit/test_conventional_title.py tests/unit/test_release_ops.py tests/unit/test_read_constant.py tests/unit/test_python_versions.py tests/unit/test_release_workflows.py \
 	  --cov=conventional_title --cov=release_ops --cov=read_constant --cov=python_versions --cov-branch --cov-report=term-missing \
-	  --cov-fail-under=100 --cov-precision=2
+	  --cov-fail-under=100 --cov-precision=2 $(PYTEST_PARALLEL) $(PYTEST_BUDGET) $(PYTEST_ARGS)

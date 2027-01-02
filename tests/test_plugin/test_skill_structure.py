@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from devbench.backlog.manager import BacklogManager
+from devbench.config_loader import RuntimeConfig, VerificationConfig, VerificationTierConfig, load_runtime_config
 from devbench.constants import (
     DEFAULT_CACHE_READ_MULTIPLIER,
     DEFAULT_CACHE_WRITE_1HR_MULTIPLIER,
@@ -17,6 +18,11 @@ from devbench.constants import (
     DEFAULT_FALLBACK_MODEL_RATES,
     DEFAULT_FAST_MODE_MULTIPLIER,
     DEFAULT_RECENT_PACE_TASKS,
+    VERIFICATION_AUDIT_CLAUSE,
+    VERIFICATION_GUIDANCE_FAST_TEMPLATE,
+    VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+    VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+    VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
 )
 
 SKILL_PATH = (
@@ -2314,3 +2320,396 @@ class TestBoundedSelfCritiqueLoop:
         assert f'"{skill_name}"' in content, (
             f"{skill_name}/SKILL.md must reference its own name string in helper-call examples."
         )
+
+
+# ---------------------------------------------------------------------------
+# configure-devbench/SKILL.md: the optional verification step
+# ---------------------------------------------------------------------------
+
+VERIFICATION_STEP_HEADING = "verification section (optional)"
+FINAL_STEP_HEADING = "Final validation and write"
+VERIFICATION_STEP_PHRASES = {
+    "the-question": "Run each declared verification tier once per code state",
+    "the-answer-line": "[yes | no, default: no]",
+    "anything-but-an-explicit-yes-is-no": "treat any answer other than an explicit yes as no",
+    "writes-nothing-on-a-no": "write nothing",
+    "writes-no-key-on-a-no": "no `verification:` key, not even `enabled: false`",
+    "existing-block-is-shown-and-a-no-removes-it": (
+        "show that block to the operator before the question and say that answering no removes it from the written file"
+    ),
+    "enabled-true-only-after-a-yes": "Write `enabled: true` only now.",
+    "reprompt-until-a-full-command": (
+        "Re-prompt until the full tier has at least one command, or the operator changes the answer to no"
+    ),
+}
+TIER_TIMEOUT_DEFAULT = VerificationTierConfig(("true",)).timeout_seconds
+# The loader default of each key the step asks for, and how the step words it.
+VERIFICATION_STEP_DEFAULTS = {
+    "verification.tiers.full.timeout_seconds": (TIER_TIMEOUT_DEFAULT, None, "the timeouts.test setting"),
+    "verification.tiers.fast.timeout_seconds": (TIER_TIMEOUT_DEFAULT, None, "the timeouts.test setting"),
+    "verification.tiers.fast.select_timeout_seconds": (
+        VerificationTierConfig(("true",)).select_timeout_seconds,
+        VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
+        str(VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS),
+    ),
+    "verification.key_files": (VerificationConfig().key_files, (), "none"),
+    "verification.exclude": (VerificationConfig().exclude, (), "none"),
+    "verification.escalate_paths": (VerificationConfig().escalate_paths, (), "none"),
+    "verification.suite_wait_warning_share": (VerificationConfig().suite_wait_warning_share, None, "no warning"),
+    "verification.canary_every_n_units": (VerificationConfig().canary_every_n_units, None, "no canary"),
+}
+VERIFICATION_GUIDANCE = {
+    "fast-template": VERIFICATION_GUIDANCE_FAST_TEMPLATE.split("{unit_id}")[0],
+    "feedback-only": VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+    "no-raw-runs": VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+}
+RUNNER_WORDS = re.compile(
+    r"\b(?:pytest|npm|pip|cargo|ruff|mypy|jest|gradle|uv)\b"
+    r"|\bmake\s+(?:test|lint|validate|check|build)\b"
+)
+DUMP_LOOP = re.compile(r"^for name in \(((?:\\\"\w+\\\"(?:, )?)+)\):$", re.MULTILINE)
+
+
+def _verification_step_text(content: str) -> str:
+    """Return the body text of the optional 'verification section' step, up to the next step heading."""
+    match = re.search(
+        r"^## Step \d+ -- verification section \(optional\)\n(.*?)(?=^## )",
+        content,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, (
+        "configure-devbench/SKILL.md must contain a '## Step N -- verification section (optional)' step"
+    )
+    return match.group(1)
+
+
+def _prose(text: str) -> str:
+    """``text`` without its fenced code blocks."""
+    return re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+
+
+def _without_comment_marks(text: str) -> str:
+    """``text`` as one line, with the leading ``#`` of every line removed."""
+    return " ".join(" ".join(re.sub(r"^\s*#\s?", "", line) for line in text.splitlines()).split())
+
+
+@pytest.mark.unit
+class TestConfigureDevbenchSkillVerificationStep:
+    """The verification step asks first, never defaults to yes, writes nothing on a no, and matches the loader."""
+
+    def test_the_step_comes_before_the_final_step_which_stays_last_and_the_numbers_are_sequential(self) -> None:
+        content = CONFIGURE_DEVBENCH_SKILL_PATH.read_text()
+        headings = re.findall(r"^## Step \d+ -- (.+)$", content, re.MULTILINE)
+        numbers = _step_numbers(content)
+
+        assert headings.count(VERIFICATION_STEP_HEADING) == 1
+        assert headings.index(VERIFICATION_STEP_HEADING) < headings.index(FINAL_STEP_HEADING)
+        assert headings[-1] == FINAL_STEP_HEADING
+        assert numbers == list(range(1, len(numbers) + 1))
+
+    @pytest.mark.parametrize("words", VERIFICATION_STEP_PHRASES.values(), ids=list(VERIFICATION_STEP_PHRASES))
+    def test_the_step_holds_the_question_the_answer_line_and_the_rule_for_a_no(self, words: str) -> None:
+        assert words in _verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+
+    def test_the_step_defaults_nothing_to_yes_or_true(self) -> None:
+        step = _verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+
+        assert re.search(r"default:\s*(yes|true)", step, re.IGNORECASE) is None
+
+    @pytest.mark.parametrize("key", VERIFICATION_STEP_DEFAULTS)
+    def test_the_default_the_step_states_for_a_key_is_the_loader_default(self, key: str) -> None:
+        step = _verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+        loaded, expected, stated = VERIFICATION_STEP_DEFAULTS[key]
+        entry = re.search(rf"{re.escape(key)} --(.*?)(?=verification\.|\Z)", step, re.DOTALL)
+        assert entry is not None
+        match = re.search(r"\[default: ([^\]]+)\]", entry[1])
+
+        assert loaded == expected
+        assert match is not None
+        assert match[1] == stated
+
+    @pytest.mark.parametrize(
+        "words", [VERIFICATION_AUDIT_CLAUSE, "docs/verification.md", "docs/devbench-yaml-reference.md"]
+    )
+    def test_the_step_shows_the_audit_clause_and_links_the_two_pages(self, words: str) -> None:
+        assert words in _verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+
+    def test_the_audit_statement_is_in_neither_authoring_skill_beyond_its_clause(self) -> None:
+        for path in (CONFIGURE_DEVBENCH_SKILL_PATH, SPEC_TO_BACKLOG_SKILL_PATH):
+            assert "fresh pass record" not in path.read_text()
+
+    def test_the_validation_snippet_holds_the_repos_entries_of_step_2(self) -> None:
+        step = " ".join(_verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text()).split())
+
+        assert "in a snippet that holds the `repos` entries of Step 2 as well as the `verification` block" in step
+
+    @pytest.mark.parametrize("sentence", VERIFICATION_GUIDANCE.values(), ids=list(VERIFICATION_GUIDANCE))
+    def test_no_guidance_sentence_of_the_fast_tier_is_in_either_skill(self, sentence: str) -> None:
+        for path in (CONFIGURE_DEVBENCH_SKILL_PATH, SPEC_TO_BACKLOG_SKILL_PATH):
+            assert sentence not in path.read_text()
+
+    def test_the_prose_of_the_step_names_no_runner_package_manager_or_application(self) -> None:
+        prose = _prose(_verification_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text()))
+
+        assert RUNNER_WORDS.findall(prose) == []
+
+    def test_the_trim_bullet_names_verification_on_the_same_line(self) -> None:
+        final_text = _final_write_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+
+        assert re.search(r"^- Disabled sub-block trim:.*trim any sub-block.*verification", final_text, re.MULTILINE)
+
+    def test_the_final_step_says_the_commented_sample_block_is_never_an_emitted_default(self) -> None:
+        final_text = " ".join(_final_write_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text()).split())
+
+        assert (
+            "`verification` is not a tuning section: never emit it at a default, and never copy the commented "
+            "`verification:` example of `sample-config.yaml` into the assembled config, because that example sets "
+            "`enabled: true`. Emit the block exactly as Step 17 collected it, or nothing when the answer was no."
+        ) in final_text
+
+    def test_the_dump_compares_the_four_sections_that_carry_concrete_defaults(self) -> None:
+        final_text = _final_write_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text())
+        (loop,) = DUMP_LOOP.findall(final_text)
+        names = re.findall(r"\\\"(\w+)\\\"", loop)
+
+        assert names == ["backlog", "validate", "skills", "verification"]
+        assert all(getattr(RuntimeConfig(), name) is not None for name in names)
+        assert "backlog, validate, skills and verification carry concrete" in _without_comment_marks(final_text)
+
+    def test_the_final_step_states_that_both_dicts_carry_the_operators_block_unchanged(self) -> None:
+        final_text = " ".join(_final_write_step_text(CONFIGURE_DEVBENCH_SKILL_PATH.read_text()).split())
+
+        assert (
+            "Both dicts carry the operator's `verification` block from Step 17 unchanged, because it is an operator "
+            "choice and not a default; when the answer was no, neither carries one."
+        ) in final_text
+        assert "`RUNTIME_CONFIG.verification`" in final_text
+
+    def test_verification_is_not_in_the_fr_3_6_emission_list_or_its_instruction(self) -> None:
+        content = CONFIGURE_DEVBENCH_SKILL_PATH.read_text()
+
+        assert "verification" not in _FR_3_6_EMISSION_SECTIONS
+        assert "verification" not in _emission_instruction_text(content)
+
+    def test_the_summary_has_a_verification_line_before_the_report_line_inside_the_window_the_report_test_reads(
+        self,
+    ) -> None:
+        content = CONFIGURE_DEVBENCH_SKILL_PATH.read_text()
+        marker = "[CONFIGURE_DEVBENCH_DONE]"
+        window = content[content.index(marker) : content.index(marker) + 2000]
+        lines = window.splitlines()
+        (verification,) = [index for index, line in enumerate(lines) if line.startswith(">   verification:")]
+        (report,) = [index for index, line in enumerate(lines) if line.startswith(">   report:")]
+
+        assert verification < report
+
+    def test_the_sample_config_and_a_config_of_repos_alone_load_with_verification_off(self, tmp_path: Path) -> None:
+        repos_only = tmp_path / "devbench.yaml"
+        repos_only.write_text("repos:\n  org/repo:\n    checkout_directory: repo\n    default_branch: main\n")
+
+        assert VerificationConfig().enabled is False
+        assert load_runtime_config(SAMPLE_CONFIG_PATH, {}).verification == VerificationConfig()
+        assert load_runtime_config(repos_only, {}).verification == VerificationConfig()
+
+
+# ---------------------------------------------------------------------------
+# spec-to-backlog/SKILL.md: the verification wording of Step 5a
+# ---------------------------------------------------------------------------
+
+AUTHORING_REPO_ROOT = Path(__file__).parent.parent.parent
+VERIFICATION_WORDING_START = "**Verification wording (only when the workspace has declared verification)**"
+VERIFICATION_TIER_SENTENCE = "the workspace's declared full verification tier passes"
+APPROACH_FORM = "**Verify:** the workspace's declared full verification tier passes."
+DEFINITION_OF_DONE_FORM = "- [ ] The workspace's declared full verification tier passes"
+AUTHORING_ORG_REPO = "org/repo"
+AUTHORING_REPOS = {AUTHORING_ORG_REPO: {"checkout_directory": "repo", "default_branch": "main"}}
+AUTHORING_FULL_TIER = {"full": {"commands": ["true"]}}
+# The config file of a workspace (None for no file) and what the command of Step 5a prints or raises for it.
+AUTHORING_WORKSPACES = {
+    "no-config-file": (None, FileNotFoundError),
+    "no-verification-section": ({"repos": AUTHORING_REPOS}, "False"),
+    "enabled-false-with-a-full-tier": (
+        {"repos": AUTHORING_REPOS, "verification": {"enabled": False, "tiers": AUTHORING_FULL_TIER}},
+        "False",
+    ),
+    "project-on-with-a-full-tier": (
+        {"repos": AUTHORING_REPOS, "verification": {"enabled": True, "tiers": AUTHORING_FULL_TIER}},
+        "True",
+    ),
+    "project-on-and-the-repo-override-off": (
+        {
+            "repos": AUTHORING_REPOS,
+            "verification": {
+                "enabled": True,
+                "tiers": AUTHORING_FULL_TIER,
+                "repos": {AUTHORING_ORG_REPO: {"enabled": False}},
+            },
+        },
+        "False",
+    ),
+    "project-off-and-the-repo-override-on-with-its-own-tier": (
+        {
+            "repos": AUTHORING_REPOS,
+            "verification": {
+                "enabled": False,
+                "repos": {AUTHORING_ORG_REPO: {"enabled": True, "tiers": AUTHORING_FULL_TIER}},
+            },
+        },
+        "True",
+    ),
+}
+VERIFICATION_WORDING_PHRASES = {
+    "what-verification-means": (
+        "here `verification` means the `verification:` section of `backlog/config/devbench.yaml`"
+    ),
+    "not-the-manifest-sentinel": "it is not the `<verification-only>` Manifest sentinel",
+    "the-off-branch": "write the task exactly as the rest of this step says. Nothing else in this paragraph applies.",
+    "the-on-branch": "wherever the task would name the command that runs the repository's whole suite or gate",
+    "the-ac-final-sentence": "do not remove or reword an AC-FINAL line: `validate-backlog` checks them",
+    "nothing-about-a-fast-tier": (
+        "Say nothing about a fast tier, a selector, key files, timeouts or a per-unit override"
+    ),
+    "any-other-failure": (
+        "The command fails for any other reason: stop and tell the operator to run the `configure-devbench` skill"
+    ),
+    "no-config-file-is-off": "or `backlog/config/devbench.yaml` does not exist",
+}
+UNIT_TEXT_SUFFIXES = {".md", ".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".txt"}
+
+
+def _step_5a_text(content: str) -> str:
+    match = re.search(r"^### 5a -- Write the task file\n(.*?)(?=^### 5b -- )", content, re.MULTILINE | re.DOTALL)
+    assert match is not None
+    return match.group(1)
+
+
+def _verification_wording_paragraph(content: str) -> str:
+    step = _step_5a_text(content)
+    return step[step.index(VERIFICATION_WORDING_START) :]
+
+
+def _rubric_items_of_step_5b(content: str) -> dict[int, str]:
+    match = re.search(r"^### 5b -- .*?\n(.*?)(?=^### 5c -- )", content, re.MULTILINE | re.DOTALL)
+    assert match is not None
+    return {int(number): text for number, text in re.findall(r"^(\d+)\. (.*)$", match.group(1), re.MULTILINE)}
+
+
+def _authoring_command(content: str) -> str:
+    """The code of the one ``python -c`` command of the paragraph, for the repository ``org/repo``."""
+    (code,) = re.findall(r'^uv run python -c "(.*)"$', _verification_wording_paragraph(content), re.MULTILINE)
+    return code.replace("<org/repo>", AUTHORING_ORG_REPO)
+
+
+def _texts_under(*roots: Path, skip: Path | None = None) -> list[tuple[Path, str]]:
+    """Every text file under ``roots`` except ``skip``, with its lower-case text."""
+    found = []
+    for root in roots:
+        for path in [root] if root.is_file() else sorted(root.rglob("*")):
+            if path.is_file() and path.suffix in UNIT_TEXT_SUFFIXES and path != skip:
+                found.append((path, path.read_text(encoding="utf-8", errors="ignore").lower()))
+    return found
+
+
+@pytest.mark.unit
+class TestSpecToBacklogVerificationWording:
+    """Step 5a asks the loader whether verification is on for a task's repository and words two lines only then."""
+
+    def test_the_paragraph_is_in_step_5a_after_the_branch_naming_paragraph_and_before_step_5b(self) -> None:
+        content = SPEC_TO_BACKLOG_SKILL_PATH.read_text()
+
+        assert content.count(VERIFICATION_WORDING_START) == 1
+        assert (
+            content.index("### 5a -- Write the task file")
+            < content.index("**Branch naming (multi-workspace safety)**")
+            < content.index(VERIFICATION_WORDING_START)
+            < content.index("### 5b -- ")
+        )
+
+    @pytest.mark.parametrize("words", VERIFICATION_WORDING_PHRASES.values(), ids=list(VERIFICATION_WORDING_PHRASES))
+    def test_the_paragraph_says_what_verification_means_and_what_to_write_in_each_case(self, words: str) -> None:
+        paragraph = " ".join(_verification_wording_paragraph(SPEC_TO_BACKLOG_SKILL_PATH.read_text()).split())
+
+        assert words in paragraph
+
+    @pytest.mark.parametrize(("config", "expected"), AUTHORING_WORKSPACES.values(), ids=list(AUTHORING_WORKSPACES))
+    def test_the_command_of_the_paragraph_answers_for_each_workspace_as_the_paragraph_says(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        config: dict[str, object] | None,
+        expected: str | type[FileNotFoundError],
+    ) -> None:
+        code = _authoring_command(SPEC_TO_BACKLOG_SKILL_PATH.read_text())
+        monkeypatch.chdir(tmp_path)
+        if config is not None:
+            (tmp_path / "backlog" / "config").mkdir(parents=True)
+            (tmp_path / "backlog" / "config" / "devbench.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+        if expected is FileNotFoundError:
+            with pytest.raises(FileNotFoundError):
+                exec(code, {})
+        else:
+            exec(code, {})
+            assert capsys.readouterr().out.strip() == expected
+
+    def test_the_two_forms_hold_the_sentence_that_occurs_three_times_in_the_skill_all_in_step_5a(self) -> None:
+        content = SPEC_TO_BACKLOG_SKILL_PATH.read_text()
+        paragraph = _verification_wording_paragraph(content)
+        sentence = VERIFICATION_TIER_SENTENCE
+
+        assert APPROACH_FORM in paragraph
+        assert DEFINITION_OF_DONE_FORM in paragraph
+        assert sentence in APPROACH_FORM.lower()
+        assert sentence in DEFINITION_OF_DONE_FORM.lower()
+        assert content.lower().count(sentence) == _step_5a_text(content).lower().count(sentence) == 3
+        assert sentence not in _rubric_items_of_step_5b(content)[13].lower()
+
+    def test_the_sentence_is_in_no_other_repository_text_outside_the_tests(self) -> None:
+        roots = [AUTHORING_REPO_ROOT / name for name in ("README.md", "docs", "plugin", "plugin-authoring", "src")]
+        roots.append(AUTHORING_REPO_ROOT / "sample-config.yaml")
+        texts = _texts_under(*roots, skip=SPEC_TO_BACKLOG_SKILL_PATH)
+
+        assert texts
+        assert [str(path) for path, text in texts if VERIFICATION_TIER_SENTENCE in text] == []
+
+    @pytest.mark.parametrize(
+        "needle", [VERIFICATION_TIER_SENTENCE, "get_effective_verification"], ids=["the-sentence", "the-loader-call"]
+    )
+    def test_no_file_of_the_orchestrate_plugin_holds_the_sentence_or_the_loader_call(self, needle: str) -> None:
+        texts = _texts_under(AUTHORING_REPO_ROOT / "plugin")
+
+        assert texts
+        assert [str(path) for path, text in texts if needle in text] == []
+
+    def test_rubric_item_13_follows_item_12_and_refers_to_the_two_forms_of_step_5a(self) -> None:
+        content = SPEC_TO_BACKLOG_SKILL_PATH.read_text()
+        items = _rubric_items_of_step_5b(content)
+
+        assert list(items) == list(range(1, 14))
+        assert items[13].startswith("**Verification wording** (Step 5a):")
+        assert "use the two forms of Step 5a exactly" in items[13]
+        assert "the Step 5a command printed `True` for this task's repository" in items[13]
+        assert (
+            "no Approach or Definition of Done text names a fast tier, a selector or a per-unit override" in items[13]
+        )
+
+    def test_step_7_and_the_quickstart_count_no_rubric_items(self) -> None:
+        content = SPEC_TO_BACKLOG_SKILL_PATH.read_text()
+        quickstart = (AUTHORING_REPO_ROOT / "docs" / "skills" / "spec-to-backlog.md").read_text()
+
+        assert "all 10 items" not in content
+        assert "2. Every leaf task passes the per-task rubric (every item of Step 5b scored PASS)." in content
+        assert "10-item" not in quickstart
+
+    def test_the_prose_of_the_paragraph_and_the_two_forms_names_no_runner_package_manager_or_application(self) -> None:
+        paragraph = _verification_wording_paragraph(SPEC_TO_BACKLOG_SKILL_PATH.read_text())
+
+        assert RUNNER_WORDS.findall(_prose(paragraph)) == []
+
+    def test_the_quickstart_names_step_5a_and_links_the_page_without_repeating_the_sentence(self) -> None:
+        quickstart = (AUTHORING_REPO_ROOT / "docs" / "skills" / "spec-to-backlog.md").read_text()
+
+        assert "Step 5a" in quickstart
+        assert "[docs/verification.md](../verification.md)" in quickstart
+        assert VERIFICATION_TIER_SENTENCE not in quickstart.lower()

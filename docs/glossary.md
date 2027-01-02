@@ -23,6 +23,29 @@ see the [Glossary section in docs/architecture.md](architecture.md#12-glossary).
 | `skill` | lower-case | A single conversational capability inside the marketplace plugin (e.g., `create-spec`, `spec-to-backlog`, `bootstrap-environment`, `configure-devbench`). |
 | `audit comment` | two words, lower-case | A timestamped row appended to a work-unit file's `## Comments` section. Used by classifiers, reports, and the done-gate. Format: `[YYYY-MM-DD HH:MM ZONE] [author] [TAG] message`, where ZONE is the workspace's `display_timezone` abbreviation, or `UTC` when unset. |
 
+## Verification terms
+
+These terms belong to the verification feature, not to spec section 1.2. [`docs/verification.md`](verification.md) owns
+what each one means; each row links the section that does.
+
+| Term | Meaning | Where |
+|------|---------|-------|
+| `verification` | The feature that runs each declared verification tier once per code state, set up by the `verification:` section of `devbench.yaml`. It is not the `<verification-only>` Manifest sentinel of a task that produces no commit. | [Verification](verification.md) |
+| `code state` | The staged tree and the worktree tree of the repository that holds a unit's checkout. | [Code state and key](verification.md#code-state-and-key) |
+| `key` | The SHA-256 of what a record is made for: the repository, the tier, the worktree tree, the commands that run, the key files and the `exclude` list. | [Code state and key](verification.md#code-state-and-key) |
+| `record` | The file that holds the outcome of one attempt to run a tier for one key. | [Records](verification.md#records) |
+| `marker` | The `[VERIFICATION_RUN]` line that a call appends to a unit's comments; a convenience for a reader, not evidence. | [The command and its marker](verification.md#the-command-and-its-marker) |
+| `full tier` | The tier that must be declared wherever verification is on, and of which a commit needs a passing record. | [Before every commit](verification.md#before-every-commit) |
+| `fast tier` | The optional cheaper tier for iteration; a pass of it never satisfies a commit. | [The fast tier](verification.md#the-fast-tier) |
+| `selector` | The command of the fast tier that prints, from the changed paths, which selectors to run. | [The fast tier](verification.md#the-fast-tier) |
+| `escalation` | A fast request that runs the full tier because a changed path matched `escalate_paths`. | [The fast tier](verification.md#the-fast-tier) |
+| `fallback` | A fast request that runs the full tier because the selector or the policy could not be used. | [The fast tier](verification.md#the-fast-tier) |
+| `suite wait` | The sum of the durations of a unit's own records and of the time its calls waited, counted per caller, so it can pass 100 percent of the unit's elapsed time. | [Figures and the listing](verification.md#figures-and-the-listing) |
+| `listing` | The output of `verification-runs`: one line per record and per cached answer. | [Figures and the listing](verification.md#figures-and-the-listing) |
+| `canary` | The optional full run that is forced again when the check before a commit looks at every Nth code state and that state already has a passing record. | [The canary](verification.md#the-canary) |
+| `disagreement` | A `fail` record after a `pass` record of the same key: the suite disagreed with itself. | [The canary](verification.md#the-canary) |
+| `evidence guard` | The hook that refuses agent writes to the records directory; it covers specific tools only. | [The write guard](verification.md#the-write-guard) |
+
 ---
 
 ## Usage notes

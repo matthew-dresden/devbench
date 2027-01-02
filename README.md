@@ -49,6 +49,8 @@ Going from a clean machine to a running orchestrator takes ten numbered steps. T
 
 **uv must be exactly `0.13.12`.** `pyproject.toml` pins it, and `uv run`, `uv sync` and `uv lock` refuse to run in this repository under any other version, which stops `make validate` and every other target that runs them (`uvx` and `uv self` ignore the pin). Install that version, not the latest: [Toolchain pins](docs/releasing.md#toolchain-pins) gives the installer and `uv self update` commands, and step G-20 in the same document names `brew pin uv`. In a VS Code devcontainer, pin it there too; the recipes are in the same section.
 
+**On Linux, set up the agent sandbox first:** [Agent sandbox on Linux](docs/zero-to-ready.md#agent-sandbox-on-linux).
+
 ### Where to go next
 
 Pick the doc closest to your role.
@@ -56,11 +58,12 @@ Pick the doc closest to your role.
 | You are... | Start here |
 |------------|-----------|
 | **An operator** running devbench against a backlog | [CLI Reference](#cli-reference), [FAQ](docs/faq.md), [Interactive Mode](#interactive-mode), [Troubleshooting](#troubleshooting), live dashboards in [docs/watch-activity.md](docs/watch-activity.md) and [docs/hook-activity.md](docs/hook-activity.md) |
-| **A developer** extending or modifying devbench | [docs/architecture.md](docs/architecture.md) for the end-to-end model, [docs/plugin-architecture.md](docs/plugin-architecture.md) for agents/hooks/skill, the ADRs under [docs/adr/](docs/adr/) for rationale, [open GitHub issues](https://github.com/matthew-dresden/devbench/issues) for in-queue work and technical debt, [docs/spec-operator-attention-alerts.md](docs/spec-operator-attention-alerts.md) for the attention-alerts future-work design sketch |
+| **A developer** extending or modifying devbench | [docs/architecture.md](docs/architecture.md) for the end-to-end model, [docs/plugin-architecture.md](docs/plugin-architecture.md) for agents/hooks/skill, the ADRs under [docs/adr/](docs/adr/) for rationale, [docs/testing.md](docs/testing.md) for running the tests (workers, shards, the time budget), [open GitHub issues](https://github.com/matthew-dresden/devbench/issues) for in-queue work and technical debt, [docs/spec-operator-attention-alerts.md](docs/spec-operator-attention-alerts.md) for the attention-alerts future-work design sketch |
 | **Authoring a new backlog** for devbench to execute | [docs/creating-specs-and-backlogs.md](docs/creating-specs-and-backlogs.md), [docs/backlog-contract.md](docs/backlog-contract.md), [docs/example-work-unit-template.md](docs/example-work-unit-template.md), [docs/authoring-manifests.md](docs/authoring-manifests.md) |
 | **A decision-maker** assessing fit | [docs/architecture.md §2 Capabilities](docs/architecture.md#2-capabilities), then skim the ADR list under [docs/adr/](docs/adr/) |
 | **Merging to main or cutting a release** | [docs/releasing.md](docs/releasing.md) |
 | **Secrets and secret scanning** | [docs/secret-scanning.md](docs/secret-scanning.md) |
+| **Upgrading to 0.7.0** | [docs/migration-0.7.0.md](docs/migration-0.7.0.md) |
 
 ## Table of contents
 
@@ -88,7 +91,7 @@ Orchestrator (devbench:orchestrate SKILL / interactive Claude session)
   |     |-- Optional: manifest-amender judges a `tdd_green_production_fix` or
   |     |   `doc_sync_review_fix` amendment when the executor needs to expand
   |     |   the Manifest mid-cycle
-  |-- Run repo's task runners (make test, make validate)
+  |-- Run repo's task runners (make test, make validate), or the declared verification tiers once per code state when enabled
   |-- Stage files, submit to judge review  [4 judges invoked directly, first-level (ADR-33)]
   |     |-- code-reviewer       -- SOLID, DRY, fail-fast, security, 12-factor
   |     |-- test-reviewer       -- TDD discipline, test quality, real assertions
@@ -102,6 +105,7 @@ Orchestrator (devbench:orchestrate SKILL / interactive Claude session)
   |-- Git ops: commit, push, create PR, wait for CI, merge (or pause-before-merge per #101)
   |     |-- CI failure: rc=2 -> executor retry with the failing-job log (issue #115)
   |     |-- PR-bot review feedback: rc=3 -> executor retry with structured comment payload (issue #116)
+  |     |-- Secret finding: rc=4 -> executor retry with a redacted findings file, then a second security review
   |     |-- Build/state orphan in working tree: chore commit before the task commit (inline orphan cleanup)
   |-- Update BACKLOG.md status to Done (parents auto-roll up when children complete)
   |     |-- Done-gate: mark-done verifies all 4 review judges logged REVIEW_PASS in the most recent round
@@ -126,12 +130,14 @@ First review: no history, the LLM's first feedback becomes the anchor. Subsequen
 
 ### Test execution
 
-The `test_review` judge runs the repo's own task runner:
+By default the `test_review` judge runs the repo's own task runner:
 
 1. If the target repo has a `Makefile` with a `test` target, it runs `make test`.
 2. Otherwise it falls back to bare `pytest`.
 
 This ensures the judge sees the same results the developer would, including env-var, exclusion, and flag settings from the Makefile.
+
+With `verification.enabled` on for the repo, which is off by default, the judge reads the verification record of the exact code state instead: `run-tests` serves it and starts the one shared run of the declared `full` tier only when there is none. See [docs/verification.md](docs/verification.md).
 
 ### Evidence truncation
 
@@ -156,7 +162,7 @@ Full per-command details, flags, and examples live in [docs/cli-reference.md](do
 |-------|----------|
 | **Backlog read** | `status`, `next`, `report`, `watch`, `hook-tail`, `list-proposals`, `validate-backlog`, `read-unit` |
 | **Backlog write** | `claim`, `set-status`, `mark-done`, `decline`, `start`, `promote` |
-| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `ensure-branch`, `git-ops`, `git-ops-finalize` |
+| **Orchestrator helpers** | `log`, `log-verdict`, `log-comment`, `log-tdd`, `get-diff`, `run-tests`, `run-verification`, `verification-runs`, `ensure-branch`, `git-ops`, `git-ops-finalize`, `merge-batch-pr`, `pr-reply` |
 | **Amendment workflow** | `request-amendment`, `apply-amendment`, `reject-amendment` |
 | **Proposal workflow** | `write-proposal`, `materialise-proposal`, `sweep-proposals`, `promote-proposal`, `reject-proposal`, `add-dep` |
 
@@ -183,11 +189,13 @@ make plugin-install       # !! DEFAULT: DO NOT RUN. Only required for `make star
                           # operator workflow of editing work units in a separate Claude session.
                           # If you must install (for interactive mode), plan to uninstall after.
 make start-interactive    # Launch interactive Claude session with devbench plugin (observation only)
-make validate             # Full validation: lint, format check, type check, tests + coverage, workflow lint, release tools tests
+make validate             # Full validation, its checks started together: lint, format check, type check, tests + coverage, workflow lint, release tools tests
 make lint                 # ruff + bandit + no-duplicates guard
 make format               # Auto-format with ruff
 make typecheck            # mypy type checking
-make test                 # All tests (unit + functional)
+make test                 # All tests (unit + functional), in parallel; see docs/testing.md
+make test-coverage-combine
+                          # Combine the coverage files of SHARD runs and enforce the 98% floor
 make check-title          # Validate a PR title (TITLE="feat: subject")
 make lint-workflows       # actionlint (.github/workflows) + yamllint (.github), pinned
 make release-dry-run      # Show the release python-semantic-release would make next; changes nothing
@@ -228,6 +236,7 @@ For the full annotated YAML, value-resolution precedence, and every config key, 
 - **Cost premium multipliers**: `report.data_residency_multiplier` (default 1.10) and `report.fast_mode_multiplier` (default 2.0) are applied per-call to the residency-flagged / fast-mode token subsets. Composes with cache + base-rate multipliers, applied before the per-model `report.models.<model-id>.correction_factor` (see [model-pricing.md](docs/model-pricing.md#discount--correction-factor-off-list-pricing)).
 - **Hook-tail column caps**: tune `hook_tail.agent_width`, `hook_tail.tool_width`, `hook_tail.description_max` (default 120), `hook_tail.stdout_preview_max` in `devbench.yaml`, or override via `DEVBENCH_HOOK_TAIL_*` env vars (issue #134).
 - **Slack notifications** (operator pings on work-unit done/blocked, PR opened/merged, orchestrator stop, etc.): each lifecycle event is a separate toggle under `notifications.events.*`. Webhook URL + Slack user id flow via env vars so secrets never touch the yaml. See [docs/slack-notifications.md](docs/slack-notifications.md) for the full setup walkthrough.
+- **Verification once per code state** (off by default; devbench runs each declared verification tier once per distinct code state, and judges and `git-ops` read the record instead of running the suite again): set `verification.enabled` and declare a `full` tier in `devbench.yaml`, or let the `configure-devbench` skill ask. See [docs/verification.md](docs/verification.md#migration) and the [yaml reference](docs/devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state).
 
 ## Workspace setup
 
@@ -337,7 +346,7 @@ claude --plugin-dir /path/to/devbench/plugin/devbench
 
 Setting `DEVBENCH_SAFE_PERMISSIONS=1` when invoking `make start-interactive` selects the no-flag variant above. This is the safe-mode opt-out for environments that require explicit permission prompts.
 
-**Non-interactive (equivalent to `make start`)**
+**Non-interactive (equivalent to `make start`, with the token file or `GH_TOKEN` in place)**
 
 ```bash
 DEVBENCH_WORKSPACE_ROOT=/path/to/my-backlog \
@@ -443,16 +452,16 @@ Restarting picks up where you left off: `done` units are skipped and `in-progres
 
 The judge layer uses your existing Claude Code OAuth credentials; no separate Anthropic API key is needed as long as you are logged into Claude Code (`claude` in terminal). See [docs/llm-authentication.md](docs/llm-authentication.md) for details. Alternatively set `DEVBENCH_USE_BEDROCK=1` to route LLM calls through AWS Bedrock.
 
-### GitHub pre-configured token
+### GitHub token
 
-If `GH_TOKEN` is already set, the start scripts skip the `gh auth` flow:
+`make start` needs a GitHub token in the token file or `GH_TOKEN`, unless `git_ops.local_only` is set. [docs/cli-reference.md#github-token](docs/cli-reference.md#github-token) has the scopes, the lookup order, the file format and what happens without one.
 
 ```bash
 export GH_TOKEN="ghp_your_token_here"
-make start-interactive
+make start
 ```
 
-Both start modes authenticate with GitHub (or skip when `GH_TOKEN` is set), grant required scopes (repo, workflow, read:org, admin:repo_hook, security_events), and launch the orchestrator.
+`make start-interactive` launches Claude Code directly and starts no broker: the devbench commands its agents run read the token from the same two sources when they first need a remote operation.
 
 ## Troubleshooting
 
@@ -479,6 +488,8 @@ unset GH_TOKEN
 gh auth refresh -h github.com -s repo -s workflow -s read:org -s admin:repo_hook -s security_events
 export GH_TOKEN="$(gh auth token)"
 ```
+
+devbench reads the token file before `GH_TOKEN`, so a stale token in that file wins over the refreshed variable: update or remove the token file as well. [docs/cli-reference.md#github-token](docs/cli-reference.md#github-token) says where the file is and what it holds.
 
 ### Want to re-process a completed unit
 

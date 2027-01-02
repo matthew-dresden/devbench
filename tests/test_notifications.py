@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import json
 import urllib.parse
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -573,31 +576,32 @@ class TestSendTestNotification:
 class TestNotificationsConfigParser:
     """Pin the schema -> dataclass mapping + value-level fail-fast checks."""
 
-    def _load(self, yaml_text: str) -> Any:
+    def _load(self, tmp_path: Path, yaml_text: str) -> Any:
         import textwrap
-        from pathlib import Path
 
         from devbench.config_loader import load_runtime_config
 
-        tmp = Path("/tmp") / "notif-test.yaml"
-        tmp.write_text(textwrap.dedent(yaml_text), encoding="utf-8")
-        return load_runtime_config(tmp, {})
+        config_file = tmp_path / "notif-test.yaml"
+        config_file.write_text(textwrap.dedent(yaml_text), encoding="utf-8")
+        return load_runtime_config(config_file, {})
 
-    def test_absent_block_yields_defaults(self) -> None:
+    def test_absent_block_yields_defaults(self, tmp_path: Path) -> None:
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
-            """
+            """,
         )
         assert rt.notifications.enabled is False
         assert rt.notifications.slack.enabled is False
         assert rt.notifications.slack.webhook_url is None
         assert rt.notifications.events.work_unit_done is False
 
-    def test_full_block_parses_every_field(self) -> None:
+    def test_full_block_parses_every_field(self, tmp_path: Path) -> None:
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -610,7 +614,7 @@ class TestNotificationsConfigParser:
               slack:
                 enabled: true
                 webhook_url: "https://hooks.slack.com/services/T/B/X"
-            """
+            """,
         )
         n = rt.notifications
         assert n.enabled is True
@@ -620,18 +624,19 @@ class TestNotificationsConfigParser:
         assert n.events.work_unit_done is True
         assert n.events.work_unit_blocked_operator is False  # default
 
-    def test_per_class_blocked_event_toggles_default_false_and_parse(self) -> None:
+    def test_per_class_blocked_event_toggles_default_false_and_parse(self, tmp_path: Path) -> None:
         """The 6 new per-class blocked-event toggles (#209) default to false and
         accept independent boolean settings from yaml."""
         # Defaults when absent.
         rt_default = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
             notifications:
               enabled: true
-            """
+            """,
         )
         assert rt_default.notifications.events.work_unit_blocked_runtime_degradation is False
         assert rt_default.notifications.events.work_unit_blocked_held is False
@@ -642,6 +647,7 @@ class TestNotificationsConfigParser:
 
         # Explicit yaml values flip each independently.
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -655,7 +661,7 @@ class TestNotificationsConfigParser:
                 work_unit_blocked_auto_clearing: true
                 work_unit_blocked_awaiting_dependency: true
                 work_unit_blocked_amendment_recovery: true
-            """
+            """,
         )
         assert rt.notifications.events.work_unit_blocked_runtime_degradation is True
         assert rt.notifications.events.work_unit_blocked_held is True
@@ -664,25 +670,27 @@ class TestNotificationsConfigParser:
         assert rt.notifications.events.work_unit_blocked_awaiting_dependency is True
         assert rt.notifications.events.work_unit_blocked_amendment_recovery is True
 
-    def test_ci_pass_event_toggle_default_false_and_parse(self) -> None:
+    def test_ci_pass_event_toggle_default_false_and_parse(self, tmp_path: Path) -> None:
         """Issue #219 Bundle C: the new ``ci_pass`` event toggle defaults
         to False and accepts a boolean override from yaml.  Defaulting
         false on upgrade keeps existing workspaces silent until they opt
         in."""
         # Default false when absent from yaml.
         rt_default = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
                 default_branch: main
             notifications:
               enabled: true
-            """
+            """,
         )
         assert rt_default.notifications.events.ci_pass is False
 
         # Explicit override flips it.
         rt = self._load(
+            tmp_path,
             """\
             repos:
               org/repo:
@@ -691,13 +699,14 @@ class TestNotificationsConfigParser:
               enabled: true
               events:
                 ci_pass: true
-            """
+            """,
         )
         assert rt.notifications.events.ci_pass is True
 
-    def test_non_https_webhook_url_rejected(self) -> None:
+    def test_non_https_webhook_url_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="must start with 'https://'"):
             self._load(
+                tmp_path,
                 """\
                 repos:
                   org/repo:
@@ -706,7 +715,7 @@ class TestNotificationsConfigParser:
                   enabled: true
                   slack:
                     webhook_url: "http://hooks.slack.com/services/T/B/X"
-                """
+                """,
             )
 
 
@@ -1255,3 +1264,236 @@ class TestQuotaEventsHaveSamples:
         ):
             notifications.send_test_notification("quota_resumed")
         posted.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# _dispatch is the gate plus _post_to_endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestDispatchIsTheGatePlusPostToEndpoints:
+    """The split keeps ``_dispatch`` as it was: the per-event gate, then everything the endpoints need."""
+
+    def test_the_endpoint_step_runs_once_and_only_after_the_gate_opens(self) -> None:
+        cfg = _make_config(enabled=True, events={"work_unit_done": True})
+        with (
+            patch.object(notifications, "_load_notifications_config", return_value=cfg),
+            patch.object(notifications, "_post_to_endpoints") as endpoints,
+        ):
+            notifications.notify_work_unit_done("E0-F1-S1-T1", "Sample")
+
+        endpoints.assert_called_once()
+        assert endpoints.call_args.args[0] == "work_unit_done"
+        assert "E0-F1-S1-T1" in endpoints.call_args.args[1]
+
+    def test_a_closed_gate_never_reaches_the_endpoint_step(self) -> None:
+        cfg = _make_config(enabled=True, events={"work_unit_done": False})
+        with (
+            patch.object(notifications, "_load_notifications_config", return_value=cfg),
+            patch.object(notifications, "_post_to_endpoints") as endpoints,
+        ):
+            notifications.notify_work_unit_done("E0-F1-S1-T1", "Sample")
+
+        endpoints.assert_not_called()
+
+    def test_the_outer_guard_still_names_the_event_when_the_dispatch_fails(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cfg = _make_config(enabled=True, events={"work_unit_done": True})
+        with (
+            patch.object(notifications, "_load_notifications_config", return_value=cfg),
+            patch.object(notifications, "_build_slack_payload", side_effect=RuntimeError("payload bug")),
+            patch("devbench.notifications.post_webhook") as posted,
+        ):
+            notifications.notify_work_unit_done("E0-F1-S1-T1", "Sample")
+
+        posted.assert_not_called()
+        assert "[WARN] notifications: dispatch failed for 'work_unit_done': RuntimeError('payload bug')" in (
+            capsys.readouterr().err
+        )
+
+
+# ---------------------------------------------------------------------------
+# notify_durability_degraded: the gate, the throttle, never raising
+# ---------------------------------------------------------------------------
+
+THROTTLE_WINDOW = 1800
+FIRST_CALL_AT = 1_000_000.0
+
+
+@dataclass
+class DurabilityHarness:
+    """A workspace root under ``tmp_path``, a configured Slack endpoint and a recording ``post_webhook``."""
+
+    root: Path
+    post: MagicMock
+
+    def send(self, at: float, *, unit: str = "U-1", event: str = "branch-push-failed", detail: str = "boom") -> None:
+        notifications.notify_durability_degraded(unit, event, detail, now=lambda: at)
+
+    def marker(self, event: str = "branch-push-failed") -> Path:
+        return self.root / ".devbench" / "notify-throttle" / event
+
+
+@pytest.fixture
+def durability(tmp_path: Path) -> Iterator[DurabilityHarness]:
+    """A configured Slack endpoint with every per-event toggle left at its default (false)."""
+    with (
+        patch.object(notifications, "_load_notifications_config", return_value=_make_config(enabled=True)),
+        patch("devbench.notifications.post_webhook") as post,
+        patch("devbench.config.WORKSPACE_ROOT", tmp_path),
+    ):
+        yield DurabilityHarness(root=tmp_path, post=post)
+
+
+def _warnings(capsys: pytest.CaptureFixture[str]) -> list[str]:
+    return [line for line in capsys.readouterr().err.splitlines() if line.startswith("[WARN]")]
+
+
+class TestDurabilityWarningIsSentWithoutAnEventToggle:
+    def test_one_post_with_the_unit_event_and_reason_and_a_marker_holding_the_time(
+        self, durability: DurabilityHarness
+    ) -> None:
+        durability.send(FIRST_CALL_AT, detail="To x ! [rejected] b -> b (fetch first)")
+
+        durability.post.assert_called_once()
+        url, payload, timeout = durability.post.call_args.args
+        assert url == "https://hooks.slack.com/services/T/B/X"
+        assert timeout == 10.0
+        assert payload["text"] == "<!here> :warning: Durability warning (branch-push-failed): U-1"
+        fields = [field["text"] for field in payload["blocks"][1]["fields"]]
+        assert fields == [
+            f"*Backlog*\n{durability.root.name}",
+            "*Task*\n`U-1`",
+            "*Event*\n`branch-push-failed`",
+            "*Detail*\nTo x ! [rejected] b -> b (fetch first)",
+        ]
+        assert [block["type"] for block in payload["blocks"]] == ["section", "section"]
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT
+
+    def test_the_reason_is_passed_through_as_given(self, durability: DurabilityHarness) -> None:
+        durability.send(FIRST_CALL_AT, detail="caf\u00e9 `x` *y* <z> | w")
+
+        payload = durability.post.call_args.args[1]
+        assert payload["blocks"][1]["fields"][3]["text"] == "*Detail*\ncaf\u00e9 `x` *y* <z> | w"
+
+
+class TestDurabilityWarningDoesNothingWhenNotificationsAreNotConfigured:
+    @pytest.mark.parametrize(
+        "cfg",
+        [
+            pytest.param(None, id="no-notifications-block"),
+            pytest.param(_make_config(enabled=False), id="master-switch-off"),
+            pytest.param(_make_config(slack_enabled=False), id="slack-disabled"),
+            pytest.param(_make_config(slack_url=None), id="slack-enabled-without-a-webhook"),
+        ],
+    )
+    def test_nothing_is_posted_written_or_created(self, durability: DurabilityHarness, cfg: Any) -> None:
+        with patch.object(notifications, "_load_notifications_config", return_value=cfg):
+            durability.send(FIRST_CALL_AT)
+
+        durability.post.assert_not_called()
+        assert not (durability.root / ".devbench").exists()
+
+
+class TestDurabilityThrottle:
+    def test_a_second_call_inside_the_window_posts_nothing_and_leaves_the_marker(
+        self, durability: DurabilityHarness
+    ) -> None:
+        durability.send(FIRST_CALL_AT)
+        durability.send(FIRST_CALL_AT + THROTTLE_WINDOW - 1)
+
+        durability.post.assert_called_once()
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT
+
+    def test_a_call_at_the_edge_of_the_window_posts_and_rewrites_the_marker(
+        self, durability: DurabilityHarness
+    ) -> None:
+        durability.send(FIRST_CALL_AT)
+        durability.send(FIRST_CALL_AT + THROTTLE_WINDOW)
+
+        assert durability.post.call_count == 2
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT + THROTTLE_WINDOW
+
+    def test_a_clock_that_moved_back_posts(self, durability: DurabilityHarness) -> None:
+        durability.send(FIRST_CALL_AT)
+        durability.send(FIRST_CALL_AT - 5)
+
+        assert durability.post.call_count == 2
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT - 5
+
+    def test_a_marker_that_is_not_a_number_posts_and_is_rewritten(self, durability: DurabilityHarness) -> None:
+        durability.marker().parent.mkdir(parents=True)
+        durability.marker().write_text("not a time", encoding="utf-8")
+
+        durability.send(FIRST_CALL_AT)
+
+        durability.post.assert_called_once()
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT
+
+    def test_a_marker_that_cannot_be_read_posts(self, durability: DurabilityHarness) -> None:
+        durability.marker().mkdir(parents=True)
+
+        durability.send(FIRST_CALL_AT)
+
+        durability.post.assert_called_once()
+
+    def test_each_event_has_its_own_marker(self, durability: DurabilityHarness) -> None:
+        durability.send(FIRST_CALL_AT)
+        durability.send(FIRST_CALL_AT + 1, event="checkpoint-mirror-failed")
+
+        assert durability.post.call_count == 2
+        assert durability.marker("checkpoint-mirror-failed").is_file()
+        assert durability.marker().is_file()
+
+    def test_the_throttle_is_per_event_and_not_per_unit(self, durability: DurabilityHarness) -> None:
+        durability.send(FIRST_CALL_AT, unit="U-1")
+        durability.send(FIRST_CALL_AT + 1, unit="U-2")
+
+        durability.post.assert_called_once()
+
+
+class TestDurabilityWarningNeverRaises:
+    def test_a_failing_post_leaves_the_marker_written_and_prints_one_warning(
+        self, durability: DurabilityHarness, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        durability.post.side_effect = RuntimeError("network down")
+
+        durability.send(FIRST_CALL_AT)
+
+        assert len(_warnings(capsys)) == 1
+        assert float(durability.marker().read_text(encoding="utf-8")) == FIRST_CALL_AT
+
+    def test_a_marker_that_cannot_be_written_prints_one_warning(
+        self, durability: DurabilityHarness, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state = durability.root / ".devbench"
+        state.mkdir()
+        (state / "notify-throttle").write_text("a file where the directory belongs", encoding="utf-8")
+
+        durability.send(FIRST_CALL_AT)
+
+        durability.post.assert_called_once()
+        assert len(_warnings(capsys)) == 1
+
+    def test_a_failing_config_read_prints_one_warning_and_writes_no_marker(
+        self, durability: DurabilityHarness, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with patch.object(notifications, "_load_notifications_config", side_effect=RuntimeError("unreadable")):
+            durability.send(FIRST_CALL_AT)
+
+        durability.post.assert_not_called()
+        assert len(_warnings(capsys)) == 1
+        assert not (durability.root / ".devbench").exists()
+
+
+class TestDurabilityEventNameIsValidated:
+    @pytest.mark.parametrize("event", ["../x", "A", "a b", "x\n", "", "1x", "a/b"])
+    def test_a_name_that_could_leave_the_marker_directory_is_a_value_error_before_anything_happens(
+        self, durability: DurabilityHarness, event: str
+    ) -> None:
+        with pytest.raises(ValueError, match="event"):
+            durability.send(FIRST_CALL_AT, event=event)
+
+        durability.post.assert_not_called()
+        assert not (durability.root / ".devbench").exists()

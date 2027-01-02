@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Work unit content + repo path as JSON: read-unit [--strip-comments] <id>
+
+--- stderr ---
+

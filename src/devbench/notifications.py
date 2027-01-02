@@ -37,6 +37,9 @@ Each ``notify_*`` function follows the same pattern:
    ``webhook_url`` is non-null, build the appropriate payload and POST.
 4. Catch and log every exception so dispatch is best-effort.
 
+The one exception to step 2 is :func:`notify_durability_degraded`, which has no
+per-event toggle and is throttled instead.
+
 Sensitive data: webhook URLs are credentials.  This module masks all
 but the last 8 characters of any URL it logs.
 """
@@ -45,12 +48,20 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from devbench.constants import (
+    DURABILITY_EVENT_PATTERN,
+    DURABILITY_NOTIFY_THROTTLE_SECONDS,
+    DURABILITY_THROTTLE_DIR_NAME,
+    WORKSPACE_STATE_DIR_NAME,
+)
 from devbench.utils.io import atomic_write_text
 
 # ---------------------------------------------------------------------------
@@ -556,18 +567,19 @@ def _http_post(
 # ---------------------------------------------------------------------------
 
 
-def _dispatch(
+def _post_to_endpoints(
     event_kind: str,
     slack_summary: str,
     slack_fields: list[tuple[str, str]],
     slack_context: str | None,
     mention: str = MENTION_LEVEL_HERE,
-) -> None:
-    """POST the payload to every enabled endpoint; never raise.
+) -> bool:
+    """POST the payload to every enabled endpoint; never raise.  Return whether an endpoint was tried.
 
     Walks the per-endpoint sub-blocks under ``notifications:`` and
     fires a transport-appropriate POST for each one whose
-    ``enabled: true`` AND ``webhook_url`` is non-null.  Today the only
+    ``enabled: true`` AND ``webhook_url`` is non-null, provided the master
+    ``notifications.enabled`` switch is on.  Today the only
     endpoint is Slack; future endpoints (Discord, Teams, generic raw
     JSON) plug in as additional branches without touching event
     callers.
@@ -577,9 +589,13 @@ def _dispatch(
     cannot crash the orchestrator.  Inner per-endpoint try / except
     keeps one endpoint's failure from blocking the others.
 
+    The caller decides whether the event may be sent at all:
+    :func:`_dispatch` asks the per-event toggle, and
+    :func:`notify_durability_degraded` asks none.
+
     Args:
-        event_kind: One of the ``EVENT_*`` tokens; gates dispatch via
-            :func:`is_event_enabled`.
+        event_kind: The event the payload is for; named in the warning a
+            failed dispatch prints.
         slack_summary: Headline passed through to
             :func:`_build_slack_payload`.
         slack_fields: Structured fields passed through to
@@ -590,30 +606,52 @@ def _dispatch(
             to ``MENTION_LEVEL_HERE`` so every existing caller stays
             byte-identical; only :func:`notify_orchestrator_stop` (db-271)
             computes and passes a non-default level.
+
+    Returns:
+        ``True`` when an endpoint was tried (a failed POST still counts), ``False`` when notifications are not
+        configured or the dispatch itself failed.
     """
-    if not is_event_enabled(event_kind):
-        return
     try:
         cfg = _load_notifications_config()
-        if cfg is None:
-            return
+        if cfg is None or not cfg.enabled:
+            return False
         timeout = cfg.timeout_seconds
         slack_url = cfg.slack.webhook_url if (cfg.slack is not None and cfg.slack.enabled) else None
-
-        if slack_url:
-            slack_payload = _build_slack_payload(slack_summary, slack_fields, slack_context, mention=mention)
-            try:
-                post_webhook(slack_url, slack_payload, timeout)
-            except Exception as exc:
-                print(
-                    f"[WARN] notifications: slack POST to {_mask_url(slack_url)} failed: {exc!r}",
-                    file=sys.stderr,
-                )
+        if not slack_url:
+            return False
+        slack_payload = _build_slack_payload(slack_summary, slack_fields, slack_context, mention=mention)
+        try:
+            post_webhook(slack_url, slack_payload, timeout)
+        except Exception as exc:
+            print(
+                f"[WARN] notifications: slack POST to {_mask_url(slack_url)} failed: {exc!r}",
+                file=sys.stderr,
+            )
+        return True
     except Exception as exc:
         print(
             f"[WARN] notifications: dispatch failed for {event_kind!r}: {exc!r}",
             file=sys.stderr,
         )
+        return False
+
+
+def _dispatch(
+    event_kind: str,
+    slack_summary: str,
+    slack_fields: list[tuple[str, str]],
+    slack_context: str | None,
+    mention: str = MENTION_LEVEL_HERE,
+) -> None:
+    """POST the payload to every enabled endpoint when *event_kind* is enabled; never raise.
+
+    The gate is the per-event toggle, asked through :func:`is_event_enabled`;
+    everything after it is :func:`_post_to_endpoints`, which documents the
+    arguments.
+    """
+    if not is_event_enabled(event_kind):
+        return
+    _post_to_endpoints(event_kind, slack_summary, slack_fields, slack_context, mention)
 
 
 # ---------------------------------------------------------------------------
@@ -1070,6 +1108,96 @@ def notify_quota_resumed(waited_seconds: int) -> None:
             ("Waited", f"{waited_seconds}s"),
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# Durability warnings (work that is safe locally but not yet on the remote)
+# ---------------------------------------------------------------------------
+
+
+def _durability_marker(event: str) -> Path:
+    """Return the throttle marker file of *event* under the workspace state directory."""
+    from devbench.config import WORKSPACE_ROOT
+
+    return WORKSPACE_ROOT / WORKSPACE_STATE_DIR_NAME / DURABILITY_THROTTLE_DIR_NAME / event
+
+
+def _durability_throttled(marker: Path, current: float) -> bool:
+    """Return whether *marker* records a send less than the throttle window before *current*.
+
+    A marker that is missing, unreadable or not a number never throttles, and
+    neither does a clock that moved back past the recorded time: a repeated
+    warning is better than a silent one.
+    """
+    try:
+        last = float(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return 0 <= current - last < DURABILITY_NOTIFY_THROTTLE_SECONDS
+
+
+def notify_durability_degraded(
+    unit_id: str,
+    event: str,
+    detail: str,
+    *,
+    now: Callable[[], float] = time.time,
+) -> None:
+    """Warn the operator that work is safe locally but not yet on the remote; never raise on delivery.
+
+    The warning is sent whenever notifications are configured: the master
+    ``notifications.enabled`` switch is on and a Slack endpoint is enabled
+    with a webhook URL.  No per-event toggle in ``notifications.events``
+    gates it, because a warning about unpushed work must not be one more
+    setting an operator can leave off.  It does nothing when notifications are
+    not configured.
+
+    The warning is throttled per *event*, not per unit, so a push that fails
+    for every work unit of a run sends one message per
+    ``DURABILITY_NOTIFY_THROTTLE_SECONDS`` and not one per unit.  The time
+    of the last send is kept in a marker file named after the event, in
+    ``<workspace>/.devbench/notify-throttle/``; the marker is written after an
+    endpoint was tried, whether or not the post arrived, so a webhook that is
+    down cannot turn every failed push into a request.  When notifications
+    are not configured nothing is tried and no marker is written.  The window
+    and the marker directory are constants; the later durability events reuse
+    this function with their own event names.
+
+    Args:
+        unit_id: The work unit the warning is about.
+        event: The event kind, a name matching ``DURABILITY_EVENT_PATTERN``
+            (for example ``DURABILITY_EVENT_BRANCH_PUSH_FAILED``).  It is the
+            marker file name, so a name that could leave the marker directory
+            is refused.
+        detail: The reason, shown as the ``Detail`` field of the message.
+        now: The clock, in seconds; a parameter so tests need not wait.
+
+    Raises:
+        ValueError: When *event* does not match ``DURABILITY_EVENT_PATTERN``.
+            Nothing else is raised; delivery and marker failures print one
+            ``[WARN]`` line and return.
+    """
+    if re.fullmatch(DURABILITY_EVENT_PATTERN, event) is None:
+        raise ValueError(f"invalid durability event name {event!r}; expected a match of {DURABILITY_EVENT_PATTERN!r}")
+    try:
+        marker = _durability_marker(event)
+        current = now()
+        if _durability_throttled(marker, current):
+            return
+        tried = _post_to_endpoints(
+            event,
+            slack_summary=f":warning: Durability warning ({event}): {unit_id}",
+            slack_fields=[("Task", f"`{unit_id}`"), ("Event", f"`{event}`"), ("Detail", detail)],
+            slack_context=None,
+        )
+        if tried:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(marker, str(current))
+    except Exception as exc:
+        print(
+            f"[WARN] notifications: durability warning {event!r} failed; continuing: {exc!r}",
+            file=sys.stderr,
+        )
 
 
 # ---------------------------------------------------------------------------

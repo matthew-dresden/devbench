@@ -37,11 +37,18 @@ Commands::
 
 Plugin agent bridge commands (used by devbench plugin agents)::
 
-    read-unit <id>                          Return work unit content and repo path as JSON
+    read-unit [--strip-comments] <id>       Return work unit content and repo path as JSON; with verification
+                                             enabled, a last key reports the record of the code state, and a plain
+                                             read with a fast tier declared adds three sentences of guidance
     get-diff <id>                           Return combined git diff for the work unit's repo
     check-manifest-scope <id>               Print out-of-Manifest staged paths; exit non-zero
                                              on mismatch (read-only, no LLM judgement)
-    run-tests <id>                          Run test suite for the work unit's repo
+    run-tests <id> [--tier T] [--no-cache]  Test evidence for the work unit's repo: the record of its code state
+                                             when verification is enabled, else the repo's test suite
+    run-verification <id> --tier T [--no-cache]
+                                            Run a verification tier once per code state; print its record. A request
+                                             for the fast tier may run the full tier instead
+    verification-runs [--repo R] [--unit U] List every verification record and every cached answer, one per line
     tdd-gate <id>                           Run the machine-observed RED gate for a gated task;
                                              on a genuine RED, records the orchestrator-only
                                              RED_OBSERVED entry (FR-4.2, exits 1 on any rejection)
@@ -76,16 +83,21 @@ import io
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import time
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, cast
 
 # Resolved once at import time so each watch tick doesn't re-PATH-search.
 # Used by `cmd_report --watch` to clear both the viewport AND the scrollback
@@ -110,6 +122,7 @@ def _pre_parse_config(argv: list[str]) -> None:
 
 _pre_parse_config(sys.argv)
 
+from devbench import agent_sandbox, docker_probe, docker_proxy, push_broker, sandbox_canary, secret_scan
 from devbench.backlog.amendment import (
     REVIEW_FAILURES_DIR_NAME,
     AmendmentError,
@@ -195,12 +208,15 @@ from devbench.config import (
     BACKLOG_INDEX,
     BACKLOG_ROOT,
     BLOCKED_RECOVERY_WINDOW_SECONDS,
+    CLAUDE_MODEL,
     MAX_CASCADE_DEPTH,
     MAX_TRANSPORT_RESTARTS,
     ORCHESTRATE_EFFORT,
+    ORCHESTRATE_INHERIT_USER_SETTINGS,
     ORCHESTRATE_MAX_THINKING_TOKENS,
     REPO_LOCAL_PATHS,
     RUNTIME_CONFIG,
+    TEST_TIMEOUT,
     TRANSPORT_RESTART_BACKOFF_BASE_SECONDS,
     TRANSPORT_RESTART_BACKOFF_MAX_SECONDS,
     UPDATE_SUBMODULE,
@@ -215,26 +231,59 @@ from devbench.config import (
 from devbench.config_loader import (
     QuotaHandlingConfig,
     RepoConfig,
+    RuntimeConfig,
     format_branch_name,
     format_single_branch_name,
     get_configured_default_branch,
     get_effective_branch_prefix,
+    get_effective_verification,
+    get_repo_local_path,
 )
 from devbench.constants import (
+    AGENT_CLAUDE_TMPDIR_ENV_VAR,
+    AGENT_CREDENTIAL_ENV_PREFIXES,
+    AGENT_CREDENTIAL_ENV_VARS,
+    AGENT_DOCKER_CONFIG_DIR_NAME,
+    AGENT_DOCKER_ENV_CLEARED,
+    AGENT_SANDBOX_LOG_FORMAT,
+    AGENT_SANDBOX_REFUSED_LOG_FORMAT,
+    AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE,
+    AGENT_TMP_DIR_NAME,
+    AGENT_TMPDIR_ENV_VAR,
     AGENT_WRITABLE_TDD_PHASES,
     ALL_REQUIRED_JUDGE_NAMES,
     BACKLOG_LOCAL_PATH_RE,
     BACKLOG_REPO_RE,
     BACKLOG_STATUS_RE,
+    BRANCH_PUSHED_TAG,
+    BROKER_REDACTION_MARKER,
+    BROKER_SOCKET_ENV_VAR,
+    CHECKPOINT_FINDINGS_SOURCE,
+    CHECKPOINT_MIRROR_FAILED_TAG,
+    CHECKPOINT_MIRROR_REFUSED_TAG,
+    CHECKPOINT_MIRRORED_TAG,
+    CHECKPOINT_REMOTE_DELETE_FAILED_TAG,
+    CHECKPOINT_REMOTE_DELETED_TAG,
     COMMENT_AGENT_TEMPLATE,
     COMMENT_ENTRY_TEMPLATE,
     COMMENTS_SECTION_HEADER,
+    DEFAULT_GH_API_TIMEOUT,
     DEFAULT_LOG_FILENAME,
     DEFAULT_LOG_SUBDIR,
     DEFAULT_MAX_PREMATURE_TURN_END_RESTARTS,
     DEFAULT_MAX_QUOTA_RESUMES,
     DEFAULT_PLUGIN_SUBPATH,
     DISPLAY_STATUS_VALUES,
+    DOCKER_CONFIG_ENV_VAR,
+    DOCKER_DAEMON_SOCKETS_DARWIN,
+    DOCKER_DAEMON_SOCKETS_LINUX,
+    DOCKER_HOST_ENV_VAR,
+    DOCKER_HOST_URL_TEMPLATE,
+    DOCKER_PROXY_START_FAILED_LOG_FORMAT,
+    DOCKER_PROXY_START_FAILED_TEMPLATE,
+    DURABILITY_EVENT_BRANCH_PUSH_FAILED,
+    DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED,
+    DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED,
     EM_DASH,
     EXPECTED_OUTPUT_NONE,
     FAILURE_DIGEST_MAX_LENGTH,
@@ -242,7 +291,11 @@ from devbench.constants import (
     FAILURE_DIGEST_RE,
     FINALIZE_COMMIT_TEMPLATE,
     FINALIZE_PR_TITLE_TEMPLATE,
+    GIT_FAILURE_REASON_MARKER_PATTERN,
+    GIT_TERMINAL_PROMPT_ENV_VAR,
+    GIT_TIMEOUT_REASON_PATTERN,
     KNOWN_JUDGE_NAMES,
+    OPERATOR_GITLEAKS_RULES_SUBPATH,
     OPERATOR_INPUT_REQUIRED_TAG,
     ORCHESTRATOR_AUTO_RESTART_AUDIT_PREFIX,
     ORCHESTRATOR_BLOCK_QUARANTINE_AUDIT_PREFIX,
@@ -251,6 +304,8 @@ from devbench.constants import (
     ORCHESTRATOR_QUOTA_RESUMES_EXHAUSTED_AUDIT_PREFIX,
     ORCHESTRATOR_RESTART_EXIT_CODE,
     ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG,
+    PUSH_AFTER_COMMIT_FAILED_TAG,
+    RAW_RESPONSE_PREVIEW_CHARS,
     RECOVERY_PROBE_REQUEST_SIZE_TOKENS,
     RECOVERY_PROBE_TIMEOUT_SECONDS,
     RED_OBSERVED_FIELD_EXIT_CODE,
@@ -261,6 +316,25 @@ from devbench.constants import (
     RED_OBSERVED_RECORD_MISSING_FIELD_TEMPLATE,
     RED_OBSERVED_RECORD_WHITESPACE_TEST_NODE_ID_TEMPLATE,
     RED_OBSERVED_RECORD_ZERO_EXIT_CODE_MESSAGE,
+    REMOTE_REF_ABSENT_MARKER,
+    SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT,
+    SANDBOX_CANARY_LIST_SEPARATOR,
+    SANDBOX_CANARY_PASSED_LOG_FORMAT,
+    SANDBOX_CANARY_REACHABLE_LOG_FORMAT,
+    SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE,
+    SANDBOX_RUNTIME_VERSION,
+    SCAN_BLOCKED_TAG,
+    SCAN_FAIL_TAG,
+    SCAN_FALSE_POSITIVE_TAG,
+    SCAN_FINDINGS_DIR_NAME,
+    SCAN_FIX_FORBIDDEN_TAG,
+    SCAN_FIX_MAX_ATTEMPTS,
+    SCAN_HISTORY_REWRITE_FAILED_TAG,
+    SCAN_HISTORY_REWRITTEN_TAG,
+    SCAN_PENDING_TAG,
+    SECRET_FALSE_POSITIVE_SUSPECTED_TAG,
+    SECRET_FINDING_RESOLVED_BY_TAGS,
+    SECRET_SCAN_RETRY_EXIT_CODE,
     SESSION_DEFAULT_NAME,
     SESSION_DRAIN_SIGNAL_FILENAME,
     SESSION_PID_FILENAME,
@@ -279,15 +353,62 @@ from devbench.constants import (
     TDD_PHASE_GREEN_GREEN_OBSERVED,
     TDD_PHASE_ORCHESTRATOR_ONLY_MESSAGE_TEMPLATE,
     TDD_PHASE_RED_OBSERVED,
+    TERMINAL_STATUSES,
     VALID_TDD_PHASES,
+    VERIFICATION_ABORT_STATE_CHANGED,
+    VERIFICATION_AUDIT_CLAUSE,
+    VERIFICATION_DRIFT_HINT,
+    VERIFICATION_ERROR_CODE_STATE,
+    VERIFICATION_EXIT_ABORTED,
+    VERIFICATION_EXIT_FAIL,
+    VERIFICATION_EXIT_PASS,
+    VERIFICATION_EXIT_RUNNING,
+    VERIFICATION_EXIT_USAGE,
+    VERIFICATION_GUIDANCE_FAST_TEMPLATE,
+    VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+    VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+    VERIFICATION_KEY_DISPLAY_LENGTH,
+    VERIFICATION_LISTING_USAGE,
+    VERIFICATION_LOG_TAIL_HEADER,
+    VERIFICATION_LOG_TAIL_LINES,
+    VERIFICATION_MARKER_TAG,
+    VERIFICATION_NOT_ENABLED_ANYWHERE,
+    VERIFICATION_NOT_ENABLED_TEMPLATE,
+    VERIFICATION_RECORDS_DIR_NAME,
+    VERIFICATION_REFETCH_HINT_TEMPLATE,
+    VERIFICATION_REFUSAL_ABORTED,
+    VERIFICATION_REFUSAL_FAILED,
+    VERIFICATION_REFUSAL_PHRASES,
+    VERIFICATION_REFUSAL_RUNNING,
+    VERIFICATION_REFUSAL_UNSTAGED,
+    VERIFICATION_REFUSED_TAG,
+    VERIFICATION_RESULT_ABORTED,
+    VERIFICATION_RESULT_FAIL,
+    VERIFICATION_RESULT_PASS,
+    VERIFICATION_RUNNING_HINT,
+    VERIFICATION_STATUS_RUNNING,
+    VERIFICATION_TIER_FAST,
+    VERIFICATION_TIER_FULL,
+    VERIFICATION_TIERS,
+    VERIFICATION_UNIT_ID_PLACEHOLDER,
+    VERIFICATION_UNREADABLE_WARNING_TEMPLATE,
+    VERIFICATION_UNSTAGED_HINT,
+    VERIFICATION_WARNING_UNAVAILABLE_LOG,
 )
 from devbench.drain import DrainState, _current_user, cancel_drain, consume_drain, read_drain_state, request_drain
 from devbench.git_orphans import OrphanReport
-from devbench.git_quarantine import UNATTRIBUTED_OWNER, QuarantineRecord, RestoreRecord
+from devbench.git_quarantine import (
+    CHECKPOINT_REF_PREFIX,
+    CHECKPOINT_UNIT_ID_RE,
+    UNATTRIBUTED_OWNER,
+    QuarantineRecord,
+    RestoreRecord,
+    group_paths_by_owner,
+)
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import EffortLevel
-from devbench.github.git_ops import GitOpsService
+from devbench.github.git_ops import GitOpsService, SecretHistoryRewriteError
 from devbench.log_setup import setup_logging
 from devbench.plugin_shadow import (
     materialise_shadow_plugin,
@@ -325,6 +446,22 @@ from devbench.scope import (
 from devbench.session import ClaimRaceError, Session, SessionRegistry, detect_scope_overlap, flock_backlog
 from devbench.utils.io import atomic_write_text
 from devbench.utils.process import run_command
+from devbench.verification.commit_check import VerificationRefusal
+from devbench.verification.lookup import look_up, unavailable
+from devbench.verification.request import FastResolution, build_request, resolve_fast_request
+from devbench.verification.runner import raise_on_termination
+from devbench.verification.service import VerificationOutcome, VerificationRequest, ensure_record
+from devbench.verification.state import CodeStateError
+from devbench.verification.stats import (
+    budget_warning,
+    elapsed_seconds,
+    enabled_repos,
+    listing_lines,
+    read_store,
+    read_unit_markers,
+    unit_figures,
+)
+from devbench.verification.store import RecordStore, VerificationStoreError
 
 __all__ = ["_format_duration", "green_green_observed_satisfied", "red_gate_satisfied"]
 
@@ -990,6 +1127,25 @@ def _latest_audit_in_progress_ts(task_id: str) -> datetime | None:
     return latest
 
 
+def _first_audit_in_progress_ts(content: str, task_id: str) -> datetime | None:
+    """Return the earliest in-progress audit-comment timestamp for the task in the work-unit text ``content``.
+
+    A unit that was claimed again keeps the time of its first claim: the share of its time that went on waiting can
+    only be smaller measured from there, and a warning that is missed costs less than one that is false.
+    """
+    earliest: datetime | None = None
+    for match in _AUDIT_PROGRESS_RE.finditer(content):
+        if match.group("id") != task_id:
+            continue
+        try:
+            ts = audit_timestamp_to_utc(match.group("ts"), match.group("zone"))
+        except (ValueError, OverflowError):
+            continue
+        if earliest is None or ts < earliest:
+            earliest = ts
+    return earliest
+
+
 def _in_progress_attempt_duration(task_id: str, log_path: Path | None = None) -> str | None:
     """Return the humanized in-progress duration for ``task_id`` or ``None``.
 
@@ -1425,35 +1581,39 @@ def _prepare_worktree_for_claim(unit: WorkUnit, wu_file: Path, unit_id: str) -> 
 
 
 def _checkpoint_owners_before_quarantine(repo_path: Path, foreign: list[str], canonical_repo: str) -> None:
-    """Snapshot the checkout before foreign work is stashed out of it.
+    """Snapshot the checkout and mirror the snapshot to the remote before foreign work is stashed out of it.
 
-    One snapshot covers every displaced owner, because ``git stash create``
-    captures the whole tree rather than a path subset. That is deliberately
-    coarser than the per-owner stash entries: the checkpoint is a safety net
-    for the case where the stash stack is lost, not the primary recovery path,
-    and a single reachable commit holding everything is both cheaper and
-    harder to lose than one ref per owner.
+    One snapshot covers every displaced owner, because it holds the whole working tree and cannot be split by path.
+    Each owner gets a checkpoint ref of its own and every ref points at that one commit, so the stash stack is no
+    longer the only copy of an owner's work.  Residue that no unit declares has no owner: when it is all the displaced
+    residue nothing is snapshotted or mirrored, and when it comes with an owner's work the snapshot holds it too,
+    because the snapshot holds the whole tree.  The quarantine clears it into its own stash entry either way.
 
-    Best-effort: a failed snapshot is logged and the quarantine proceeds. The
-    stash is still written, so refusing to continue here would stop an
+    Once the refs are written, :func:`_mirror_checkpoints_best_effort` sends them to the remote, still before the
+    caller stashes anything: a process killed during the mirror loses nothing, and the claim is retried.  The
+    mirror's one call is bounded by ``CHECKPOINT_PUSH_TIMEOUT_SECONDS``.
+
+    Best-effort: a failed snapshot is logged and the quarantine proceeds, and a mirror that fails or is refused is a
+    warning that never changes the outcome. The stash is still written, so refusing to continue here would stop an
     unattended run to protect a backup of a backup.
     """
-    from devbench.git_quarantine import checkpoint_work, group_paths_by_owner
+    from devbench.git_quarantine import checkpoint_work_for
 
-    owners = [
+    owners = sorted(
         owner
         for owner in group_paths_by_owner(foreign, _non_terminal_manifests(canonical_repo))
         if owner != UNATTRIBUTED_OWNER
-    ]
+    )
     if not owners:
         return
     try:
-        sha = checkpoint_work(repo_path, sorted(owners)[0])
-    except RuntimeError as exc:
+        sha = checkpoint_work_for(repo_path, owners)
+    except (RuntimeError, ValueError) as exc:
         logger.warning("[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: %s", exc)
         return
     if sha:
-        logger.info("[WORK_CHECKPOINTED] pre-quarantine snapshot %s covers %s", sha, sorted(owners))
+        logger.info("[WORK_CHECKPOINTED] pre-quarantine snapshot %s covers %s", sha, owners)
+        _mirror_checkpoints_best_effort(canonical_repo, repo_path, owners)
 
 
 def _non_terminal_manifests(canonical_repo: str) -> dict[str, list[str]]:
@@ -1715,6 +1875,10 @@ def cmd_set_status(*argv: str) -> int:
 def _cmd_set_status_single(unit_id: str, new_status: str) -> int:
     """Set the status of a single work unit by ID.
 
+    Setting a unit to ``done`` or ``declined`` also deletes its checkpoint ref on ``origin`` once the status is written,
+    when the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the
+    exit code.
+
     Args:
         unit_id: The work-unit identifier.
         new_status: Target status string (CLI form or title-case).
@@ -1765,6 +1929,9 @@ def _cmd_set_status_single(unit_id: str, new_status: str) -> int:
         rc = _clean_target_repo_on_block(wu_file, unit_id)
         if rc != 0:
             print(f"WARNING: target repo cleanup failed for '{unit_id}' (exit {rc})", file=sys.stderr)
+
+    if new_status.lower() in TERMINAL_STATUSES:
+        _release_remote_checkpoint(target)
 
     print(f"Set {unit_id} to {new_status}")
     return 0
@@ -2010,8 +2177,13 @@ def _apply_bulk_set_status(
             timeout (propagated from :meth:`bulk_set_status`).
         OSError: An unexpected OS error from ``fcntl.flock`` or file I/O
             (propagated from :meth:`bulk_set_status`).
+
+    When the new status is ``done`` or ``declined`` each written unit's checkpoint ref on ``origin`` is deleted after
+    ``bulk_set_status`` returns, once the lock is released, when the push-checkpoints setting is on; a delete that
+    fails is a warning for that unit and changes neither the output nor the exit code.
     """
     unit_ids: list[tuple[str, Path]] = []
+    written_units: list[WorkUnit] = []
     for unit in matched:
         wu_file = _resolve_unit_file(unit)
         if wu_file is None:
@@ -2022,12 +2194,17 @@ def _apply_bulk_set_status(
             )
             continue
         unit_ids.append((unit.id, wu_file))
+        written_units.append(unit)
 
     audit_log_path = WORKSPACE_ROOT / RUNTIME_CONFIG.backlog.bulk_update_audit_path
     audit_meta = f"--include={include_str!r} --exclude={exclude_str!r}"
 
     mgr = BacklogManager()
     updated = mgr.bulk_set_status(unit_ids, new_status, BACKLOG_INDEX, audit_log_path, audit_meta=audit_meta)
+
+    if new_status.lower() in TERMINAL_STATUSES:
+        for written in written_units:
+            _release_remote_checkpoint(written)
 
     print(
         f"Bulk set-status: updated {updated} work unit(s) to '{new_status}' "
@@ -2055,6 +2232,14 @@ def _clean_target_repo_on_block(wu_file: Path, unit_id: str) -> int:
     ``git stash list``. Blocking a task can no longer lose work, and the two
     "clear this shared checkout" paths now share one implementation instead of
     disagreeing about whether the work survives.
+
+    When the file also names its repository (a ``Repo:`` line that resolves),
+    the paths are snapshotted and the snapshot is mirrored to the remote first,
+    through :func:`_checkpoint_owners_before_quarantine`, as claim-time
+    quarantine does: the stash entries are then not the only copy. Without a
+    ``Repo:`` line nothing is snapshotted or mirrored and the quarantine runs
+    as before. A failed snapshot or mirror is a warning and never stops the
+    quarantine.
 
     If ``Local path:`` is absent from the file (e.g. validation gates with no
     local path), logs a warning and returns 0 as a defensive skip -- this is
@@ -2104,6 +2289,8 @@ def _clean_target_repo_on_block(wu_file: Path, unit_id: str) -> int:
 
     repo_match = BACKLOG_REPO_RE.search(content)
     canonical_repo = resolve_repo(repo_match.group(1).strip()) if repo_match else ""
+    if canonical_repo:
+        _checkpoint_owners_before_quarantine(repo_path, changed, canonical_repo)
     try:
         records = quarantine_paths(
             repo_path,
@@ -2165,6 +2352,10 @@ def cmd_mark_done(unit_id: str) -> int:
 
     This function catches that ``RuntimeError`` and reports it on stderr
     with exit code 1; it performs no invariant checking of its own.
+
+    Once the unit is done and its ``[DONE]`` comment is written it deletes the unit's checkpoint ref on ``origin`` when
+    the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the exit
+    code.
     """
     parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
     units = parser.parse_index()
@@ -2211,6 +2402,7 @@ def cmd_mark_done(unit_id: str) -> int:
     mgr._append_agent_comment(wu_file, "orchestrator", f"[DONE] Work unit {unit_id} completed")
 
     logger.info("Marked %s as done", unit_id)
+    _release_remote_checkpoint(target)
     print(f"Marked {unit_id} as done")
     return 0
 
@@ -2236,6 +2428,9 @@ def cmd_decline(*argv: str) -> int:
     reason (``"... (citing <value>)"``) so ``BacklogManager``'s
     comment-format check (which re-reads the persisted ``[DECLINED]``
     comment, not this command's argv) can verify it independently.
+
+    Once the unit is declined it deletes the unit's checkpoint ref on ``origin`` when the push-checkpoints setting is
+    on; a delete that fails is a warning and changes neither the output nor the exit code.
     """
     parsed = _parse_decline_argv(argv)
     if isinstance(parsed, int):
@@ -2263,6 +2458,7 @@ def cmd_decline(*argv: str) -> int:
 
     BacklogManager().mark_declined(wu_file, BACKLOG_INDEX, task_id, persisted_reason)
     logger.info("Declined %s: %s", task_id, persisted_reason)
+    _release_remote_checkpoint(target)
     print(json.dumps({"task_id": task_id, "status": "declined", "reason": persisted_reason}))
     return 0
 
@@ -3136,6 +3332,9 @@ def cmd_remove(*argv: str) -> int:
     normal path to drop a superseded unit. The ``--reason`` is REQUIRED so
     the removal leaves an audit trail; em-dashes are rejected at the input
     boundary. An unknown ``<id>`` fails fast before any file is touched.
+
+    Once the unit is removed it deletes the unit's checkpoint ref on ``origin`` when the push-checkpoints setting is on,
+    whatever the unit's status was; a delete that fails is a warning and changes neither the output nor the exit code.
     """
     parsed = _parse_id_and_reason(argv, "remove")
     if isinstance(parsed, int):
@@ -3161,6 +3360,7 @@ def cmd_remove(*argv: str) -> int:
         return 1
 
     logger.info("Removed %s: %s", task_id, reason)
+    _release_remote_checkpoint(target)
     print(json.dumps({"task_id": task_id, "status": "removed", "reason": reason}))
     return 0
 
@@ -3497,26 +3697,34 @@ def _check_repo_origin(repo_name: str, target: Path, timeout: int, local_only: b
     return True, None
 
 
+def _gh_api_repo_value(repo_name: str, op: str, timeout: int) -> tuple[str, str | None]:
+    """Return ``(value, error)`` for the repository read the broker operation *op* performs.
+
+    *op* is ``repo_default_branch`` or ``repo_push_permission``: ``gh api repos/<repo> --jq <field>``, run in
+    the push broker with the GitHub token it holds. On success *error* is ``None`` and *value* is the stripped
+    output; on any failure *value* is empty and *error* is the actionable message.
+    """
+    try:
+        returncode, stdout, stderr = push_broker.client().gh(op, {"repo": repo_name, "timeout": timeout})
+    except subprocess.TimeoutExpired:
+        return "", f"{repo_name}: 'gh api repos/{repo_name}' timed out after {timeout}s"
+    except RuntimeError as exc:
+        return "", f"{repo_name}: {exc}"
+    if returncode != 0:
+        return "", (
+            f"{repo_name}: 'gh api repos/{repo_name}' failed (stderr: {stderr.strip()}); check the GitHub token: "
+            "the token file or GH_TOKEN, see docs/cli-reference.md#github-token"
+        )
+    return stdout.strip(), None
+
+
 def _check_repo_default_branch(repo_name: str, configured_default: str | None, timeout: int) -> str | None:
     """Return an error string when the remote default_branch disagrees with config, else None."""
     if not configured_default:
         return None
-    try:
-        api_result = subprocess.run(
-            ["gh", "api", f"repos/{repo_name}", "--jq", ".default_branch"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"{repo_name}: 'gh api repos/{repo_name}' timed out after {timeout}s"
-    if api_result.returncode != 0:
-        return (
-            f"{repo_name}: 'gh api repos/{repo_name}' failed -- check gh auth status "
-            f"(stderr: {api_result.stderr.strip()})"
-        )
-    remote_default = api_result.stdout.strip()
+    remote_default, error = _gh_api_repo_value(repo_name, "repo_default_branch", timeout)
+    if error is not None:
+        return error
     if remote_default == configured_default:
         return None
     return (
@@ -3527,35 +3735,31 @@ def _check_repo_default_branch(repo_name: str, configured_default: str | None, t
     )
 
 
+def _check_repo_push_permission(repo_name: str, timeout: int) -> str | None:
+    """Return an error string unless the GitHub token may push to *repo_name* (``permissions.push``)."""
+    value, error = _gh_api_repo_value(repo_name, "repo_push_permission", timeout)
+    if error is not None:
+        return error
+    if value == "true":
+        return None
+    return f"{repo_name}: the GitHub token cannot push (permissions.push is {value or 'missing'})"
+
+
 def _check_repo_open_prs(repo_name: str, single_branch: str, timeout: int) -> str | None:
     """Return an error string when an open PR already targets *single_branch*, else None."""
     try:
-        pr_result = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                repo_name,
-                "--head",
-                single_branch,
-                "--state",
-                "open",
-                "--json",
-                "number,title",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
+        returncode, stdout, _ = push_broker.client().gh(
+            "list_open_prs", {"repo": repo_name, "branch": single_branch, "timeout": timeout}
         )
     except subprocess.TimeoutExpired:
         return f"{repo_name}: 'gh pr list' for {single_branch} timed out after {timeout}s"
-    if pr_result.returncode != 0 or pr_result.stdout.strip() in ("[]", ""):
+    except RuntimeError as exc:
+        return f"{repo_name}: {exc}"
+    if returncode != 0 or stdout.strip() in ("[]", ""):
         return None
     return (
         f"{repo_name}: open PR(s) already exist on branch {single_branch!r}: "
-        f"{pr_result.stdout.strip()} -- close or merge before launching to "
+        f"{stdout.strip()} -- close or merge before launching to "
         "avoid conflicting feat-branch creation"
     )
 
@@ -3575,8 +3779,9 @@ def _check_repo_preflight(
     aggregation here is a flat list-extend.
 
     When ``local_only`` is true, the origin check is inverted (a present
-    remote is the error) and the GitHub-API default-branch + open-PR
-    checks are skipped because no remote exists to talk to GitHub through.
+    remote is the error) and the GitHub-API default-branch, push-permission
+    and open-PR checks are skipped because no remote exists to talk to GitHub
+    through.
     """
     checkout_subdir = repo_cfg.checkout_directory or repo_name.split("/", 1)[-1]
     symlink_path = WORKSPACE_ROOT / checkout_subdir
@@ -3593,10 +3798,119 @@ def _check_repo_preflight(
     branch_err = _check_repo_default_branch(repo_name, repo_cfg.default_branch, timeout)
     if branch_err:
         errors.append(branch_err)
+    push_err = _check_repo_push_permission(repo_name, timeout)
+    if push_err:
+        errors.append(push_err)
     if single_branch:
         pr_err = _check_repo_open_prs(repo_name, single_branch, timeout)
         if pr_err:
             errors.append(pr_err)
+    return errors
+
+
+def _check_gh_api_timeout() -> int:
+    """Return the per-call deadline in seconds for the preflight ``gh api`` calls.
+
+    Read from ``DEVBENCH_CHECK_GH_API_TIMEOUT``; the shared ``gh`` API timeout applies when it is
+    unset. Shared by ``devbench check`` and ``devbench start`` so both bound each call identically.
+
+    Raises:
+        ValueError: The variable is set to something that is not an integer.
+    """
+    variable = "DEVBENCH_CHECK_GH_API_TIMEOUT"
+    raw = os.environ.get(variable, str(DEFAULT_GH_API_TIMEOUT))
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{variable} must be an integer number of seconds, got {raw!r}") from None
+
+
+def _scanner_preflight_errors(*, local_only: bool) -> list[str]:
+    """Return the scanner and git preflight messages, or nothing under ``git_ops.local_only``.
+
+    A local-only run has no ``origin`` and so pushes nothing: there is nothing to scan and the
+    scanner is not required. Shared by ``devbench check`` and ``devbench start`` so both print the
+    same messages.
+    """
+    if local_only:
+        return []
+    return secret_scan.preflight_errors()
+
+
+def _token_push_errors(repo_names: Iterable[str]) -> list[str]:
+    """Return one message per repo in *repo_names* whose GitHub token cannot push (P-56).
+
+    Each repo is asked through :func:`_check_repo_push_permission`, bounded by
+    :func:`_check_gh_api_timeout`. ``devbench start`` calls this, so a token that cannot push
+    fails at start and not at the first unit.
+    """
+    timeout = _check_gh_api_timeout()
+    errors: list[str] = []
+    for repo_name in repo_names:
+        push_error = _check_repo_push_permission(repo_name, timeout)
+        if push_error:
+            errors.append(push_error)
+    return errors
+
+
+def _sandbox_preflight_errors() -> list[str]:
+    """Return the reasons the agent sandbox cannot run on this machine, or nothing on macOS and where it can.
+
+    On Linux that is a missing ``bwrap`` or ``socat`` and a failed trial run of ``bwrap`` (see
+    :func:`devbench.agent_sandbox.preflight_errors`), then a missing or wrong Node.js or sandbox runtime launcher (see
+    :func:`devbench.sandbox_canary.prerequisite_errors`). Always asked, ``git_ops.local_only`` included: agents never
+    need push capability, so the sandbox applies in every mode. Shared by ``devbench check`` and ``devbench start``
+    so both print the same messages.
+    """
+    system, path = platform.system(), os.environ.get("PATH")
+    return [*agent_sandbox.preflight_errors(system, path), *sandbox_canary.prerequisite_errors(system, path)]
+
+
+def _credential_sweep_errors(config: RuntimeConfig) -> list[str]:
+    """Return one message per GitHub credential an agent session could read, or nothing under ``git_ops.local_only``.
+
+    Scans the workspace, each repository checkout, the running devbench checkout, ``~/.config``, the dotfiles of the
+    home directory and the agent environment with the pinned scanner
+    (:func:`devbench.secret_scan.sweep_agent_readable`). A local-only run pushes nothing, so, like the scanner
+    preflight, the sweep is skipped there; the hidden locations still apply. A scanner problem is the message, never
+    "no findings". Callers run it only when the scanner itself passed its preflight.
+    """
+    if config.git_ops.local_only:
+        return []
+    home = Path.home()
+    try:
+        checkout = secret_scan.running_checkout(os.environ, Path(__file__).resolve().parent)
+        roots = [
+            WORKSPACE_ROOT,
+            *(get_repo_local_path(repo, config, WORKSPACE_ROOT) for repo in config.repos),
+            *([] if checkout is None else [checkout]),
+        ]
+        findings = secret_scan.sweep_agent_readable(
+            roots=roots,
+            home=home,
+            hidden=agent_sandbox.hidden_read_paths(home, os.environ),
+            environment=_agent_environment(os.environ),
+        )
+    except secret_scan.SecretScanProblem as exc:
+        return [str(exc)]
+    return secret_scan.sweep_messages(findings)
+
+
+def _start_preflight_errors(*, local_only: bool) -> list[str]:
+    """Return every reason ``devbench start`` must not launch.
+
+    The reasons are the scanner, git, the sandbox, the token and a token an agent could read. The scanner and git
+    messages come from :func:`_scanner_preflight_errors`; the sandbox messages from
+    :func:`_sandbox_preflight_errors`; the token messages from :func:`_token_push_errors`; and the credential sweep
+    from :func:`_credential_sweep_errors`, which needs a working scanner and so runs only when the scanner passed.
+    Under ``git_ops.local_only`` nothing is pushed and there is no remote to ask, so only the sandbox messages remain.
+    """
+    scanner_errors = _scanner_preflight_errors(local_only=local_only)
+    errors = [*scanner_errors, *_sandbox_preflight_errors()]
+    if not local_only:
+        errors.extend(_token_push_errors(RUNTIME_CONFIG.repos))
+        if not scanner_errors:
+            errors.extend(_credential_sweep_errors(RUNTIME_CONFIG))
     return errors
 
 
@@ -3665,9 +3979,23 @@ def cmd_check() -> int:
     3. The remote's ``default_branch`` matches ``devbench.yaml``'s
        ``default_branch`` (or both fall back to ``origin/HEAD``).
        Skipped under ``git_ops.local_only: true`` (no remote to query).
-    4. No open PR already targets the configured ``single_branch``
+    4. The GitHub token may push to each repo (``permissions.push`` from
+       ``gh api repos/<repo>``). Skipped under ``git_ops.local_only: true``.
+    5. No open PR already targets the configured ``single_branch``
        (when ``git_ops.single_branch`` is set). Skipped under
        ``git_ops.local_only: true``.
+    6. The secret scanner and git preflight (:func:`secret_scan.preflight_errors`):
+       gitleaks at the pinned version on ``PATH`` and git 2.44 or later.
+       Skipped under ``git_ops.local_only: true``.
+    7. The agent sandbox (:func:`_sandbox_preflight_errors`): on Linux ``bwrap`` and
+       ``socat`` on ``PATH``, a trial run of ``bwrap`` that makes the user, process
+       and network namespaces, and ``node`` 20.11 or later and the pinned ``srt``
+       on ``PATH``. macOS needs none of them. Applies under
+       ``git_ops.local_only: true`` too.
+    8. The credential sweep (:func:`_credential_sweep_errors`): no GitHub token is
+       readable by agent sessions in the workspace, a checkout, the devbench
+       checkout, ``~/.config``, a home dotfile or the agent environment. Skipped
+       under ``git_ops.local_only: true``, and when the scanner preflight failed.
 
     Exits 0 if every check passes; 1 with actionable per-repo error messages
     otherwise. ``DEVBENCH_CHECK_GH_API_TIMEOUT`` (seconds, default 30) bounds
@@ -3677,7 +4005,7 @@ def cmd_check() -> int:
 
     from devbench.config_loader import load_runtime_config, resolve_config_path
 
-    timeout = int(os.environ.get("DEVBENCH_CHECK_GH_API_TIMEOUT", "30"))
+    timeout = _check_gh_api_timeout()
     cfg_path = resolve_config_path(None, os.environ, WORKSPACE_ROOT)
     if cfg_path is None or not cfg_path.exists():
         print(
@@ -3692,6 +4020,11 @@ def cmd_check() -> int:
     errors: list[str] = []
     for repo_name, repo_cfg in cfg.repos.items():
         errors.extend(_check_repo_preflight(repo_name, repo_cfg, single_branch, timeout, local_only=local_only))
+    scanner_errors = _scanner_preflight_errors(local_only=local_only)
+    errors.extend(scanner_errors)
+    errors.extend(_sandbox_preflight_errors())
+    if not scanner_errors:
+        errors.extend(_credential_sweep_errors(cfg))
 
     if not errors:
         print(f"Pre-flight check passed for {len(cfg.repos)} target repo(s).")
@@ -4271,12 +4604,26 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
           "work_unit_path": "/abs/path/to/unit.md",
           "repo_path": "/abs/path/to/repo",
           "repo": "org/repo",
-          "content": "<full work unit markdown>"
+          "content": "<full work unit markdown>",
+          "verification": {...},
+          "guidance": ["...", "...", "..."]
         }
+
+    The ``verification`` and ``guidance`` keys are optional last keys: see below.
 
     When ``--strip-comments`` is passed, the ``content`` field contains the
     work unit text up to (but not including) the ``\\n## Comments`` marker.
     This prevents reviewer agents from seeing prior verdict entries.
+
+    When verification is enabled for the unit's repo, the optional key
+    ``"verification": {...}`` reports the full-tier record of the unit's
+    current code state, read only: no verification command runs, no selector
+    starts and no record, lock, marker or log is written. It is advisory text
+    for every caller. Without ``--strip-comments``, and when a ``fast`` tier is
+    declared for the repo, a key after it, ``"guidance"``, holds three
+    sentences that tell the executor how to use the fast tier and that the full
+    tier stays mandatory. With verification off nothing is added. See
+    ``docs/verification.md``.
 
     Used by plugin agents to get repo context without knowing devbench.yaml.
     """
@@ -4315,18 +4662,31 @@ def cmd_read_unit(first_arg: str, second_arg: str = "") -> int:
         if idx != -1:
             content = content[:idx]
 
-    print(
-        json.dumps(
-            {
-                "unit_id": unit.id,
-                "work_unit_path": str(wu_file),
-                "repo_path": str(repo_path),
-                "repo": canonical_repo,
-                "content": content,
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "unit_id": unit.id,
+        "work_unit_path": str(wu_file),
+        "repo_path": str(repo_path),
+        "repo": canonical_repo,
+        "content": content,
+    }
+    if (verification := _verification_field(unit, canonical_repo, repo_path)) is not None:
+        payload["verification"] = verification
+        if (
+            not strip_comments
+            and VERIFICATION_TIER_FAST in get_effective_verification(canonical_repo, RUNTIME_CONFIG).tiers
+        ):
+            payload["guidance"] = _fast_tier_guidance(unit.id)
+    print(json.dumps(payload))
     return 0
+
+
+def _fast_tier_guidance(unit_id: str) -> list[str]:
+    """The three sentences a plain ``read-unit`` adds when a fast tier is declared: how to use it, and its limit."""
+    return [
+        VERIFICATION_GUIDANCE_FAST_TEMPLATE.format(unit_id=unit_id),
+        VERIFICATION_GUIDANCE_FEEDBACK_ONLY,
+        VERIFICATION_GUIDANCE_NO_RAW_RUNS,
+    ]
 
 
 def _resolve_default_branch(canonical_repo: str, repo_path: Path) -> str | None:
@@ -4596,29 +4956,46 @@ def cmd_check_manifest_scope(unit_id: str) -> int:
     return 0
 
 
-def cmd_run_tests(unit_id: str) -> int:
-    """Run the test suite for the work unit's target repo and return the output.
+def cmd_run_tests(unit_id: str, *flags: str) -> int:
+    """Give the test evidence for the work unit's target repo: ``run-tests <unit-id> [--tier fast|full] [--no-cache]``.
 
-    Uses ``make test`` when the repo has a Makefile with a ``test`` target,
-    otherwise falls back to ``pytest``.  Exits non-zero if the test run fails.
+    The arguments are read first, whether verification is enabled or not; anything but ``--tier fast|full`` (the last
+    one wins) and ``--no-cache`` after the unit id prints one ``ERROR`` line with the usage and exits 2, before the
+    unit is looked up and before anything runs.
+
+    With verification enabled for the unit's repo, this is the reader of the record of the exact code state: it
+    prints the block of ``run-verification`` for ``--tier`` (``full`` by default), the record of an earlier run when
+    there is one, else the result of the one run that all callers share, and it waits for that run to end or for the
+    wait bound, so a long suite is a long wait. ``--no-cache`` runs the tier again. It runs the commands the repo
+    declares, never ``make test`` or ``pytest``. Exit codes and the block are those of ``run-verification``, and so is
+    the resolution of ``--tier fast``: the policy, the selector and escalation may make it run the full tier, and
+    the block then says what was asked for and why.
+
+    With verification off for the repo (no section, ``enabled: false``, or off for this repo) the flags are accepted
+    and ignored, and the old behaviour is unchanged: ``make test`` when the repo has a Makefile with a ``test``
+    target, otherwise ``pytest``, whole output, exit non-zero if the run fails.
 
     Used by the test-reviewer agent to obtain test execution evidence.
     """
     from devbench.config import TEST_TIMEOUT
 
-    parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
-    units = parser.parse_index()
-    unit = _find_unit(units, unit_id)
-    if unit is None:
-        print(f"ERROR: Work unit '{unit_id}' not found in backlog", file=sys.stderr)
+    try:
+        args = _parse_verification_argv((unit_id, *flags), command="run-tests", default_tier=VERIFICATION_TIER_FULL)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_RUN_TESTS_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    resolved = _resolve_unit_repo_and_path(args.unit_id)
+    if resolved is None:
         return 1
+    unit, canonical_repo, repo_path = resolved
 
-    canonical_repo = resolve_repo(unit.repo)
-    validate_repo(canonical_repo)
-    repo_path = REPO_LOCAL_PATHS.get(canonical_repo)
-    if repo_path is None:
-        print(f"ERROR: No local path configured for repo '{canonical_repo}'", file=sys.stderr)
-        return 1
+    if get_effective_verification(canonical_repo, RUNTIME_CONFIG).enabled:
+        request = _build_verification_request(unit, canonical_repo, repo_path, tier=args.tier, no_cache=args.no_cache)
+        if isinstance(request, str):
+            print(f"ERROR: {request}", file=sys.stderr)
+            return VERIFICATION_EXIT_FAIL
+        with raise_on_termination():
+            return _serve_verification(unit, request, args, "run-tests")
 
     rc, stdout, _ = run_command(["make", "-n", "test"], cwd=repo_path)
     cmd = ["make", "test"] if rc == 0 else ["pytest", "--no-header", "-q", "-p", "no:cacheprovider"]
@@ -4627,6 +5004,389 @@ def cmd_run_tests(unit_id: str) -> int:
     combined = "\n".join(part for part in (stdout, stderr) if part.strip())
     print(combined if combined else "(no output)")
     return rc
+
+
+_RUN_VERIFICATION_USAGE = f"usage: run-verification <unit-id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]"
+_RUN_TESTS_USAGE = f"usage: run-tests <unit-id> [--tier {'|'.join(VERIFICATION_TIERS)}] [--no-cache]"
+_VERIFICATION_EXIT_CODES = {
+    VERIFICATION_RESULT_PASS: VERIFICATION_EXIT_PASS,
+    VERIFICATION_RESULT_FAIL: VERIFICATION_EXIT_FAIL,
+    VERIFICATION_RESULT_ABORTED: VERIFICATION_EXIT_ABORTED,
+    VERIFICATION_STATUS_RUNNING: VERIFICATION_EXIT_RUNNING,
+}
+
+
+@dataclass(frozen=True)
+class _RunVerificationArgs:
+    unit_id: str
+    tier: str
+    no_cache: bool
+
+
+def _parse_verification_argv(argv: tuple[str, ...], *, command: str, default_tier: str | None) -> _RunVerificationArgs:
+    """Read the arguments of ``command``, which is ``run-verification`` or ``run-tests``.
+
+    Args:
+        argv: The arguments after the command word.
+        command: The command's name, for the messages.
+        default_tier: The tier when no ``--tier`` is given; ``None`` makes ``--tier`` required.
+
+    Raises:
+        ValueError: An argument is missing, unknown or invalid; the message says which.
+    """
+    positional: list[str] = []
+    tier = default_tier
+    no_cache = False
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--tier":
+            if not args:
+                raise ValueError("--tier requires a value")
+            tier = args.pop(0)
+        elif arg == "--no-cache":
+            no_cache = True
+        elif arg.startswith("-") and arg != "-":
+            raise ValueError(f"unknown flag for '{command}': {arg!r}")
+        else:
+            positional.append(arg)
+    if len(positional) != 1:
+        raise ValueError(f"{command} needs exactly one <unit-id>")
+    if tier is None:
+        raise ValueError("--tier is required")
+    if tier not in VERIFICATION_TIERS:
+        raise ValueError(f"--tier must be one of {list(VERIFICATION_TIERS)}, got {tier!r}")
+    return _RunVerificationArgs(unit_id=positional[0], tier=tier, no_cache=no_cache)
+
+
+def _log_tail(log_path: Path) -> list[str]:
+    """The last ``VERIFICATION_LOG_TAIL_LINES`` lines of a log, which is read as a stream."""
+    with log_path.open(encoding="utf-8", errors="replace") as handle:
+        return [line.rstrip("\n") for line in deque(handle, maxlen=VERIFICATION_LOG_TAIL_LINES)]
+
+
+def _print_fast_request(resolution: FastResolution | None) -> None:
+    """Print what a request for the fast tier was answered with: after ``tier:``, which names the tier that ran.
+
+    A request for the full tier has no resolution and prints nothing here.
+    """
+    if resolution is None:
+        return
+    print(f"tier_requested: {VERIFICATION_TIER_FAST}")
+    print(f"reason: {resolution.reason}")
+    if resolution.fallback:
+        print(f"fallback: {resolution.reason}")
+
+
+def _print_verification_block(
+    outcome: VerificationOutcome,
+    unit_id: str,
+    tier: str,
+    store: RecordStore,
+    command: str,
+    resolution: FastResolution | None = None,
+    warning: str | None = None,
+) -> None:
+    """Print what ``command`` (``run-verification`` or ``run-tests``) found: ``key: value`` lines, then the log tail.
+
+    The tier is the one that ran, which is the one that was asked for unless a request for the fast tier ran as the
+    full tier (``resolution`` then adds the lines that say what was asked for and why), and the log is the one the store
+    holds for the record's sequence: nothing in the record's own text is printed as a field or opened as a path.
+    ``warning``, when given, is one line printed after the hints and before the log tail.
+    """
+    key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
+    if outcome.stored is None:
+        print(f"verification: {VERIFICATION_STATUS_RUNNING}\ntier: {tier}")
+        _print_fast_request(resolution)
+        print(f"key: {key}\ncached: false")
+        print(f"hint: {VERIFICATION_RUNNING_HINT}")
+        return
+    record = outcome.stored.record
+    log_path = store.log_path(outcome.key, outcome.stored.sequence)
+    print(f"verification: {record.result}")
+    print(f"tier: {tier}")
+    _print_fast_request(resolution)
+    print(f"key: {key}")
+    print(f"cached: {str(outcome.cached).lower()}")
+    print(f"duration_seconds: {record.duration_seconds:.1f}")
+    print(f"log: {log_path.relative_to(WORKSPACE_ROOT).as_posix()}")
+    if record.abort_reason is not None:
+        print(f"abort_reason: {record.abort_reason}")
+    for path in record.drift_paths:
+        print(f"drift: {path}")
+    if record.drift_paths:
+        print(f"hint: {VERIFICATION_DRIFT_HINT}")
+    if outcome.cached and record.result == VERIFICATION_RESULT_FAIL:
+        print(f"hint: {VERIFICATION_REFETCH_HINT_TEMPLATE.format(command=command, unit_id=unit_id, tier=tier)}")
+    if warning is not None:
+        print(warning)
+    print(VERIFICATION_LOG_TAIL_HEADER)
+    print("\n".join(_log_tail(log_path)))
+
+
+def _build_verification_request(
+    unit: WorkUnit, canonical_repo: str, repo_path: Path, *, tier: str, no_cache: bool
+) -> VerificationRequest | str:
+    """The request to verify ``tier`` of the unit's repo, or the one line of text that says why it cannot be made.
+
+    Nothing is printed: the caller decides what the refusal means.
+    """
+    return build_request(
+        unit.id,
+        canonical_repo,
+        repo_path,
+        tier=tier,
+        no_cache=no_cache,
+        runtime_config=RUNTIME_CONFIG,
+        workspace_root=WORKSPACE_ROOT,
+        backlog_root=BACKLOG_ROOT,
+        backlog_index=BACKLOG_INDEX,
+        log_file=_resolve_log_file_path,
+        default_timeout_seconds=TEST_TIMEOUT,
+    )
+
+
+def _prepare_verification(args: _RunVerificationArgs) -> tuple[WorkUnit, VerificationRequest] | None:
+    """The unit and the request for ``args``, or ``None`` after printing why verification cannot run."""
+    resolved = _resolve_unit_repo_and_path(args.unit_id)
+    if resolved is None:
+        return None
+    unit, canonical_repo, repo_path = resolved
+    request = _build_verification_request(unit, canonical_repo, repo_path, tier=args.tier, no_cache=args.no_cache)
+    if isinstance(request, str):
+        print(f"ERROR: {request}", file=sys.stderr)
+        return None
+    return unit, request
+
+
+def _policy_inputs(unit: WorkUnit) -> tuple[str | None, bool]:
+    """The task type of ``unit`` and whether its Changes Manifest holds a production-source row, for the fast policy.
+
+    Read-only. A unit file that cannot be read, or a Manifest that cannot be parsed, counts as holding production rows,
+    which is the stricter reading: every fast command stays. The type is ``None`` when the unit declares none.
+    """
+    from devbench.backlog.manifest import ManifestParseError, parse_manifest
+    from devbench.tdd_gate import classify_production_paths
+
+    try:
+        content = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None, True
+    task_type = BacklogManager._extract_task_type(content)
+    try:
+        rows = parse_manifest(content)
+    except ManifestParseError:
+        return task_type, True
+    return task_type, bool(classify_production_paths([row.file for row in rows]))
+
+
+def _resolve_fast_request(unit: WorkUnit, request: VerificationRequest) -> FastResolution | str:
+    """What a request for the fast tier of ``unit`` is answered with, or the text that says it cannot be made."""
+    task_type, production_rows = _policy_inputs(unit)
+    return resolve_fast_request(
+        request,
+        settings=get_effective_verification(request.repo, RUNTIME_CONFIG),
+        task_type=task_type,
+        production_rows=production_rows,
+        build_full=lambda: _build_verification_request(
+            unit, request.repo, request.checkout_path, tier=VERIFICATION_TIER_FULL, no_cache=request.no_cache
+        ),
+    )
+
+
+def _suite_wait_warning(unit: WorkUnit, store: RecordStore, outcome: VerificationOutcome) -> str | None:
+    """The warning line of ``run-verification`` when the unit's suite wait is over its share, else ``None``.
+
+    The wait is that of the unit's records and markers on disk plus this call's own wait, because this call's marker is
+    appended after the block is printed. Nothing is read when no share is set or the answer is still running; when
+    anything that the numbers need cannot be read, one line is logged and nothing is printed.
+    """
+    share = RUNTIME_CONFIG.verification.suite_wait_warning_share
+    if share is None or outcome.stored is None:
+        return None
+    try:
+        text = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        text = None
+    contents = read_store(store)
+    if text is None or contents.unreadable:
+        logger.warning(VERIFICATION_WARNING_UNAVAILABLE_LOG)
+        return None
+    wait = unit_figures(unit.id, contents, read_unit_markers(text, contents)).wait_seconds + outcome.waited_seconds
+    elapsed = elapsed_seconds(_first_audit_in_progress_ts(text, unit.id), datetime.now(UTC))
+    return budget_warning(unit.id, wait, elapsed, share)
+
+
+def _serve_verification(unit: WorkUnit, request: VerificationRequest, args: _RunVerificationArgs, command: str) -> int:
+    """Get the record of ``request``, print it, mark the unit and return the exit code of ``command``.
+
+    The end that ``run-verification`` and an enabled ``run-tests`` share. It installs no signal handler, so it can run
+    in a thread; the two commands enter ``raise_on_termination`` around it. A request for the fast tier is resolved
+    first and may run as the full tier; what is printed and marked is the tier that ran.
+    """
+    store = RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME)
+    resolution: FastResolution | None = None
+    try:
+        if request.tier == VERIFICATION_TIER_FAST:
+            resolved = _resolve_fast_request(unit, request)
+            if isinstance(resolved, str):
+                print(f"ERROR: {resolved}", file=sys.stderr)
+                return VERIFICATION_EXIT_FAIL
+            resolution = resolved
+            outcome = ensure_record(resolution.request, store, state=resolution.state)
+        else:
+            outcome = ensure_record(request, store)
+    except (CodeStateError, VerificationStoreError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    tier = args.tier if resolution is None else resolution.request.tier
+    warning = _suite_wait_warning(unit, store, outcome) if command == "run-verification" else None
+    _print_verification_block(outcome, unit.id, tier, store, command, resolution, warning=warning)
+    if outcome.stored is None:
+        return VERIFICATION_EXIT_RUNNING
+    record = outcome.stored.record
+    key = outcome.key[:VERIFICATION_KEY_DISPLAY_LENGTH]
+    try:
+        with flock_backlog(WORKSPACE_ROOT):
+            BacklogManager().append_verification_run(
+                _resolve_work_unit_file(unit),
+                key=key,
+                tier=tier,
+                result=record.result,
+                duration_seconds=record.duration_seconds,
+                cached=outcome.cached,
+                waited_seconds=outcome.waited_seconds,
+            )
+    except OSError as exc:
+        log = store.relative_log(outcome.key, outcome.stored.sequence)
+        print(
+            f"ERROR: the verification record exists (key {key}, log {log}) "
+            f"but its marker could not be appended to {unit.id}: {exc}",
+            file=sys.stderr,
+        )
+        return VERIFICATION_EXIT_FAIL
+    return _VERIFICATION_EXIT_CODES[record.result]
+
+
+def cmd_run_verification(*argv: str) -> int:
+    """Run a verification tier once per code state: ``run-verification <unit-id> --tier fast|full [--no-cache]``.
+
+    The tier's declared commands run in the unit's repo, unless a record of this exact code state already exists:
+    a pass or a fail is served without a run, an aborted record never is, and callers that arrive together share
+    one run. The block that is printed ends with the tail of the record's log. A line is appended to the unit's
+    comments for every result (``[VERIFICATION_RUN]``). A request for ``fast`` is resolved first: the fast commands
+    the unit's task type allows run, narrowed by the selector when one is declared, unless a changed path matches
+    ``escalate_paths`` or the fast tier cannot decide, and then the ``full`` tier runs instead; the block names the tier
+    that ran, and the one that was asked for. See ``docs/verification.md``.
+
+    Returns 0 on pass; 1 on fail, when refused (verification is not enabled for the repo, a tier of ``fast`` or
+    ``full`` that the repo does not declare, the unit or repo is unknown, the index has unmerged paths, a key file is
+    not a regular file, a record or a running marker is corrupt, the marker could not be appended), or when no
+    argument at all was given (the shared argument count check answers before this command runs); 2 when the
+    arguments given are wrong (no ``--tier``, or one other than ``fast`` or ``full``, an unknown flag, not exactly one
+    unit id when at least one other argument is given); 3 when the result is ``aborted``, whether this caller's run
+    was or another caller's, which this caller was served; 4 when another caller's run had not finished when the wait
+    ended, and only five lines are printed.
+    """
+    try:
+        args = _parse_verification_argv(argv, command="run-verification", default_tier=None)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_RUN_VERIFICATION_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    prepared = _prepare_verification(args)
+    if prepared is None:
+        return VERIFICATION_EXIT_FAIL
+    unit, request = prepared
+    with raise_on_termination():
+        return _serve_verification(unit, request, args, "run-verification")
+
+
+@dataclass(frozen=True)
+class _VerificationRunsArgs:
+    repo: str | None
+    unit: str | None
+
+
+def _parse_verification_runs_argv(argv: tuple[str, ...]) -> _VerificationRunsArgs:
+    """Read the arguments of ``verification-runs``: ``--repo <org/repo>`` and ``--unit <id>``, the last of each wins.
+
+    Raises:
+        ValueError: A flag is unknown, a flag has no value, or a positional argument was given; the message says which.
+    """
+    values: dict[str, str] = {}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("--repo", "--unit"):
+            if not args:
+                raise ValueError(f"{arg} requires a value")
+            values[arg] = args.pop(0)
+        elif arg.startswith("-"):
+            raise ValueError(f"unknown flag for 'verification-runs': {arg!r}")
+        else:
+            raise ValueError(f"verification-runs takes no positional argument, got {arg!r}")
+    return _VerificationRunsArgs(repo=values.get("--repo"), unit=values.get("--unit"))
+
+
+def cmd_verification_runs(*argv: str) -> int:
+    """List every verification record and every cached answer: ``verification-runs [--repo <org/repo>] [--unit <id>]``.
+
+    One line per record (provenance ``ran``, or ``aborted`` for an aborted one) and one per cached answer that a
+    unit's comments hold (provenance ``cached``), oldest first by the UTC minute, records before cached answers inside
+    a minute. A line holds fixed fields only; ``unit`` and ``repo`` are JSON strings. ``--repo`` and ``--unit`` are
+    exact matches on those two fields, and the unit is not looked up (``git-ops`` is the label of the commit check).
+    A key directory that cannot be read is skipped and counted on standard error. See ``docs/verification.md``.
+
+    Returns 0 when it listed, also when nothing matched; 1 when verification is not enabled for the repo given, or for
+    any repo, or when the backlog index cannot be read; 2 when the arguments are wrong, with the usage line on
+    standard error. The arguments are read first, whether verification is enabled or not.
+    """
+    try:
+        args = _parse_verification_runs_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {VERIFICATION_LISTING_USAGE}", file=sys.stderr)
+        return VERIFICATION_EXIT_USAGE
+    enabled = enabled_repos(RUNTIME_CONFIG)
+    if not enabled:
+        print(f"ERROR: {VERIFICATION_NOT_ENABLED_ANYWHERE}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    if args.repo is not None and args.repo not in enabled:
+        print(f"ERROR: {VERIFICATION_NOT_ENABLED_TEMPLATE.format(repo=args.repo)}", file=sys.stderr)
+        return VERIFICATION_EXIT_FAIL
+    try:
+        units = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX).parse_index()
+    except (FileNotFoundError, ValueError) as exc:
+        exit_with_index_error("verification-runs", BACKLOG_INDEX, exc)
+    contents = read_store(RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME))
+    markers = {}
+    for unit in units:
+        if args.unit is not None and unit.id != args.unit:
+            continue
+        try:
+            text = _resolve_work_unit_file(unit).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        markers[unit.id] = read_unit_markers(text, contents)
+    for line in listing_lines(contents, markers, repo=args.repo, unit=args.unit):
+        print(line)
+    if contents.unreadable:
+        print(VERIFICATION_UNREADABLE_WARNING_TEMPLATE.format(count=contents.unreadable), file=sys.stderr)
+    return VERIFICATION_EXIT_PASS
+
+
+def _verification_field(unit: WorkUnit, canonical_repo: str, repo_path: Path) -> dict[str, Any] | None:
+    """The ``verification`` object of ``read-unit`` for the unit's repo, or ``None`` when verification is off there.
+
+    One function for every caller of the object, with or without ``--strip-comments``. It reads only: it runs no
+    verification command and no selector, and never fails the caller. The object is that of the full tier, which is
+    the one a record can be looked up for without running anything.
+    """
+    if not get_effective_verification(canonical_repo, RUNTIME_CONFIG).enabled:
+        return None
+    request = _build_verification_request(unit, canonical_repo, repo_path, tier=VERIFICATION_TIER_FULL, no_cache=False)
+    if isinstance(request, str):
+        return unavailable(VERIFICATION_TIER_FULL, unit.id, VERIFICATION_ERROR_CODE_STATE)
+    return look_up(request, RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME), WORKSPACE_ROOT)
 
 
 def _reject_em_dash(field_name: str, text: str) -> int | None:
@@ -4677,9 +5437,11 @@ def _reject_control_characters(field_name: str, text: str) -> int | None:
 
 # Matches a bracketed TDD phase tag anywhere in a string -- used to stop an
 # agent from embedding a structural-looking ``[RED_OBSERVED]``/``[RED]``/etc.
-# tag inside a message body (HIGH finding, E4-F3-S1-T1 security review).
+# tag inside a message body (HIGH finding, E4-F3-S1-T1 security review). The
+# ``[VERIFICATION_RUN]`` marker that ``run-verification`` writes is guarded the
+# same way, so a comment cannot pose as one.
 _BRACKETED_TDD_PHASE_TAG_RE = re.compile(
-    r"\[(?:" + "|".join(re.escape(phase) for phase in sorted(VALID_TDD_PHASES)) + r")\]"
+    r"\[(?:" + "|".join(re.escape(tag) for tag in sorted({*VALID_TDD_PHASES, VERIFICATION_MARKER_TAG})) + r")\]"
 )
 
 
@@ -4699,7 +5461,8 @@ def _reject_bracketed_phase_tag(field_name: str, text: str) -> int | None:
     if _BRACKETED_TDD_PHASE_TAG_RE.search(text):
         print(
             f"ERROR: {field_name} contains a bracketed phase tag (e.g. '[RED_OBSERVED]'); "
-            "agent-supplied text cannot embed TDD phase markers.",
+            "agent-supplied text cannot embed TDD phase markers. "
+            f"The verification marker '[{VERIFICATION_MARKER_TAG}]' is rejected the same way.",
             file=sys.stderr,
         )
         return 1
@@ -4974,6 +5737,13 @@ def cmd_log_tdd(unit_id: str, phase: str, message: str) -> int:
     Exits 0 on success, non-zero on any error.  The ``## TDD Cycle Log``
     section must already exist in the work unit file; this command fails fast
     if the section is absent rather than silently creating it.
+
+    After the entry is written and the JSON line is printed, the unit's checkout
+    is snapshotted and the snapshot mirrored (see
+    :func:`_checkpoint_and_mirror_unit`).  A failure that the snapshot or the
+    mirror documents is logged and changes neither the output nor the exit code.
+    The orchestrator-only phases are rejected above, before anything is written,
+    so they never reach it.
     """
     phase_upper = phase.upper()
     if phase_upper not in VALID_TDD_PHASES:
@@ -5014,7 +5784,8 @@ def cmd_log_tdd(unit_id: str, phase: str, message: str) -> int:
         return 1
 
     logger.info("TDD %s entry logged for %s", phase_upper, unit_id)
-    print(json.dumps({"unit_id": unit_id, "phase": phase_upper}))
+    print(json.dumps({"unit_id": unit_id, "phase": phase_upper}), flush=True)
+    _checkpoint_and_mirror_unit(unit, f"{_LOG_TDD_TRIGGER_PREFIX}{phase_upper.lower()}")
     return 0
 
 
@@ -5578,8 +6349,438 @@ def _resolve_git_ops_context(unit_id: str) -> tuple[WorkUnit, str, Path]:
     return unit, canonical_repo, repo_path
 
 
+# The failures of the push that follows a deferred commit which are only warnings: git's own refusal of the push,
+# which the broker reports as a RuntimeError (a rejected update, a git timeout, a missing token), and a broker
+# that cannot be reached or answered.  The commit is already safe in the local clone, so none of these may block
+# the unit.  Every other exception, a secret outcome and a refused request included, propagates.
+_BRANCH_PUSH_FAILURES: tuple[type[Exception], ...] = (RuntimeError, push_broker.BrokerUnavailableError)
+
+
+def _branch_push_failure_reason(exc: Exception) -> str:
+    """Return the one-line reason of a failed branch push: git's own words, bounded, never the socket path.
+
+    An unavailable broker gives ``[BROKER_UNAVAILABLE] <reason>``.  Any other failure gives the text after the first
+    `` failed (exit N): `` marker of ``str(exc)`` (the whole text when there is no marker, or nothing after it), with
+    the path of the token file shown as ``[redacted]`` and every run of whitespace and line breaks collapsed to one
+    space.  When that text ends in ``: timed out after <N>s`` (the broker's text for a git command that ran out of
+    time, which holds the whole command line, the credential helper script included), the reason is
+    ``git timed out after <N>s`` and nothing else.  Otherwise the text is cut to ``RAW_RESPONSE_PREVIEW_CHARS``
+    characters and stripped of trailing spaces and full stops.  The first line of a rejected push is only
+    ``To <remote>``; git's reason is on a later line, so the text is joined rather than cut at the first line.
+    """
+    if isinstance(exc, push_broker.BrokerUnavailableError):
+        return f"[BROKER_UNAVAILABLE] {exc.reason}"
+    from devbench.config import GH_TOKEN_FILE
+
+    text = str(exc)
+    marker = re.search(GIT_FAILURE_REASON_MARKER_PATTERN, text)
+    detail = text[marker.end() :] if marker else text
+    if not detail.strip():
+        detail = text
+    detail = " ".join(detail.replace(str(GH_TOKEN_FILE), BROKER_REDACTION_MARKER).split())
+    timeout = re.search(GIT_TIMEOUT_REASON_PATTERN, detail)
+    if timeout:
+        return f"git timed out after {timeout.group(1)}s"
+    return detail[:RAW_RESPONSE_PREVIEW_CHARS].rstrip(" .")
+
+
+def _branch_push_failure_text(branch: str, reason: str) -> str:
+    """Return the text of a failed branch push, shared by the warning log line and the audit comment."""
+    return f"branch={branch}: {reason}. The commit is safe locally; the next push or git-ops-finalize carries it."
+
+
+def _push_after_deferred_commit(
+    ops: GitOpsService,
+    unit_id: str,
+    canonical_repo: str,
+    repo_path: Path,
+    branch: str,
+    wu_file: Path,
+) -> Literal["ok", "failed", "off"]:
+    """Push the shared branch after a deferred commit, unless ``git_ops.push_after_commit`` is off.
+
+    Returns ``"off"`` before it calls anything when the toggle is off.  Otherwise it calls
+    :meth:`~devbench.github.git_ops.GitOpsService.push_branch`, which scans every unpushed commit for secrets and
+    then asks the broker to push, and returns ``"ok"`` after logging ``[BRANCH_PUSHED]``.
+
+    A failure listed in ``_BRANCH_PUSH_FAILURES`` is a warning, not an error: the commit is safe locally, and the
+    next push or ``git-ops-finalize`` carries it.  The helper logs the warning, appends the same text as one
+    ``[PUSH_AFTER_COMMIT_FAILED]`` audit comment (the caller appends ``[COMMIT_DEFERRED]`` after it), sends the
+    throttled durability notification, and returns ``"failed"``.  Every other exception propagates: a secret
+    finding or an untrustworthy scan keeps its exit code, a refused broker request is a defect, and the
+    commit is not reported as deferred.
+    """
+    from devbench import notifications
+    from devbench.config import PUSH_AFTER_COMMIT
+
+    if not PUSH_AFTER_COMMIT:
+        return "off"
+    try:
+        ops.push_branch(canonical_repo, repo_path, branch)
+    except _BRANCH_PUSH_FAILURES as exc:
+        reason = _branch_push_failure_reason(exc)
+        text = _branch_push_failure_text(branch, reason)
+        logger.warning("%s %s %s", PUSH_AFTER_COMMIT_FAILED_TAG, unit_id, text)
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", f"{PUSH_AFTER_COMMIT_FAILED_TAG} {text}")
+        notifications.notify_durability_degraded(unit_id, DURABILITY_EVENT_BRANCH_PUSH_FAILED, reason)
+        return "failed"
+    logger.info("%s %s %s -> origin", BRANCH_PUSHED_TAG, unit_id, branch)
+    return "ok"
+
+
+# What a checkpoint mirror may meet that a stop, a claim or a block passes over: git's own refusal or a missing
+# token or the time limit (``RuntimeError``), a bad id or repository (``ValueError``), a full disk (``OSError``), and
+# every failure of the broker, an unreachable one included (``BrokerError``).  The wrapper below widens the branch-push
+# rule on purpose: the snapshot is already safe in the local refs, and a mirror that fails must never stop the work.
+# A secret outcome is handled on its own and is not in this tuple.
+_CHECKPOINT_MIRROR_FAILURES: tuple[type[Exception], ...] = (
+    push_broker.BrokerError,
+    RuntimeError,
+    ValueError,
+    OSError,
+)
+
+
+def _mirror_checkpoints_best_effort(canonical_repo: str, repo_path: Path, unit_ids: Sequence[str]) -> bool:
+    """Mirror the checkpoint refs of *unit_ids* to the remote when ``git_ops.push_checkpoints`` is on; never raise.
+
+    The toggle is read when the function runs, so a reload of the configuration reaches it.  When it is off the
+    function returns ``False`` before it builds, calls, logs or sends anything.  Otherwise it makes one
+    :meth:`~devbench.github.git_ops.GitOpsService.mirror_checkpoints` call for the sorted, unique ids and returns
+    ``True`` after logging ``[CHECKPOINT_MIRRORED]``.
+
+    Every other outcome is a warning that carries the ids, sends one durability notification with the same reason and
+    returns ``False``: a failure in ``_CHECKPOINT_MIRROR_FAILURES`` (``[CHECKPOINT_MIRROR_FAILED]``), a scanner that
+    cannot be used or trusted (``[CHECKPOINT_MIRROR_REFUSED]``), and a secret finding, which also reaches the units
+    that own the files (see :func:`_report_refused_checkpoint_findings`).  The local refs are kept in every case and the
+    next snapshot tries again, so a refused or failed mirror never blocks a claim, a stop or a block.
+    """
+    from devbench import notifications
+    from devbench.config import PUSH_CHECKPOINTS
+
+    if not PUSH_CHECKPOINTS:
+        return False
+    ids = sorted(set(unit_ids))
+    try:
+        GitOpsService().mirror_checkpoints(canonical_repo, repo_path, ids)
+    except secret_scan.SecretFindings as exc:
+        tag = CHECKPOINT_MIRROR_REFUSED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED
+        reason = _report_refused_checkpoint_findings(canonical_repo, ids, exc)
+    except secret_scan.SecretScanProblem as exc:
+        tag = CHECKPOINT_MIRROR_REFUSED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED
+        reason = f"secret scanner unavailable: {_branch_push_failure_reason(exc)}"
+    except _CHECKPOINT_MIRROR_FAILURES as exc:
+        tag = CHECKPOINT_MIRROR_FAILED_TAG
+        event = DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED
+        reason = _branch_push_failure_reason(exc)
+    else:
+        logger.info("%s %s -> origin", CHECKPOINT_MIRRORED_TAG, ids)
+        return True
+    logger.warning("%s %s: %s", tag, ids, reason)
+    notifications.notify_durability_degraded(", ".join(ids), event, reason)
+    return False
+
+
+# What the delete of a finished unit's checkpoint ref may meet: everything a mirror may meet, and a git lookup of the
+# local ref that ran out of time.  The transition is already written when the delete runs, so none of these may change
+# the exit code of the command.  Built from the mirror's tuple so that the two cannot drift apart.
+_CHECKPOINT_DELETE_FAILURES: tuple[type[Exception], ...] = (*_CHECKPOINT_MIRROR_FAILURES, subprocess.TimeoutExpired)
+
+
+def _remote_checkpoint_target(unit: WorkUnit) -> tuple[str, Path] | None:
+    """Return the canonical repository and the checkout whose remote checkpoint ref of *unit* is to be deleted.
+
+    Four gates, in order; a closed gate is one DEBUG record naming the unit and nothing after it is consulted.  The
+    toggle ``git_ops.push_checkpoints`` is read when the function runs; the unit must be a Task (an identity test of
+    ``unit_type``); its repository must resolve to a configured git checkout; and that checkout must hold a local
+    checkpoint ref of the unit.  An unknown repository and an invalid unit id are answers ("no"), so they close a gate
+    silently.
+
+    Raises:
+        OSError: The checkout could not be resolved or the local ref could not be looked up.
+        subprocess.TimeoutExpired: The lookup of the local ref ran out of time.
+    """
+    from devbench.config import PUSH_CHECKPOINTS
+    from devbench.git_quarantine import find_checkpoint
+
+    if not PUSH_CHECKPOINTS:
+        logger.debug("no remote checkpoint delete for %s: git_ops.push_checkpoints is off", unit.id)
+        return None
+    if unit.unit_type is not WorkUnitType.TASK:
+        logger.debug("no remote checkpoint delete for %s: it is not a Task", unit.id)
+        return None
+    try:
+        checkout = _checkout_for_checkpoint(unit.repo)
+        if checkout is None:
+            logger.debug("no remote checkpoint delete for %s: its repository has no configured git checkout", unit.id)
+            return None
+        if find_checkpoint(checkout[1], unit.id) is None:
+            logger.debug("no remote checkpoint delete for %s: it has no local checkpoint ref", unit.id)
+            return None
+    except ValueError as exc:
+        logger.debug("no remote checkpoint delete for %s: %s", unit.id, exc)
+        return None
+    return checkout
+
+
+def _release_remote_checkpoint(unit: WorkUnit) -> None:
+    """Delete the checkpoint ref of a finished or removed *unit* from the remote, best effort.
+
+    Called once the change is written (and its comment, for a command that appends one), and outside the backlog lock.
+    The gates are those of :func:`_remote_checkpoint_target`: when one is closed nothing is built, called or logged
+    above DEBUG.  Otherwise one :meth:`~devbench.github.git_ops.GitOpsService.delete_remote_checkpoint` call is made
+    and ``[CHECKPOINT_REMOTE_DELETED]`` is logged at INFO, with `` (already absent)`` when git says the remote did not
+    hold the ref.
+
+    A failure in ``_CHECKPOINT_DELETE_FAILURES`` is one ``[CHECKPOINT_REMOTE_DELETE_FAILED]`` warning that carries the
+    reason and the command that removes the ref by hand, and nothing is raised: a delete that cannot finish never
+    changes the output or the exit code of the command, because the transition it follows is already written.  That
+    includes a lookup that could not answer (a git timeout or an OS error), which is not a "no".  A unit whose id is
+    not a valid checkpoint id is a "no" all the same: a failed lookup for it is one DEBUG record and never a warning,
+    so no command is printed for such an id.  Any other exception, a defect, propagates.  The local ref is never
+    touched and no notification is sent.
+    """
+    try:
+        target = _remote_checkpoint_target(unit)
+        if target is None:
+            return
+        GitOpsService().delete_remote_checkpoint(target[0], target[1], unit.id)
+    except _CHECKPOINT_DELETE_FAILURES as exc:
+        if CHECKPOINT_UNIT_ID_RE.match(unit.id) is None:
+            logger.debug("no remote checkpoint delete for %s: its id is not a valid checkpoint id", unit.id)
+        elif isinstance(exc, RuntimeError) and REMOTE_REF_ABSENT_MARKER in str(exc):
+            logger.info("%s %s (already absent)", CHECKPOINT_REMOTE_DELETED_TAG, unit.id)
+        else:
+            logger.warning(
+                "%s %s: %s. Remove it with: git push origin --delete %s/%s",
+                CHECKPOINT_REMOTE_DELETE_FAILED_TAG,
+                unit.id,
+                _branch_push_failure_reason(exc),
+                CHECKPOINT_REF_PREFIX,
+                unit.id,
+            )
+    else:
+        logger.info("%s %s", CHECKPOINT_REMOTE_DELETED_TAG, unit.id)
+
+
+def _report_refused_checkpoint_findings(
+    canonical_repo: str, unit_ids: Sequence[str], exc: secret_scan.SecretFindings
+) -> str:
+    """Tell each unit that owns a finding of a refused checkpoint mirror, and return the reason to log and send.
+
+    A finding is attributed with :func:`~devbench.git_quarantine.group_paths_by_owner` against every non-terminal unit
+    of the repository, as the claim path does.  A unit gets its own findings and the ones nobody owns: a finding of a
+    path no manifest declares, and a finding with no file (one in a commit message), go to every unit the snapshot
+    covers.  A unit that gets none is not written to.  Each receiving unit gets one findings file and one
+    ``[SECRET_SCAN_PENDING]`` comment (see :func:`_tell_unit_of_checkpoint_findings`).
+
+    The reason is ``secret scan found <n> finding(s)``, with ``; see <paths>`` after it when files were written.
+    Nothing here raises: a unit that cannot be written to is logged and passed over.
+    """
+    groups = group_paths_by_owner(
+        sorted({finding.file for finding in exc.findings if finding.file is not None}),
+        _non_terminal_manifests(canonical_repo),
+    )
+    owner_of = {path: owner for owner, paths in groups.items() if owner != UNATTRIBUTED_OWNER for path in paths}
+    owners = [owner_of.get(finding.file) if finding.file is not None else None for finding in exc.findings]
+    covered = set(unit_ids)
+    written: list[str] = []
+    for unit_id in sorted(covered | {owner for owner in owners if owner is not None}):
+        owned = [
+            finding
+            for finding, owner in zip(exc.findings, owners, strict=True)
+            if owner == unit_id or (owner is None and unit_id in covered)
+        ]
+        relative = _tell_unit_of_checkpoint_findings(unit_id, owned) if owned else None
+        if relative is not None:
+            written.append(relative)
+    reason = f"secret scan found {len(exc.findings)} finding(s)"
+    return f"{reason}; see {', '.join(written)}" if written else reason
+
+
+def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_scan.Finding]) -> str | None:
+    """Write the findings file and the ``[SECRET_SCAN_PENDING]`` comment of one unit; return the file's relative path.
+
+    The file is ``.devbench/secret-findings/<unit_id>-checkpoint-<k>.json`` with the keys of the fix loop's findings
+    file, ``source`` ``checkpoint`` and ``history_rewrite_required`` false.  ``k`` is one more than the number of
+    pending comments the unit already holds, so two refusals never write the same file.  The comment is
+    ``[SECRET_SCAN_PENDING] findings=<path>: <entries>``, appended as an orchestrator comment so that it names no
+    executor, review verdict or commit state the stop hook reads.  It holds rule, file, line and commit only, on one
+    line: a file name can hold a line break, so every run of whitespace in the entries becomes one space (the findings
+    file keeps the name exactly).
+
+    Best-effort: a unit id outside ``CHECKPOINT_UNIT_ID_RE`` (it would become part of a file name), a unit without a
+    file, a findings file that cannot be written (the comment is not appended then) and a comment that cannot be
+    appended are logged as warnings.  ``None`` is returned when no file was written.
+    """
+    if CHECKPOINT_UNIT_ID_RE.match(unit_id) is None:
+        logger.warning("not telling %r about its checkpoint findings: it is not a valid unit id", unit_id)
+        return None
+    wu_file = _resolve_unit_file_by_id(unit_id)
+    if wu_file is None:
+        logger.warning("no work-unit file for %s to tell about its checkpoint findings", unit_id)
+        return None
+    try:
+        pending = sum(1 for message in _unit_comment_messages(wu_file) if message.startswith(SCAN_PENDING_TAG))
+        unchanged = _unchanged_pending_findings_path(unit_id, pending, findings)
+        if unchanged is not None:
+            return unchanged
+        attempt = pending + 1
+        _write_secret_findings_file(
+            unit_id,
+            attempt,
+            secret_scan.SecretFindings(findings, CHECKPOINT_FINDINGS_SOURCE),
+            history_rewrite_required=False,
+            stem=CHECKPOINT_FINDINGS_SOURCE,
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning("could not write the checkpoint findings file of %s: %s", unit_id, exc)
+        return None
+    relative = _secret_findings_relative_path(unit_id, attempt, stem=CHECKPOINT_FINDINGS_SOURCE)
+    entries = " ".join(secret_scan.format_findings(findings).split())
+    text = f"{SCAN_PENDING_TAG} findings={relative}: {entries}"
+    try:
+        BacklogManager()._append_agent_comment(wu_file, "orchestrator", text)
+    except (OSError, ValueError) as exc:
+        logger.warning("could not append the checkpoint pending comment of %s: %s", unit_id, exc)
+    return relative
+
+
+# What the checkout lookup and the snapshot of a checkpoint trigger document: a missing git binary or a full disk
+# (``OSError``), a bad unit id or an unknown repository (``ValueError``), and a failed or timed-out git command
+# (``RuntimeError``).  Anything else is a defect, and the trigger lets it propagate.
+_CHECKPOINT_SNAPSHOT_FAILURES: tuple[type[Exception], ...] = (OSError, ValueError, RuntimeError)
+
+# A trigger is named for what takes the checkpoint: this prefix and the lower-cased phase for a ``log-tdd`` entry, and
+# one name for the start of a quota wait.
+_LOG_TDD_TRIGGER_PREFIX = "log-tdd-"
+_QUOTA_WAIT_TRIGGER = "quota-wait"
+
+
+def _unchanged_pending_findings_path(unit_id: str, pending: int, findings: Sequence[secret_scan.Finding]) -> str | None:
+    """The relative path of the unit's newest checkpoint findings file when it holds the same findings, else ``None``.
+
+    ``pending`` is the number of ``[SECRET_SCAN_PENDING]`` comments the unit holds, which is also the number of its
+    newest ``<unit_id>-checkpoint-<pending>.json``.  The findings are the same when the sets of ``(rule_id, file,
+    line)`` are equal: the commit is never compared, because every snapshot is a new commit, and neither are the order
+    or the repeats.  The caller then writes neither a new file nor a new comment for that unit, so a secret that stays
+    in the tree adds one file and one comment, and not one of each at every snapshot.
+
+    A missing, unreadable, too deeply nested or non-conforming file means "different" and ``None`` is returned, so a
+    new file is written: the file is agent-writable, so nothing in it is trusted.  It conforms when it is an object
+    whose ``findings`` is a list of objects, each holding a string ``rule_id``, a ``file`` that is a string or ``null``
+    and an integer ``line`` (a ``bool`` is not one).  Only the newest file is read, the content is never logged, and
+    ``pending`` of ``0`` returns ``None``.
+    """
+    if pending < 1:
+        return None
+    relative = _secret_findings_relative_path(unit_id, pending, stem=CHECKPOINT_FINDINGS_SOURCE)
+    try:
+        document = json.loads((WORKSPACE_ROOT / relative).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    entries = document.get("findings") if isinstance(document, dict) else None
+    if not isinstance(entries, list):
+        return None
+    recorded: set[tuple[str, str | None, int]] = set()
+    for entry in entries:
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("rule_id"), str)
+            and "file" in entry
+            and isinstance(entry["file"], str | None)
+            and isinstance(entry.get("line"), int)
+            and not isinstance(entry["line"], bool)
+        ):
+            return None
+        recorded.add((entry["rule_id"], entry["file"], entry["line"]))
+    return relative if recorded == {(finding.rule_id, finding.file, finding.line) for finding in findings} else None
+
+
+def _checkpoint_and_mirror_unit(unit: WorkUnit, trigger: str) -> None:
+    """Snapshot the checkout of an in-progress *unit* to its checkpoint ref and mirror the ref; best effort.
+
+    The one place that composes the three pieces of a checkpoint for a trigger (``trigger`` names the moment, for the
+    log): the checkout lookup (:func:`_checkout_for_checkpoint`), the snapshot
+    (:func:`~devbench.git_quarantine.checkpoint_work_for`) and the mirror wrapper
+    (:func:`_mirror_checkpoints_best_effort`).  The callers are ``cmd_log_tdd`` and the quota wait.  The steps, in
+    this order:
+
+    1. A unit whose status is not ``in-progress`` is a DEBUG skip, so a stray call for a finished unit cannot write a
+       ref that its terminal state has just deleted from the remote.
+    2. A repository with no configured checkout is a DEBUG skip.  A failure in ``_CHECKPOINT_SNAPSHOT_FAILURES`` (an
+       empty or unknown repository, a git error or timeout, a full disk) is one ``[CHECKPOINT_SKIPPED]`` warning, or
+       only a DEBUG record when the unit id is not a valid checkpoint id, so that no text is built from such an id.
+    3. A clean tree writes no ref and nothing above DEBUG.
+    4. Otherwise ``[WORK_CHECKPOINTED]`` is logged at INFO and then the ref is mirrored.  The line comes first because
+       it reports the local snapshot, which is the durable fact, and a mirror that hangs must not hide it.
+
+    The local ref is written whatever ``git_ops.push_checkpoints`` says; only the mirror reads that key.  Every id the
+    function uses is ``unit.id``, as the backlog holds it.  The mirror wrapper never raises for the broker, scanner
+    and git failures it documents.  Any other exception, and ``SystemExit`` and ``KeyboardInterrupt``, propagate: a
+    defect is better seen than hidden for the length of a quota wait.  The function calls neither
+    ``_release_remote_checkpoint`` nor ``delete_remote_checkpoint``.
+    """
+    from devbench.git_quarantine import checkpoint_work_for
+
+    if unit.status is not WorkUnitStatus.IN_PROGRESS:
+        logger.debug("no %s checkpoint for %r: its status is not in-progress", trigger, unit.id)
+        return
+    try:
+        checkout = _checkout_for_checkpoint(unit.repo)
+        if checkout is None:
+            logger.debug("no %s checkpoint for %r: its repository has no configured git checkout", trigger, unit.id)
+            return
+        sha = checkpoint_work_for(checkout[1], [unit.id])
+    except _CHECKPOINT_SNAPSHOT_FAILURES as exc:
+        if CHECKPOINT_UNIT_ID_RE.match(unit.id) is None:
+            logger.debug("no %s checkpoint for %r: its id is not a valid checkpoint id", trigger, unit.id)
+        else:
+            logger.warning("[CHECKPOINT_SKIPPED] %s snapshot failed for %s: %s", trigger, unit.id, exc)
+        return
+    if sha is None:
+        return
+    logger.info("[WORK_CHECKPOINTED] %s snapshot %s covers %s", trigger, sha, [unit.id])
+    _mirror_checkpoints_best_effort(checkout[0], checkout[1], [unit.id])
+
+
+def _checkpoint_before_quota_wait() -> None:
+    """Checkpoint the in-flight work unit, when there is one, at the start of a quota wait; best effort.
+
+    The unit is the first ``in-progress`` unit of the backlog, found as :func:`_append_quota_audit_comment` finds it,
+    which is the single-unit assumption of that comment and of the SIGTERM handler.  With none, nothing runs: no
+    checkout lookup, no snapshot and no broker call.  Otherwise :func:`_checkpoint_and_mirror_unit` does the work under
+    the trigger name ``quota-wait``.  A backlog that cannot be read (``OSError`` or ``ValueError``) is one
+    ``[CHECKPOINT_SKIPPED]`` warning.  The unit's status is never written, whatever ``audit_comment_on_wait`` and
+    ``log_structured_events`` say.  Any other exception propagates: the function is deliberately not wrapped in
+    :func:`_run_quota_side_effect_best_effort`, whose blanket catch would hide a defect for the length of the wait.
+    """
+    try:
+        units = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX).parse_index()
+    except (OSError, ValueError) as exc:
+        logger.warning("[CHECKPOINT_SKIPPED] %s could not read the backlog: %s", _QUOTA_WAIT_TRIGGER, exc)
+        return
+    unit = _find_in_flight_wu(units)
+    if unit is not None:
+        _checkpoint_and_mirror_unit(unit, _QUOTA_WAIT_TRIGGER)
+
+
 def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path, branch: str) -> int:
-    """Commit locally only (no push/PR/merge) for single-branch deferred mode."""
+    """Commit on the shared branch and push it, opening no PR and merging nothing (single-branch deferred mode).
+
+    The push follows the commit and comes before the ``[COMMIT_DEFERRED]`` comment, so that comment is still the
+    last ``git_ops`` comment of a run that ends in exit 0.  It does not run when ``git_ops.push_after_commit`` is
+    false or ``local_only`` is on, and a failed push is a warning (see :func:`_push_after_deferred_commit`).  A
+    secret finding raised by the push keeps its exit code and the commit is not reported as deferred.
+
+    A unit declaring ``## Expected Output: none`` makes no commit of its own, but a pending push still runs, so a
+    cleanup commit made earlier in the same call and any earlier unpushed commit reach the remote.
+
+    On the commit path one JSON line is printed with ``unit_id``, ``mode``, ``branch`` and ``push`` (``ok``,
+    ``failed`` or ``off``); the no-output path prints none.
+    """
     from devbench.backlog.manifest import assert_staged_matches_manifest, parse_manifest
     from devbench.github.git_ops import GitOpsService
 
@@ -5619,16 +6820,26 @@ def _git_ops_deferred(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_pa
 
     # A unit declaring '## Expected Output: none' produces no commit; skip the
     # whole commit/PR/CI/merge sequence rather than failing to stage nothing.
+    # The push still runs once the unit completes: an orphan-cleanup commit made
+    # earlier in this call, or any earlier unpushed commit, must reach the remote.
     if _unit_expects_no_output(wu_file, manifest_files):
-        return _complete_no_output_unit(unit_id, wu_file, repo_path, manifest_files)
+        rc = _complete_no_output_unit(unit_id, wu_file, repo_path, manifest_files)
+        if rc == 0:
+            _push_after_deferred_commit(ops, unit_id, canonical_repo, repo_path, branch, wu_file)
+        return rc
 
     assert_staged_matches_manifest(repo_path, manifest_files)
 
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, canonical_repo, wu_file, repo_path, branch)
+    if fold_rc is not None:
+        return fold_rc
+
     ops.commit_local(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed locally (deferred PR): %s on %s", unit_id, branch)
+    push = _push_after_deferred_commit(ops, unit_id, canonical_repo, repo_path, branch, wu_file)
     if wu_file is not None:
         mgr._append_agent_comment(wu_file, "git_ops", f"[COMMIT_DEFERRED] {commit_message}")
-    print(json.dumps({"unit_id": unit_id, "mode": "deferred", "branch": branch}))
+    print(json.dumps({"unit_id": unit_id, "mode": "deferred", "branch": branch, "push": push}))
     return 0
 
 
@@ -6095,7 +7306,6 @@ def _emit_ci_failure_feedback(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     attempt: int,
 ) -> tuple[Path | None, str]:
     """Fetch the failing run log, write it to disk, return (path, summary).
@@ -6108,11 +7318,11 @@ def _emit_ci_failure_feedback(
 
     summary_default = f"CI checks failed for PR #{pr_number} on {canonical_repo}; attempt {attempt}; log unavailable."
 
-    run_id = ops.get_latest_failing_run_id(canonical_repo, pr_number, repo_path=repo_path)
+    run_id = ops.get_latest_failing_run_id(canonical_repo, pr_number)
     if run_id is None:
         return None, summary_default
 
-    log_text = ops.fetch_run_log(canonical_repo, run_id, CI_FAILURE_LOG_BYTES, repo_path=repo_path)
+    log_text = ops.fetch_run_log(canonical_repo, run_id, CI_FAILURE_LOG_BYTES)
     if not log_text.strip():
         return None, summary_default
 
@@ -6133,7 +7343,6 @@ def _handle_ci_failure(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
@@ -6159,7 +7368,6 @@ def _handle_ci_failure(
         unit_id=unit_id,
         canonical_repo=canonical_repo,
         pr_number=pr_number,
-        repo_path=repo_path,
         attempt=next_attempt,
     )
 
@@ -6203,7 +7411,6 @@ def _handle_pr_review_resolution(
     unit_id: str,
     canonical_repo: str,
     pr_number: int,
-    repo_path: Path,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
@@ -6235,7 +7442,6 @@ def _handle_pr_review_resolution(
     resolution = ops.poll_pr_review_resolution(
         canonical_repo,
         pr_number,
-        repo_path=repo_path,
         agents=PR_REVIEW_AGENTS,
         decision_blocks=PR_REVIEW_DECISION_BLOCKS,
         settle_seconds=PR_REVIEW_SETTLE_SECONDS,
@@ -6327,6 +7533,7 @@ def _emit_pr_bot_feedback(
         ],
         "unresolved_comments": [
             {
+                "id": c["id"],
                 "author": c.get("author", ""),
                 "path": c.get("path", ""),
                 "line": c.get("line", 0),
@@ -6548,7 +7755,10 @@ def _complete_no_output_unit(unit_id: str, wu_file: Path | None, repo_path: Path
 
     A verification / decision / no-op unit declares that it modifies no source
     file and records its evidence in ``## Comments``. There is nothing to stage,
-    so commit, push, PR, CI and merge are all skipped and the unit completes.
+    so the unit makes no commit, PR, CI wait or merge of its own and completes.
+    This function pushes nothing: in deferred mode the caller
+    (:func:`_git_ops_deferred`) still runs a pending branch push once this
+    returns 0, and standard mode pushes nothing here.
 
     One refusal guards the dangerous direction: if anything is already STAGED,
     the unit contradicts its own declaration and completing would silently
@@ -6605,32 +7815,435 @@ def cmd_git_ops(unit_id: str) -> int:
     6. Merge the pull request.
     7. Update the parent submodule reference (only when ``UPDATE_SUBMODULE`` is ``True``).
 
+    Every push is scanned for secrets first (spec 2 FR-9). A finding in the staged changes or in an unpushed
+    commit goes to the executor (FR-10): exit 4 with a redacted findings file while the fix budget lasts, exit 1
+    with ``[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]`` once it is spent. A finding in the pull
+    request text exits 1 with ``[SECRET_SCAN_BLOCKED]`` (the executor cannot fix backlog text), and a scanner that
+    is missing or cannot be trusted exits 1 with ``[SECRET_SCAN_ERROR]``. Nothing is pushed in any of these cases.
+
+    With verification enabled for the repo, the staged tree must also have a passing full-tier record before anything
+    is committed; a tree without one exits 1 with ``[VERIFICATION_REFUSED]`` and nothing is committed or pushed
+    (docs/verification.md, "Before every commit").
+
     Used by the orchestrate skill after all review judges have passed.
     """
+    unit, canonical_repo, repo_path = _resolve_git_ops_context(unit_id)
+    try:
+        return _run_git_ops(unit_id, unit, canonical_repo, repo_path)
+    except secret_scan.SecretFindings as exc:
+        return _route_secret_findings(unit_id, _resolve_unit_file(unit), exc)
+    except secret_scan.SecretScanProblem as exc:
+        return _report_secret_scan_outcome(exc, _resolve_unit_file(unit))
+    except VerificationRefusal as exc:
+        return _report_verification_refusal(exc, _resolve_unit_file(unit), unit_id)
+
+
+#: One audit comment: ``[<time>] [<agent or judge>/<name>] <message>``; the message is the ``message`` group.
+_AUDIT_COMMENT_RE: re.Pattern[str] = re.compile(r"^\[[^\]\n]+\] \[[^\]\n/]+/[^\]\n]+\] (?P<message>.*)$")
+
+
+def _unit_comment_messages(wu_file: Path | None) -> list[str]:
+    """Return the messages of the unit's audit comments, oldest first; ``[]`` when there is no file.
+
+    Only lines under the ``## Comments`` heading that have the audit-comment shape count, so a description that
+    quotes ``[SECRET_SCAN_FAIL]`` adds nothing to an attempt count and a comment that mentions ``## Comments`` in
+    its text cannot move the section start. Comments are appended in order, so list position is age.
+    """
+    if wu_file is None:
+        return []
+    lines = wu_file.read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line.strip() == COMMENTS_SECTION_HEADER), None)
+    if start is None:
+        return []
+    entries = (_AUDIT_COMMENT_RE.match(line) for line in lines[start + 1 :])
+    return [entry.group("message") for entry in entries if entry is not None]
+
+
+def _last_comment_index(messages: Sequence[str], tags: Sequence[str]) -> int:
+    """The position of the newest message that starts with any of *tags*, or ``-1`` when none does."""
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].startswith(tuple(tags)):
+            return index
+    return -1
+
+
+def _secret_finding_unresolved(messages: Sequence[str]) -> bool:
+    """Whether a ``[SECRET_SCAN_FAIL]`` is newer than the last push, merge or deferred commit (spec 4.10)."""
+    return _last_comment_index(messages, (SCAN_FAIL_TAG,)) > _last_comment_index(
+        messages, SECRET_FINDING_RESOLVED_BY_TAGS
+    )
+
+
+def _false_positive_awaiting_human(messages: Sequence[str]) -> bool:
+    """Whether the executor suspected a false positive after the last finding and no human answer is recorded.
+
+    An answer is a ``[BLOCKED] [SECRET_FALSE_POSITIVE]`` comment newer than the suspicion: each suspicion is
+    blocked on once.
+    """
+    finding = _last_comment_index(messages, (SCAN_FAIL_TAG,))
+    suspicion = _last_comment_index(messages, (SECRET_FALSE_POSITIVE_SUSPECTED_TAG,))
+    answered = _last_comment_index(messages, (f"[BLOCKED] {SCAN_FALSE_POSITIVE_TAG}",))
+    return finding >= 0 and suspicion > finding and suspicion > answered
+
+
+def _history_fold_pending(messages: Sequence[str]) -> bool:
+    """Whether the newest finding is unresolved and no ``[SECRET_HISTORY_REWRITTEN]`` has followed it."""
+    finding = _last_comment_index(messages, (SCAN_FAIL_TAG,))
+    return _secret_finding_unresolved(messages) and finding > _last_comment_index(
+        messages, (SCAN_HISTORY_REWRITTEN_TAG,)
+    )
+
+
+def _fix_attempts_spent(messages: Sequence[str]) -> int:
+    """The number of ``[SECRET_SCAN_FAIL]`` audit comments in *messages*: the fix attempts already spent.
+
+    Counted over the unit's audit comments only. :func:`_count_ci_fail_attempts` counts a tag anywhere in the file,
+    which would also count a tag quoted in a description; this loop's tag is quoted in the docs that describe it.
+    """
+    return sum(1 for message in messages if message.startswith(SCAN_FAIL_TAG))
+
+
+def _secret_findings_relative_path(unit_id: str, attempt: int, *, stem: str | None = None) -> str:
+    """The workspace-relative path of the findings file for *attempt*, as ``/``-separated text.
+
+    The name is ``<unit_id>-<attempt>.json``, or ``<unit_id>-<stem>-<attempt>.json`` when *stem* is given: a refused
+    checkpoint mirror passes ``"checkpoint"`` so that its files and the fix loop's never share a name.
+    """
+    name = f"{unit_id}-{attempt}" if stem is None else f"{unit_id}-{stem}-{attempt}"
+    return f"{SCAN_FINDINGS_DIR_NAME}/{name}.json"
+
+
+def _record_git_ops_refusal(wu_file: Path | None, message: str, *, level: int = logging.WARNING) -> int:
+    """Log *message*, append it to the unit's audit comments, print it to stderr and return exit code 1.
+
+    The one place a ``git-ops`` refusal is reported, so the log, the audit comment and stderr always agree.
+    *message* must hold rule, file, line and commit only, never a secret value.
+    """
+    logger.log(level, "%s", message)
+    if wu_file is not None:
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    print(message, file=sys.stderr)
+    return 1
+
+
+def _report_secret_scan_outcome(
+    exc: secret_scan.SecretFindings | secret_scan.SecretScanProblem, wu_file: Path | None
+) -> int:
+    """Record a secret-scan outcome of a git-ops run that a human must resolve and return exit code 1.
+
+    A finding becomes ``[SECRET_SCAN_BLOCKED] source=<s>: <rule> <file>:<line>[ @<commit7>] ...`` (at
+    most ``SECRET_FINDINGS_DISPLAY_LIMIT`` entries) and a scanner problem becomes
+    ``[SECRET_SCAN_ERROR] <reason>``. The message holds rule, file, line and commit only, never a
+    secret value. It is logged, printed to stderr and appended to *wu_file* as an audit comment when
+    there is a unit to attach it to.
+    """
+    if isinstance(exc, secret_scan.SecretFindings):
+        message = f"{SCAN_BLOCKED_TAG} source={exc.source}: {secret_scan.format_findings(exc.findings)}"
+        return _record_git_ops_refusal(wu_file, message)
+    return _record_git_ops_refusal(wu_file, f"[SECRET_SCAN_ERROR] {exc}", level=logging.ERROR)
+
+
+def _verification_refusal_hint(exc: VerificationRefusal, unit_id: str | None) -> str | None:
+    """What to do about a refusal, in the words ``run-verification`` uses; ``None`` when there is nothing to add.
+
+    A record is keyed by repository, tier and tree, so ``run-verification`` for any unit of the repository reaches the
+    same key; the hint names the unit when there is one.
+    """
+    if exc.reason == VERIFICATION_REFUSAL_UNSTAGED:
+        return VERIFICATION_UNSTAGED_HINT
+    if exc.reason == VERIFICATION_REFUSAL_RUNNING:
+        return VERIFICATION_RUNNING_HINT
+    if exc.abort_reason == VERIFICATION_ABORT_STATE_CHANGED:
+        return VERIFICATION_DRIFT_HINT
+    if exc.reason in (VERIFICATION_REFUSAL_FAILED, VERIFICATION_REFUSAL_ABORTED):
+        return VERIFICATION_REFETCH_HINT_TEMPLATE.format(
+            command="run-verification", unit_id=unit_id or VERIFICATION_UNIT_ID_PLACEHOLDER, tier=VERIFICATION_TIER_FULL
+        )
+    return None
+
+
+def _verification_refusal_message(exc: VerificationRefusal, unit_id: str | None) -> str:
+    """The text of a refusal: the tag, the fixed phrase of its reason, the facts it holds and a hint.
+
+    It is built from the phrases and the fields of the refusal only, never from the text of an exception or of a
+    record, so nothing a record or a path quotes can reach the audit comment. A path is written as JSON, which keeps a
+    line break or a dash in a file name out of the one-line comment.
+    """
+    facts = [
+        f"{name}={value}"
+        for name, value in (
+            ("key", exc.key),
+            ("result", exc.result),
+            ("abort_reason", exc.abort_reason),
+            ("log", exc.log),
+        )
+        if value is not None
+    ]
+    if exc.paths:
+        facts.append(f"paths={json.dumps(list(exc.paths))}")
+    message = f"{VERIFICATION_REFUSED_TAG} {VERIFICATION_REFUSAL_PHRASES[exc.reason]}"
+    if facts:
+        message = f"{message}: {' '.join(facts)}"
+    hint = _verification_refusal_hint(exc, unit_id)
+    return message if hint is None else f"{message}. hint: {hint}"
+
+
+def _report_verification_refusal(exc: VerificationRefusal, wu_file: Path | None, unit_id: str | None) -> int:
+    """Record that the check before a commit refused the tree, and return exit code 1.
+
+    Logged, printed to stderr and appended to *wu_file* as an audit comment when there is a unit to attach it to, as
+    every ``git-ops`` refusal is. ``unit_id`` is the unit for the hint, ``None`` for ``git-ops-finalize``.
+    """
+    return _record_git_ops_refusal(wu_file, _verification_refusal_message(exc, unit_id))
+
+
+def _route_secret_findings(unit_id: str, wu_file: Path | None, exc: secret_scan.SecretFindings) -> int:
+    """Send a finding to the executor fix loop, or to a human when the executor cannot fix it.
+
+    A finding in pull request text is in backlog text the executor does not own, so it blocks for a human
+    (spec 4.9). Every other finding is in the staged changes or in an unpushed commit. It needs a history fold
+    when it names a commit, because that commit already exists and only a rewrite removes the secret from it.
+    """
+    if exc.source == secret_scan.SOURCE_PR_TEXT:
+        return _report_secret_scan_outcome(exc, wu_file)
+    history_rewrite_required = any(finding.commit is not None for finding in exc.findings)
+    return _handle_secret_findings(unit_id, wu_file, exc, history_rewrite_required=history_rewrite_required)
+
+
+def _write_secret_findings_file(
+    unit_id: str,
+    attempt: int,
+    exc: secret_scan.SecretFindings,
+    *,
+    history_rewrite_required: bool,
+    stem: str | None = None,
+) -> Path:
+    """Write ``<workspace>/.devbench/secret-findings/<unit_id>-<attempt>.json`` and return its path.
+
+    The file holds exactly the spec Section 5.7 keys: per finding the rule, file, line and commit, and never the
+    secret, the match, the commit message, the author, the email, the fingerprint or the entropy.  With *stem* the
+    file is ``<unit_id>-<stem>-<attempt>.json`` (see :func:`_secret_findings_relative_path`).
+    """
+    document = {
+        "unit_id": unit_id,
+        "attempt": attempt,
+        "max_attempts": SCAN_FIX_MAX_ATTEMPTS,
+        "source": exc.source,
+        "history_rewrite_required": history_rewrite_required,
+        "findings": [
+            {"rule_id": finding.rule_id, "file": finding.file, "line": finding.line, "commit": finding.commit}
+            for finding in exc.findings
+        ],
+    }
+    path = WORKSPACE_ROOT / _secret_findings_relative_path(unit_id, attempt, stem=stem)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(document, indent=2) + "\n")
+    return path
+
+
+def _handle_secret_findings(
+    unit_id: str,
+    wu_file: Path | None,
+    exc: secret_scan.SecretFindings,
+    *,
+    history_rewrite_required: bool,
+) -> int:
+    """Spec 4.10: a finding becomes exit 4 and a redacted findings file, or exit 1 once the budget is spent.
+
+    Modelled on :func:`_handle_ci_failure` with its own tag, exit code and budget. The attempt is the number of
+    ``[SECRET_SCAN_FAIL]`` audit comments plus one. The findings file is written first and a write failure
+    propagates, because exit 4 without the file the executor must read would send it away empty-handed. With
+    budget left the unit gains ``[SECRET_SCAN_FAIL] attempt=<n>/<max> source=<s> findings=<path>: <entries>``, the
+    payload goes to stdout and the result is exit 4. Past ``SCAN_FIX_MAX_ATTEMPTS`` the unit gains
+    ``[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] ...`` and the result is exit 1.
+
+    Without a unit file there is no audit trail to count attempts in, so the finding blocks like a pull request
+    text finding (exit 1) rather than looping with nothing to bound it.
+    """
+    if wu_file is None:
+        return _report_secret_scan_outcome(exc, None)
+    attempt = _fix_attempts_spent(_unit_comment_messages(wu_file)) + 1
+    findings_path = _write_secret_findings_file(
+        unit_id, attempt, exc, history_rewrite_required=history_rewrite_required
+    )
+    detail = f"source={exc.source} findings={_secret_findings_relative_path(unit_id, attempt)}"
+    entries = secret_scan.format_findings(exc.findings)
+    if attempt > SCAN_FIX_MAX_ATTEMPTS:
+        exhausted = f"[BLOCKED] {SCAN_BLOCKED_TAG} {ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG}"
+        return _record_git_ops_refusal(wu_file, f"{exhausted} {detail}: {entries}")
+    message = f"{SCAN_FAIL_TAG} attempt={attempt}/{SCAN_FIX_MAX_ATTEMPTS} {detail}: {entries}"
+    logger.warning("%s", message)
+    BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    print(
+        json.dumps(
+            {
+                "unit_id": unit_id,
+                "secret_scan_retry": True,
+                "attempt": attempt,
+                "max_attempts": SCAN_FIX_MAX_ATTEMPTS,
+                "findings_path": str(findings_path),
+                "history_rewrite_required": history_rewrite_required,
+            }
+        )
+    )
+    return SECRET_SCAN_RETRY_EXIT_CODE
+
+
+def _refuse_unresolved_secret_fix(
+    ops: GitOpsService, unit_id: str, wu_file: Path | None, repo_path: Path
+) -> int | None:
+    """Guards at the top of ``git-ops`` while the unit has an unresolved secret finding (spec 4.10).
+
+    A finding is unresolved from its ``[SECRET_SCAN_FAIL]`` comment until a ``[BRANCH_PUSHED]``, ``[PR_MERGED]``
+    or ``[COMMIT_DEFERRED]`` comment follows it. Returns exit code 1 when a guard refuses, else ``None``.
+
+    * The executor suspected a false positive (``[SECRET_FALSE_POSITIVE_SUSPECTED]`` newer than the finding):
+      blocks with ``[BLOCKED] [SECRET_FALSE_POSITIVE]``. A human decides: the operator adds an allowlist for the
+      finding to ``backlog/config/gitleaks.toml`` (extending the defaults), then runs
+      ``uv run --locked devbench set-status <id> in-queue``. Resolution rule: each suspicion blocks once. Once a
+      ``[BLOCKED] [SECRET_FALSE_POSITIVE]`` comment is newer than the suspicion this guard does not fire again,
+      and ``git-ops`` scans with the operator's rules: a clean scan pushes, and a finding that remains takes the
+      normal fix-loop path as the next attempt.
+    * The staged diff silences the finding instead of removing the secret (``gitleaks:allow`` added, or a
+      gitleaks rules or ignore file, or anything under ``backlog/config/`` staged): blocks with
+      ``[BLOCKED] [SECRET_FIX_FORBIDDEN] <paths>`` before anything is committed.
+
+    Without an unresolved finding neither guard runs, so staging ``.gitleaks.toml`` is an ordinary change.
+    """
+    messages = _unit_comment_messages(wu_file)
+    if not _secret_finding_unresolved(messages):
+        return None
+    if _false_positive_awaiting_human(messages):
+        findings = _secret_findings_relative_path(unit_id, _fix_attempts_spent(messages))
+        return _record_git_ops_refusal(
+            wu_file,
+            f"[BLOCKED] {SCAN_FALSE_POSITIVE_TAG} the executor suspects the findings in {findings} are false "
+            "positives; a human decides: add an allowlist for them to backlog/config/gitleaks.toml (it must keep "
+            f"[extend] useDefault = true), then run: uv run --locked devbench set-status {unit_id} in-queue",
+        )
+    forbidden = ops.staged_secret_suppressions(repo_path)
+    if forbidden:
+        return _record_git_ops_refusal(wu_file, f"[BLOCKED] {SCAN_FIX_FORBIDDEN_TAG} {', '.join(forbidden)}")
+    return None
+
+
+def _read_findings_document(unit_id: str, attempt: int) -> dict[str, Any]:
+    """Read the findings file of *attempt*; raise :class:`SecretHistoryRewriteError` when it cannot be trusted."""
+    relative = _secret_findings_relative_path(unit_id, attempt)
+    try:
+        document = json.loads((WORKSPACE_ROOT / relative).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        document = None
+    if (
+        not isinstance(document, dict)
+        or not isinstance(document.get("history_rewrite_required"), bool)
+        or not isinstance(document.get("findings"), list)
+    ):
+        raise SecretHistoryRewriteError(f"the findings file {relative} is missing or not in the expected shape")
+    return document
+
+
+def _oldest_flagged_commit(flagged: Sequence[str], unpushed_newest_first: Sequence[str]) -> str:
+    """The commit the fix must fold into: the oldest flagged one.
+
+    A flagged commit outside the unpushed range is older than every commit in it (the remote already holds it),
+    so it is returned first and the fold refuses it.
+    """
+    position = {commit: index for index, commit in enumerate(unpushed_newest_first)}
+    outside = [commit for commit in flagged if commit not in position]
+    return outside[0] if outside else max(flagged, key=position.__getitem__)
+
+
+def _fold_secret_fix_into_history(
+    ops: GitOpsService, unit_id: str, canonical_repo: str, wu_file: Path, repo_path: Path, branch: str
+) -> int | None:
+    """FR-11: fold the executor's staged fix into the flagged unpushed commit before the normal commit.
+
+    Runs when the unit's newest finding is unresolved, has not been folded yet and its findings file says
+    ``history_rewrite_required``. The fold itself is :meth:`GitOpsService.fold_fix_into_unpushed`; afterwards
+    ``[SECRET_HISTORY_REWRITTEN] <n> commit(s) from <boundary7>`` is appended and the branch is scanned again. A
+    finding that remains raises ``SecretFindings`` and becomes the next attempt through the caller. Returns exit
+    code 1 with ``[SECRET_HISTORY_REWRITE_FAILED] <reason>`` when the fold refuses, else ``None``.
+    """
+    messages = _unit_comment_messages(wu_file)
+    if not _history_fold_pending(messages):
+        return None
+    attempt = _fix_attempts_spent(messages)
+    try:
+        document = _read_findings_document(unit_id, attempt)
+        if not document["history_rewrite_required"]:
+            return None
+        flagged = [
+            f["commit"] for f in document["findings"] if isinstance(f, dict) and isinstance(f.get("commit"), str)
+        ]
+        if not flagged:
+            raise SecretHistoryRewriteError(
+                f"the findings file {_secret_findings_relative_path(unit_id, attempt)} names no commit to fold into"
+            )
+        try:
+            unpushed, boundary = ops.unpushed_range(canonical_repo, repo_path, branch)
+        except secret_scan.SecretScanError as exc:
+            raise SecretHistoryRewriteError(f"cannot read the unpushed range: {exc}") from None
+        if len(boundary) != 1:
+            raise SecretHistoryRewriteError(
+                f"expected one boundary commit below the unpushed commits, found {len(boundary)}"
+            )
+        rewritten = ops.fold_fix_into_unpushed(
+            repo_path, branch, _oldest_flagged_commit(flagged, unpushed), boundary[0]
+        )
+    except SecretHistoryRewriteError as exc:
+        return _record_git_ops_refusal(wu_file, f"{SCAN_HISTORY_REWRITE_FAILED_TAG} {exc}", level=logging.ERROR)
+    message = f"{SCAN_HISTORY_REWRITTEN_TAG} {rewritten} commit(s) from {boundary[0][:7]}"
+    logger.info("%s", message)
+    BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
+    ops.scan_before_push(canonical_repo, repo_path, branch)
+    return None
+
+
+def _unit_branch(unit_id: str, canonical_repo: str, single_branch: str | None) -> str:
+    """The branch a unit's work is on: the shared ``single_branch`` when configured, else the unit's own branch."""
+    branch_prefix = get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG)
+    if single_branch:
+        return format_single_branch_name(single_branch, branch_prefix)
+    return format_branch_name(unit_id, branch_prefix)
+
+
+def _run_git_ops(unit_id: str, unit: WorkUnit, canonical_repo: str, repo_path: Path) -> int:
+    """Body of :func:`cmd_git_ops`; secret-scan outcomes raised here are mapped to an exit code there."""
+    from devbench.config import DEFER_PR, SINGLE_BRANCH
     from devbench.github.git_ops import GitOpsService
 
-    unit, canonical_repo, repo_path = _resolve_git_ops_context(unit_id)
+    branch = _unit_branch(unit_id, canonical_repo, SINGLE_BRANCH)
 
-    from devbench.config import DEFER_PR, SINGLE_BRANCH
+    ops = GitOpsService()
+    wu_file = _resolve_unit_file(unit)
 
-    branch_prefix = get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG)
-    branch = (
-        format_single_branch_name(SINGLE_BRANCH, branch_prefix)
-        if SINGLE_BRANCH
-        else format_branch_name(unit_id, branch_prefix)
-    )
+    # Secret fix loop guards (spec 4.10): while the unit has an unresolved finding, refuse a suspected false
+    # positive nobody has answered and a fix that suppresses the finding, before anything is staged or committed.
+    guard_rc = _refuse_unresolved_secret_fix(ops, unit_id, wu_file, repo_path)
+    if guard_rc is not None:
+        return guard_rc
 
     if DEFER_PR:
         return _git_ops_deferred(unit_id, unit, canonical_repo, repo_path, branch)
 
-    # Standard mode: commit, push, PR, CI, merge.
+    return _git_ops_standard(unit_id, unit, canonical_repo, repo_path, branch, ops, wu_file)
+
+
+def _git_ops_standard(
+    unit_id: str,
+    unit: WorkUnit,
+    canonical_repo: str,
+    repo_path: Path,
+    branch: str,
+    ops: GitOpsService,
+    wu_file: Path | None,
+) -> int:
+    """Standard mode of :func:`_run_git_ops`: commit, push, create the PR, wait for CI, merge."""
     commit_message = f"{unit_id}: {unit.title}"
     pr_title = f"{unit_id}: {unit.title}"
     pr_body = f"Automated PR for work unit {unit_id}.\n\n{unit.title}"
 
-    ops = GitOpsService()
-
-    wu_file = _resolve_unit_file(unit)
     mgr = BacklogManager()
 
     from devbench.backlog.manifest import assert_staged_matches_manifest, parse_manifest
@@ -6649,10 +8262,14 @@ def cmd_git_ops(unit_id: str) -> int:
     manifest_files = [r.file for r in parse_manifest(wu_file.read_text(encoding="utf-8"))]
     assert_staged_matches_manifest(repo_path, manifest_files)
 
+    fold_rc = _fold_secret_fix_into_history(ops, unit_id, canonical_repo, wu_file, repo_path, branch)
+    if fold_rc is not None:
+        return fold_rc
+
     ops.commit_and_push(canonical_repo, repo_path, branch, commit_message, manifest_files=manifest_files)
     logger.info("Committed and pushed %s", unit_id)
 
-    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body, repo_path=repo_path)
+    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body)
     logger.info("Created PR: %s", pr_url)
 
     if wu_file is not None:
@@ -6677,7 +8294,6 @@ def cmd_git_ops(unit_id: str) -> int:
             unit_id=unit_id,
             canonical_repo=canonical_repo,
             pr_number=pr_number,
-            repo_path=repo_path,
             wu_file=wu_file,
             mgr=mgr,
         )
@@ -6691,7 +8307,6 @@ def cmd_git_ops(unit_id: str) -> int:
         unit_id=unit_id,
         canonical_repo=canonical_repo,
         pr_number=pr_number,
-        repo_path=repo_path,
         wu_file=wu_file,
         mgr=mgr,
     )
@@ -6813,10 +8428,7 @@ def _check_merge_fetch_pr_state(
     with rc=1. rc=0 + empty list means no PR found for the branch (caller
     treats as still-in-review with `pr_state=no-pr-found`).
     """
-    rc, stdout, stderr = ops._gh(
-        ["pr", "list", "--head", branch, "--state", "all", "--json", "number,state,mergedAt,url"],
-        repo=canonical_repo,
-    )
+    rc, stdout, stderr = ops._gh("list_prs_for_head", canonical_repo, branch=branch)
     if rc != 0:
         print(
             f"ERROR: gh pr list failed for {unit_id} (head={branch}): {stderr.strip()}",
@@ -6836,12 +8448,18 @@ def _check_merge_fetch_pr_state(
 def _check_merge_handle_merged(
     *,
     unit_id: str,
+    unit: WorkUnit,
     pr_number: object,
     pr_url: str,
     wu_file: Path | None,
     mgr: BacklogManager,
 ) -> int:
-    """Promote a merged-PR work unit to done via the done-gate."""
+    """Promote a merged-PR work unit to done via the done-gate.
+
+    Once the unit is done and its ``[PR_MERGED]`` comment is written, the unit's checkpoint ref on ``origin`` is deleted
+    when the push-checkpoints setting is on; a delete that fails is a warning and changes neither the output nor the
+    exit code.
+    """
     if wu_file is not None:
         try:
             mgr.mark_done(wu_file, BACKLOG_INDEX, unit_id)
@@ -6856,6 +8474,7 @@ def _check_merge_handle_merged(
                 file=sys.stderr,
             )
             return 1
+        _release_remote_checkpoint(unit)
     print(json.dumps({"unit_id": unit_id, "status": STATUS_DONE, "pr_number": pr_number, "pr_url": pr_url}))
     return 0
 
@@ -6911,7 +8530,9 @@ def cmd_check_merge(unit_id: str) -> int:
     pr_url = str(pr.get("url") or "")
 
     if pr_merged:
-        return _check_merge_handle_merged(unit_id=unit_id, pr_number=pr_number, pr_url=pr_url, wu_file=wu_file, mgr=mgr)
+        return _check_merge_handle_merged(
+            unit_id=unit_id, unit=unit, pr_number=pr_number, pr_url=pr_url, wu_file=wu_file, mgr=mgr
+        )
 
     if pr_state == "CLOSED":
         if wu_file is not None:
@@ -6959,7 +8580,7 @@ def _finalize_merge_and_submodule(
     from devbench.github.git_ops import ConflictingPRError
 
     try:
-        ops.merge_pr(canonical_repo, pr_number, repo_path=repo_path)
+        ops.merge_pr(canonical_repo, pr_number)
     except ConflictingPRError:
         logger.warning(
             "PR #%d on %s is CONFLICTING -- rebasing and retrying merge once",
@@ -6968,7 +8589,7 @@ def _finalize_merge_and_submodule(
         )
         ops.rebase_and_force_push(canonical_repo, repo_path, branch)
         try:
-            ops.merge_pr(canonical_repo, pr_number, repo_path=repo_path)
+            ops.merge_pr(canonical_repo, pr_number)
         except Exception as retry_exc:
             print(
                 f"ERROR: Merge retry failed for PR #{pr_number} on {canonical_repo}: {retry_exc}",
@@ -7207,7 +8828,9 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     """Push the single branch and create a PR after all deferred commits.
 
     Used after all work units are complete in single-branch / defer-PR mode.
-    Pushes the accumulated commits to the remote and creates a pull request.
+    Pushes whatever commits the remote still lacks (``git-ops`` has usually pushed
+    them already, unless ``git_ops.push_after_commit`` is false or a push failed)
+    and creates a pull request.
     After the PR is created, waits for CI checks via
     :meth:`~devbench.github.git_ops.GitOpsService.wait_for_checks_and_classify`
     and resolves the four CIResult branches:
@@ -7218,9 +8841,34 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     - FAILED_UNKNOWN: blocks the most-recent in-review / done task, returns 2.
     - TIMEOUT: logs ``[CI_WATCH_TIMEOUT]`` and returns 2 without status changes.
 
+    Every push is scanned for secrets first (spec 2 FR-9). A finding or an untrustworthy scan
+    exits 1 with ``[SECRET_SCAN_BLOCKED]`` or ``[SECRET_SCAN_ERROR]``: finalize has no unit to send
+    a finding back to, so a human acts on it. The audit comment goes on the most recent active unit.
+
+    With verification enabled for the repo, the branch head must have a passing full-tier record before it is pushed;
+    without one the command exits 1 with ``[VERIFICATION_REFUSED]`` on the most recent active unit and nothing is
+    pushed (docs/verification.md, "Before every commit").
+
     Arguments:
         repo_name: Repository name (short or fully-qualified).
     """
+    try:
+        return _run_git_ops_finalize(repo_name)
+    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+        return _report_secret_scan_outcome(exc, _most_recent_active_unit_file())
+    except VerificationRefusal as exc:
+        return _report_verification_refusal(exc, _most_recent_active_unit_file(), None)
+
+
+def _most_recent_active_unit_file() -> Path | None:
+    """Return the work-unit file of the most recent in-review or done unit, or ``None`` when there is none."""
+    parser = BacklogParser(backlog_root=BACKLOG_ROOT, backlog_index=BACKLOG_INDEX)
+    unit = _find_most_recent_active_task(parser.parse_index())
+    return _resolve_unit_file(unit) if unit is not None else None
+
+
+def _run_git_ops_finalize(repo_name: str) -> int:
+    """Body of :func:`cmd_git_ops_finalize`; secret-scan outcomes raised here are mapped to an exit code there."""
     from devbench.config import DEFER_PR, SINGLE_BRANCH
 
     if not SINGLE_BRANCH:
@@ -7271,8 +8919,8 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
     # already-open PR.  Without this check, every restart of a finalize
     # cycle that hits an already-pushed branch fires a misleading
     # ":git: PR opened" Slack ping even though nothing was opened.
-    pre_existing_pr = ops.find_open_pr(canonical_repo, branch, repo_path=repo_path)
-    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body, repo_path=repo_path)
+    pre_existing_pr = ops.find_open_pr(canonical_repo, branch)
+    pr_url = ops.create_pr(canonical_repo, branch, pr_title, pr_body)
     logger.info("Created PR: %s", pr_url)
 
     # Issue #219 + #220: fire ``pr_opened`` Slack ping ONLY when this run
@@ -7298,6 +8946,153 @@ def cmd_git_ops_finalize(repo_name: str) -> int:
         mgr=mgr,
         repo=canonical_repo,
     )
+
+
+def _pr_number_from_url(pr_url: str) -> int | None:
+    """The pull-request number at the end of ``https://github.com/<org>/<repo>/pull/<n>``, or ``None``."""
+    last = pr_url.rstrip("/").rsplit("/", 1)[-1]
+    return int(last) if last.isdigit() else None
+
+
+def _find_batch_pr(ops: GitOpsService, repo_name: str) -> tuple[str, str, int]:
+    """Return ``(canonical repo, PR url, PR number)`` of the open single-branch batch PR of *repo_name*.
+
+    Raises:
+        ValueError: The repo or ``git_ops.single_branch`` is not configured, ``git_ops.local_only`` is true
+            (there is no PR), or no open batch PR exists; the message says which and names the repo.
+    """
+    from devbench.config import SINGLE_BRANCH
+
+    if RUNTIME_CONFIG.git_ops.local_only:
+        raise ValueError("merge-batch-pr is not available when git_ops.local_only is true: there is no PR")
+    if not SINGLE_BRANCH:
+        raise ValueError("merge-batch-pr requires git_ops.single_branch to be set in devbench.yaml")
+    canonical_repo = resolve_repo(repo_name)
+    validate_repo(canonical_repo)
+    branch = format_single_branch_name(SINGLE_BRANCH, get_effective_branch_prefix(canonical_repo, RUNTIME_CONFIG))
+    pr_url = ops.find_open_pr(canonical_repo, branch)
+    if pr_url is None:
+        raise ValueError(f"no open batch PR for branch {branch} in {canonical_repo}")
+    pr_number = _pr_number_from_url(pr_url)
+    if pr_number is None:
+        raise ValueError(f"cannot read the pull request number from {pr_url}")
+    return canonical_repo, pr_url, pr_number
+
+
+def cmd_merge_batch_pr(repo_name: str) -> int:
+    """Merge the open single-branch batch PR of *repo_name* through the push broker: ``merge-batch-pr <repo>``.
+
+    The orchestrate skill's auto-merge step calls it (spec 2 FR-15): agent sessions started by ``devbench start`` hold
+    no GitHub credential, so the merge is a broker request, not a ``gh`` call the agent makes itself (see
+    ``docs/git-ops-modes.md``, "Who can push"). Finds the open PR on the ``single_branch`` with
+    :meth:`GitOpsService.find_open_pr` and merges it with the strategy :meth:`GitOpsService.merge_pr` resolves
+    (``DEVBENCH_MERGE_STRATEGY``, then the per-repo and top-level ``merge_strategy``, then ``squash``).
+
+    Returns 0 after the merge and prints one JSON line; 1 when the repo or ``git_ops.single_branch`` is not
+    configured, under ``git_ops.local_only`` (there is no PR), when no open batch PR exists (the message names the
+    repo and branch), or when GitHub refuses the merge.
+    """
+    from devbench.github.git_ops import ConflictingPRError, GitOpsService
+
+    ops = GitOpsService()
+    try:
+        canonical_repo, pr_url, pr_number = _find_batch_pr(ops, repo_name)
+        ops.merge_pr(canonical_repo, pr_number)
+    except (ValueError, ConflictingPRError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    logger.info("Merged batch PR #%d on %s", pr_number, canonical_repo)
+    print(json.dumps({"repo": canonical_repo, "pr_url": pr_url, "pr_number": pr_number, "merged": True}))
+    return 0
+
+
+_PR_REPLY_USAGE = "usage: pr-reply <id> <thread-id> --message <text>"
+
+
+def _read_pr_reply_argv(argv: tuple[str, ...]) -> tuple[str, str, str]:
+    """Read ``pr-reply`` arguments into ``(unit id, thread id, message)``.
+
+    Raises:
+        ValueError: An argument is missing, unknown or invalid; the message says which.
+    """
+    positional: list[str] = []
+    message: str | None = None
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--message":
+            if not args:
+                raise ValueError("--message requires a value")
+            message = args.pop(0)
+        elif arg.startswith("-") and arg != "-":
+            raise ValueError(f"unknown flag for 'pr-reply': {arg!r}")
+        else:
+            positional.append(arg)
+    if len(positional) != 2:
+        raise ValueError("pr-reply needs <id> and <thread-id>")
+    unit_id, thread_id = positional
+    if not thread_id.isdigit():
+        raise ValueError(f"<thread-id> must be the numeric id of a review comment, got {thread_id!r}")
+    if int(thread_id) == 0:
+        raise ValueError("<thread-id> must not be 0: GitHub supplied no id for that comment")
+    if message is None:
+        raise ValueError("pr-reply requires --message")
+    if not message.strip():
+        raise ValueError("--message must not be empty")
+    return unit_id, thread_id, message
+
+
+def _parse_pr_reply_argv(argv: tuple[str, ...]) -> tuple[str, str, str] | None:
+    """Parse ``pr-reply`` arguments, or print the usage error to stderr and return ``None``."""
+    try:
+        return _read_pr_reply_argv(argv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}; {_PR_REPLY_USAGE}", file=sys.stderr)
+        return None
+
+
+def cmd_pr_reply(*argv: str) -> int:
+    """Reply to a pull-request review thread through the push broker: ``pr-reply <id> <thread-id> --message <text>``.
+
+    The executor calls it to reply (spec 2 FR-15): agent sessions started by ``devbench start`` hold no GitHub
+    credential, so the reply is a broker request (see ``docs/git-ops-modes.md``, "Who can push"). ``<id>`` is the
+    work unit, whose open PR the reply goes to; ``<thread-id>`` is the numeric id of a review comment in the thread
+    (the ``id`` of an entry in the ``pr-bot`` feedback file). The text is scanned for secrets first, here and again
+    in the broker; a finding exits 1 with ``[SECRET_SCAN_BLOCKED] source=pr-text`` and nothing is posted.
+    Otherwise the reply is posted and ``[PR_REPLY] <thread-id>`` is appended to the unit's audit comments.
+
+    Returns 0 on success; 1 on bad arguments, a secret in the text, no open PR for the unit, or a refused reply.
+    """
+    from devbench.github.git_ops import GitOpsService
+
+    parsed = _parse_pr_reply_argv(argv)
+    if parsed is None:
+        return 1
+    unit_id, thread_id, message = parsed
+    from devbench.config import SINGLE_BRANCH
+
+    unit, canonical_repo, _repo_path = _resolve_git_ops_context(unit_id)
+    wu_file = _resolve_unit_file(unit)
+    ops = GitOpsService()
+    pr_url = ops.find_open_pr(canonical_repo, _unit_branch(unit_id, canonical_repo, SINGLE_BRANCH))
+    if pr_url is None:
+        print(f"ERROR: no open pull request for {unit_id} in {canonical_repo}", file=sys.stderr)
+        return 1
+    pr_number = _pr_number_from_url(pr_url)
+    if pr_number is None:
+        print(f"ERROR: cannot read the pull request number from {pr_url}", file=sys.stderr)
+        return 1
+    try:
+        ops.reply_review_thread(canonical_repo, pr_number, thread_id, message)
+    except (secret_scan.SecretFindings, secret_scan.SecretScanProblem) as exc:
+        return _report_secret_scan_outcome(exc, wu_file)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if wu_file is not None:
+        BacklogManager()._append_agent_comment(wu_file, "git_ops", f"[PR_REPLY] {thread_id}")
+    print(json.dumps({"unit_id": unit_id, "pr_number": pr_number, "thread_id": thread_id, "posted": True}))
+    return 0
 
 
 def cmd_watch(watch_interval: int = 0) -> int:
@@ -8155,7 +9950,9 @@ async def _handle_quota_pause(
        is true) appends the same marker text to the in-flight work unit's
        Comments section -- Slack and the audit comment are UNCONDITIONAL on
        their own toggles regardless of the structured-events flag (FR-2.12,
-       D-10).
+       D-10). Then, before the wait clock starts, checkpoints the in-flight
+       work unit's uncommitted work (``_checkpoint_before_quota_wait``); a
+       failure is logged and the wait proceeds.
     3. Awaits ``wait_for_reset`` with no cancellation-shielding primitive
        (D-9): a SIGTERM must propagate naturally so ``devbench stop`` stays
        responsive. Threads the same structured-events decision through as
@@ -8204,6 +10001,8 @@ async def _handle_quota_pause(
     _fire_quota_waiting_notification(exc.source, reset_at_str)
     if qh_cfg.audit_comment_on_wait:
         _append_quota_audit_comment(f"{_QUOTA_WAITING_AUDIT_PREFIX} reason={exc.source} reset_at={reset_at_str}")
+    # After the operator signals, so none of them waits behind the snapshot, and before the wait clock starts.
+    _checkpoint_before_quota_wait()
 
     wait_start = datetime.now(tz=UTC)
     backoff = BackoffConfig(initial_seconds=qh_cfg.poll_interval_seconds)
@@ -9046,10 +10845,16 @@ def _assert_running_package_matches_its_venv() -> None:
         )
 
 
-#: Environment variables stripped from the environment handed to spawned agents.
-#: ``VIRTUAL_ENV`` is the load-bearing one -- see
-#: :func:`_agent_environment` for why it cannot be inherited.
-_AGENT_ENV_STRIPPED_VARS: tuple[str, ...] = ("VIRTUAL_ENV",)
+#: Environment variables stripped from the environment handed to spawned agents: every GitHub credential variable
+#: (see "Who can push" in ``docs/git-ops-modes.md``) and ``VIRTUAL_ENV``, which is load-bearing for another reason --
+#: see :func:`_agent_environment`. Variables that start with a name in :data:`_AGENT_ENV_STRIPPED_PREFIXES` go too.
+_AGENT_ENV_STRIPPED_VARS: tuple[str, ...] = (*AGENT_CREDENTIAL_ENV_VARS, "VIRTUAL_ENV")
+_AGENT_ENV_STRIPPED_PREFIXES: tuple[str, ...] = AGENT_CREDENTIAL_ENV_PREFIXES
+
+
+def _is_stripped_variable(name: str) -> bool:
+    """Return whether the variable *name* is removed from the agent environment."""
+    return name in _AGENT_ENV_STRIPPED_VARS or name.startswith(_AGENT_ENV_STRIPPED_PREFIXES)
 
 
 def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -9086,15 +10891,339 @@ def _agent_environment(base_env: Mapping[str, str]) -> dict[str, str]:
     work, and cannot be sidestepped by a command shape nobody enumerated
     (``pip install``, ``python -m pip``, ``uv pip --python``, and so on).
 
+    The same list carries every GitHub credential variable (the ``GH_TOKEN`` family, the token file, the askpass and
+    ssh agent variables and the editor's forwarded git credentials), so this view is also what the credential sweep
+    scans. Leaving a name out of a mapping handed to the SDK removes nothing, because the SDK builds the child
+    environment from ``os.environ`` plus that mapping; :func:`_agent_session_environment` therefore passes each
+    stripped name as an empty string, which does replace the inherited value. See "Who can push" in
+    ``docs/git-ops-modes.md``.
+
     Args:
         base_env: The environment to derive from, normally ``os.environ``.
 
     Returns:
-        A plain ``dict`` copy with :data:`_AGENT_ENV_STRIPPED_VARS` removed.
-        Absent names are not an error -- a directly-invoked interpreter never
-        sets ``VIRTUAL_ENV`` in the first place.
+        A plain ``dict`` copy with :data:`_AGENT_ENV_STRIPPED_VARS` and every name that starts with
+        :data:`_AGENT_ENV_STRIPPED_PREFIXES` removed. Absent names are not an error -- a directly-invoked
+        interpreter never sets ``VIRTUAL_ENV`` in the first place.
     """
-    return {key: value for key, value in base_env.items() if key not in _AGENT_ENV_STRIPPED_VARS}
+    return {key: value for key, value in base_env.items() if not _is_stripped_variable(key)}
+
+
+def _sandbox_denied_env_names(base_env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the variable names Claude Code removes from every sandboxed command: the stripped list, then each
+    prefixed variable present in *base_env* (the setting takes exact names, not patterns)."""
+    prefixed = sorted(name for name in base_env if name.startswith(_AGENT_ENV_STRIPPED_PREFIXES))
+    return (*_AGENT_ENV_STRIPPED_VARS, *prefixed)
+
+
+def _agent_session_environment(
+    base_env: Mapping[str, str],
+    broker: push_broker.BrokerServer | None,
+    run_root: Path,
+    docker_socket: Path | None = None,
+) -> dict[str, str]:
+    """Return the environment of an agent session: no credential variable, a quiet git and an empty Docker config.
+
+    Every stripped name that is present in *base_env* is set to the empty string. The SDK builds the child
+    environment from ``os.environ`` plus this mapping, so an empty value is the only way to remove an inherited
+    variable from the Claude Code process (``gh``, ``git`` and ``ssh`` read an empty value as unset); sandboxed
+    commands lose the name altogether through ``sandbox.credentials.envVars`` in the policy. ``GIT_TERMINAL_PROMPT=0``
+    makes a push without a credential fail at once, and ``DOCKER_CONFIG`` names the empty directory in *run_root*, so
+    the Docker CLI reads none of the operator's registry logins. Agents reach every remote operation through the broker
+    (spec 2 FR-15), so a session with a broker also gets ``DEVBENCH_BROKER_SOCKET`` and ``DEVBENCH_BROKER_KEY`` (the
+    key is not a GitHub credential). With no broker (``git_ops.local_only``) there are no broker variables. See
+    "Who can push" in ``docs/git-ops-modes.md``.
+
+    With *docker_socket* (the socket of the Docker proxy of the run, spec 2 FR-17) the session also gets
+    ``DOCKER_HOST`` for it, the variables that select another Docker context or builder emptied, and the ``tmp``
+    directory of *run_root* as ``TMPDIR`` and ``CLAUDE_CODE_TMPDIR``, so that a command that writes a file for a
+    container writes it where the proxy lets a container mount from. Without it the environment is the one of the
+    sandbox unit.
+    """
+    environment = {
+        **_agent_environment(base_env),
+        **{name: "" for name in base_env if _is_stripped_variable(name)},
+        GIT_TERMINAL_PROMPT_ENV_VAR: "0",
+        DOCKER_CONFIG_ENV_VAR: str(run_root / AGENT_DOCKER_CONFIG_DIR_NAME),
+    }
+    if docker_socket is not None:
+        run_tmp = str(run_root / AGENT_TMP_DIR_NAME)
+        environment = {
+            **environment,
+            DOCKER_HOST_ENV_VAR: DOCKER_HOST_URL_TEMPLATE.format(socket=docker_socket),
+            **dict.fromkeys(AGENT_DOCKER_ENV_CLEARED, ""),
+            AGENT_TMPDIR_ENV_VAR: run_tmp,
+            AGENT_CLAUDE_TMPDIR_ENV_VAR: run_tmp,
+        }
+    if broker is None:
+        return environment
+    return {**environment, **broker.environment}
+
+
+class _AgentSandboxRun(NamedTuple):
+    """What one ``start`` hands to every agent session: the sandbox settings, the private directory of the run, the
+    socket of the Docker proxy (``None`` when there is none) and the directories the proof of the sockets works in."""
+
+    settings: str
+    run_root: Path
+    docker_socket: Path | None = None
+    canary_roots: tuple[Path, ...] = ()
+
+
+def _prepare_agent_sandbox(broker: push_broker.BrokerServer | None, run_root: Path) -> _AgentSandboxRun:
+    """Build the sandbox policy once for this ``start``, log it and return it as the JSON Claude Code reads.
+
+    Built after the broker and the Docker proxy are up, because on macOS the policy lists their sockets. A quota resume
+    reuses it. Before the policy, git's credential cache directories are made when they are absent (so that every
+    command mounts over a real directory), and a state directory inside a directory that commands get an empty view of
+    is refused, because the broker and the proxy could not be reached from there. Nothing here can switch the sandbox
+    off: a policy that cannot be built stops the run.
+
+    Raises:
+        SystemExit: The policy cannot be built (a relative path, a writable path over a hidden location, a bad state
+            home, a state directory in a masked directory, a credential cache directory that cannot be made); the
+            reason is logged as ``[AGENT_SANDBOX] start refused`` and printed, and the SDK is never launched.
+    """
+    try:
+        home = Path.home()
+        state = push_broker.state_home()
+        credential_caches = agent_sandbox.ensure_credential_cache_directories(home, os.environ)
+        masked = agent_sandbox.mask_roots(os.environ, os.geteuid())
+        state_directory = agent_sandbox.state_directory(home, os.environ)
+        if (inside := agent_sandbox.state_directory_mask_root(state_directory, masked)) is not None:
+            raise ValueError(AGENT_SANDBOX_STATE_IN_MASK_TEMPLATE.format(state=state_directory, root=inside))
+        docker_socket = push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT, _session_name())
+        policy = agent_sandbox.build_policy(
+            system=platform.system(),
+            home=home,
+            env=os.environ,
+            workspace_root=WORKSPACE_ROOT.resolve(),
+            checkouts=[
+                get_repo_local_path(repo, RUNTIME_CONFIG, WORKSPACE_ROOT).resolve() for repo in RUNTIME_CONFIG.repos
+            ],
+            temp_dir=Path(tempfile.gettempdir()).resolve(),
+            allow_write=RUNTIME_CONFIG.agent_sandbox.allow_write,
+            staging_root=push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            run_dir=push_broker.socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            broker_socket=None if broker is None else Path(broker.environment[BROKER_SOCKET_ENV_VAR]),
+            denied_env_names=_sandbox_denied_env_names(os.environ),
+            run_root=run_root,
+            mask_roots=masked,
+            docker_socket=docker_socket,
+            extra_deny_read=agent_sandbox.docker_hidden_paths(home, RUNTIME_CONFIG.agent_docker.daemon_socket),
+        )
+    except (ValueError, RuntimeError) as exc:
+        logger.error(AGENT_SANDBOX_REFUSED_LOG_FORMAT, exc)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    filesystem = policy["sandbox"]["filesystem"]
+    logger.info(
+        AGENT_SANDBOX_LOG_FORMAT,
+        agent_sandbox.policy_hash(policy),
+        len(filesystem["denyRead"]),
+        len(filesystem["allowWrite"]),
+    )
+    return _AgentSandboxRun(
+        settings=json.dumps(policy),
+        run_root=run_root,
+        docker_socket=docker_socket,
+        canary_roots=(*masked, *credential_caches),
+    )
+
+
+def _session_name() -> str | None:
+    """Return the name of this session as ``cmd_start`` publishes it in ``DEVBENCH_SESSION_NAME``, or ``None``."""
+    return os.environ.get("DEVBENCH_SESSION_NAME", "").strip() or None
+
+
+def _docker_mounts(run_root: Path) -> docker_proxy.MountPolicy:
+    """Return where a container started through the Docker proxy may bind from, and what it may not.
+
+    The roots are the workspace, each repository checkout, the ``tmp`` directory of the run and the paths of
+    ``agent_docker.allow_mounts``. A source that equals, contains or lies inside a hidden location (the policy's list
+    plus the Docker locations) is refused in every mode, and one that lies inside a root may still not be mounted
+    read-write when it is a location the policy write-protects.
+    """
+    home = Path.home()
+    state = push_broker.state_home()
+    settings = RUNTIME_CONFIG.agent_docker
+    workspace = WORKSPACE_ROOT.resolve()
+    return docker_proxy.MountPolicy(
+        roots=(
+            workspace,
+            *(get_repo_local_path(repo, RUNTIME_CONFIG, WORKSPACE_ROOT).resolve() for repo in RUNTIME_CONFIG.repos),
+            (run_root / AGENT_TMP_DIR_NAME).resolve(),
+            *(Path(entry) for entry in settings.allow_mounts),
+        ),
+        deny_read=(
+            *agent_sandbox.hidden_read_paths(home, os.environ),
+            *agent_sandbox.docker_hidden_paths(home, settings.daemon_socket),
+        ),
+        deny_write=(
+            push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            push_broker.socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            workspace / OPERATOR_GITLEAKS_RULES_SUBPATH,
+            *agent_sandbox.git_config_files(home, os.environ),
+        ),
+        ignore_case=platform.system() == agent_sandbox.PLATFORM_DARWIN,
+    )
+
+
+def _start_docker_proxy(session_name: str, run_root: Path, stack: ExitStack) -> docker_proxy.DockerProxy:
+    """Find the Docker daemon, start the filtering proxy on *stack* and prove it, for this ``start`` (spec 2 FR-17).
+
+    The daemon is the ``agent_docker.daemon_socket`` when one is configured (and then no other is tried), else the
+    first default socket of the platform that answers. The proxy listens in the run directory of the broker's socket,
+    labels every object it makes with the run id, and answers every request with a 503 that says why when no daemon
+    answered. When a daemon did, the startup probe runs once, before the first agent command; a probe that fails
+    switches Docker off for agents and start goes on, because Docker is not needed to work. Closing *stack* stops the
+    proxy and removes the objects the session made.
+
+    Raises:
+        SystemExit: The proxy cannot bind its socket (or the state home is unusable); the reason is logged as
+            ``[DOCKER_PROXY_START_FAILED]`` and printed to stderr, and the SDK is never launched.
+    """
+    settings = RUNTIME_CONFIG.agent_docker
+    try:
+        templates = (
+            DOCKER_DAEMON_SOCKETS_DARWIN
+            if platform.system() == agent_sandbox.PLATFORM_DARWIN
+            else DOCKER_DAEMON_SOCKETS_LINUX
+        )
+        upstream, reason = docker_probe.resolve_upstream_socket(
+            None if settings.daemon_socket is None else Path(settings.daemon_socket),
+            docker_probe.socket_candidates(templates, Path.home(), os.environ),
+            docker_probe.ping_daemon,
+        )
+        proxy = docker_proxy.DockerProxy(
+            push_broker.docker_socket_path(push_broker.state_home(), push_broker.WORKSPACE_ROOT, session_name),
+            session=agent_sandbox.run_id(run_root),
+            mounts=_docker_mounts(run_root),
+            upstream=upstream,
+            no_daemon_reason=reason,
+        )
+        stack.enter_context(proxy)
+        if proxy.unavailable is None:
+            docker_probe.run_startup_probe(
+                proxy,
+                workspace_root=WORKSPACE_ROOT.resolve(),
+                docker_config=run_root / AGENT_DOCKER_CONFIG_DIR_NAME,
+                environ=os.environ,
+            )
+    except RuntimeError as exc:
+        logger.error(DOCKER_PROXY_START_FAILED_LOG_FORMAT, exc)
+        print(f"ERROR: {DOCKER_PROXY_START_FAILED_TEMPLATE.format(reason=exc)}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    return proxy
+
+
+def _prove_sockets_hidden(sandbox_run: _AgentSandboxRun) -> None:
+    """Prove, once per ``start`` and on Linux only, that no socket of the operator is reachable from the sandbox.
+
+    The canary (:func:`devbench.sandbox_canary.prove_hidden`) runs under the pinned sandbox runtime with the policy
+    that every session gets and tries to connect to sockets made before it started and while it waited, in the
+    directories the sandbox hides and in git's credential cache directories, to an abstract-namespace socket, to two
+    loopback ports and to the socket ``SSH_AUTH_SOCK`` names. Nothing turns the proof off, and there is no other way
+    to start: a socket it reached, or a proof that could not be carried out, ends the run.
+
+    Raises:
+        SystemExit: A target connected (``[SANDBOX_CANARY] reachable``), or the proof could not run (``[SANDBOX_CANARY]
+            could not run``); the message is printed to stderr and the SDK is never launched.
+    """
+    if platform.system() != agent_sandbox.PLATFORM_LINUX:
+        return
+    started = time.monotonic()
+    try:
+        runtime = sandbox_canary.locate_runtime(os.environ.get("PATH"), SANDBOX_RUNTIME_VERSION)
+    except (
+        sandbox_canary.RuntimeMissingError,
+        sandbox_canary.RuntimeWrongVersionError,
+        sandbox_canary.RuntimeUnreadableError,
+    ) as exc:
+        _refuse_unproven(SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE.format(reason=exc), exc)
+    try:
+        reached = sandbox_canary.prove_hidden(
+            runtime=runtime,
+            policy=json.loads(sandbox_run.settings),
+            run_root=sandbox_run.run_root,
+            run_id=agent_sandbox.run_id(sandbox_run.run_root),
+            roots=sandbox_run.canary_roots,
+            environ=os.environ,
+        )
+    except sandbox_canary.CanaryCouldNotRunError as exc:
+        _refuse_unproven(exc.reason, exc)
+    if reached:
+        logger.error(SANDBOX_CANARY_REACHABLE_LOG_FORMAT, SANDBOX_CANARY_LIST_SEPARATOR.join(reached))
+        print(f"ERROR: {sandbox_canary.refusal_message(reached)}", file=sys.stderr)
+        raise SystemExit(1)
+    logger.info(
+        SANDBOX_CANARY_PASSED_LOG_FORMAT,
+        time.monotonic() - started,
+        runtime.version,
+        SANDBOX_CANARY_LIST_SEPARATOR.join(str(root) for root in sandbox_run.canary_roots),
+    )
+
+
+def _refuse_unproven(reason: str, cause: Exception) -> NoReturn:
+    """Log and print that the proof of the sockets could not run for *reason*, then exit 1."""
+    logger.error(SANDBOX_CANARY_COULD_NOT_RUN_LOG_FORMAT, reason)
+    print(f"ERROR: {sandbox_canary.could_not_run_message(reason)}", file=sys.stderr)
+    raise SystemExit(1) from cause
+
+
+def _start_broker(session_name: str, stack: ExitStack) -> push_broker.BrokerServer | None:
+    """Start the push broker for this session on *stack*, or return ``None`` when the workspace has no remote.
+
+    ``devbench start`` hosts the push broker, the component that holds the GitHub token and performs every remote
+    git and GitHub operation (spec 2 FR-15). It starts before the SDK is launched, and closing *stack* stops it
+    on every exit path. Under ``git_ops.local_only`` no remote operation exists, so no broker starts and no token
+    is required.
+
+    Raises:
+        SystemExit: The broker cannot start (no GitHub token, gitleaks absent or not the pinned version, the
+            socket cannot be bound); the reason is logged as ``[BROKER_START_FAILED]`` and printed to stderr,
+            and the SDK is never launched.
+    """
+    if RUNTIME_CONFIG.git_ops.local_only:
+        return None
+    try:
+        broker = push_broker.Broker.from_environment()
+        return stack.enter_context(push_broker.BrokerServer(broker, session=session_name))
+    except (RuntimeError, secret_scan.SecretScanProblem) as exc:
+        logger.error("[BROKER_START_FAILED] %s", exc)
+        print(f"ERROR: the push broker could not start: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
+def _orchestrator_settings_options(inherit_user_settings: bool) -> tuple[dict[str, Any], str]:
+    """Choose which Claude Code settings sources the orchestrator session loads.
+
+    Without ``setting_sources`` the pinned ``claude-agent-sdk`` passes no
+    ``--setting-sources`` flag and Claude Code loads the user, project and
+    local sources. An unattended run then takes the operator's model, ``env``
+    block (including any git hook variables), plugins, skills, MCP servers and
+    ``CLAUDE.md`` from their interactive configuration, under
+    ``bypassPermissions``. Passing an empty list loads none of them. The
+    devbench plugin is unaffected because it is handed over through
+    ``plugins=``, and sub-agents run inside the orchestrator's Claude Code
+    process, so they follow the same sources.
+
+    The keyword arguments are returned as a dict, not a ``setting_sources``
+    value, because inheriting means leaving the argument out: ``None`` and
+    "absent" are the same to the SDK today, but only absence states the intent.
+
+    Args:
+        inherit_user_settings: ``True`` to load the operator's settings
+            sources (the resolved ``ORCHESTRATE_INHERIT_USER_SETTINGS``).
+
+    Returns:
+        A pair of the extra ``ClaudeAgentOptions`` keyword arguments (empty when
+        inheriting, ``{"setting_sources": []}`` when isolated) and the
+        human-readable list of sources for the session log line.
+    """
+    if inherit_user_settings:
+        return {}, "user, project, local (inherited)"
+    return {"setting_sources": []}, "none (isolated)"
 
 
 def _drop_console_log_handlers_after_redirect() -> None:
@@ -9198,6 +11327,27 @@ def _daemonize_to_background(workspace_root: Path) -> None:
     # fd 2 -- uncaught tracebacks, subprocess stderr -- still land in the log
     # through the dup2 above, so nothing stops being captured.
     _drop_console_log_handlers_after_redirect()
+
+
+def _parse_and_preflight_start(argv: tuple[str, ...]) -> _CmdStartArgs | int:
+    """Parse ``cmd_start`` flags, then refuse to launch when the push preflight fails.
+
+    Spec 2 FR-8: nothing devbench pushes may leave unscanned, so ``start`` needs the pinned scanner,
+    a new enough git and a GitHub token that can push to every configured repo (all skipped under
+    ``git_ops.local_only``). This runs before daemonising, writing any state or reaching the SDK, so
+    the operator sees each message on the terminal and nothing is left behind.
+
+    Returns:
+        The parsed arguments, or exit code ``1`` after printing the argument error or each
+        preflight message to stderr.
+    """
+    parsed = _parse_start_args(argv)
+    if isinstance(parsed, int):
+        return parsed
+    preflight_errors = _start_preflight_errors(local_only=RUNTIME_CONFIG.git_ops.local_only)
+    for preflight_error in preflight_errors:
+        print(f"ERROR: {preflight_error}", file=sys.stderr)
+    return 1 if preflight_errors else parsed
 
 
 def _parse_start_args(argv: tuple[str, ...]) -> _CmdStartArgs | int:
@@ -9789,6 +11939,42 @@ def cmd_start(*argv: str) -> int:
     ``"transport-error-restart-cap-exhausted"`` (spec FR-3) and the
     always-fire ``orchestrator_stop`` notification below still fires.
 
+    **Push broker (spec 2 FR-15):** before the first SDK call ``start`` hosts the push broker
+    (:class:`~devbench.push_broker.BrokerServer`): the push broker, the component that holds the GitHub token and
+    performs every remote git and GitHub operation. The agent environment gets ``DEVBENCH_BROKER_SOCKET`` and
+    ``DEVBENCH_BROKER_KEY`` (:func:`_agent_session_environment`) and no credential variable: every GitHub token
+    variable is emptied in the agent process and removed from sandboxed commands (see "Who can push" in
+    ``docs/git-ops-modes.md``). The broker stops on every
+    exit path (a normal end, an exception, SIGTERM): the ``ExitStack`` that :func:`_start_broker` enters it on is
+    closed in the outermost ``finally``. Under ``git_ops.local_only`` no broker starts. A broker that cannot
+    start exits 1 (``SystemExit``) before the SDK is launched.
+
+    **Agent sandbox (spec 2 FR-16):** once the broker is up, ``start`` makes the private directory of the run (it
+    holds the empty ``DOCKER_CONFIG`` and the ``tmp`` directory that is the agent's ``TMPDIR``, and is removed on
+    every exit path, on the same ``ExitStack``), starts the Docker proxy (:func:`_start_docker_proxy`), builds the
+    sandbox policy once with :func:`_prepare_agent_sandbox` and passes it to every session, quota resumes included,
+    as ``ClaudeAgentOptions(settings=...)``. The policy hides the credential locations, denies the GitHub API hosts
+    and limits writes; no configuration turns it off. A policy that cannot be built exits 1 before the SDK is
+    launched, and ``[AGENT_SANDBOX]`` logs its hash and sizes. On Linux, :func:`_prove_sockets_hidden` then proves
+    from inside that sandbox that no socket of the operator can be reached; a socket it reaches, or a proof that
+    cannot run, exits 1 before the SDK is launched.
+
+    **Docker for agents (spec 2 FR-17):** the proxy is the only way an agent session reaches Docker (``DOCKER_HOST``
+    names its socket). It starts after the broker and the run directory, on the same ``ExitStack``, so it stops with
+    them on every exit path, also under ``git_ops.local_only`` where no broker starts. A socket that cannot be bound
+    exits 1 (``[DOCKER_PROXY_START_FAILED]``) before the SDK is launched; no daemon, or a failed startup probe,
+    leaves Docker off for agents with a 503 that says why, and ``start`` goes on.
+
+    **Settings isolation and model pin (spec 2 FR-5):** every SDK session is
+    started with ``model=DEVBENCH_CLAUDE_MODEL`` and, unless
+    ``orchestrate.inherit_user_settings`` (or
+    ``DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS``) is true, with
+    ``setting_sources=[]`` so the operator's user, project and local Claude
+    Code settings do not reach an unattended run. The devbench plugin still
+    loads through ``plugins=``. One INFO line naming the settings sources and
+    the model is logged before each session's ``query()``; see
+    :func:`_orchestrator_settings_options`.
+
     Equivalent to running ``claude --plugin-dir <plugin>`` and invoking
     the orchestrate skill interactively, but suitable for CI/unattended runs.
 
@@ -9833,7 +12019,7 @@ def cmd_start(*argv: str) -> int:
 
     from devbench.instances import remove_pid_file
 
-    parsed = _parse_start_args(argv)
+    parsed = _parse_and_preflight_start(argv)
     if isinstance(parsed, int):
         return parsed
 
@@ -9940,7 +12126,12 @@ def cmd_start(*argv: str) -> int:
     # legacy bare ``"clean"`` that hid whether the backlog was finished.
     _sdk_result_text: str | None = None
 
-    async def _run() -> None:
+    # The push broker this session hosts: started just before the SDK run, stopped by closing the stack in the
+    # outermost finally.
+    _broker_stack = ExitStack()
+    _broker_server: push_broker.BrokerServer | None = None
+
+    async def _run(sandbox_run: _AgentSandboxRun) -> None:
         """Iterate SDK messages with an inactivity net and cooperative teardown.
 
         FR-17 (db-262 + db-325): rewritten as a ``try/finally`` around
@@ -9988,7 +12179,10 @@ def cmd_start(*argv: str) -> int:
         inactivity timeout -- not result-classification -- is the liveness
         lever (spec AC-40).
 
-        Args: (none -- captures local variables from ``cmd_start`` closure)
+        Args:
+            sandbox_run: The sandbox settings JSON and the private run directory, prepared once by
+                :func:`_prepare_agent_sandbox` and reused by every quota resume; the rest is captured
+                from the ``cmd_start`` closure.
 
         Raises:
             _QuotaDetected: A quota / rate-limit signal is observed in an SDK
@@ -10001,6 +12195,8 @@ def cmd_start(*argv: str) -> int:
                 exception (#331 spec FR-1).
         """
         nonlocal _sdk_result_text
+        settings_options, settings_sources = _orchestrator_settings_options(ORCHESTRATE_INHERIT_USER_SETTINGS)
+        logger.info("orchestrator session: Claude Code settings sources %s; model %s", settings_sources, CLAUDE_MODEL)
         # The SDK's `query()` return-type annotation is the narrower
         # `AsyncIterator[...]` (no `aclose()`), but its actual runtime type is
         # always an async generator (the SDK implements it with `yield`).
@@ -10013,7 +12209,12 @@ def cmd_start(*argv: str) -> int:
                 options=ClaudeAgentOptions(
                     plugins=[{"type": "local", "path": str(plugin_path)}],
                     permission_mode="bypassPermissions",
-                    env=_agent_environment(os.environ),
+                    env=_agent_session_environment(
+                        os.environ, _broker_server, sandbox_run.run_root, docker_socket=sandbox_run.docker_socket
+                    ),
+                    # The agent sandbox policy as the JSON Claude Code reads (never ``sandbox=``, which the
+                    # transport merges over it), built once in _prepare_agent_sandbox.
+                    settings=sandbox_run.settings,
                     # Pinned rather than inherited. Without these the session
                     # picks up the ambient Claude Code effort, so an unattended
                     # run's cost profile depends on whatever the operator's
@@ -10022,6 +12223,13 @@ def cmd_start(*argv: str) -> int:
                     # to a cold cache and re-uploads the whole prompt.
                     effort=cast("EffortLevel", ORCHESTRATE_EFFORT),
                     max_thinking_tokens=ORCHESTRATE_MAX_THINKING_TOKENS,
+                    # The model is pinned for the same reason: DEVBENCH_CLAUDE_MODEL
+                    # is required at start, so it must be the model the session
+                    # runs on rather than whatever the operator's settings name.
+                    model=CLAUDE_MODEL,
+                    # ``setting_sources=[]`` unless inheriting; see
+                    # _orchestrator_settings_options.
+                    **settings_options,
                 ),
             ),
         )
@@ -10086,7 +12294,16 @@ def cmd_start(*argv: str) -> int:
     _quota_drain_requested: bool = False
     try:
         try:
-            _loop_result = _drive_orchestrate_with_quota_resume(_run, parsed.name)
+            # The broker starts before the first SDK call (spec 2 FR-15); the outermost finally stops it. It
+            # starts inside this try so a start failure still restores the session name and the SIGTERM handler.
+            _broker_server = _start_broker(parsed.name, _broker_stack)
+            _run_root = _broker_stack.enter_context(agent_sandbox.run_directory())
+            agent_sandbox.ensure_tmp_directory(_run_root)
+            # The Docker proxy (spec 2 FR-17) is on the same stack, so it stops with the broker on every exit path.
+            _start_docker_proxy(parsed.name, _run_root, _broker_stack)
+            _sandbox_run = _prepare_agent_sandbox(_broker_server, _run_root)
+            _prove_sockets_hidden(_sandbox_run)
+            _loop_result = _drive_orchestrate_with_quota_resume(lambda: _run(_sandbox_run), parsed.name)
             _quota_drain_requested = _loop_result.quota_drain_requested
             if _loop_result.terminal_rc is not None:
                 _stop_reason = _loop_result.stop_reason
@@ -10135,6 +12352,8 @@ def cmd_start(*argv: str) -> int:
         _stop_reason = _label_stop_reason(exc)
         raise
     finally:
+        # Spec 2 FR-15: the broker stops on every exit path (normal, exception, SIGTERM).
+        _broker_stack.close()
         _fire_orchestrator_stop_notification(_stop_reason)
         # Issue #209: drop the PID file on clean exit so a fresh start does
         # not trip the alive-check on a stale entry.  Best-effort: missing /
@@ -10786,7 +13005,11 @@ def cmd_stop_instance(*argv: str) -> int:
     optionally escalates to SIGKILL with ``--force``.  The orchestrator's
     ``try/finally`` cleanup runs on SIGTERM: the ``orchestrator_stop``
     Slack ping fires (if enabled), atomic writes complete-or-rollback,
-    and the PID file is removed.  Current WU in-flight work is lost.
+    and the PID file is removed.  The stop handler checkpoints the in-flight
+    unit's uncommitted work and returns the unit to ``in-queue``.  A ``--force``
+    kill that interrupts the handler can lose the work since the last
+    checkpoint, and so can a checkpoint that could not be taken (logged as
+    ``[CHECKPOINT_SKIPPED]``).
 
     Args:
         *argv: ``<instance_id_or_pid>`` and optional ``--timeout N`` /
@@ -11129,8 +13352,8 @@ def cmd_sessions(*argv: str) -> int:
 # cmd_stop helpers (E4-F5-S1-T2, issue #192)
 # ---------------------------------------------------------------------------
 
-#: Audit-log prefix written when cmd_start intercepts SIGTERM and forces the
-#: in-flight work unit to ``blocked``.  Format:
+#: Audit-log prefix written when cmd_start intercepts SIGTERM and returns the
+#: in-flight work unit to ``in-queue``.  Format:
 #: ``[INTERRUPTED_ON_STOP] session=<name>``.
 _INTERRUPTED_ON_STOP_AUDIT_PREFIX: str = "[INTERRUPTED_ON_STOP] session="
 
@@ -11229,6 +13452,12 @@ def _requeue_in_flight_wu(wu: WorkUnit | None, session_name: str) -> None:
     restore on the claim path means the unit resumes on the attempt it had
     already produced.
 
+    The order is the checkpoint, the status write, the audit comment and, last, the mirror of the checkpoint ref to
+    the remote (see :func:`_mirror_in_flight_checkpoint`).  The mirror runs only when a checkpoint was written, so a
+    clean tree and a failed snapshot mirror nothing, and it comes last so that a slow or hung broker cannot delay
+    the release of the unit: its one call is bounded by ``CHECKPOINT_PUSH_TIMEOUT_SECONDS``.  The mirror never raises,
+    so the errors listed below are the only ones this function can raise.
+
     When *wu* is ``None`` (no in-flight unit found), this function is a no-op.
 
     Args:
@@ -11254,6 +13483,40 @@ def _requeue_in_flight_wu(wu: WorkUnit | None, session_name: str) -> None:
         "orchestrator",
         f"{_INTERRUPTED_ON_STOP_AUDIT_PREFIX}{session_name}{detail}",
     )
+    if checkpoint_sha:
+        _mirror_in_flight_checkpoint(wu)
+
+
+def _checkout_for_checkpoint(repo: str) -> tuple[str, Path] | None:
+    """Return the canonical name and the configured checkout of *repo*, or ``None`` when there is no git checkout.
+
+    ``None`` means the repository has no local path configured, or the path is not a git work tree.  A unit's
+    checkpoint is taken and mirrored from this checkout only.
+
+    Raises:
+        ValueError: *repo* is not a repository devbench knows.
+    """
+    canonical_repo = resolve_repo(repo)
+    repo_path = REPO_LOCAL_PATHS.get(canonical_repo)
+    if repo_path is None or not (repo_path / ".git").exists():
+        return None
+    return canonical_repo, repo_path
+
+
+def _mirror_in_flight_checkpoint(wu: WorkUnit) -> None:
+    """Mirror the checkpoint ref of an interrupted unit to the remote, as the last step of a stop; never raise.
+
+    The checkout is found as the snapshot found it (:func:`_checkout_for_checkpoint`), and a failure to find it is
+    logged as ``[CHECKPOINT_SKIPPED]``, as the snapshot's own failures are.  Raising inside a SIGTERM handler would
+    skip the rest of the shutdown, so nothing here propagates.
+    """
+    try:
+        checkout = _checkout_for_checkpoint(wu.repo)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("[CHECKPOINT_SKIPPED] could not snapshot %s: %s", wu.id, exc)
+        return
+    if checkout is not None:
+        _mirror_checkpoints_best_effort(checkout[0], checkout[1], [wu.id])
 
 
 def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
@@ -11261,9 +13524,10 @@ def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
 
     The stop path is the last moment devbench controls before an interrupted
     unit's uncommitted work depends on something else keeping it safe. The
-    snapshot costs one git command, touches neither the worktree nor the
-    index, and gives the work a reachable ref that a later ``git stash clear``
-    cannot discard.
+    snapshot is built in a temporary index, touches neither the worktree nor
+    the real index, and gives the work a reachable ref that a later
+    ``git stash clear`` cannot discard. The caller mirrors that ref to the
+    remote afterwards (:func:`_mirror_in_flight_checkpoint`).
 
     Best-effort by design: this runs inside a SIGTERM handler, so a repo that
     cannot be resolved or a git call that fails is logged and passed over. The
@@ -11278,10 +13542,10 @@ def _checkpoint_in_flight_work(wu: WorkUnit) -> str | None:
     from devbench.git_quarantine import checkpoint_work
 
     try:
-        repo_path = REPO_LOCAL_PATHS.get(resolve_repo(wu.repo))
-        if repo_path is None or not (repo_path / ".git").exists():
+        checkout = _checkout_for_checkpoint(wu.repo)
+        if checkout is None:
             return None
-        sha = checkpoint_work(repo_path, wu.id)
+        sha = checkpoint_work(checkout[1], wu.id)
     except (OSError, ValueError, RuntimeError) as exc:
         logger.warning("[CHECKPOINT_SKIPPED] could not snapshot %s: %s", wu.id, exc)
         return None
@@ -11380,7 +13644,7 @@ def cmd_stop(*argv: str) -> int:
 
     Reads the PID from ``<workspace>/.devbench/sessions/<name>/pid`` and sends
     ``SIGTERM`` to that process.  The SIGTERM handler registered by ``cmd_start``
-    catches the signal, forces any in-flight work unit to ``blocked`` with a
+    catches the signal, returns any in-flight work unit to ``in-queue`` with a
     ``[INTERRUPTED_ON_STOP] session=<name>`` audit comment, then exits rc=0.
 
     Exit codes:
@@ -13378,6 +15642,16 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
     "ensure-branch": (cmd_ensure_branch, 1, "Create or switch to work unit branch: ensure-branch <id>"),
     "git-ops": (cmd_git_ops, 1, "Run git operations for a work unit: git-ops <id>"),
     "git-ops-finalize": (cmd_git_ops_finalize, 1, "Push single branch and create PR: git-ops-finalize <repo>"),
+    "merge-batch-pr": (
+        cmd_merge_batch_pr,
+        1,
+        "Merge the open single-branch batch PR through the broker: merge-batch-pr <repo>",
+    ),
+    "pr-reply": (
+        cmd_pr_reply,
+        2,
+        "Reply to a PR review thread through the broker: pr-reply <id> <thread-id> --message <text>",
+    ),
     "check-merge": (
         cmd_check_merge,
         1,
@@ -13545,7 +15819,46 @@ _COMMANDS: dict[str, tuple[Callable[..., int], int, str]] = {
         "Print out-of-Manifest staged paths and exit non-zero on mismatch (read-only, "
         "deterministic; spec 4.C): check-manifest-scope <id>",
     ),
-    "run-tests": (cmd_run_tests, 1, "Run test suite for work unit's repo: run-tests <id>"),
+    "run-tests": (
+        cmd_run_tests,
+        1,
+        "Run test suite for work unit's repo: run-tests <id>\n"
+        f"usage: run-tests <id> [--tier {'|'.join(VERIFICATION_TIERS)}] [--no-cache]\n"
+        "With verification enabled for the repo it prints the record of the exact code state, running the tier "
+        "only when nobody has; --tier defaults to full and --no-cache runs it again. --tier fast is resolved as "
+        "run-verification does and may run the full tier.\n"
+        "With verification off, the flags are accepted and ignored and the repo's own test suite runs.",
+    ),
+    "run-verification": (
+        cmd_run_verification,
+        1,
+        "Run a verification tier once per code state: "
+        f"run-verification <id> --tier {'|'.join(VERIFICATION_TIERS)} [--no-cache]\n"
+        "  --tier T      the tier to run; it must be declared for the unit's repo (required)\n"
+        "  --no-cache    run again even when a pass or fail record of this code state exists\n"
+        "--tier fast runs the fast commands that the unit's task type allows, narrowed by the declared selector; it "
+        "runs the full tier instead when a changed path matches escalate_paths or the fast tier cannot decide.\n"
+        "Prints verification, tier, key, cached and duration_seconds, then the tail of the log; "
+        "for --tier fast it also prints tier_requested, reason and, for a fallback, fallback.\n"
+        "Exit 0 pass; 1 fail, refused, or no argument at all; 2 bad arguments; 3 aborted; "
+        "4 another run was still going.\n"
+        "With verification.suite_wait_warning_share set, one warning line is printed before the log tail when the "
+        "suite wait of the unit is over that share of its elapsed time.\n"
+        f"{VERIFICATION_AUDIT_CLAUSE}",
+    ),
+    "verification-runs": (
+        cmd_verification_runs,
+        0,
+        "List the verification records and cached answers: "
+        f"{VERIFICATION_LISTING_USAGE.removeprefix('usage: ')}\n"
+        "  --repo R      only the lines of this repository (an exact match)\n"
+        "  --unit U      only the lines of this unit, or of the commit check's label git-ops (an exact match)\n"
+        "One line per record (provenance ran, or aborted) and per cached answer in a unit's comments (provenance "
+        "cached), oldest first by the UTC minute.\n"
+        "Exit 0 listed, also when nothing matched; 1 verification is not enabled for the repo or for any repo, or the "
+        "backlog cannot be read; 2 bad arguments.\n"
+        f"{VERIFICATION_AUDIT_CLAUSE}",
+    ),
     "tdd-gate": (
         cmd_tdd_gate,
         1,
@@ -13664,6 +15977,8 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         "add-dep",
         "remove-dep",
         "decline",
+        # Spec 2 FR-15: --message <text> is multi-token like decline's --reason.
+        "pr-reply",
         # FR-4.6 (E4-F4-S1-T2): variadic trailing test node ids.
         "green-green-check",
         "hold",
@@ -13706,6 +16021,11 @@ _VARIADIC_COMMANDS: frozenset[str] = frozenset(
         "sessions",
         # Issue #192 E4-F5-S1-T2: stop --session <name> flag
         "stop",
+        # Spec 2: --tier <tier> and --no-cache are flags, not positionals.
+        "run-verification",
+        "run-tests",
+        # Spec 2: --repo <org/repo> and --unit <id> are flags, not positionals.
+        "verification-runs",
     }
 )
 
@@ -13877,6 +16197,20 @@ def _dispatch_watch_commands(
     return None
 
 
+def _run_command(func: Callable[..., int], args: list[str]) -> int:
+    """Run a command function; a broker that is unreachable or refuses ends it with exit 1 and its one-line tag.
+
+    Nothing falls back to a direct ``git`` or ``gh`` call (spec 2 FR-15): the command reports
+    ``[BROKER_UNAVAILABLE] <socket>: <reason>`` or ``[BROKER_REFUSED] <op>: <reason>`` on stderr and fails.
+    """
+    try:
+        return func(*args)
+    except push_broker.BrokerError as exc:
+        logger.error("%s", exc)
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     """Parse arguments and dispatch to the appropriate command."""
     setup_logging()
@@ -13952,7 +16286,7 @@ def main() -> int:
         if len(args) > min_args + 1:
             print(f"Warning: ignoring {len(args) - min_args - 1} extra argument(s)", file=sys.stderr)
         sliced_args = list(args[: min_args + 1]) if len(args) > min_args else list(args[:min_args])
-    return func(*sliced_args)
+    return _run_command(func, sliced_args)
 
 
 if __name__ == "__main__":

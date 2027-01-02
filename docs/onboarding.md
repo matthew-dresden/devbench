@@ -52,6 +52,10 @@ Before running any skill in the chain, verify the following are in place:
    cd ~/my-workspace && git init
    ```
 
+5. **GitHub token** -- from the token file or `GH_TOKEN`, unless `git_ops.local_only` is set
+   ([GitHub token](cli-reference.md#github-token) has the scopes and the lookup order); a `gh auth login`
+   keyring login alone does not count.
+
 ---
 
 ## Step 1: create-spec -- author a rigorous engineering spec
@@ -158,10 +162,11 @@ claude run devbench:configure-devbench
 
 1. If `devbench.yaml` already exists, the skill reads it and pre-populates defaults.
    Enter a blank line to accept a shown default.
-2. The skill walks through 16 sections: `repos`, top-level scalars, `timeouts`,
+2. The skill walks through these sections in order: `repos`, top-level scalars, `timeouts`,
    `limits`, `agents`, `git_ops`, `task_factory`, `manifest_amendment`, `validate`,
-   `stop_hook`, `hook_tail`, `debug`, `backlog`, `notifications`, `report`, and a
-   final write.
+   `stop_hook`, `hook_tail`, `debug`, `backlog`, `notifications`, `report`,
+   `verification` (optional: a no writes nothing), `agent_sandbox` (optional: a no writes nothing), `agent_docker`
+   (optional: a no writes nothing), and a final write.
 3. Each section validates against `RuntimeConfig` before moving to the next.
 4. The final write step emits every remaining `RuntimeConfig` section at its
    built-in default (with the annotated `sample-config.yaml` comment) so the
@@ -200,10 +205,18 @@ claude run devbench:bootstrap-environment
 3. Each step (clone, asdf install, make validate) self-verifies immediately after the
    operation. On first failure the skill logs `[RETRY_*]` and retries once. On a second
    failure it escalates with a clear diagnostic and asks whether to skip this repo.
-4. Prints a final summary table showing clone, toolchain, and validate status per repo.
+4. Verifies the secret scanner once every repo is processed, by running
+   `uv run --locked devbench check` and reading its scanner and git lines (`check` also needs the
+   [GitHub token](cli-reference.md#github-token) unless `git_ops.local_only` is set: a `GitHub token not found` line
+   means the token source is missing). When gitleaks at the pinned version is missing or git is older than 2.44,
+   the skill reports `[SCANNER_MISSING]`
+   with the fix, `make install-gitleaks` in the devbench checkout, and re-runs the check once after
+   you install. Under `git_ops.local_only: true` the check skips the scanner.
+5. Prints a final summary table showing clone, toolchain, and validate status per repo.
 
 **Output:** each `checkout_directory` has a valid `.git`, the toolchain is installed,
-and `make validate` exits 0 for every non-escalated repo.
+`make validate` exits 0 for every non-escalated repo, and `devbench check` reports no scanner
+problem.
 
 **Reference:** [`docs/skills/bootstrap-environment.md`](skills/bootstrap-environment.md)
 
@@ -212,7 +225,8 @@ and `make validate` exits 0 for every non-escalated repo.
 ## Step 5: make start -- launch the orchestrator
 
 Once the backlog is generated, config is written, repos are bootstrapped, and draft
-tasks are promoted to `in-queue`, launch DevBench:
+tasks are promoted to `in-queue`, make sure a [GitHub token](cli-reference.md#github-token)
+is in place, unless `git_ops.local_only` is set (`devbench start` exits 1 without one). Then launch DevBench:
 
 ```bash
 DEVBENCH_WORKSPACE_ROOT=~/my-workspace \

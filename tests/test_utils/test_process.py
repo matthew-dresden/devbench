@@ -199,6 +199,57 @@ class TestRunCommandEnv:
         assert stdout.strip() == "False"
 
 
+class TestRunCommandInput:
+    """run_command accepts optional standard-input text and forwards it to the child."""
+
+    def test_input_text_reaches_the_child_on_stdin(self) -> None:
+        """
+        Given: input_text is supplied
+        When: run_command runs a real child that echoes its standard input
+        Then: The child received exactly that text
+        """
+        cmd = [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"]
+
+        rc, stdout, stderr = run_command(cmd, input_text="alpha\nbeta\n")
+
+        assert rc == 0, f"subprocess failed: stderr={stderr!r}"
+        assert stdout == "ALPHA\nBETA\n"
+
+    def test_input_text_forwarded_to_subprocess_run(self) -> None:
+        """
+        Given: input_text is supplied
+        When: run_command is called
+        Then: subprocess.run receives it as the input kwarg
+        """
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = ""
+        mock_result.stderr = ""
+
+        with patch("devbench.utils.process.subprocess.run", return_value=mock_result) as mock_run:
+            run_command(["cat"], input_text="payload")
+
+        _, kwargs = mock_run.call_args
+        assert kwargs["input"] == "payload"
+
+    def test_input_defaults_to_none_when_omitted(self) -> None:
+        """
+        Given: No input_text is passed
+        When: run_command is called
+        Then: subprocess.run receives input=None, so existing callers see no change
+        """
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = ""
+        mock_result.stderr = ""
+
+        with patch("devbench.utils.process.subprocess.run", return_value=mock_result) as mock_run:
+            run_command(["echo", "test"])
+
+        _, kwargs = mock_run.call_args
+        assert kwargs["input"] is None
+
+
 class TestRunCommandTimeout:
     """run_command returns (127, '', '<cmd>: timed out after Ns') on timeout."""
 

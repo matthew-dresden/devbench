@@ -58,6 +58,17 @@ Fix: edit the task's `## Changes Manifest` section, drop the prefix from every o
 
 Prevention: `devbench validate-backlog` now includes a path-prefix check (check 11) that surfaces this defect at authoring / startup time, before the executor does the work. Run `validate-backlog` after any bulk edit to the backlog. See [backlog-contract.md](backlog-contract.md) for the full rule.
 
+### My task blocked at git-ops with "[VERIFICATION_REFUSED]" -- what do I do?
+
+With verification on for the repo, `git-ops` and `git-ops-finalize` refuse to commit a tree that has no passing `full` tier record. Nothing was committed or pushed, and the unit is blocked for an operator until the cause is fixed. The audit comment starts with `[VERIFICATION_REFUSED]`, gives the reason as a fixed phrase and carries the facts that apply to it: the key, the result and log of a failed or aborted record, or the paths that differ. Find the phrase in the [table of reasons](verification.md#before-every-commit), then:
+
+- **The staged tree is not the tree that was verified.** The comment lists the first 20 paths that differ: they are modified but not staged, or untracked and not ignored. A unit commit stages only the paths of its Changes Manifest, so these are paths outside it, and staging one by hand does not help: the manifest check refuses a staged path that the Manifest does not list. Remove the paths, ignore them in the repository's local exclude file (`.git/info/exclude`) or in a global ignore file (an edit of `.gitignore` is itself an unstaged path, so the commit is refused again), or declare `verification.exclude`. In a checkout that another unit uses, the paths can be that unit's edits; wait for it.
+- **The full tier failed or was aborted.** Read the log the comment names and fix the cause; the fix makes a new tree, so the commit runs the tier again. A failing record of the same tree is served without a run, so to run an unchanged tree again (a flaky suite) use `run-verification <unit-id> --tier full --no-cache`. An aborted record is never served again, so the next call runs the tier; `interrupted` means a signal stopped the run, not that the tree is at fault. If a command of the tier rewrote tracked files or created unignored files, ignore them in the local exclude file or declare `verification.exclude`.
+- **Another run had not finished when the wait ended.** Call again: the run is shared, not repeated.
+- **The request, the code state or a record.** The log of the orchestrator holds the exception text; the comment never quotes it.
+
+When the cause is fixed, run `devbench set-status <id> in-queue` to re-queue the unit; the orchestrator runs it again.
+
 ## Lifecycle statuses
 
 ### What's the difference between Blocked and Declined?

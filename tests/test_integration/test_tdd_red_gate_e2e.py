@@ -161,12 +161,7 @@ class TestJourneyJ8HonestBehaviorFix:
     """J-8: a genuine RED, a real fix, and an honest path to done."""
 
     def _init_repo(self, tmp_path: Path) -> Path:
-        return init_scratch_repo(
-            tmp_path,
-            dir_name="journey-repo",
-            author_email="journey-j8@example.com",
-            author_name="Journey J8",
-        )
+        return init_scratch_repo(tmp_path, dir_name="journey-repo")
 
     def test_honest_behavior_fix_reaches_done_with_red_observed(self, tmp_path: Path) -> None:
         unit_id = "E233-F1-S1-T2"

@@ -1,0 +1,7 @@
+exit: 0
+--- stdout ---
+fake pytest: --no-header -q -p no:cacheprovider
+
+
+--- stderr ---
+

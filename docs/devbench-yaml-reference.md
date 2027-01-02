@@ -16,9 +16,28 @@ enforces unknown-key rejection at load time.
 
 For every configurable parameter:
 
-1. Environment variable override (applied by `src/devbench/config.py`, not by this module).
+1. Environment variable override, for the keys that have one (applied by `src/devbench/config.py`, not by this module).
 2. Value in `devbench.yaml` (applied by `config_loader.py`).
 3. Code default in the relevant dataclass field.
+
+The environment layer applies only where a key has an override. Each key's description says whether one exists.
+
+---
+
+## Default semantics for new and changed keys
+
+**An operator who has never heard of a key gets its documented default. An operator who sets it gets what they set.**
+
+| Case | Required behavior |
+|---|---|
+| Key absent | the documented default applies, with no behavioral difference from writing the default explicitly |
+| Key present | honored |
+| An environment override exists for the key | env > YAML > default. Each key's description says whether an override exists; most `git_ops` keys have none |
+| A per-repo override exists for the key | `repos.<org/repo>.<key>` > top-level > default |
+| Another key forces the value (for example `local_only: true`) | absent resolves to the forced value; an explicit contradicting value fails the load with a message naming both keys |
+| Operator writes the key for the first time | never a load error. The schema sets `additionalProperties: false` at the root and in `git_ops`, so the schema entry lands in the same change as the dataclass field |
+
+**Tests owed by every new key and every changed shipped default:** one test with the key absent that asserts the effective value at the point of use equals the documented default, and one with the key set to a non-default value that asserts the override takes effect there. "Point of use" means the value the code actually reads, through whichever resolution path it uses (env, per-repo, top-level, default), not the dataclass default in isolation.
 
 ---
 
@@ -135,6 +154,8 @@ timeouts:
 
 Environment variable overrides are applied by `config.py` (not this module).
 
+**`gh_api`** (integer, seconds) is the default for a `gh` call that names no timeout and is not checked against a ceiling. **`github_check`** (integer, seconds) is at most 86400, the longest `gh` timeout the push broker accepts.
+
 **`orchestrator_inactivity`** (integer, seconds, default `1800`) -- FR-17 (issues
 db-262 / db-325). Bounds how long `devbench start`'s `_run` SDK message loop
 will await the next message (`agen.__anext__()`) before treating the session
@@ -169,7 +190,11 @@ git_ops:
   update_submodule: false       # set true only for git-submodule repos
   # single_branch: feat/batch  # one branch for all WUs (single-PR mode)
   # branch_prefix: wg_004      # namespaces per-unit branches: backlog/<prefix>/<id-lower>
-  defer_pr: false               # requires single_branch; commits stay local until git-ops-finalize
+  defer_pr: false               # requires single_branch; defers only the PR to git-ops-finalize (the branch is pushed after each commit)
+  push_after_commit: true       # push the shared branch after each deferred commit; false keeps it local until finalize; false under local_only
+  push_checkpoints: true        # mirror refs/devbench/checkpoint/<unit-id> snapshots to origin; false keeps them local; false under local_only
+  local_only: false             # no origin remote: nothing is pushed, no PR (requires single_branch and defer_pr)
+  isolate_worktrees: false      # one git worktree per work unit (exclusive with single_branch)
   pause_before_merge: false     # push + wait for CI, then transition to in-review
   inline_orphan_cleanup: true   # chore commit before task commit when orphans detected
   ci_failure_retry: true        # rc=2 on CI failure triggers executor retry with log feedback
@@ -186,6 +211,35 @@ git_ops:
     settle_seconds: 60
     poll_interval: 5
 ```
+
+`push_after_commit` has no environment override and no per-repo override. It applies only to the defer-PR commit path; modes that open a PR per unit push regardless. See [Branch pushes in deferred mode](git-ops-modes.md#branch-pushes-in-deferred-mode).
+
+`push_checkpoints` has no environment override and no per-repo override. A snapshot holds the whole working tree, including untracked files `.gitignore` does not exclude, so on a public repository anyone can read it; set it to `false` where in-progress work must not be exposed. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
+
+---
+
+## `agent_sandbox:` -- extra writable paths for agent sessions
+
+`devbench start` runs every agent session in an operating system sandbox with a fixed policy ([Who can push](git-ops-modes.md#who-can-push)). No key turns the sandbox off or makes a path readable, or adds a socket or a domain.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `allow_write` | list of absolute paths | `[]` | Paths agent commands may write, in addition to the workspace, each repository checkout, the temp directory and the tool caches |
+
+A path is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, holds a wildcard character (`*`, `?`, `[` or `]`), or equals, contains or lies inside a protected location: a hidden location ([Who can push](git-ops-modes.md#who-can-push)), the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`. On macOS the comparison ignores case. On Linux an entry that equals or contains `/tmp`, the system temp directory or `/run/user/<uid>` is refused too, because agent commands see those directories as empty private views; the writable temp directory there is the per-run `tmp` directory that `TMPDIR` names, so a file written directly into `/tmp` lasts for one command. Add a path when a test of a target repository must write outside the defaults; the failure of that test names the path.
+
+---
+
+## `agent_docker:` -- Docker for agent sessions
+
+`devbench start` lets agent sessions use Docker only through a filtering proxy that it runs for the whole session ([Docker for agents](zero-to-ready.md#docker-for-agents)). No key turns the filter off or lets a container mount a hidden location.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `daemon_socket` | absolute path | the first default socket of the platform that answers | The Docker daemon the proxy forwards to; a devcontainer names its daemon here |
+| `allow_mounts` | list of absolute paths | `[]` | Paths that containers may bind-mount, in addition to the workspace, each repository checkout and the per-run temp directory |
+
+`daemon_socket` must be an absolute path; it is hidden from agent commands on top of the other hidden locations. Each `allow_mounts` entry is refused when the file loads, with an error that names the key and the path, if it is relative, starts with `~`, or equals, contains or lies inside a hidden location: a credential location, a Docker daemon socket, the broker's state directory under `$XDG_STATE_HOME/devbench`, `~/.gitconfig`, `~/.config/git/config` or `~/.ssh`; an entry that equals or contains the system temp directory (on Linux also `/tmp` and `/run/user/<uid>`, which agent commands see as empty private views) is refused too.
 
 ---
 
@@ -230,9 +284,10 @@ orchestrate:
   transport_restart_backoff_max_seconds: 60.0 # ceiling on that doubling
   effort: high                                # reasoning effort for the orchestrator session
   max_thinking_tokens: 16000                  # ceiling on one turn's reasoning
+  inherit_user_settings: false                # load the operator's Claude Code settings
 ```
 
-All six keys are optional; each resolves **env > YAML > built-in default**.
+All seven keys are optional; each resolves **env > YAML > built-in default**.
 
 | Key | Env override | Default |
 | --- | --- | --- |
@@ -242,6 +297,7 @@ All six keys are optional; each resolves **env > YAML > built-in default**.
 | `transport_restart_backoff_max_seconds` | `DEVBENCH_TRANSPORT_RESTART_BACKOFF_MAX_SECONDS` | `60.0` |
 | `effort` | `DEVBENCH_ORCHESTRATE_EFFORT` | `high` |
 | `max_thinking_tokens` | `DEVBENCH_ORCHESTRATE_MAX_THINKING_TOKENS` | `16000` |
+| `inherit_user_settings` | `DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS` | `false` |
 
 **Effort and the thinking budget.** `effort` accepts `low`, `medium`, `high`,
 `xhigh` or `max`, and applies to the orchestrator SDK session and every agent
@@ -261,6 +317,56 @@ the interruption-and-recovery machinery described in
 
 Raise `effort` deliberately, and when you do, check that turns still finish
 inside the cache window rather than assuming more reasoning is free.
+
+**Settings isolation and the model pin.** `devbench start` runs the
+orchestrator under `bypassPermissions`, so what the session can reach matters.
+Left to the Claude Agent SDK default, a session loads every Claude Code settings
+source (user, project and local), which hands an unattended run the operator's
+interactive configuration: their model, `env` block (including any git hook
+variables), plugins, skills, MCP servers and `CLAUDE.md`. `inherit_user_settings`
+chooses between two modes. The accepted values for the environment variable are
+those of every other boolean setting: `1`, `0`, `true`, `false`, `yes`, `no`,
+`on` and `off`; anything else fails at start naming the variable, and a YAML
+value that is not a boolean fails the schema naming the key and the file.
+
+| Mode | `setting_sources` | What the session has |
+| --- | --- | --- |
+| `false` (default) | `[]` | Claude Code's built-in tools and the `devbench-orchestrate` plugin only. No user MCP servers, skills, plugins, `env` block or `CLAUDE.md`. |
+| `true` | not passed (SDK default: user, project, local) | The operator's settings as in an interactive session, plus the devbench plugin. |
+
+In both modes the model is `DEVBENCH_CLAUDE_MODEL`: it is passed to the session
+explicitly, so an operator's own model setting cannot replace the one the run
+was started with. The devbench plugin loads in both modes because it is passed
+through `plugins=`, which does not depend on settings sources. Sub-agents run
+inside the orchestrator's Claude Code process, so they follow the same sources.
+While the push broker runs, `devbench start` adds `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY` to the
+agent environment in both modes. Every GitHub token variable is removed from the agent environment, so a `GH_TOKEN`
+you exported before `start` does not reach agents (see [Who can push](git-ops-modes.md#who-can-push)). Under
+`git_ops.local_only: true` no broker runs and nothing is added. A variable that you set only in the
+`env` block of a settings file (for example a model provider selection) is not
+loaded under isolation: export it in the environment that starts `devbench start`,
+or set `inherit_user_settings: true`.
+
+Before the first query of each session `devbench start` logs one INFO line on
+the `devbench.cli` logger naming the sources and the model, so the mode a run
+used is visible in the orchestrator log (`logs/orchestrator.log` under the
+workspace by default):
+
+```text
+orchestrator session: Claude Code settings sources none (isolated); model <DEVBENCH_CLAUDE_MODEL>
+orchestrator session: Claude Code settings sources user, project, local (inherited); model <DEVBENCH_CLAUDE_MODEL>
+```
+
+The trade-off is that isolation also removes the operator's guards from the
+orchestrator's own commits. An isolated session does not receive the operator's
+git variables, so its commits are not checked by the operator's commit guard;
+the author identity comes from plain git config in the target clone, because
+devbench sets none. An operator who wants their guard on unattended commits sets
+`inherit_user_settings: true`, which restores the behavior from before this key
+existed.
+
+Only add this key to a configuration read by a devbench release that knows it.
+An older release rejects it as an unknown key under `orchestrate:`.
 
 **Transport restarts.** When the Claude Agent SDK fails at its transport
 boundary, the orchestrator opens a fresh SDK session on the remaining backlog
@@ -494,6 +600,8 @@ notifications:
     quota_resumed: false                 # quota recovered and the run resumed; see `quota_handling:` above.
 ```
 
+The `git-ops` branch-push warning is not an event and has no key under `events:`; it is sent when `enabled` is true and a Slack webhook is set. The checkpoint-mirror warnings are not events either and are sent under the same conditions. See [Durability warnings](slack-notifications.md#durability-warnings).
+
 ---
 
 ## `max_executor_retries_per_judge:` -- per-judge retry budget
@@ -532,6 +640,64 @@ debug:
 
 Set only when investigating a specific cadence problem; production workspaces leave this section
 absent.
+
+---
+
+## `verification:` -- run each gate once per code state
+
+```yaml
+verification:
+  enabled: true                    # default false; with false or the section absent no command runs and no file is written
+  tiers:
+    fast:                          # optional
+      commands:
+        - make lint
+        - check-tool -- {selected}   # {selected}: the selector's lines, one argument each
+      timeout_seconds: 300         # default: timeouts.test
+      select: scripts/select-checks  # reads the changed paths, prints one selector per line
+      select_timeout_seconds: 60   # default 60
+    full:                          # required wherever verification is enabled
+      commands:
+        - make lint
+        - make test
+      timeout_seconds: 1800
+  key_files:
+    - uv.lock
+  exclude:
+    - "generated/**"
+  escalate_paths:                  # a changed path that matches runs the full tier for a fast request
+    - "config/**"
+  suite_wait_warning_share: 0.5    # warn when waits pass this share of a unit's elapsed time; default: no warning
+  canary_every_n_units: 5          # run the full tier again at every 5th commit check; default: no canary
+  repos:
+    org/repo:
+      tiers:
+        full:
+          commands:
+            - make validate
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Turn verification on. When `true`, the `full` tier must be declared here or in the override of every configured repo that has verification enabled. `git-ops` and `git-ops-finalize` also require a passing `full` tier record for the tree they commit ([details](verification.md#before-every-commit)). |
+| `tiers.<fast\|full>.commands` | list of strings | none | Commands run in order in the repository checkout; the first non-zero exit ends the tier. Each is split by shell quoting rules and run without a shell: declare a pipeline as `sh -c '...'`. At least one, none empty. |
+| `tiers.<fast\|full>.timeout_seconds` | integer >= 1 | `timeouts.test` | Seconds the whole tier may run before it is stopped and recorded as aborted. |
+| `tiers.fast.select` | string | none | The selector: one command, split by shell quoting rules and run without a shell in the repository checkout. It reads the changed paths on standard input, one per line, and prints one selector per line, which replace the placeholder `{selected}` in the fast commands. Only the `fast` tier has it. When a kept fast command carries the placeholder, a selector that is not declared, fails or prints nothing makes the request run the `full` tier ([the contract](verification.md#the-fast-tier)). |
+| `tiers.fast.select_timeout_seconds` | integer 1 to 3600 | `60` | Seconds the selector may run before it is stopped. Declare it only with `select`. |
+| `key_files` | list of strings | `[]` | Files, relative to the repository root, whose contents join the code-state key. A tracked file is already in the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no `..`, no glob. |
+| `exclude` | list of strings | `[]` | Git pathspec globs, relative to the repository root. Untracked files and unstaged changes under these globs are left out of the key; see [`verification.md`](verification.md#code-state-and-key). devbench's own state files are always left out. |
+| `escalate_paths` | list of strings | `[]` | Git pathspec globs, relative to the repository root, with `**` as git reads it. A changed path that matches one makes a fast request run the `full` tier, and the selector does not start ([what a changed path is](verification.md#the-fast-tier)). |
+| `suite_wait_warning_share` | number above 0 and up to 1 | `none` | Project level only. When the time that callers spent waiting for the runs of a unit, summed, is more than this share of the unit's elapsed time since its first claim, `report` lists the unit and `run-verification` prints a warning ([the figures](verification.md#figures-and-the-listing)). Absent means no warning. |
+| `canary_every_n_units` | integer >= 1 | `none` | Project level only. Every Nth code state that the check before a commit looks at, when it already has a passing record, is verified again; a failure is logged as a defect of the mechanism ([the canary](verification.md#the-canary)). Absent means no canary. |
+| `repos.<org/repo>` | mapping | none | Per-repo override with the keys `enabled`, `tiers`, `key_files`, `exclude` and `escalate_paths`. |
+
+The placeholder `{selected}` is the one token that devbench knows inside a command; where it may stand and how it is
+replaced is stated once, in [the fast tier](verification.md#the-fast-tier), and the loader names the key of any other
+use. A per-repo list (`key_files`, `exclude`, `escalate_paths` or a tier's `commands`) replaces the project list, a
+per-repo tier replaces that whole tier (the selector and its time bound included), a tier the repo does not name is
+inherited, and a per-repo `enabled` overrides the project value. Unknown keys are rejected at every level. How
+the key is made, what a record holds and what a result means: [`verification.md`](verification.md). The command:
+[`run-verification`](cli-reference.md#run-verification).
 
 ---
 

@@ -472,7 +472,7 @@ Per [`cross-backlog-dependencies.md`](cross-backlog-dependencies.md), if this ba
 Before invoking `devbench start` for the first time on a backlog, run this triplet:
 
 1. `devbench validate-backlog` exits 0.
-2. `devbench check` exits 0 -- verifies symlinks, origin remotes, `default_branch` parity between `devbench.yaml` and remote, and absence of conflicting open PRs against `single_branch`.
+2. `devbench check` exits 0 -- verifies symlinks, origin remotes, `default_branch` parity between `devbench.yaml` and remote, that the GitHub token can push (`permissions.push`), absence of conflicting open PRs against `single_branch`, and that the pinned gitleaks scanner and git 2.44 or later are available ([requirements](git-ops-modes.md#requirements-and-preflight)). Under `git_ops.local_only: true` the checks that need a remote (default branch, token, open PRs) and the scanner check are skipped.
 3. `git status` in every target repo shows the workspace clean (no stale uncommitted edits that would conflict with `feat/<branch>` ensure-branch).
 
 If any of (1)/(2)/(3) fails, halt and surface to the operator before launching. Empty target repos (no `main` commit) and `default_branch` mismatches between `devbench.yaml` and remote are the most common pre-flight failures observed.

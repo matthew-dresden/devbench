@@ -1,0 +1,310 @@
+{
+  "agent_models": {
+    "blocker_resolver": null,
+    "executor": null,
+    "manifest_amender": null,
+    "review_supervisor": null,
+    "review_team": {
+      "changes_manifest": null,
+      "code_reviewer": null,
+      "doc_reviewer": null,
+      "test_reviewer": null
+    },
+    "security_reviewer": null,
+    "task_factory": null
+  },
+  "allowed_orgs": [],
+  "backlog": {
+    "bulk_update_audit_path": "logs/bulk-updates.log",
+    "bulk_update_confirm_threshold": 10,
+    "default_status_for_new_work_units": "in-queue"
+  },
+  "bedrock_region": "us-east-1",
+  "debug": {
+    "blocked_recovery_window_seconds": null,
+    "check_registration_delay_seconds": null,
+    "check_registration_retries": null
+  },
+  "display_timezone": null,
+  "git_ops": {
+    "auto_finalize": false,
+    "auto_merge": false,
+    "branch_prefix": null,
+    "ci_failure_retry": true,
+    "defer_pr": false,
+    "inline_orphan_cleanup": true,
+    "isolate_worktrees": false,
+    "local_only": false,
+    "orphan_patterns": [],
+    "pause_before_merge": false,
+    "pr_review_resolution": {
+      "agents": [],
+      "decision_blocks": true,
+      "enabled": false,
+      "poll_interval": 5,
+      "settle_seconds": 60
+    },
+    "single_branch": null,
+    "update_submodule": false
+  },
+  "hook_tail": {
+    "agent_width": 12,
+    "description_max": 120,
+    "stdout_preview_max": 80,
+    "tool_width": 8
+  },
+  "limits": {
+    "alert_summary": 10,
+    "ci_failure_log_bytes": 32768,
+    "llm_evidence_truncation": 15000,
+    "llm_file_context": 5,
+    "llm_file_preview_chars": 3000,
+    "output_truncation": 2000
+  },
+  "log_file": "logs/orchestrator.log",
+  "manifest_amendment": {
+    "allowed_reasons": [
+      "doc_sync_review_fix",
+      "tdd_green_production_fix"
+    ],
+    "enabled": true,
+    "max_requests_per_execution": 2
+  },
+  "max_executor_retries": 10,
+  "max_executor_retries_per_judge": {
+    "changes_manifest": 10,
+    "code_review": 10,
+    "doc_review": 10,
+    "security_review": 10,
+    "test_review": 10
+  },
+  "merge_strategy": "squash",
+  "notifications": {
+    "enabled": false,
+    "events": {
+      "ci_failure": false,
+      "ci_pass": false,
+      "orchestrator_auto_restart": false,
+      "orchestrator_stop": false,
+      "pr_merged": false,
+      "pr_opened": false,
+      "quota_resumed": false,
+      "quota_waiting": false,
+      "work_unit_blocked_amendment_recovery": false,
+      "work_unit_blocked_auto_clearing": false,
+      "work_unit_blocked_awaiting_dependency": false,
+      "work_unit_blocked_held": false,
+      "work_unit_blocked_on_held": false,
+      "work_unit_blocked_operator": false,
+      "work_unit_blocked_runtime_degradation": false,
+      "work_unit_done": false,
+      "work_unit_materialised": false,
+      "work_unit_promoted": false
+    },
+    "slack": {
+      "enabled": false,
+      "webhook_url": null
+    },
+    "timeout_seconds": 10.0
+  },
+  "orchestrate": {
+    "effort": null,
+    "inherit_user_settings": false,
+    "max_cascade_depth": 2,
+    "max_thinking_tokens": null,
+    "max_transport_restarts": 14,
+    "transport_restart_backoff_base_seconds": 1.0,
+    "transport_restart_backoff_max_seconds": 60.0
+  },
+  "quota_handling": {
+    "audit_comment_on_resume": true,
+    "audit_comment_on_wait": true,
+    "enabled": true,
+    "log_structured_events": true,
+    "max_wait_seconds": 18000,
+    "on_exhaustion": "wait",
+    "on_exhaustion_timeout": "drain",
+    "poll_interval_seconds": 60,
+    "resume_strategy": "continue_current_wu"
+  },
+  "report": {
+    "cache_read_multiplier": 0.1,
+    "cache_write_1hr_multiplier": 2.0,
+    "cache_write_5min_multiplier": 1.25,
+    "data_residency_multiplier": 1.1,
+    "default_model": {
+      "cache_read_multiplier": null,
+      "cache_write_1hr_multiplier": null,
+      "cache_write_5min_multiplier": null,
+      "correction_factor": 1.0,
+      "input": 5.0,
+      "output": 25.0
+    },
+    "display_timezone": null,
+    "fast_mode_multiplier": 2.0,
+    "models": {
+      "claude-fable-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 10.0,
+        "output": 50.0
+      },
+      "claude-haiku-3": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 0.25,
+        "output": 1.25
+      },
+      "claude-haiku-3-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 0.8,
+        "output": 4.0
+      },
+      "claude-haiku-4-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 1.0,
+        "output": 5.0
+      },
+      "claude-opus-4": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 15.0,
+        "output": 75.0
+      },
+      "claude-opus-4-1": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 15.0,
+        "output": 75.0
+      },
+      "claude-opus-4-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 5.0,
+        "output": 25.0
+      },
+      "claude-opus-4-6": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 5.0,
+        "output": 25.0
+      },
+      "claude-opus-4-7": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 5.0,
+        "output": 25.0
+      },
+      "claude-opus-4-8": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 5.0,
+        "output": 25.0
+      },
+      "claude-opus-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 5.0,
+        "output": 25.0
+      },
+      "claude-sonnet-4": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 3.0,
+        "output": 15.0
+      },
+      "claude-sonnet-4-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 3.0,
+        "output": 15.0
+      },
+      "claude-sonnet-4-6": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 3.0,
+        "output": 15.0
+      },
+      "claude-sonnet-5": {
+        "cache_read_multiplier": null,
+        "cache_write_1hr_multiplier": null,
+        "cache_write_5min_multiplier": null,
+        "correction_factor": 1.0,
+        "input": 3.0,
+        "output": 15.0
+      }
+    },
+    "recent_pace_tasks": 10
+  },
+  "repos": {
+    "matthew-dresden/devbench": {
+      "branch_prefix": null,
+      "checkout_directory": "devbench",
+      "default_branch": "main",
+      "merge_strategy": null,
+      "resolved_checkout_path": null,
+      "validated_repo": "matthew-dresden/devbench"
+    }
+  },
+  "skills": {
+    "exemplar_backlog_path": null,
+    "exemplar_spec_path": null,
+    "fan_out_threshold": 10,
+    "max_iterations": 5
+  },
+  "stop_hook": {
+    "max_blocks": 5,
+    "stale_task_minutes": 120,
+    "window_seconds": 180
+  },
+  "task_factory": {
+    "auto_accept_proposals": false,
+    "enabled": true
+  },
+  "timeouts": {
+    "command": 120,
+    "gh_api": 30,
+    "github_check": 600,
+    "llm": 300,
+    "orchestrator_inactivity": 1800,
+    "orchestrator_poll_interval": 10,
+    "security_fetch": 120,
+    "test": 300
+  },
+  "use_bedrock": false,
+  "validate": {
+    "check_orphan_path_tokens": true,
+    "production_source_extensions": null,
+    "production_source_paths": null
+  }
+}

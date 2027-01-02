@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 
 from devbench.config import ALLOWED_REPOS
 from devbench.github.security import SecurityFinding, SecurityReport
+
+if TYPE_CHECKING:
+    from test_integration.conftest import ScriptedBroker
 
 
 class TestSecurityFinding:
@@ -153,7 +158,7 @@ class TestEnableSecurityFeatures:
     def test_handles_codeql_failure(self) -> None:
         from devbench.github.security import enable_security_features
 
-        def api_side_effect(endpoint, method="GET", **kwargs):
+        def api_side_effect(repo, endpoint, method="GET", **kwargs):
             if "code-scanning" in endpoint:
                 return (1, "error")
             return (0, "")
@@ -194,42 +199,79 @@ class TestRequireField:
 
 
 class TestGhApi:
-    """Test _gh_api helper function."""
+    """``_gh_api`` is a validated request to the push broker: the broker holds the token and runs ``gh``."""
 
-    def test_calls_subprocess_with_token(self) -> None:
-        from unittest.mock import MagicMock
+    @staticmethod
+    def _install(monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str] = (0, "")) -> ScriptedBroker:
+        # Imported here, never at module level: test_integration.conftest imports devbench.push_broker, so a
+        # module-level import would make this whole file uncollectable against the pre-change source and the RED
+        # gate could never observe the named test fail.
+        from test_integration.conftest import install_scripted_broker
 
+        scripted = install_scripted_broker(monkeypatch)
+        scripted.security_answer = answer
+        return scripted
+
+    def test_sends_the_repo_endpoint_and_method_and_returns_the_answer(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from devbench.github.security import _gh_api
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = '{"ok": true}'
+        scripted = self._install(monkeypatch, (0, '{"ok": true}'))
 
-        with patch("devbench.github.security.get_gh_token", return_value="test-tok"):
-            with patch("devbench.github.security.subprocess.run", return_value=mock_result) as mock_run:
-                rc, output = _gh_api("repos/org/repo", "GET")
+        rc, output = _gh_api("org/repo", "repos/org/repo", "GET")
 
-        assert rc == 0
-        assert output == '{"ok": true}'
-        call_args = mock_run.call_args
-        assert "gh" in call_args[0][0][0]
+        assert (rc, output) == (0, '{"ok": true}')
+        assert scripted.security_calls() == [("org/repo", "repos/org/repo", "GET", {})]
 
-    def test_passes_kwargs_as_fields(self) -> None:
-        from unittest.mock import MagicMock
-
+    def test_passes_kwargs_as_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from devbench.github.security import _gh_api
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = ""
+        scripted = self._install(monkeypatch)
 
-        with patch("devbench.github.security.get_gh_token", return_value="tok"):
-            with patch("devbench.github.security.subprocess.run", return_value=mock_result) as mock_run:
-                _gh_api("endpoint", "PATCH", state="configured")
+        _gh_api("org/repo", "repos/org/repo/code-scanning/default-setup", "PATCH", state="configured")
 
-        cmd = mock_run.call_args[0][0]
-        assert "-f" in cmd
-        assert "state=configured" in cmd
+        assert scripted.security_calls()[0][3] == {"state": "configured"}
+
+    def test_a_suspicious_kwarg_is_refused_before_anything_is_sent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench.github.security import _gh_api
+
+        scripted = self._install(monkeypatch)
+
+        with pytest.raises(ValueError, match="forbidden token"):
+            _gh_api("org/repo", "repos/org/repo", "PATCH", state="a`b")
+
+        assert scripted.security_calls() == []
+
+    def test_an_allowlisted_endpoint_passes_the_real_broker_and_the_others_are_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The broker enforces the allowlist: ``_gh_api`` drives a real in-process broker, not a stub."""
+        import subprocess
+
+        from devbench import push_broker
+        from devbench.github.security import _gh_api
+
+        broker = push_broker.Broker(
+            repos={"org/repo": tmp_path},
+            token="dummy-token",
+            state_home=tmp_path / "state",
+            workspace_root=tmp_path / "workspace",
+            remote_url=lambda repo: repo,
+        )
+        monkeypatch.setattr(push_broker, "client", lambda: broker)
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr="")
+
+        with patch("devbench.push_broker.subprocess.run", return_value=completed) as run:
+            rc, output = _gh_api("org/repo", "repos/org/repo/dependabot/alerts?state=open", "GET")
+            assert (rc, output) == (0, "[]")
+            assert run.call_args.args[0] == ["gh", "api", "repos/org/repo/dependabot/alerts?state=open", "-X", "GET"]
+            assert run.call_args.kwargs["env"]["GH_TOKEN"] == "dummy-token"
+
+            with pytest.raises(push_broker.BrokerRefused, match="security allowlist"):
+                _gh_api("org/repo", "repos/org/repo/actions/secrets", "GET")
+            with pytest.raises(push_broker.BrokerRefused, match="security allowlist"):
+                _gh_api("org/repo", "repos/org/repo/vulnerability-alerts", "DELETE")
+
+        assert run.call_count == 1, "a refused call must never reach gh"
 
 
 class TestGetSecurityReport:
@@ -313,7 +355,7 @@ class TestGetSecurityReport:
             ]
         )
 
-        def api_side_effect(endpoint, method="GET", **kwargs):
+        def api_side_effect(repo, endpoint, method="GET", **kwargs):
             if "dependabot" in endpoint:
                 return (0, dependabot_data)
             if "secret-scanning" in endpoint:
@@ -341,7 +383,7 @@ class TestGetSecurityReport:
             ]
         )
 
-        def api_side_effect(endpoint, method="GET", **kwargs):
+        def api_side_effect(repo, endpoint, method="GET", **kwargs):
             if "secret-scanning" in endpoint:
                 return (0, secret_data)
             return (0, "[]")

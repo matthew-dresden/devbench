@@ -29,8 +29,8 @@ so readers can see at a glance:
 | Capability | How it shows up here |
 |---|---|
 | **Multi-repo orchestration** | `before/backlog/config/devbench.yaml` declares three repos: `example-org/examplepm`, `example-org/example-private-examplepm`, `example-org/examplepm-claude-marketplaces`. Every work unit declares which repo it targets. |
-| **Single PR per repo** | `git_ops.single_branch: feat/examplepm-deps-work-2026-05` -- every task commits to the shared branch. `defer_pr: true` keeps commits local until `git-ops-finalize`. |
-| **No manual merge gate** | `auto_finalize: true` + `auto_merge: true` + `pause_before_merge: false`. The orchestrator pushes, opens PRs, watches CI, and squash-merges automatically once CI is green and review-bot decisions settle. The operator never touches `gh pr merge`. |
+| **Single PR per repo** | `git_ops.single_branch: feat/examplepm-deps-work-2026-05` -- every task commits to the shared branch. `defer_pr: true` defers only the PR to `git-ops-finalize`; the branch is pushed after each commit. |
+| **No manual merge gate** | `auto_finalize: true` + `auto_merge: true` + `pause_before_merge: false`. The orchestrator pushes, opens PRs, watches CI, and then runs `devbench merge-batch-pr`, which squash-merges through the push broker once CI is green and review-bot decisions settle. The operator never touches `gh pr merge`. |
 | **CI-failure retry** | `ci_failure_retry: true`. When CI fails, the failing-job log is fed back to the executor as feedback for the next retry inside the executor retry budget (`max_executor_retries: 10`). |
 | **PR review-comment polling** | `pr_review_resolution.enabled: true` + `decision_blocks: true`. The orchestrator polls `gh pr view` between CI-pass and merge for review-bot comments (Copilot, Amazon Q, internal services); `reviewDecision == CHANGES_REQUESTED` is a hard merge-block regardless of bot allowlist. |
 | **Manifest amendment + task factory** | `manifest_amendment.enabled: true` (TDD-green production fixes), `task_factory.enabled: true` + `auto_accept_proposals: true` (the blocker-resolver decomposes out-of-scope work into proposed drafts; the orchestrator promotes them automatically). |
@@ -80,7 +80,7 @@ git_ops:
 
 ## Setting up the DevBench environment
 
-DevBench has two required environment variables and a specific on-disk
+DevBench has three required environment variables and a specific on-disk
 workspace shape. This example follows the canonical layout.
 
 ### Environment variables
@@ -90,10 +90,7 @@ workspace shape. This example follows the canonical layout.
 | `DEVBENCH_WORKSPACE_ROOT` | absolute path to your local `examplepm-deps-work/` | Tells DevBench where `BACKLOG.md` and the target-repo siblings live. Every subcommand resolves paths relative to this. |
 | `DEVBENCH_CLAUDE_MODEL` | `us.anthropic.claude-opus-4-7-v1` | SDK caller's model -- governs the orchestrate skill's coordination calls. Per-agent work models live in the `agents:` block of `devbench.yaml` (ADR-25) and default to each agent's `.md` frontmatter setting. |
 | `DEVBENCH_USE_BEDROCK` (optional) | unset (defaults to Anthropic API) | Set to `1` to route LLM calls through AWS Bedrock instead of the Anthropic API. |
-| `GH_TOKEN` (optional) | unset | If pre-configured, the start scripts skip the interactive `gh auth login` flow. |
-
-These are the same variables shown at the top of every command in
-`before/devbench-commands.txt`.
+| `GH_TOKEN` (required) | a token with the scopes in [GitHub token](../../../../docs/cli-reference.md#github-token) | Needed because this example is not `git_ops.local_only`; see [GitHub token](../../../../docs/cli-reference.md#github-token). |
 
 ### The symlink layout
 

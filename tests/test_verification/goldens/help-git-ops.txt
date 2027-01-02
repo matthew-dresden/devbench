@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Run git operations for a work unit: git-ops <id>
+
+--- stderr ---
+

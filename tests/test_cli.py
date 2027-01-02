@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import types
 from collections.abc import Callable, Generator, Iterator, Sequence
@@ -18,15 +20,28 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
+import suite_support
+from git_identity import ensure_identity
+from test_integration.conftest import (
+    SUBPROCESS_TIMEOUT_SECONDS,
+    ScriptedBroker,
+    fake_token,
+    install_scripted_broker,
+    isolated_state_home,
+    make_bare_origin,
+    remote_refs,
+)
 from test_tdd_gate import commit_scratch_repo as _tdd_gate_commit_all
 from test_tdd_gate import init_scratch_repo as _init_scratch_repo_for_cli
 from test_tdd_gate import write_scratch_file as _tdd_gate_write
 
-from devbench import cli
+from devbench import agent_sandbox, cli, push_broker, secret_scan
 from devbench.backlog.proposal import Proposal
 from devbench.backlog.work_unit import WorkUnit, WorkUnitStatus, WorkUnitType
 from devbench.constants import (
     BACKLOG_SUBDIR,
+    GITLEAKS_FINDINGS_EXIT_CODE,
+    OPERATOR_GITLEAKS_RULES_SUBPATH,
     SESSION_DEFAULT_NAME,
     SESSION_SESSIONS_BASE_DIR,
     TDD_ENTRY_TEMPLATE,
@@ -1238,22 +1253,21 @@ class TestCmdClaimQuarantinesForeignWork:
 
     _REPO = "example-org/git-repo"
 
-    def _git_repo(self, tmp_path: Path) -> Path:
-        """Create a real git repo with one committed baseline and a clean tree."""
-        repo = tmp_path / "checkout"
-        repo.mkdir()
-        for args in (
-            ["git", "init"],
-            ["git", "config", "user.email", "t@ex.com"],
-            ["git", "config", "user.name", "Test"],
-        ):
-            subprocess.run(args, cwd=repo, check=True, capture_output=True)
+    @staticmethod
+    def _build_git_repo(repo: Path) -> None:
+        """Make a real git repo in *repo* with one committed baseline: the one commit a template costs."""
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
         (repo / "src").mkdir()
         (repo / "src/own.py").write_text("baseline\n")
         (repo / "src/sibling.py").write_text("baseline\n")
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
-        return repo
+
+    def _git_repo(self, tmp_path: Path) -> Path:
+        """Create a real git repo with one committed baseline and a clean tree: a copy of a template."""
+        template = suite_support.TEMPLATES.get("cli-claim-quarantine", self._build_git_repo)
+        return suite_support.copy_repository_template(template, tmp_path / "checkout")
 
     def _wu_file(self, backlog_dir: Path) -> Path:
         """Write a claimable work-unit file whose Manifest declares src/own.py."""
@@ -8044,20 +8058,49 @@ class TestAgentEnvironment:
         assert "VIRTUAL_ENV" not in result
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "DEVBENCH_GH_TOKEN_FILE",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "SSH_AUTH_SOCK",
+            "GCM_CREDENTIAL_STORE",
+            "REMOTE_CONTAINERS_IPC",
+            "VSCODE_GIT_IPC_HANDLE",
+            "VSCODE_GIT_ASKPASS_MAIN",
+            "VSCODE_GIT_ASKPASS_NODE",
+            "VSCODE_GIT_ASKPASS_EXTRA_ARGS",
+        ],
+    )
+    def test_every_credential_variable_is_removed(self, name: str) -> None:
+        result = cli._agent_environment({name: "synthetic", "PATH": "/usr/bin"})
+
+        assert result == {"PATH": "/usr/bin"}
+
+    @pytest.mark.unit
     def test_every_other_variable_is_preserved(self) -> None:
-        """Stripping must be surgical: agents need the rest of the environment,
-        notably GH_TOKEN and the devbench workspace vars."""
+        """Stripping must be surgical: agents need the rest of the environment, the devbench workspace vars and
+        the variables that merely look like credentials, such as ``GIT_SSH_COMMAND`` and ``GH_HOST``."""
         base = {
             "VIRTUAL_ENV": "/harness/.venv",
             "PATH": "/usr/bin",
-            "GH_TOKEN": "secret",
+            "GH_TOKEN": "synthetic",
             "DEVBENCH_WORKSPACE_ROOT": "/ws",
+            "DEVBENCH_BROKER_KEY": "key",
             "HOME": "/home/vscode",
+            "GH_HOST": "github.com",
+            "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+            "VSCODE_GIT_OTHER": "x",
         }
 
         result = cli._agent_environment(base)
 
-        assert result == {k: v for k, v in base.items() if k != "VIRTUAL_ENV"}
+        assert result == {k: v for k, v in base.items() if k not in {"VIRTUAL_ENV", "GH_TOKEN"}}
 
     @pytest.mark.unit
     def test_absent_virtual_env_is_not_an_error(self) -> None:
@@ -9144,6 +9187,143 @@ class TestCmdStartNameFlag:
             cli._write_session_state_files(tmp_path, "../evil", 12345, [])
 
 
+class TestCmdStartSettingsIsolation:
+    """``cmd_start`` pins the model and isolates the session from user settings.
+
+    Without ``setting_sources`` the pinned ``claude-agent-sdk`` loads the
+    user, project and local Claude Code settings, so an unattended run takes
+    the operator's model, ``env`` block, plugins, skills and MCP servers instead
+    of ``DEVBENCH_CLAUDE_MODEL``. These tests assert on the keyword arguments
+    ``cmd_start`` hands to ``ClaudeAgentOptions`` and on the INFO line logged
+    before the first ``query()``.
+    """
+
+    PINNED_MODEL = "claude-pinned-orchestrator-model"
+
+    def _start(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, *, inherit: bool
+    ) -> tuple[dict[str, Any], list[list[str]]]:
+        """Run ``cmd_start`` once under a fake SDK.
+
+        Returns:
+            The keyword arguments passed to ``ClaudeAgentOptions``, and the
+            ``devbench.cli`` log messages already emitted at the moment
+            ``query()`` was called (one snapshot per call).
+        """
+        import sys
+
+        options_cls = MagicMock()
+        messages_at_query: list[list[str]] = []
+
+        async def one_message() -> object:
+            yield "test message"
+
+        def fake_query(**kwargs: object) -> object:
+            messages_at_query.append([record.getMessage() for record in caplog.records])
+            return one_message()
+
+        mock_sdk = _FakeSdkModule()
+        mock_sdk.ClaudeAgentOptions = options_cls
+        mock_sdk.query = fake_query
+
+        with (
+            caplog.at_level(logging.INFO, logger="devbench.cli"),
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli._resolve_plugin_path", return_value=tmp_path / "plugin"),
+            patch("devbench.cli.CLAUDE_MODEL", self.PINNED_MODEL),
+            patch("devbench.cli.ORCHESTRATE_INHERIT_USER_SETTINGS", inherit),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        assert options_cls.call_count == 1
+        return dict(options_cls.call_args.kwargs), messages_at_query
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_model_is_pinned_in_both_modes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        assert kwargs["model"] == self.PINNED_MODEL
+
+    @pytest.mark.unit
+    def test_setting_sources_is_an_empty_list_when_isolated(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=False)
+
+        assert "setting_sources" in kwargs
+        assert kwargs["setting_sources"] == []
+
+    @pytest.mark.unit
+    def test_setting_sources_is_omitted_when_inheriting(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=True)
+
+        assert "setting_sources" not in kwargs
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_devbench_plugin_still_loads_through_plugins(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        assert kwargs["plugins"] == [{"type": "local", "path": str(tmp_path / "plugin")}]
+        assert kwargs["permission_mode"] == "bypassPermissions"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("inherit", "expected"),
+        [
+            (
+                False,
+                "orchestrator session: Claude Code settings sources none (isolated); "
+                "model claude-pinned-orchestrator-model",
+            ),
+            (
+                True,
+                "orchestrator session: Claude Code settings sources user, project, local (inherited); "
+                "model claude-pinned-orchestrator-model",
+            ),
+        ],
+    )
+    def test_setting_sources_info_line_is_logged_once_before_the_first_query(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool, expected: str
+    ) -> None:
+        _, messages_at_query = self._start(tmp_path, caplog, inherit=inherit)
+
+        cli_records = [r for r in caplog.records if r.name == "devbench.cli" and r.getMessage() == expected]
+        assert len(cli_records) == 1
+        assert cli_records[0].levelno == logging.INFO
+        assert len(messages_at_query) == 1
+        assert expected in messages_at_query[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("inherit", [False, True])
+    def test_setting_sources_kwargs_are_accepted_by_the_pinned_sdk(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, inherit: bool
+    ) -> None:
+        """The real ``ClaudeAgentOptions`` takes exactly what ``cmd_start`` passes.
+
+        Imported before the fake SDK is installed, so this is the pinned
+        package: a renamed or removed field fails here instead of at runtime
+        in an unattended session. An omitted ``setting_sources`` is the SDK's
+        ``None`` default, which means "load every source".
+        """
+        import claude_agent_sdk
+
+        kwargs, _ = self._start(tmp_path, caplog, inherit=inherit)
+
+        options = claude_agent_sdk.ClaudeAgentOptions(**kwargs)
+
+        assert options.model == self.PINNED_MODEL
+        assert options.setting_sources == (None if inherit else [])
+
+
 class TestCmdStartScopeOverlap:
     """Tests for AC-192-4: scope-overlap detection + --allow-overlap flag.
 
@@ -10121,6 +10301,15 @@ class TestCmdRequestAmendment:
 
         monkeypatch.setattr("sys.stdin", io.StringIO(text))
 
+    @staticmethod
+    def _build_target_repo(repo: Path) -> None:
+        """Make a git repo in *repo* with one committed baseline: the one commit a template costs."""
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        ensure_identity(repo)
+        (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+
     def _accepting_workspace(self, tmp_path: Path) -> AbstractContextManager[None]:
         """Build a backlog + real repo so the Layer 1 pre-filter can pass.
 
@@ -10146,17 +10335,8 @@ class TestCmdRequestAmendment:
             encoding="utf-8",
         )
 
-        repo = tmp_path / "target-repo"
-        repo.mkdir(exist_ok=True)
-        for cmd in (
-            ["git", "init"],
-            ["git", "config", "user.email", "t@ex.com"],
-            ["git", "config", "user.name", "Test"],
-        ):
-            subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
-        (repo / "baseline.txt").write_text("baseline\n", encoding="utf-8")
-        subprocess.run(["git", "add", "baseline.txt"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+        template = suite_support.TEMPLATES.get("cli-amendment-baseline", self._build_target_repo)
+        repo = suite_support.copy_repository_template(template, tmp_path / "target-repo")
         staged = repo / "src/example/parser.py"
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_text("content\n", encoding="utf-8")
@@ -14023,8 +14203,38 @@ class TestCmdPromoteProposalTestValidatesSource:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def in_process_gh_broker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> push_broker.Broker:
+    """An in-process broker for ``org/repo-a`` holding a dummy token, so ``gh`` runs through the broker's own argv.
+
+    ``devbench check`` and ``start`` read the repository through the push broker. These tests keep faking the
+    ``gh`` subprocess (``subprocess.run`` is patched), so the broker builds the real argv and the fake answers it.
+    """
+    broker = push_broker.Broker(
+        repos={"org/repo-a": tmp_path},
+        token="dummy-token",
+        state_home=tmp_path / "broker-state",
+        workspace_root=tmp_path / "broker-workspace",
+        remote_url=lambda repo: repo,
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
+
+
+@pytest.mark.usefixtures("in_process_gh_broker")
 class TestCmdCheck:
     """devbench check: pre-flight readiness check across all repos in devbench.yaml."""
+
+    @pytest.fixture(autouse=True)
+    def _scanner_preflight_passes(self) -> Iterator[MagicMock]:
+        """These tests cover the repo checks; the scanner preflight has its own tests below."""
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight:
+            yield preflight
+
+    @staticmethod
+    def _gh_api_stdout(args: list[str], default_branch: str = "main", push: str = "true") -> str:
+        """The ``gh api repos/<repo> --jq <expr>`` answer for the expression the check asked for."""
+        return f"{push}\n" if ".permissions.push" in args else f"{default_branch}\n"
 
     @staticmethod
     def _write_min_yaml(tmp_path: Path, repos_block: str, single_branch: str = "") -> Path:
@@ -14096,7 +14306,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             elif args[:3] == ["gh", "pr", "list"]:
                 mock.returncode = 0
                 mock.stdout = "[]"
@@ -14137,7 +14347,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             else:
                 mock.returncode = 0
                 mock.stdout = ""
@@ -14177,7 +14387,7 @@ class TestCmdCheck:
                 mock.stdout = "git@github.com:org/repo-a.git\n"
             elif args[:2] == ["gh", "api"]:
                 mock.returncode = 0
-                mock.stdout = "main\n"
+                mock.stdout = TestCmdCheck._gh_api_stdout(args)
             elif args[:3] == ["gh", "pr", "list"]:
                 mock.returncode = 0
                 mock.stdout = '[{"number":42,"title":"existing"}]'
@@ -15967,7 +16177,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -15994,7 +16203,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -16027,7 +16235,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -16054,7 +16261,6 @@ class TestCiFailureRetry:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=None,
                 mgr=mgr,
             )
@@ -16097,7 +16303,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16116,7 +16321,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16136,7 +16340,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=MagicMock(),
             )
@@ -16160,7 +16363,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=self._wu_file(tmp_path),
                 mgr=mgr,
             )
@@ -16193,7 +16395,6 @@ class TestPrReviewResolution:
                 unit_id="E0-F1-S1-T1",
                 canonical_repo="ex/foo",
                 pr_number=42,
-                repo_path=tmp_path,
                 wu_file=wu,
                 mgr=mgr,
             )
@@ -23856,10 +24057,10 @@ class TestCmdStopIntegration:
 
 
 class TestCmdStartSigtermHandler:
-    """SIGTERM handler in cmd_start forces in-flight WU to blocked."""
+    """SIGTERM handler in cmd_start returns the in-flight WU to the queue."""
 
     @pytest.mark.unit
-    def test_forced_blocked_on_stop_audit_constant_defined(self) -> None:
+    def test_interrupted_on_stop_audit_constant_defined(self) -> None:
         """_INTERRUPTED_ON_STOP_AUDIT_PREFIX constant must be defined in cli."""
         assert hasattr(cli, "_INTERRUPTED_ON_STOP_AUDIT_PREFIX")
         prefix = cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX
@@ -25098,12 +25299,7 @@ class TestDaemonizeGuard:
 # devbench.tdd_gate module level in tests/test_tdd_gate.py.
 # ---------------------------------------------------------------------------
 def _tdd_gate_init_repo(tmp_path: Path) -> Path:
-    return _init_scratch_repo_for_cli(
-        tmp_path,
-        dir_name="target-repo",
-        author_email="tdd-gate-cli-test@example.com",
-        author_name="Tdd Gate Cli Test",
-    )
+    return _init_scratch_repo_for_cli(tmp_path, dir_name="target-repo")
 
 
 def _tdd_gate_work_unit_content(unit_id: str, manifest_rows: str, red_entry: str) -> str:
@@ -25329,12 +25525,7 @@ class TestCmdTddGate:
 # (no mocked git), mirroring TestCmdTddGate's fixture discipline above.
 # ---------------------------------------------------------------------------
 def _gg_init_repo(tmp_path: Path) -> Path:
-    return _init_scratch_repo_for_cli(
-        tmp_path,
-        dir_name="gg-target-repo",
-        author_email="green-green-cli-test@example.com",
-        author_name="Green Green Cli Test",
-    )
+    return _init_scratch_repo_for_cli(tmp_path, dir_name="gg-target-repo")
 
 
 def _gg_conftest_content() -> str:
@@ -26295,7 +26486,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         """Unattributed residue has no unit to checkpoint for."""
         with (
             patch("devbench.cli._non_terminal_manifests", return_value={}),
-            patch("devbench.git_quarantine.checkpoint_work") as snapshot,
+            patch("devbench.git_quarantine.checkpoint_work_for") as snapshot,
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/orphan.py"], self._REPO)
         snapshot.assert_not_called()
@@ -26304,10 +26495,10 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.INFO, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", return_value="abc123") as snapshot,
+            patch("devbench.git_quarantine.checkpoint_work_for", return_value="abc123") as snapshot,
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
-        snapshot.assert_called_once()
+        snapshot.assert_called_once_with(tmp_path, ["E0-F1-S1-T9"])
         assert any("[WORK_CHECKPOINTED]" in r.getMessage() for r in caplog.records)
 
     def test_clean_tree_logs_nothing(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -26315,7 +26506,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.INFO, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", return_value=None),
+            patch("devbench.git_quarantine.checkpoint_work_for", return_value=None),
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
         assert not any("[WORK_CHECKPOINTED]" in r.getMessage() for r in caplog.records)
@@ -26327,7 +26518,7 @@ class TestCheckpointOwnersBeforeQuarantine:
         with (
             caplog.at_level(logging.WARNING, logger="devbench.cli"),
             patch("devbench.cli._non_terminal_manifests", return_value={"E0-F1-S1-T9": ["src/a.py"]}),
-            patch("devbench.git_quarantine.checkpoint_work", side_effect=RuntimeError("git exploded")),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=RuntimeError("git exploded")),
         ):
             cli._checkpoint_owners_before_quarantine(tmp_path, ["src/a.py"], self._REPO)
         assert any("[CHECKPOINT_SKIPPED]" in r.getMessage() for r in caplog.records)
@@ -26565,3 +26756,9498 @@ class TestCmdGitOpsNoOutputUnit:
 
         assert rc == 0
         assert "dirty" in wu.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-8: the scanner and token preflight in `check` and `start`
+# ---------------------------------------------------------------------------
+
+SCANNER_MESSAGE = "secret scanner: gitleaks X is required before devbench can push; not found on PATH. Install it"
+GIT_MESSAGE = "git 2.44 or later is required (found 2.43.0); upgrade git"
+
+
+@pytest.mark.usefixtures("in_process_gh_broker")
+class TestCmdCheckSecretScanPreflight:
+    """AC-32 and AC-57 in process: the scanner, git and token checks join the pre-flight error list."""
+
+    @pytest.fixture(autouse=True)
+    def _scanner_preflight_passes(self) -> Iterator[MagicMock]:
+        """The scanner has its own tests; a test that needs other messages patches the call itself."""
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight:
+            yield preflight
+
+    @staticmethod
+    def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, local_only: bool = False) -> Path:
+        clone = tmp_path / "clone-a"
+        clone.mkdir()
+        (tmp_path / "repo-a").symlink_to(clone)
+        if local_only:
+            cfg = TestCmdCheck._write_local_only_yaml(tmp_path)
+        else:
+            cfg = TestCmdCheck._write_min_yaml(
+                tmp_path, "  org/repo-a:\n    checkout_directory: repo-a\n    default_branch: main\n"
+            )
+        monkeypatch.setenv("DEVBENCH_CONFIG_PATH", str(cfg))
+        return clone
+
+    @staticmethod
+    def _fake_run(clone: Path, *, push: str = "true", seen: list[list[str]] | None = None) -> Callable[..., Any]:
+        def fake_run(args: list[str], **_: Any) -> Any:
+            if seen is not None:
+                seen.append(args)
+            mock = MagicMock()
+            mock.stderr = ""
+            mock.returncode = 0
+            if args[:3] == ["git", "-C", str(clone)]:
+                mock.stdout = "git@github.com:org/repo-a.git\n"
+            elif args[:2] == ["gh", "api"]:
+                mock.stdout = TestCmdCheck._gh_api_stdout(args, push=push)
+            else:
+                mock.stdout = "[]"
+            return mock
+
+        return fake_run
+
+    def test_scanner_and_git_messages_are_added_to_the_error_list(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone)),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE, GIT_MESSAGE]),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        out = capsys.readouterr().out
+        assert "Pre-flight check FAILED (2 error(s))" in out
+        assert f"  ERROR: {SCANNER_MESSAGE}" in out
+        assert f"  ERROR: {GIT_MESSAGE}" in out
+
+    def test_scanner_is_not_checked_under_local_only(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch, local_only=True)
+
+        def fake_run(args: list[str], **_: Any) -> Any:
+            mock = MagicMock()
+            mock.stderr = "error: No such remote 'origin'"
+            mock.stdout = ""
+            mock.returncode = 2 if args[:3] == ["git", "-C", str(clone)] else 0
+            return mock
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=fake_run),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight,
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        preflight.assert_not_called()
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_a_token_that_cannot_push_is_reported_with_the_exact_message(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="false")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in capsys.readouterr().out
+
+    def test_a_token_that_can_push_passes(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch)
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="true")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_the_push_permission_is_not_read_under_local_only(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = self._workspace(tmp_path, monkeypatch, local_only=True)
+        seen: list[list[str]] = []
+
+        def fake_run(args: list[str], **kwargs: Any) -> Any:
+            seen.append(args)
+            mock = MagicMock()
+            mock.stderr = "error: No such remote 'origin'"
+            mock.stdout = "false\n"
+            mock.returncode = 2 if args[:3] == ["git", "-C", str(clone)] else 0
+            return mock
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path), patch("devbench.cli.subprocess.run", side_effect=fake_run):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert not any(".permissions.push" in args for args in seen)
+
+    def test_the_push_permission_is_read_even_when_no_default_branch_is_configured(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = tmp_path / "clone-a"
+        clone.mkdir()
+        (tmp_path / "repo-a").symlink_to(clone)
+        cfg = TestCmdCheck._write_min_yaml(tmp_path, "  org/repo-a:\n    checkout_directory: repo-a\n")
+        monkeypatch.setenv("DEVBENCH_CONFIG_PATH", str(cfg))
+
+        with (
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=self._fake_run(clone, push="false")),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 1
+        assert "the GitHub token cannot push (permissions.push is false)" in capsys.readouterr().out
+
+
+@pytest.fixture
+def scripted_broker(monkeypatch: pytest.MonkeyPatch) -> ScriptedBroker:
+    """Route every ``push_broker.client()`` call of the test to the shared scripted double."""
+    return install_scripted_broker(monkeypatch)
+
+
+class TestCheckRepoPushPermission:
+    """``_check_repo_push_permission`` reads ``.permissions.push`` of the repository through the broker."""
+
+    def test_true_passes(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, "true\n", "")
+
+        assert cli._check_repo_push_permission("acme/x", timeout=5) is None
+        assert scripted_broker.gh_calls() == [("repo_push_permission", {"repo": "acme/x", "timeout": 5})]
+
+    @pytest.mark.parametrize("value", ["false", "null", "", "maybe"])
+    def test_anything_but_true_is_reported_with_the_value_read(
+        self, scripted_broker: ScriptedBroker, value: str
+    ) -> None:
+        scripted_broker.gh_default = (0, f"{value}\n", "")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        shown = value or "missing"
+        assert error == f"acme/x: the GitHub token cannot push (permissions.push is {shown})"
+
+    def test_a_timeout_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = subprocess.TimeoutExpired(cmd="gh", timeout=5)
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert "timed out after 5s" in error
+
+    def test_a_gh_failure_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (1, "", "no auth")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert "'gh api repos/acme/x' failed" in error
+        assert "no auth" in error
+
+    def test_a_missing_token_is_reported_as_the_failure(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = RuntimeError("GitHub token not found. Provide it via the file at 'x' or GH_TOKEN")
+
+        error = cli._check_repo_push_permission("acme/x", timeout=5)
+
+        assert error is not None
+        assert error.startswith("acme/x: ")
+        assert "GitHub token not found" in error
+
+
+class TestPreflightReadsGoThroughTheBroker:
+    """AC-60: the preflight's two ``gh`` reads (default branch, open PRs) are broker operations."""
+
+    def test_the_default_branch_is_asked_as_its_own_operation(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, "main\n", "")
+
+        assert cli._check_repo_default_branch("acme/x", "main", timeout=7) is None
+        assert scripted_broker.gh_calls() == [("repo_default_branch", {"repo": "acme/x", "timeout": 7})]
+
+    def test_open_prs_on_the_single_branch_are_listed_through_the_broker(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = (0, '[{"number": 4, "title": "t"}]', "")
+
+        error = cli._check_repo_open_prs("acme/x", "feat/one", timeout=9)
+
+        assert error is not None
+        assert "open PR(s) already exist on branch 'feat/one'" in error
+        assert scripted_broker.gh_calls() == [("list_open_prs", {"repo": "acme/x", "branch": "feat/one", "timeout": 9})]
+
+    @pytest.mark.parametrize("stdout", ["[]", ""])
+    def test_no_open_pr_is_no_error(self, scripted_broker: ScriptedBroker, stdout: str) -> None:
+        scripted_broker.gh_default = (0, stdout, "")
+
+        assert cli._check_repo_open_prs("acme/x", "feat/one", timeout=9) is None
+
+    def test_an_open_pr_listing_that_times_out_is_reported(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_default = subprocess.TimeoutExpired(cmd="gh", timeout=9)
+
+        error = cli._check_repo_open_prs("acme/x", "feat/one", timeout=9)
+
+        assert error is not None
+        assert "timed out after 9s" in error
+
+    def test_check_merge_lists_the_prs_of_a_branch_through_the_broker(self, scripted_broker: ScriptedBroker) -> None:
+        from devbench.github.git_ops import GitOpsService
+
+        scripted_broker.gh_default = (
+            0,
+            json.dumps([{"number": 42, "state": "OPEN", "mergedAt": None, "url": "u"}]),
+            "",
+        )
+
+        rc, records = cli._check_merge_fetch_pr_state(GitOpsService(), "acme/x", "E1-F1-S1-T1", "backlog/e1")
+
+        assert rc == 0
+        assert records[0]["number"] == 42
+        assert scripted_broker.gh_calls() == [("list_prs_for_head", {"repo": "acme/x", "branch": "backlog/e1"})]
+
+
+class TestMainReportsBrokerFailures:
+    """A broker failure ends the command with exit 1 and its one-line tag on stderr; nothing falls back."""
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> int:
+        def command() -> int:
+            raise failure
+
+        monkeypatch.setitem(cli._COMMANDS, "check", (command, 0, "check"))
+        monkeypatch.setattr("sys.argv", ["devbench", "check"])
+        return cli.main()
+
+    def test_an_unavailable_broker_exits_1_with_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench import push_broker
+
+        rc = self._run(monkeypatch, push_broker.BrokerUnavailable("/run/x/broker.sock", "ConnectionRefusedError"))
+
+        assert rc == 1
+        assert "[BROKER_UNAVAILABLE] /run/x/broker.sock" in capsys.readouterr().err
+
+    def test_a_refused_request_exits_1_with_the_reason(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench import push_broker
+
+        rc = self._run(monkeypatch, push_broker.BrokerRefused("push", "repository 'x/y' is not configured"))
+
+        assert rc == 1
+        assert "[BROKER_REFUSED] push: repository 'x/y' is not configured" in capsys.readouterr().err
+
+
+class TestScannerPreflightErrorsHelper:
+    def test_returns_the_scanner_messages_when_pushes_exist(self) -> None:
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]):
+            assert cli._scanner_preflight_errors(local_only=False) == [SCANNER_MESSAGE]
+
+    def test_returns_nothing_and_checks_nothing_under_local_only(self) -> None:
+        with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight:
+            assert cli._scanner_preflight_errors(local_only=True) == []
+
+        preflight.assert_not_called()
+
+
+class TestCmdStartScannerPreflight:
+    """AC-32: ``devbench start`` refuses to launch without the scanner, before any SDK call."""
+
+    @staticmethod
+    def _sdk() -> tuple[Any, MagicMock, MagicMock]:
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        options = MagicMock()
+        query = MagicMock(side_effect=AssertionError("the SDK was reached although the preflight failed"))
+        mock_sdk.ClaudeAgentOptions = options
+        mock_sdk.query = query
+        return mock_sdk, options, query
+
+    def test_exits_1_with_the_messages_before_touching_the_sdk_or_any_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = self._sdk()
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE, GIT_MESSAGE]),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert f"ERROR: {SCANNER_MESSAGE}" in err
+        assert f"ERROR: {GIT_MESSAGE}" in err
+        options.assert_not_called()
+        query.assert_not_called()
+        assert not (tmp_path / ".devbench").exists()
+
+    def test_skips_the_scanner_under_local_only(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+
+        async def query(**kwargs: object) -> object:
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        preflight.assert_not_called()
+
+    def test_a_passing_preflight_reaches_the_sdk(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+        reached: list[bool] = []
+
+        async def query(**kwargs: object) -> object:
+            reached.append(True)
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]) as preflight,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        preflight.assert_called_once_with()
+        assert reached == [True]
+
+
+class TestCheckGhApiTimeout:
+    """``DEVBENCH_CHECK_GH_API_TIMEOUT`` bounds every preflight ``gh api`` call in ``check`` and ``start``."""
+
+    def test_defaults_to_the_shared_gh_api_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench.constants import DEFAULT_GH_API_TIMEOUT
+
+        monkeypatch.delenv("DEVBENCH_CHECK_GH_API_TIMEOUT", raising=False)
+
+        assert cli._check_gh_api_timeout() == DEFAULT_GH_API_TIMEOUT
+
+    def test_the_environment_overrides_the_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", "7")
+
+        assert cli._check_gh_api_timeout() == 7
+
+    @pytest.mark.parametrize("raw", ["abc", "", "1.5"])
+    def test_a_value_that_is_not_an_integer_names_the_variable(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", raw)
+
+        with pytest.raises(ValueError, match="DEVBENCH_CHECK_GH_API_TIMEOUT must be an integer number of seconds"):
+            cli._check_gh_api_timeout()
+
+
+class TestCmdStartPushPermissionPreflight:
+    """P-56: ``devbench start`` refuses to launch when the GitHub token cannot push, before any SDK call."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_start_token_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests drive the real token preflight, patching ``gh`` itself."""
+
+    @staticmethod
+    def _repos(*names: str) -> dict[str, Any]:
+        from devbench.config_loader import RepoConfig
+
+        return {name: RepoConfig() for name in names}
+
+    def test_exits_1_naming_each_repo_that_cannot_push_before_the_sdk_or_any_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = TestCmdStartScannerPreflight._sdk()
+        permissions = {"acme/a": "false", "acme/b": "true", "acme/c": ""}
+
+        def gh_value(repo_name: str, jq_filter: str, timeout: int) -> tuple[str, str | None]:
+            return permissions[repo_name], None
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a", "acme/b", "acme/c")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", side_effect=gh_value),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "ERROR: acme/a: the GitHub token cannot push (permissions.push is false)" in err
+        assert "ERROR: acme/c: the GitHub token cannot push (permissions.push is missing)" in err
+        assert "acme/b" not in err
+        options.assert_not_called()
+        query.assert_not_called()
+        assert not (tmp_path / ".devbench").exists()
+
+    def test_a_failed_gh_call_stops_the_start_with_its_message(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, options, query = TestCmdStartScannerPreflight._sdk()
+        failure = "acme/a: 'gh api repos/acme/a' failed (stderr: no auth); check the GitHub token: the token file"
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("", failure)),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        assert f"ERROR: {failure}" in capsys.readouterr().err
+        options.assert_not_called()
+        query.assert_not_called()
+
+    def test_scanner_and_token_messages_are_all_printed_in_one_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import sys
+
+        mock_sdk, _, _ = TestCmdStartScannerPreflight._sdk()
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("false", None)),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert f"ERROR: {SCANNER_MESSAGE}" in err
+        assert "ERROR: acme/a: the GitHub token cannot push (permissions.push is false)" in err
+
+    def test_the_check_timeout_bounds_each_call(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+
+        mock_sdk, _, _ = TestCmdStartScannerPreflight._sdk()
+        monkeypatch.setenv("DEVBENCH_CHECK_GH_API_TIMEOUT", "7")
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a", "acme/b")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("false", None)) as gh_value,
+        ):
+            assert cli.cmd_start() == 1
+
+        assert [call.args for call in gh_value.call_args_list] == [
+            ("acme/a", "repo_push_permission", 7),
+            ("acme/b", "repo_push_permission", 7),
+        ]
+
+    def test_a_token_that_can_push_reaches_the_sdk(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+        reached: list[bool] = []
+
+        async def query(**kwargs: object) -> object:
+            reached.append(True)
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", False),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", return_value=("true", None)) as gh_value,
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+        gh_value.assert_called_once()
+        assert reached == [True]
+
+    def test_the_push_permission_is_not_read_under_local_only(self, tmp_path: Path) -> None:
+        import sys
+
+        mock_sdk: Any = types.ModuleType("claude_agent_sdk")
+        mock_sdk.ClaudeAgentOptions = MagicMock()
+
+        async def query(**kwargs: object) -> object:
+            yield "message"
+
+        mock_sdk.query = query
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": mock_sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch.object(cli.RUNTIME_CONFIG, "repos", self._repos("acme/a")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli._gh_api_repo_value", side_effect=AssertionError("gh api read under local_only")),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            rc = cli.cmd_start()
+
+        assert rc == 0
+
+
+class TestStartTokenPreflightNeutraliser:
+    """Pin the suite-wide ``_neutralise_start_token_preflight`` fixture in ``tests/conftest.py``.
+
+    That fixture patches ``devbench.cli._token_push_errors`` with ``raising=False`` so the TDD RED gate
+    can run a test against the pre-change source, where the seam does not exist yet. A tolerant patch
+    on a renamed or removed seam would silently stop neutralising it, and every in-process ``cmd_start``
+    test would then make a live ``gh api`` call. This test fails in that case, so the tolerance costs
+    no protection. It runs under the fixture (no override by name), unlike the class above.
+    """
+
+    def test_the_start_preflight_makes_no_token_check_under_the_suite_wide_fixture(self) -> None:
+        from devbench.config_loader import RepoConfig
+
+        with (
+            patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig(), "acme/b": RepoConfig()}),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
+            patch("devbench.cli._gh_api_repo_value", side_effect=AssertionError("gh api read by the start preflight")),
+        ):
+            errors = cli._start_preflight_errors(local_only=False)
+
+        assert errors == []
+
+
+FIX_LOOP_UNIT = "E0-F1-S1-T1"
+FIX_LOOP_REPO = "example-org/git-repo"
+FIX_LOOP_BRANCH = "feature/combined"
+
+
+def _secret_scan_unit(unit_id: str = FIX_LOOP_UNIT) -> WorkUnit:
+    return WorkUnit(
+        id=unit_id,
+        title="Test Task",
+        status=WorkUnitStatus.IN_PROGRESS,
+        unit_type=WorkUnitType.TASK,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo=FIX_LOOP_REPO,
+        dependencies=[],
+    )
+
+
+def _run_git_ops_command(tmp_path: Path, mock_ops: MagicMock, wu: Path, *, defer: bool = False) -> int:
+    """Run ``cmd_git_ops`` against ``mock_ops`` with the work-unit file and workspace rooted in ``tmp_path``."""
+    mock_parser = MagicMock()
+    mock_parser.parse_index.return_value = [_secret_scan_unit()]
+    with (
+        patch("devbench.cli.BacklogParser", return_value=mock_parser),
+        patch("devbench.cli._resolve_unit_file", return_value=wu),
+        patch("devbench.backlog.manifest.assert_staged_matches_manifest"),
+        patch("devbench.cli.REPO_LOCAL_PATHS", {FIX_LOOP_REPO: tmp_path}),
+        patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+        patch("devbench.config.DEFER_PR", defer),
+        patch("devbench.config.SINGLE_BRANCH", FIX_LOOP_BRANCH if defer else None),
+        patch("devbench.cli.UPDATE_SUBMODULE", False),
+        patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+    ):
+        return cli.cmd_git_ops(FIX_LOOP_UNIT)
+
+
+class TestGitOpsSecretScanOutcomes:
+    """AC-36, AC-58 callers: what ``git-ops`` still sends to a human with exit 1 and a redacted audit comment.
+
+    A staged or range finding goes to the executor fix loop instead (see ``TestGitOpsRoutesFindingsToTheFixLoop``).
+    """
+
+    @staticmethod
+    def _findings(source: str, count: int = 1) -> Any:
+        from devbench.secret_scan import Finding
+
+        findings = [
+            Finding(f"rule-{i}" if count > 1 else "github-pat", "src/a.py", i + 2, "1234567" + "8" * 33, source)
+            for i in range(count)
+        ]
+        return secret_scan.SecretFindings(findings, source)
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock) -> tuple[int, Path]:
+        wu = _seed_wu_file(tmp_path)
+        return _run_git_ops_command(tmp_path, mock_ops, wu), wu
+
+    def test_a_pull_request_text_finding_exits_1_with_a_redacted_blocked_comment(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = self._findings("pr-text")
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        expected = "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2 @1234567"
+        assert expected in captured.err
+        assert expected in wu.read_text(encoding="utf-8")
+        assert expected in caplog.text
+        mock_ops.merge_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_at_most_twenty_findings_are_listed(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = self._findings("pr-text", count=25)
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        comment = next(line for line in wu.read_text(encoding="utf-8").splitlines() if "[SECRET_SCAN_BLOCKED]" in line)
+        assert "rule-19 " in comment
+        assert "rule-20 " not in comment
+        assert comment.endswith("and 5 more")
+        printed = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[SECRET_SCAN_BLOCKED]")]
+        assert len(printed) == 1
+        assert printed[0].count("rule-") == 20
+        assert printed[0].endswith("and 5 more")
+
+    @pytest.mark.parametrize("kind", ["SecretScanUnavailable", "SecretScanError"])
+    def test_scanner_problems_exit_1_with_an_error_comment(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        kind: str,
+    ) -> None:
+        from devbench import secret_scan
+
+        exc = getattr(secret_scan, kind)("scanner trouble: no output is attached")
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = exc
+        caplog.set_level(logging.ERROR, logger="devbench.cli")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 1
+        expected = f"[SECRET_SCAN_ERROR] {exc}"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        assert expected in caplog.text
+        mock_ops.create_pr.assert_not_called()
+
+
+class TestReportSecretScanOutcome:
+    """``_report_secret_scan_outcome`` always reaches stderr and the log, with or without a unit file."""
+
+    def test_without_a_unit_file_the_message_is_printed_and_logged_only(
+        self, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc = cli._report_secret_scan_outcome(TestGitOpsSecretScanOutcomes._findings("staged"), None)
+
+        assert rc == 1
+        message = "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2 @1234567"
+        assert message in capsys.readouterr().err
+        assert message in caplog.text
+
+    def test_a_finding_without_a_file_or_commit_lists_only_the_rule_and_line(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import Finding
+
+        exc = secret_scan.SecretFindings([Finding("github-pat", None, 7, None, "pr-text")], "pr-text")
+
+        cli._report_secret_scan_outcome(exc, None)
+
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat line 7" in capsys.readouterr().err
+
+
+PUSH_FAILURE_TAIL = "The commit is safe locally; the next push or git-ops-finalize carries it."
+GIT_TIMEOUT_TEXT = (
+    "git ls-remote /srv/origin.git failed (exit 127): git -c credential.helper= "
+    '-c credential.https://github.com.helper=!f() { test "$1" = get && printf '
+    '"username=x-access-token\\npassword=%s\\n" "$GH_TOKEN"; }; f ls-remote /srv/origin.git: timed out after 2s'
+)
+GIT_TIMEOUT_TEXT_OF_A_LONG_REMOTE = GIT_TIMEOUT_TEXT.replace("/srv/origin.git", "/srv/" + "r" * 600 + ".git").replace(
+    "after 2s", "after 598s"
+)
+PUSH_FAILURES = [
+    pytest.param(RuntimeError("boom"), "boom", id="plain-runtime-error"),
+    pytest.param(
+        RuntimeError("git push failed (exit 1): To x\n ! [rejected] b -> b (fetch first)"),
+        "To x ! [rejected] b -> b (fetch first)",
+        id="rejected-non-fast-forward",
+    ),
+    pytest.param(RuntimeError(GIT_TIMEOUT_TEXT), "git timed out after 2s", id="git-timeout"),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+]
+
+
+def _failure_warning(unit_id: str, branch: str, reason: str) -> str:
+    return f"[PUSH_AFTER_COMMIT_FAILED] {unit_id} branch={branch}: {reason}. {PUSH_FAILURE_TAIL}"
+
+
+def _failure_comment(branch: str, reason: str) -> str:
+    return f"[PUSH_AFTER_COMMIT_FAILED] branch={branch}: {reason}. {PUSH_FAILURE_TAIL}"
+
+
+@pytest.fixture
+def notify_durability() -> Iterator[MagicMock]:
+    """Stand in for the durability notification so a test sees every call and none reaches a webhook."""
+    with patch("devbench.notifications.notify_durability_degraded") as notify:
+        yield notify
+
+
+def _warnings_of_the_cli(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "devbench.cli" and r.levelno == logging.WARNING]
+
+
+def _infos_of_the_cli(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "devbench.cli" and r.levelno == logging.INFO]
+
+
+@pytest.mark.unit
+class TestPushAfterDeferredCommitHelper:
+    """The one call that follows a deferred commit: ``push_branch`` when the toggle is on, a warning when it fails."""
+
+    @staticmethod
+    def _push(tmp_path: Path, ops: MagicMock, wu: Path) -> str:
+        return cli._push_after_deferred_commit(ops, FIX_LOOP_UNIT, FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH, wu)
+
+    def test_with_the_toggle_off_nothing_is_called_logged_written_or_sent(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", False):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "off"
+        assert ops.mock_calls == []
+        assert [r for r in caplog.records if r.name == "devbench.cli"] == []
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+    def test_a_successful_push_is_logged_and_returns_ok_without_a_comment(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "ok"
+        ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+        assert _infos_of_the_cli(caplog) == [f"[BRANCH_PUSHED] {FIX_LOOP_UNIT} {FIX_LOOP_BRANCH} -> origin"]
+        assert _warnings_of_the_cli(caplog) == []
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), PUSH_FAILURES)
+    def test_a_git_or_transport_failure_warns_comments_notifies_and_returns_failed(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = failure
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            result = self._push(tmp_path, ops, wu)
+
+        assert result == "failed"
+        assert _warnings_of_the_cli(caplog) == [_failure_warning(FIX_LOOP_UNIT, FIX_LOOP_BRANCH, reason)]
+        assert _infos_of_the_cli(caplog) == []
+        assert _comment_messages(wu) == [_failure_comment(FIX_LOOP_BRANCH, reason)]
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", reason)
+
+    def test_the_comment_is_one_line_even_when_gits_words_span_several(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = RuntimeError("git push failed (exit 1): To x\n\n ! [rejected]\n\tb -> b")
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", True),
+            patch("devbench.notifications.notify_durability_degraded"),
+        ):
+            self._push(tmp_path, ops, wu)
+
+        (comment,) = [
+            line for line in wu.read_text(encoding="utf-8").splitlines() if "PUSH_AFTER_COMMIT_FAILED" in line
+        ]
+        assert comment.endswith(_failure_comment(FIX_LOOP_BRANCH, "To x ! [rejected] b -> b"))
+
+    def test_the_comment_is_already_written_when_the_notification_is_sent(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        ops.push_branch.side_effect = RuntimeError("boom")
+        comments_seen_by_the_notification: list[list[str]] = []
+        notify_durability.side_effect = lambda *_a, **_k: comments_seen_by_the_notification.append(
+            _comment_messages(wu)
+        )
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True):
+            self._push(tmp_path, ops, wu)
+
+        assert comments_seen_by_the_notification == [[_failure_comment(FIX_LOOP_BRANCH, "boom")]]
+
+    @pytest.mark.parametrize(
+        "make_failure",
+        [
+            pytest.param(
+                lambda: push_broker.BrokerRefusedError("push", "the request is not valid"), id="broker-refused"
+            ),
+            pytest.param(lambda: _fix_loop_findings("push-range", commit=SHA_FLAGGED), id="secret-findings"),
+            pytest.param(lambda: secret_scan.SecretScanUnavailable("no scanner"), id="scanner-unavailable"),
+            pytest.param(lambda: secret_scan.SecretScanError("untrusted result"), id="scanner-error"),
+            pytest.param(lambda: ValueError("Invalid branch name"), id="value-error"),
+        ],
+    )
+    def test_anything_else_leaves_the_helper_without_a_comment_or_a_notification(
+        self, tmp_path: Path, notify_durability: MagicMock, make_failure: Callable[[], Exception]
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        ops = MagicMock()
+        failure = make_failure()
+        ops.push_branch.side_effect = failure
+
+        with patch("devbench.config.PUSH_AFTER_COMMIT", True), pytest.raises(type(failure)):
+            self._push(tmp_path, ops, wu)
+
+        assert _comment_messages(wu) == []
+        notify_durability.assert_not_called()
+
+
+@pytest.mark.unit
+class TestBranchPushFailureReason:
+    """The ``<reason>`` of a failed push: git's own words, on one line, bounded, never the socket path."""
+
+    @pytest.mark.parametrize(
+        ("failure", "expected"),
+        [
+            pytest.param(RuntimeError("git push failed (exit 1): fatal: boom"), "fatal: boom", id="after-the-marker"),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): inner failed (exit 2): deeper"),
+                "inner failed (exit 2): deeper",
+                id="only-the-first-marker-counts",
+            ),
+            pytest.param(
+                RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="no-marker"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): To x\n\n  ! [rejected]\tb -> b"),
+                "To x ! [rejected] b -> b",
+                id="line-breaks-and-tabs-collapse",
+            ),
+            pytest.param(RuntimeError("git push failed (exit 1): " + "a" * 600), "a" * 500, id="cut-to-500-characters"),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): " + "a" * 499 + " " + "b" * 20),
+                "a" * 499,
+                id="cut-then-the-trailing-space-is-stripped",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: boom.  "),
+                "fatal: boom",
+                id="trailing-full-stop-and-spaces",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: boom..."), "fatal: boom", id="several-full-stops"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): "),
+                "git push failed (exit 1):",
+                id="empty-after-the-marker-falls-back-to-the-whole-text",
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): fatal: caf\u00e9 \u00fcber rejected"),
+                "fatal: caf\u00e9 \u00fcber rejected",
+                id="unicode-is-kept",
+            ),
+            pytest.param(
+                push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+                "[BROKER_UNAVAILABLE] connection refused",
+                id="broker-unavailable-without-the-socket-path",
+            ),
+            pytest.param(
+                RuntimeError(GIT_TIMEOUT_TEXT), "git timed out after 2s", id="a-git-timeout-hides-the-command-line"
+            ),
+            pytest.param(
+                RuntimeError("git push failed (exit 1): remote: timed out after 5s of silence"),
+                "remote: timed out after 5s of silence",
+                id="a-timeout-phrase-inside-gits-words-is-kept",
+            ),
+            pytest.param(
+                RuntimeError(GIT_TIMEOUT_TEXT_OF_A_LONG_REMOTE),
+                "git timed out after 598s",
+                id="a-long-command-line-keeps-the-number-of-seconds",
+            ),
+        ],
+    )
+    def test_the_reason_is_a_function_of_the_exception(self, failure: Exception, expected: str) -> None:
+        assert cli._branch_push_failure_reason(failure) == expected
+
+    def test_the_socket_path_of_the_unavailable_broker_never_reaches_the_reason(self) -> None:
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        assert "/run/user" not in cli._branch_push_failure_reason(failure)
+        assert "/run/user" in str(failure)
+
+    def test_the_failure_tuple_names_exactly_the_runtime_error_and_the_unavailable_broker(self) -> None:
+        expected = (RuntimeError, push_broker.BrokerUnavailableError)
+
+        assert expected == cli._BRANCH_PUSH_FAILURES
+
+    def test_the_path_of_the_token_file_never_reaches_the_reason_of_a_missing_token(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench import config
+        from devbench.constants import BROKER_REDACTION_MARKER
+
+        token_file = tmp_path / "an-operators-home" / ".gh_token_env"
+        monkeypatch.setattr(config, "GH_TOKEN_FILE", token_file)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        with pytest.raises(RuntimeError) as raised:
+            config.get_gh_token()
+        assert str(token_file) in str(raised.value)
+
+        reason = cli._branch_push_failure_reason(raised.value)
+
+        assert str(token_file) not in reason
+        assert reason == (
+            f"GitHub token not found. Provide it via the file at '{BROKER_REDACTION_MARKER}' "
+            "or the GH_TOKEN environment variable"
+        )
+
+
+def _deferred_unit_run(
+    tmp_path: Path, mock_ops: MagicMock, *, push_after_commit: bool = True, wu: Path | None = None
+) -> tuple[int, Path]:
+    """Run ``cmd_git_ops`` in deferred mode against ``mock_ops`` with the push toggle at ``push_after_commit``."""
+    wu = wu or _seed_wu_file(tmp_path)
+    with patch("devbench.config.PUSH_AFTER_COMMIT", push_after_commit):
+        return _run_git_ops_command(tmp_path, mock_ops, wu, defer=True), wu
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestGitOpsDeferredPushesAfterTheCommit:
+    """``git-ops`` in deferred mode: commit, push, then ``[COMMIT_DEFERRED]`` and a JSON line carrying ``push``."""
+
+    @staticmethod
+    def _payload(captured_out: str) -> dict[str, object]:
+        lines = captured_out.strip().splitlines()
+        assert len(lines) == 1
+        payload: dict[str, object] = json.loads(lines[0])
+        return payload
+
+    def test_a_pushed_commit_prints_ok_and_ends_with_the_deferred_comment(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        order: list[str] = []
+        mock_ops.ensure_branch.side_effect = lambda *_a, **_k: order.append("ensure_branch")
+        mock_ops.commit_local.side_effect = lambda *_a, **_k: order.append("commit_local")
+        mock_ops.push_branch.side_effect = lambda *_a, **_k: order.append(f"push_branch:{len(_comment_messages(wu))}")
+
+        rc, _ = _deferred_unit_run(tmp_path, mock_ops, wu=wu)
+
+        assert rc == 0
+        assert order == ["ensure_branch", "commit_local", "push_branch:0"]
+        out = capsys.readouterr().out
+        assert list(self._payload(out)) == ["unit_id", "mode", "branch", "push"]
+        assert self._payload(out) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "mode": "deferred",
+            "branch": FIX_LOOP_BRANCH,
+            "push": "ok",
+        }
+        assert _comment_messages(wu) == [f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task"]
+        mock_ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+
+    def test_with_the_toggle_off_the_commit_is_not_pushed_and_the_line_says_off(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops, push_after_commit=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+        assert self._payload(capsys.readouterr().out)["push"] == "off"
+        assert _comment_messages(wu) == [f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task"]
+
+    @pytest.mark.parametrize(("failure", "reason"), PUSH_FAILURES)
+    def test_a_failed_push_still_exits_0_and_the_failure_comment_precedes_the_deferred_one(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = failure
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        assert rc == 0
+        mock_ops.commit_local.assert_called_once()
+        assert self._payload(capsys.readouterr().out)["push"] == "failed"
+        assert _comment_messages(wu) == [
+            _failure_comment(FIX_LOOP_BRANCH, reason),
+            f"[COMMIT_DEFERRED] {FIX_LOOP_UNIT}: Test Task",
+        ]
+        assert _warnings_of_the_cli(caplog) == [_failure_warning(FIX_LOOP_UNIT, FIX_LOOP_BRANCH, reason)]
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", reason)
+
+    def test_a_secret_found_by_the_push_exits_4_and_neither_comment_is_written(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = _fix_loop_findings("push-range", commit=SHA_FLAGGED)
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["secret_scan_retry"] is True
+        assert "push" not in json.loads(captured.out)
+        messages = _comment_messages(wu)
+        assert messages[-1].startswith("[SECRET_SCAN_FAIL] attempt=1/3 source=push-range")
+        assert not any(m.startswith(("[COMMIT_DEFERRED]", "[PUSH_AFTER_COMMIT_FAILED]")) for m in messages)
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        notify_durability.assert_not_called()
+
+    def test_a_scanner_problem_found_by_the_push_exits_1_with_the_error_tag_and_no_deferred_comment(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], notify_durability: MagicMock
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+
+        rc, wu = _deferred_unit_run(tmp_path, mock_ops)
+
+        assert rc == 1
+        assert capsys.readouterr().out == ""
+        messages = _comment_messages(wu)
+        assert messages[-1].startswith("[SECRET_SCAN_ERROR]")
+        assert not any(m.startswith(("[COMMIT_DEFERRED]", "[PUSH_AFTER_COMMIT_FAILED]")) for m in messages)
+        notify_durability.assert_not_called()
+
+
+def _no_output_commands(*, staged: str = "") -> Callable[..., tuple[int, str, str]]:
+    """A ``run_command`` for the no-output path: ``staged`` is what ``git diff --cached`` lists, the tree is clean."""
+
+    def fake(cmd: list[str], **_: Any) -> tuple[int, str, str]:
+        return (0, staged if cmd[:3] == ["git", "diff", "--cached"] else "", "")
+
+    return fake
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestGitOpsDeferredNoOutputUnitPushes:
+    """A unit that declares no output makes no commit, but in deferred mode the pending branch push still runs."""
+
+    def _run(
+        self, tmp_path: Path, mock_ops: MagicMock, *, staged: str = "", defer: bool = True, push: bool = True
+    ) -> tuple[int, Path]:
+        wu = _seed_no_output_wu(tmp_path, unit_id=FIX_LOOP_UNIT)
+        with (
+            patch("devbench.cli.run_command", side_effect=_no_output_commands(staged=staged)),
+            patch("devbench.config.PUSH_AFTER_COMMIT", push),
+        ):
+            return _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer), wu
+
+    def test_the_push_runs_once_after_the_unit_completes_and_no_json_line_is_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_called_once_with(FIX_LOOP_REPO, tmp_path, FIX_LOOP_BRANCH)
+        mock_ops.commit_local.assert_not_called()
+        assert capsys.readouterr().out == ""
+        assert [m.split(" ", 1)[0] for m in _comment_messages(wu)] == ["[GIT_OPS_NO_OUTPUT]"]
+
+    def test_a_failed_push_leaves_the_failure_comment_last_and_still_exits_0(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], notify_durability: MagicMock
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.push_branch.side_effect = RuntimeError("git push failed (exit 1): fatal: boom")
+
+        rc, wu = self._run(tmp_path, mock_ops)
+
+        assert rc == 0
+        assert capsys.readouterr().out == ""
+        messages = _comment_messages(wu)
+        assert messages[0].startswith("[GIT_OPS_NO_OUTPUT]")
+        assert messages[-1] == _failure_comment(FIX_LOOP_BRANCH, "fatal: boom")
+        assert len(messages) == 2
+        notify_durability.assert_called_once_with(FIX_LOOP_UNIT, "branch-push-failed", "fatal: boom")
+
+    def test_a_unit_that_cannot_complete_because_something_is_staged_pushes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, staged="scripts/foo.py\n")
+
+        assert rc == 1
+        mock_ops.push_branch.assert_not_called()
+        assert "has staged changes" in capsys.readouterr().err
+
+    def test_with_the_toggle_off_the_no_output_unit_pushes_nothing(self, tmp_path: Path) -> None:
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, push=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+
+    def test_standard_mode_never_pushes_for_a_no_output_unit_here(self, tmp_path: Path) -> None:
+        """The shared no-output completion does not push: only the deferred caller does."""
+        mock_ops = MagicMock()
+
+        rc, _ = self._run(tmp_path, mock_ops, defer=False)
+
+        assert rc == 0
+        mock_ops.push_branch.assert_not_called()
+        mock_ops.commit_and_push.assert_not_called()
+
+
+@contextlib.contextmanager
+def _config_read_from(git_ops: Any) -> Iterator[None]:
+    """Import ``devbench.config`` again over a runtime config built with ``git_ops``; restore it on the way out."""
+    import importlib
+
+    from devbench import config
+
+    built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=git_ops)
+    try:
+        with patch("devbench.config_loader.load_runtime_config", return_value=built):
+            importlib.reload(config)
+            yield
+    finally:
+        importlib.reload(config)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("notify_durability")
+class TestPushToggleScope:
+    """The toggle is for the deferred path only: ``local_only`` turns it off and PR-per-unit modes ignore it."""
+
+    def test_a_hand_built_local_only_config_never_pushes_and_the_line_says_off(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.config_loader import GitOpsConfig
+
+        mock_ops = MagicMock()
+        wu = _seed_wu_file(tmp_path)
+
+        with _config_read_from(GitOpsConfig(local_only=True)):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=True)
+
+        assert rc == 0
+        mock_ops.commit_local.assert_called_once()
+        mock_ops.push_branch.assert_not_called()
+        assert json.loads(capsys.readouterr().out)["push"] == "off"
+
+    @pytest.mark.parametrize("toggle", [True, False])
+    def test_a_pr_per_unit_run_pushes_with_commit_and_push_at_either_value(self, tmp_path: Path, toggle: bool) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+        wu = _seed_wu_file(tmp_path)
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", toggle),
+            patch("devbench.cli._handle_pr_review_resolution", return_value=0),
+        ):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
+        mock_ops.push_branch.assert_not_called()
+
+    @pytest.mark.parametrize("toggle", [True, False])
+    def test_finalize_pushes_what_origin_lacks_at_either_value(self, tmp_path: Path, toggle: bool) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/99"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+
+        with (
+            patch("devbench.config.PUSH_AFTER_COMMIT", toggle),
+            patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
+            patch("devbench.config.DEFER_PR", True),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {FIX_LOOP_REPO: tmp_path}),
+            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+            patch("devbench.cli._handle_finalize_ci_result", return_value=0),
+        ):
+            rc = cli.cmd_git_ops_finalize(FIX_LOOP_REPO)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
+
+
+class TestGitOpsFinalizeSecretScanOutcomes:
+    """``git-ops-finalize`` has no unit to send a finding back to: it exits 1 for a human."""
+
+    @staticmethod
+    def _unit(unit_id: str, status: WorkUnitStatus) -> WorkUnit:
+        return WorkUnit(
+            id=unit_id,
+            title=f"Stub {unit_id}",
+            status=status,
+            unit_type=WorkUnitType.TASK,
+            file_path=Path(f"backlog/{unit_id}.md"),
+            repo="example-org/git-repo",
+            dependencies=[],
+        )
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock, units: list[WorkUnit], wu: Path | None) -> int:
+        mock_parser = MagicMock()
+        mock_parser.parse_index.return_value = units
+        with (
+            patch("devbench.config.SINGLE_BRANCH", "feature/combined"),
+            patch("devbench.config.DEFER_PR", True),
+            patch("devbench.cli.REPO_LOCAL_PATHS", {"example-org/git-repo": tmp_path}),
+            patch("devbench.cli.BacklogParser", return_value=mock_parser),
+            patch("devbench.cli._resolve_unit_file", return_value=wu),
+            patch("devbench.github.git_ops.GitOpsService", return_value=mock_ops),
+        ):
+            return cli.cmd_git_ops_finalize("example-org/git-repo")
+
+    def test_a_finding_exits_1_and_is_recorded_on_the_most_recent_active_unit(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = TestGitOpsSecretScanOutcomes._findings("push-range")
+        wu = _seed_wu_file(tmp_path)
+        units = [self._unit("E0-F1-S1-T1", WorkUnitStatus.DONE), self._unit("E0-F1-S1-T2", WorkUnitStatus.IN_REVIEW)]
+
+        rc = self._run(tmp_path, mock_ops, units, wu)
+
+        assert rc == 1
+        expected = "[SECRET_SCAN_BLOCKED] source=push-range: github-pat src/a.py:2 @1234567"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        mock_ops.create_pr.assert_not_called()
+
+    def test_a_pull_request_text_finding_exits_1(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = TestGitOpsSecretScanOutcomes._findings("pr-text")
+        mock_ops.find_open_pr.return_value = None
+
+        rc = self._run(tmp_path, mock_ops, [], None)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2" in capsys.readouterr().err
+
+    def test_a_scanner_problem_exits_1_with_an_error_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+        wu = _seed_wu_file(tmp_path)
+
+        rc = self._run(tmp_path, mock_ops, [self._unit("E0-F1-S1-T1", WorkUnitStatus.DONE)], wu)
+
+        assert rc == 1
+        expected = "[SECRET_SCAN_ERROR] secret scan failed: gitleaks scanned 0 commit(s) but 2 were expected"
+        assert expected in capsys.readouterr().err
+        assert expected in wu.read_text(encoding="utf-8")
+        mock_ops.create_pr.assert_not_called()
+
+    def test_with_no_active_unit_the_message_still_reaches_stderr(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = TestGitOpsSecretScanOutcomes._findings("staged")
+
+        rc = self._run(tmp_path, mock_ops, [], None)
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=staged" in capsys.readouterr().err
+
+
+#: The bound, in seconds, on one subprocess run of ``devbench`` by ``_CliSandbox``.
+_CLI_RUN_TIMEOUT_SECONDS = 120
+
+
+class _CliSandbox:
+    """A seeded workspace, a target clone and a ``PATH`` of fake tools for subprocess runs of ``devbench``.
+
+    The only directory on ``PATH`` holds a ``git`` wrapper (optionally reporting an older version),
+    a fake ``gh`` that answers the two ``gh api`` queries and ``pr list``, optionally a fake
+    ``gitleaks`` that prints a chosen version and answers every scan with a canned report (empty unless a
+    test gives ``sweep_report`` or ``scan_exit_code``), or a link to the real pinned ``gitleaks`` when ``real_gitleaks``
+    is set, and the ``bwrap``, ``socat``, ``node`` and ``srt`` shims the Linux sandbox preflight needs (the trial run of
+    ``bwrap`` exits 0, ``node`` reports 20.11.1 and ``srt`` is a link into a package of the pinned runtime).
+    ``DEVBENCH_PROJECT_ROOT`` names a small folder, so a sweep never walks the checkout the suite runs from.
+    Nothing touches the network and no real token is read. ``run_start`` runs the real ``start`` except for three
+    replacements in the child: the Docker proxy, the proof that the sockets are hidden and the list of masked
+    directories (the child's state home is under the system temp directory, which that list holds).
+    """
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        gitleaks_prints: str | None,
+        git_reports: str | None = None,
+        local_only: bool = False,
+        push: str = "true",
+        sweep_report: str = "[]",
+        sandbox_tools: bool = True,
+        bwrap_body: str = "exit 0\n",
+        real_gitleaks: bool = False,
+        scan_exit_code: int | None = None,
+        node: bool = True,
+        runtime: bool = True,
+    ) -> None:
+        real_git = shutil.which("git")
+        assert real_git is not None
+        self.workspace = tmp_path / "ws"
+        (self.workspace / "backlog" / "config").mkdir(parents=True)
+        clone = tmp_path / "clone-a"
+        subprocess.run([real_git, "init", "-q", str(clone)], check=True)
+        if not local_only:
+            subprocess.run(
+                [real_git, "-C", str(clone), "remote", "add", "origin", "https://example.invalid/org/repo-a.git"],
+                check=True,
+            )
+        (self.workspace / "repo-a").symlink_to(clone)
+        config = self.workspace / "backlog" / "config" / "devbench.yaml"
+        config.write_text(
+            "repos:\n  org/repo-a:\n    checkout_directory: repo-a\n    default_branch: main\n"
+            + (
+                "git_ops:\n  single_branch: feat/x\n  defer_pr: true\n  local_only: true\n"
+                if local_only
+                else "git_ops:\n  defer_pr: false\n"
+            ),
+            encoding="utf-8",
+        )
+        self.bin_dir = tmp_path / "bin"
+        self.bin_dir.mkdir()
+        version_branch = (
+            f'if [ "$1" = "--version" ]; then echo "git version {git_reports}"; exit 0; fi\n' if git_reports else ""
+        )
+        self._tool("git", f'{version_branch}exec "{real_git}" "$@"\n')
+        self._tool(
+            "gh",
+            'case "$1 $2" in\n'
+            '  "api repos/org/repo-a") case "$*" in *permissions.push*) echo "' + push + '";; *) echo "main";; esac;;\n'
+            '  "pr list") echo "[]";;\n'
+            '  *) echo "unexpected gh $*" >&2; exit 9;;\n'
+            "esac\n",
+        )
+        if real_gitleaks:
+            installed = shutil.which("gitleaks")
+            assert installed is not None, "the pinned gitleaks must be on PATH to run the sweep tests"
+            (self.bin_dir / "gitleaks").symlink_to(installed)
+        elif gitleaks_prints is not None:
+            findings_exit_code = (
+                scan_exit_code
+                if scan_exit_code is not None
+                else (0 if sweep_report == "[]" else GITLEAKS_FINDINGS_EXIT_CODE)
+            )
+            self._tool(
+                "gitleaks",
+                f'if [ "$1" = "version" ]; then echo "{gitleaks_prints}"; exit 0; fi\n'
+                "while [ $# -gt 0 ]; do\n"
+                f'  if [ "$1" = "--report-path" ]; then printf \'%s\\n\' \'{sweep_report}\' > "$2"; fi\n'
+                "  shift\n"
+                "done\n"
+                f"exit {findings_exit_code}\n",
+            )
+        if sandbox_tools:
+            self._tool("bwrap", bwrap_body)
+            self._tool("socat", "exit 0\n")
+            _node_and_runtime_shims(self.bin_dir, node=node, runtime=runtime)
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        # The devbench checkout the sweep scans is a small folder of the test, not the checkout the suite runs from.
+        self.devbench_checkout = tmp_path / "devbench-checkout"
+        self.devbench_checkout.mkdir()
+        self.clone = clone
+        # The push broker `start` hosts binds a Unix socket under XDG_STATE_HOME; the suite-wide isolation
+        # fixture already gives the test a state directory short enough for a socket path, and removes it.
+        self.env = {
+            "PATH": str(self.bin_dir),
+            "HOME": str(self.home),
+            "DEVBENCH_PROJECT_ROOT": str(self.devbench_checkout),
+            "XDG_STATE_HOME": str(isolated_state_home()),
+            "DEVBENCH_CONFIG_PATH": str(config),
+            "DEVBENCH_WORKSPACE_ROOT": str(self.workspace),
+            "DEVBENCH_CLAUDE_MODEL": "test-model",
+            "GH_TOKEN": "dummy-token",
+            "DEVBENCH_GH_TOKEN_FILE": str(tmp_path / "absent-token-file"),
+        }
+
+    def _tool(self, name: str, body: str) -> None:
+        import stat
+
+        path = self.bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def run_check(self, system: str | None = None) -> subprocess.CompletedProcess[str]:
+        """Run ``devbench check``; with *system*, in a process whose ``platform.system()`` answers it."""
+        import sys
+
+        if system is None:
+            return subprocess.run(
+                [sys.executable, "-m", "devbench", "check"],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                check=False,
+                timeout=_CLI_RUN_TIMEOUT_SECONDS,
+            )
+        driver = (
+            "import platform, sys\n"
+            f"platform.system = lambda: {system!r}\n"
+            "from devbench.cli import main\n"
+            "sys.argv = ['devbench', 'check']\n"
+            "raise SystemExit(main())\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=False,
+            timeout=_CLI_RUN_TIMEOUT_SECONDS,
+        )
+
+    def run_start(self, marker: Path, system: str | None = None) -> subprocess.CompletedProcess[str]:
+        """Run ``devbench start`` with the SDK entry point replaced by one that records it was reached.
+
+        With *system*, ``platform.system()`` answers it in the child process.
+        """
+        import sys
+
+        driver = (
+            "import platform, sys\n"
+            + ("" if system is None else f"platform.system = lambda: {system!r}\n")
+            + "import claude_agent_sdk\n"
+            "def reached(*args, **kwargs):\n"
+            f"    open({str(marker)!r}, 'w').write('reached')\n"
+            "    raise SystemExit(97)\n"
+            "claude_agent_sdk.query = reached\n"
+            "import devbench.agent_sandbox, devbench.cli\n"
+            "devbench.cli._start_docker_proxy = lambda *args, **kwargs: None\n"
+            "devbench.cli._prove_sockets_hidden = lambda *args, **kwargs: None\n"
+            "devbench.agent_sandbox.mask_roots = lambda *args, **kwargs: []\n"
+            "from devbench.cli import main\n"
+            "sys.argv = ['devbench', 'start']\n"
+            "raise SystemExit(main())\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=False,
+            timeout=_CLI_RUN_TIMEOUT_SECONDS,
+        )
+
+
+def _pin() -> str:
+    from devbench.constants import GITLEAKS_VERSION
+
+    return GITLEAKS_VERSION
+
+
+class TestScannerPreflightSubprocess:
+    """AC-32 and AC-57, run as subprocesses against a seeded workspace and fake tools."""
+
+    SCENARIOS: ClassVar[list[Any]] = [
+        pytest.param(
+            {"gitleaks_prints": None},
+            "secret scanner: gitleaks {pin} is required before devbench can push; not found on PATH",
+            id="no-gitleaks",
+        ),
+        pytest.param({"gitleaks_prints": "0.0.1"}, "found 0.0.1", id="another-gitleaks-version"),
+        pytest.param(
+            {"gitleaks_prints": "{pin}", "git_reports": "2.43.0"},
+            "git 2.44 or later is required (found 2.43.0)",
+            id="old-git",
+        ),
+    ]
+
+    @staticmethod
+    def _sandbox(tmp_path: Path, settings: dict[str, Any], **extra: Any) -> _CliSandbox:
+        resolved: dict[str, Any] = {
+            key: value.format(pin=_pin()) if isinstance(value, str) else value for key, value in settings.items()
+        }
+        return _CliSandbox(tmp_path, **resolved, **extra)
+
+    @pytest.mark.parametrize(("settings", "message"), SCENARIOS)
+    def test_check_exits_1_and_prints_the_message(self, tmp_path: Path, settings: dict[str, Any], message: str) -> None:
+        result = self._sandbox(tmp_path, settings).run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: " in result.stdout
+        assert message.format(pin=_pin()) in result.stdout
+        assert "Pre-flight check FAILED (1 error(s))" in result.stdout
+
+    @pytest.mark.parametrize(("settings", "message"), SCENARIOS)
+    def test_start_exits_1_with_the_same_message_before_the_sdk(
+        self, tmp_path: Path, settings: dict[str, Any], message: str
+    ) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = self._sandbox(tmp_path, settings).run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert message.format(pin=_pin()) in result.stderr
+        error_lines = [line for line in result.stderr.splitlines() if line.startswith("ERROR:")]
+        assert len(error_lines) == 1
+        assert message.format(pin=_pin()) in error_lines[0]
+        assert not marker.exists()
+
+    def test_check_passes_with_the_pinned_scanner_and_a_new_enough_git(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_start_passes_the_preflight_and_reaches_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_start(marker)
+
+        assert marker.exists(), result.stdout + result.stderr
+        assert "secret scanner" not in result.stderr
+
+    def test_check_skips_the_scanner_and_git_checks_under_local_only(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, git_reports="2.30.0", local_only=True).run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_check_reports_a_token_that_cannot_push(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), push="false").run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in result.stdout
+
+    def test_check_skips_the_push_permission_under_local_only(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, push="false").run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_start_exits_1_for_a_token_that_cannot_push_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), push="false").run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ERROR: org/repo-a: the GitHub token cannot push (permissions.push is false)" in result.stderr
+        assert not marker.exists()
+
+    def test_start_skips_the_push_permission_under_local_only(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, push="false").run_start(marker)
+
+        assert marker.exists(), result.stdout + result.stderr
+        assert "cannot push" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-10, FR-11: the executor fix loop for secret findings (E1-F0-S2-T1).
+# ---------------------------------------------------------------------------
+
+SHA_FLAGGED = "a1b2c3d" + "4" * 33
+SHA_TIP = "e5f6a7b" + "8" * 33
+SHA_BASE = "0123456" + "9" * 33
+
+
+def _fix_loop_findings(
+    source: str = "staged", *, commit: str | None = None, count: int = 1, rule: str = "github-pat"
+) -> Any:
+    """A ``SecretFindings`` carrying ``count`` findings in ``src/a.py`` (and ``commit`` when given)."""
+    from devbench.secret_scan import Finding
+
+    findings = [Finding(rule if count == 1 else f"rule-{i}", "src/a.py", i + 2, commit, source) for i in range(count)]
+    return secret_scan.SecretFindings(findings, source)
+
+
+def _add_audit_comments(wu: Path, *messages: str, agent: str = "git_ops") -> None:
+    """Append each message to the unit's Comments section, oldest first."""
+    from devbench.backlog.manager import BacklogManager
+
+    for message in messages:
+        BacklogManager()._append_agent_comment(wu, agent, message)
+
+
+def _fail_comment(attempt: int, source: str = "staged") -> str:
+    path = f".devbench/secret-findings/{FIX_LOOP_UNIT}-{attempt}.json"
+    return f"[SECRET_SCAN_FAIL] attempt={attempt}/3 source={source} findings={path}: github-pat src/a.py:2"
+
+
+def _write_findings_file(
+    root: Path, attempt: int, *, history: bool, commits: tuple[str | None, ...] = (SHA_FLAGGED,)
+) -> Path:
+    """Write the findings file ``_handle_secret_findings`` would have written for ``attempt``."""
+    path = root / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-{attempt}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "unit_id": FIX_LOOP_UNIT,
+        "attempt": attempt,
+        "max_attempts": 3,
+        "source": "push-range" if history else "staged",
+        "history_rewrite_required": history,
+        "findings": [{"rule_id": "github-pat", "file": "src/a.py", "line": 2, "commit": c} for c in commits],
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _assert_no_secret_leak(root: Path, wu: Path, caplog: pytest.LogCaptureFixture, out: str, err: str) -> None:
+    """The shared redaction check (spec Section 10.2 rule 10, AC-41) over every channel a finding test can reach."""
+    from test_integration.conftest import assert_secret_absent, fake_token
+
+    assert_secret_absent(
+        fake_token(), caplog, wu.read_text(encoding="utf-8"), out, err, root / ".devbench" / "secret-findings"
+    )
+
+
+def _seed_open_finding(root: Path, wu: Path, *attempts: int, history: bool = False) -> None:
+    """Give the unit one ``[SECRET_SCAN_FAIL]`` comment and its findings file per attempt, as git-ops writes them."""
+    for attempt in attempts:
+        _add_audit_comments(wu, _fail_comment(attempt, "push-range" if history else "staged"))
+        _write_findings_file(root, attempt, history=history)
+
+
+def _comment_messages(wu: Path) -> list[str]:
+    """The audit comments of ``wu`` with their ``[<time>] [<agent>]`` prefix removed, oldest first."""
+    return [
+        line.split("] ", 2)[2]
+        for line in wu.read_text(encoding="utf-8").partition("## Comments")[2].splitlines()
+        if line.startswith("[")
+    ]
+
+
+def _raw_comment_lines(wu: Path) -> list[str]:
+    """The audit-comment lines of ``wu`` as written, ``[<time>] [agent/<name>]`` prefix included, oldest first."""
+    comments = wu.read_text(encoding="utf-8").partition("## Comments")[2]
+    return [line for line in comments.splitlines() if line.startswith("[")]
+
+
+@pytest.mark.unit
+class TestUnitCommentMessages:
+    """``_unit_comment_messages`` reads audit comments only: prose that quotes a tag counts for nothing."""
+
+    def test_returns_the_messages_in_file_order(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, "[PR_CREATED] https://example.test/pull/1", "[SECRET_SCAN_FAIL] attempt=1/3")
+
+        assert cli._unit_comment_messages(wu) == [
+            "[PR_CREATED] https://example.test/pull/1",
+            "[SECRET_SCAN_FAIL] attempt=1/3",
+        ]
+
+    def test_text_before_the_comments_section_is_ignored(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Description\n\n[2026-01-01 00:00 UTC] [agent/x] [SECRET_SCAN_FAIL] quoted in prose\n\n"
+            "## Comments\n\n[2026-01-02 00:00 UTC] [agent/git_ops] [PR_MERGED] u\n",
+            encoding="utf-8",
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[PR_MERGED] u"]
+
+    def test_judge_and_agent_entries_are_both_read(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Comments\n\n[2026-01-02 00:00 UTC] [judge/code_review] [REVIEW_PASS] ok\n"
+            "[2026-01-02 00:01 UTC] [agent/executor] done\n",
+            encoding="utf-8",
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[REVIEW_PASS] ok", "done"]
+
+    def test_a_heading_with_trailing_spaces_still_opens_the_comments_section(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Comments   \n\n[2026-01-02 00:00 UTC] [agent/git_ops] [PR_MERGED] u\n", encoding="utf-8"
+        )
+
+        assert cli._unit_comment_messages(wu) == ["[PR_MERGED] u"]
+
+    @pytest.mark.parametrize("content", ["# U\n\nno comments section\n", "# U\n\n## Comments\n"])
+    def test_a_file_without_audit_comments_has_no_messages(self, tmp_path: Path, content: str) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(content, encoding="utf-8")
+
+        assert cli._unit_comment_messages(wu) == []
+
+    def test_no_unit_file_has_no_messages(self) -> None:
+        assert cli._unit_comment_messages(None) == []
+
+
+@pytest.mark.unit
+class TestSecretFindingStateFromComments:
+    """The three questions the fix loop asks of a unit's audit trail, as pure functions of its comment messages."""
+
+    FAIL = "[SECRET_SCAN_FAIL] attempt=1/3 source=staged findings=x.json: github-pat src/a.py:2"
+    SUSPECTED = "[SECRET_FALSE_POSITIVE_SUSPECTED] github-pat src/a.py:2: a documented example value"
+    BLOCKED_FP = "[BLOCKED] [SECRET_FALSE_POSITIVE] a human decides"
+    REWRITTEN = "[SECRET_HISTORY_REWRITTEN] 2 commit(s) from 0123456"
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([], False, id="no-comments"),
+            pytest.param([FAIL], True, id="a-finding"),
+            pytest.param([FAIL, "[COMMIT_DEFERRED] msg"], False, id="resolved-by-a-deferred-commit"),
+            pytest.param([FAIL, "[PR_MERGED] url"], False, id="resolved-by-a-merge"),
+            pytest.param([FAIL, "[BRANCH_PUSHED] id branch -> origin"], False, id="resolved-by-a-branch-push"),
+            pytest.param(["[BRANCH_PUSHED] x", FAIL], True, id="a-finding-after-a-push"),
+            pytest.param([FAIL, "[PR_CREATED] url"], True, id="a-pr-creation-does-not-resolve"),
+            pytest.param([FAIL, "[PR_MERGED] u", FAIL], True, id="a-new-finding-after-a-resolution"),
+            pytest.param(
+                ["[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] x"], False, id="exhaustion-is-no-fail"
+            ),
+        ],
+    )
+    def test_a_finding_is_unresolved_until_a_push_a_merge_or_a_deferred_commit(
+        self, messages: list[str], expected: bool
+    ) -> None:
+        assert cli._secret_finding_unresolved(messages) is expected
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([FAIL], False, id="no-suspicion"),
+            pytest.param([FAIL, SUSPECTED], True, id="a-fresh-suspicion"),
+            pytest.param([SUSPECTED, FAIL], False, id="a-suspicion-older-than-the-finding"),
+            pytest.param([FAIL, SUSPECTED, BLOCKED_FP], False, id="blocked-once-already"),
+            pytest.param([FAIL, SUSPECTED, BLOCKED_FP, SUSPECTED], True, id="a-second-suspicion-blocks-again"),
+            pytest.param(
+                [FAIL, SUSPECTED, "[BLOCKED] [SECRET_FIX_FORBIDDEN] a"], True, id="another-block-is-no-answer"
+            ),
+            pytest.param([SUSPECTED], False, id="a-suspicion-without-a-finding"),
+        ],
+    )
+    def test_each_suspicion_blocks_once(self, messages: list[str], expected: bool) -> None:
+        assert cli._false_positive_awaiting_human(messages) is expected
+
+    @pytest.mark.parametrize(
+        ("messages", "expected"),
+        [
+            pytest.param([], False, id="no-comments"),
+            pytest.param([FAIL], True, id="a-finding"),
+            pytest.param([FAIL, REWRITTEN], False, id="already-folded"),
+            pytest.param([FAIL, REWRITTEN, FAIL], True, id="a-new-finding-after-a-fold"),
+            pytest.param([FAIL, "[PR_MERGED] u"], False, id="resolved"),
+        ],
+    )
+    def test_a_fold_is_pending_for_an_unresolved_finding_not_yet_folded(
+        self, messages: list[str], expected: bool
+    ) -> None:
+        assert cli._history_fold_pending(messages) is expected
+
+    def test_attempts_count_the_audit_comments_only(self, tmp_path: Path) -> None:
+        wu = tmp_path / "unit.md"
+        wu.write_text(
+            "# U\n\n## Description\n\nThe tag [SECRET_SCAN_FAIL] is quoted here twice: [SECRET_SCAN_FAIL].\n\n"
+            "## Comments\n\n[2026-01-02 00:00 UTC] [agent/git_ops] [SECRET_SCAN_FAIL] attempt=1/3 x\n"
+            "[2026-01-02 00:01 UTC] [agent/git_ops] [BLOCKED] [SECRET_SCAN_BLOCKED] y\n",
+            encoding="utf-8",
+        )
+
+        assert cli._fix_attempts_spent(cli._unit_comment_messages(wu)) == 1
+        assert cli._fix_attempts_spent([]) == 0
+
+
+@pytest.mark.unit
+class TestHandleSecretFindings:
+    """AC-42, AC-43: a finding returns exit 4 with a redacted findings file until the budget is spent."""
+
+    @staticmethod
+    def _run(
+        tmp_path: Path,
+        wu: Path | None,
+        exc: Any,
+        *,
+        history: bool = False,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> tuple[int, str, str]:
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            rc = cli._handle_secret_findings(FIX_LOOP_UNIT, wu, exc, history_rewrite_required=history)
+        captured = capsys.readouterr()
+        if wu is not None:
+            _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        return rc, captured.out, captured.err
+
+    @pytest.mark.parametrize(
+        ("source", "commit", "history"),
+        [
+            pytest.param("staged", None, False, id="staged"),
+            pytest.param("push-range", SHA_FLAGGED, True, id="push-range"),
+            pytest.param("commit-message", SHA_FLAGGED, True, id="commit-message"),
+        ],
+    )
+    def test_the_first_finding_returns_4_with_the_comment_the_file_and_the_payload(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        source: str,
+        commit: str | None,
+        history: bool,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, out, err = self._run(
+            tmp_path, wu, _fix_loop_findings(source, commit=commit), history=history, capsys=capsys, caplog=caplog
+        )
+
+        relative = f".devbench/secret-findings/{FIX_LOOP_UNIT}-1.json"
+        findings_path = tmp_path / relative
+        assert rc == 4
+        assert json.loads(out) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "secret_scan_retry": True,
+            "attempt": 1,
+            "max_attempts": 3,
+            "findings_path": str(findings_path),
+            "history_rewrite_required": history,
+        }
+        place = f" @{commit[:7]}" if commit else ""
+        expected = f"[SECRET_SCAN_FAIL] attempt=1/3 source={source} findings={relative}: github-pat src/a.py:2{place}"
+        assert _comment_messages(wu) == [expected]
+        assert expected in caplog.text
+        assert json.loads(findings_path.read_text(encoding="utf-8")) == {
+            "unit_id": FIX_LOOP_UNIT,
+            "attempt": 1,
+            "max_attempts": 3,
+            "source": source,
+            "history_rewrite_required": history,
+            "findings": [{"rule_id": "github-pat", "file": "src/a.py", "line": 2, "commit": commit}],
+        }
+        assert not [line for line in err.splitlines() if line.startswith("[SECRET_")]
+
+    @pytest.mark.parametrize("prior", [0, 1, 2])
+    def test_attempts_one_to_three_return_4_and_count_the_earlier_comments(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture, prior: int
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, *[_fail_comment(n + 1) for n in range(prior)])
+
+        rc, out, _ = self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert rc == 4
+        assert json.loads(out)["attempt"] == prior + 1
+        assert (tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-{prior + 1}.json").is_file()
+
+    def test_the_fourth_finding_returns_1_and_blocks_with_the_exhausted_budget_tags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, *[_fail_comment(n) for n in (1, 2, 3)])
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc, out, err = self._run(
+            tmp_path, wu, _fix_loop_findings("push-range", commit=SHA_FLAGGED), capsys=capsys, caplog=caplog
+        )
+
+        assert rc == 1
+        assert out == ""
+        final = _comment_messages(wu)[-1]
+        assert final.startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+        assert "source=push-range" in final
+        assert f"github-pat src/a.py:2 @{SHA_FLAGGED[:7]}" in final
+        assert [m for m in _comment_messages(wu) if m.startswith("[SECRET_SCAN_FAIL]")] == [
+            _fail_comment(n) for n in (1, 2, 3)
+        ]
+        assert final in err
+        assert final in caplog.text
+        assert (tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-4.json").is_file()
+
+    def test_the_budget_is_the_loops_own_constant_and_not_the_shared_retry_budget(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1))
+
+        with patch("devbench.cli.SCAN_FIX_MAX_ATTEMPTS", 1):
+            rc, _, _ = self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+
+    def test_the_comment_lists_at_most_twenty_findings_and_the_file_lists_them_all(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+
+        rc, _, _ = self._run(tmp_path, wu, _fix_loop_findings("push-range", count=25), capsys=capsys, caplog=caplog)
+
+        comment = _comment_messages(wu)[-1]
+        assert rc == 4
+        assert comment.count("rule-") == 20
+        assert comment.endswith("and 5 more")
+        document = json.loads((tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-1.json").read_text())
+        assert len(document["findings"]) == 25
+
+    def test_a_findings_file_write_failure_propagates_and_nothing_is_reported(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        before = wu.read_text(encoding="utf-8")
+
+        with (
+            patch("devbench.cli.atomic_write_text", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
+
+        assert wu.read_text(encoding="utf-8") == before
+        assert capsys.readouterr().out == ""
+
+    def test_without_a_unit_file_there_is_no_audit_trail_to_count_and_the_finding_blocks(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rc, out, err = self._run(tmp_path, None, _fix_loop_findings("staged"), capsys=capsys, caplog=caplog)
+
+        assert rc == 1
+        assert out == ""
+        assert "[SECRET_SCAN_BLOCKED] source=staged: github-pat src/a.py:2" in err
+        assert not (tmp_path / ".devbench").exists()
+
+
+@pytest.mark.unit
+class TestGitOpsRoutesFindingsToTheFixLoop:
+    """AC-42, AC-43: ``git-ops`` sends every staged and range finding to the executor; PR text stays with a human."""
+
+    @pytest.mark.parametrize(
+        ("raising", "source", "commit", "history"),
+        [
+            pytest.param("commit_and_push", "staged", None, False, id="staged"),
+            pytest.param("commit_and_push", "push-range", SHA_FLAGGED, True, id="push-range"),
+            pytest.param("commit_and_push", "commit-message", SHA_FLAGGED, True, id="commit-message"),
+            pytest.param("rebase_and_force_push", "push-range", SHA_FLAGGED, True, id="conflict-rebase-range"),
+        ],
+    )
+    def test_a_finding_in_a_standard_run_exits_4_and_nothing_is_merged(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        raising: str,
+        source: str,
+        commit: str | None,
+        history: bool,
+    ) -> None:
+        from devbench.github.git_ops import CIResult, ConflictingPRError
+
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = CIResult.GREEN
+        mock_ops.merge_pr.side_effect = ConflictingPRError("conflict") if raising == "rebase_and_force_push" else None
+        getattr(mock_ops, raising).side_effect = _fix_loop_findings(source, commit=commit)
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        payload = json.loads(captured.out)
+        assert payload["secret_scan_retry"] is True
+        assert payload["history_rewrite_required"] is history
+        assert _comment_messages(wu)[-1].startswith(f"[SECRET_SCAN_FAIL] attempt=1/3 source={source} findings=")
+        assert "[PR_MERGED]" not in wu.read_text(encoding="utf-8")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_staged_finding_in_a_deferred_run_exits_4_and_no_commit_is_recorded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.commit_local.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=True)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["history_rewrite_required"] is False
+        assert "COMMIT_DEFERRED" not in wu.read_text(encoding="utf-8")
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_FAIL] attempt=1/3 source=staged")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_the_fourth_finding_exits_1_and_blocks_for_a_human(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1, 2, 3)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1].startswith("[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]")
+        mock_ops.create_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_finding_in_pull_request_text_is_for_a_human_because_the_executor_cannot_fix_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.create_pr.side_effect = _fix_loop_findings("pr-text")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1] == "[SECRET_SCAN_BLOCKED] source=pr-text: github-pat src/a.py:2"
+        assert not (tmp_path / ".devbench").exists()
+        mock_ops.merge_pr.assert_not_called()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_a_scanner_problem_still_exits_1_with_the_error_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = SecretScanError("gitleaks scanned 0 commit(s) but 2 were expected")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_ERROR]")
+        assert capsys.readouterr().out == ""
+
+
+@pytest.mark.unit
+class TestSecretFixGuards:
+    """AC-44, AC-45: while a finding is unresolved, ``git-ops`` refuses suppressions and unresolved suspicions."""
+
+    SUSPECTED = "[SECRET_FALSE_POSITIVE_SUSPECTED] github-pat src/a.py:2: the value is a documented example"
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            pytest.param(["src/a.py"], id="allow-marker-in-a-source-file"),
+            pytest.param([".gitleaks.toml"], id="gitleaks-toml"),
+            pytest.param([".gitleaksignore"], id="gitleaksignore"),
+            pytest.param(["backlog/config/gitleaks.toml"], id="operator-config"),
+            pytest.param([".gitleaks.toml", "src/a.py"], id="several"),
+        ],
+    )
+    def test_a_staged_suppression_blocks_the_unit_and_commits_nothing(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        paths: list[str],
+        defer: bool,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1))
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = paths
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+        expected = f"[BLOCKED] [SECRET_FIX_FORBIDDEN] {', '.join(paths)}"
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == expected
+        assert expected in capsys.readouterr().err
+        assert expected in caplog.text
+        mock_ops.staged_secret_suppressions.assert_called_once_with(tmp_path)
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.commit_local.assert_not_called()
+
+    def test_with_no_unresolved_finding_staging_a_gitleaks_file_is_allowed(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = [".gitleaks.toml"]
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_not_called()
+        mock_ops.commit_and_push.assert_called_once()
+
+    @pytest.mark.parametrize("resolver", ["[PR_MERGED] u", "[COMMIT_DEFERRED] m", "[BRANCH_PUSHED] i b -> origin"])
+    def test_once_the_finding_is_resolved_the_guards_stop(self, tmp_path: Path, resolver: str) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1), self.SUSPECTED, resolver)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = [".gitleaks.toml"]
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_not_called()
+
+    def test_an_ordinary_fix_passes_the_guards_and_is_committed(self, tmp_path: Path) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.staged_secret_suppressions.assert_called_once_with(tmp_path)
+        mock_ops.commit_and_push.assert_called_once()
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    def test_a_suspected_false_positive_blocks_for_a_human_and_pushes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], defer: bool
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1), self.SUSPECTED, agent="executor")
+        mock_ops = MagicMock()
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+        final = _comment_messages(wu)[-1]
+        assert rc == 1
+        assert final.startswith("[BLOCKED] [SECRET_FALSE_POSITIVE]")
+        assert "backlog/config/gitleaks.toml" in final
+        assert f"set-status {FIX_LOOP_UNIT} in-queue" in final
+        assert final in capsys.readouterr().err
+        assert "documented example" not in final
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.commit_local.assert_not_called()
+        mock_ops.staged_secret_suppressions.assert_not_called()
+
+    def test_after_the_operator_allowlists_the_finding_the_next_run_pushes(self, tmp_path: Path) -> None:
+        """The suspicion blocked once; the operator allowlisted it and re-queued the unit; the guard stays quiet."""
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        _add_audit_comments(wu, self.SUSPECTED, agent="executor")
+        first = MagicMock()
+        assert _run_git_ops_command(tmp_path, first, wu) == 1
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.commit_and_push.assert_called_once()
+
+    def test_a_finding_that_survives_the_operators_rules_takes_the_normal_loop_path(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _seed_open_finding(tmp_path, wu, 1)
+        _add_audit_comments(wu, self.SUSPECTED, agent="executor")
+        assert _run_git_ops_command(tmp_path, MagicMock(), wu) == 1
+        capsys.readouterr()
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("staged")
+
+        rc = _run_git_ops_command(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["attempt"] == 2
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_FAIL] attempt=2/3")
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+    def test_the_resolution_rule_is_recorded_in_the_guards_docstring(self) -> None:
+        doc = cli._refuse_unresolved_secret_fix.__doc__ or ""
+
+        assert "each suspicion blocks once" in doc
+        assert "[BLOCKED] [SECRET_FALSE_POSITIVE]" in doc
+        assert "operator" in doc
+
+
+def cli_ci_green() -> Any:
+    from devbench.github.git_ops import CIResult
+
+    return CIResult.GREEN
+
+
+@pytest.mark.unit
+class TestSecretHistoryFoldWiring:
+    """AC-46, AC-47 wiring: a re-run after an exit 4 that needs history rewritten folds the fix before committing."""
+
+    @staticmethod
+    def _ops(*, rewritten: int = 2) -> MagicMock:
+        mock_ops = MagicMock()
+        mock_ops.staged_secret_suppressions.return_value = []
+        mock_ops.unpushed_range.return_value = ([SHA_TIP, SHA_FLAGGED], [SHA_BASE])
+        mock_ops.fold_fix_into_unpushed.return_value = rewritten
+        mock_ops.create_pr.return_value = "https://github.com/org/repo/pull/42"
+        mock_ops.wait_for_checks_and_classify.return_value = cli_ci_green()
+        return mock_ops
+
+    @staticmethod
+    def _seed(tmp_path: Path, *, history: bool = True, commits: tuple[str | None, ...] = (SHA_FLAGGED,)) -> Path:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1, "push-range"))
+        _write_findings_file(tmp_path, 1, history=history, commits=commits)
+        return wu
+
+    def _run(self, tmp_path: Path, mock_ops: MagicMock, wu: Path, *, defer: bool = False) -> int:
+        with patch("devbench.cli._handle_pr_review_resolution", return_value=0):
+            return _run_git_ops_command(tmp_path, mock_ops, wu, defer=defer)
+
+    @pytest.mark.parametrize("defer", [False, True], ids=["standard", "deferred"])
+    def test_the_fix_is_folded_then_rescanned_before_the_normal_commit(self, tmp_path: Path, defer: bool) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        prefix = cli.get_effective_branch_prefix(FIX_LOOP_REPO, cli.RUNTIME_CONFIG)
+        branch = (
+            cli.format_single_branch_name(FIX_LOOP_BRANCH, prefix)
+            if defer
+            else cli.format_branch_name(FIX_LOOP_UNIT, prefix)
+        )
+
+        rc = self._run(tmp_path, mock_ops, wu, defer=defer)
+
+        assert rc == 0
+        mock_ops.unpushed_range.assert_called_once_with(FIX_LOOP_REPO, tmp_path, branch)
+        mock_ops.fold_fix_into_unpushed.assert_called_once_with(tmp_path, branch, SHA_FLAGGED, SHA_BASE)
+        mock_ops.scan_before_push.assert_called_once_with(FIX_LOOP_REPO, tmp_path, branch)
+        names = [c[0] for c in mock_ops.method_calls]
+        commit = "commit_local" if defer else "commit_and_push"
+        assert names.index("fold_fix_into_unpushed") < names.index("scan_before_push") < names.index(commit)
+        assert f"[SECRET_HISTORY_REWRITTEN] 2 commit(s) from {SHA_BASE[:7]}" in _comment_messages(wu)
+
+    def test_the_oldest_flagged_commit_is_the_fold_target(self, tmp_path: Path) -> None:
+        wu = self._seed(tmp_path, commits=(SHA_TIP, SHA_FLAGGED, SHA_TIP))
+        mock_ops = self._ops()
+
+        self._run(tmp_path, mock_ops, wu)
+
+        assert mock_ops.fold_fix_into_unpushed.call_args.args[2] == SHA_FLAGGED
+
+    def test_a_flagged_commit_outside_the_unpushed_range_is_handed_to_the_fold_to_refuse(self, tmp_path: Path) -> None:
+        on_remote = "f" * 40
+        wu = self._seed(tmp_path, commits=(SHA_TIP, on_remote))
+        mock_ops = self._ops()
+
+        self._run(tmp_path, mock_ops, wu)
+
+        assert mock_ops.fold_fix_into_unpushed.call_args.args[2] == on_remote
+
+    @pytest.mark.parametrize(
+        "case",
+        ["findings-say-no", "already-folded", "resolved"],
+    )
+    def test_no_fold_runs_when_none_is_pending(self, tmp_path: Path, case: str) -> None:
+        wu = self._seed(tmp_path, history=case != "findings-say-no")
+        if case == "already-folded":
+            _add_audit_comments(wu, "[SECRET_HISTORY_REWRITTEN] 2 commit(s) from 0123456")
+        if case == "resolved":
+            _add_audit_comments(wu, "[PR_MERGED] u")
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 0
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+        mock_ops.unpushed_range.assert_not_called()
+
+    def test_a_refused_fold_blocks_and_commits_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench.github.git_ops import SecretHistoryRewriteError
+
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.fold_fix_into_unpushed.side_effect = SecretHistoryRewriteError(
+            "the autosquash rebase did not complete"
+        )
+        caplog.set_level(logging.ERROR, logger="devbench.cli")
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        expected = "[SECRET_HISTORY_REWRITE_FAILED] the autosquash rebase did not complete"
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == expected
+        assert expected in capsys.readouterr().err
+        assert expected in caplog.text
+        mock_ops.commit_and_push.assert_not_called()
+        mock_ops.scan_before_push.assert_not_called()
+
+    def test_a_range_git_cannot_read_is_refused_before_the_fold(self, tmp_path: Path) -> None:
+        from devbench.secret_scan import SecretScanError
+
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.unpushed_range.side_effect = SecretScanError("merge commit in push range")
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1] == (
+            "[SECRET_HISTORY_REWRITE_FAILED] cannot read the unpushed range: "
+            "secret scan failed: merge commit in push range"
+        )
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+        mock_ops.commit_and_push.assert_not_called()
+
+    @pytest.mark.parametrize("boundary", [[], [SHA_BASE, SHA_TIP]], ids=["no-boundary", "two-boundaries"])
+    def test_a_range_without_exactly_one_boundary_is_refused_before_the_fold(
+        self, tmp_path: Path, boundary: list[str]
+    ) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.unpushed_range.return_value = ([SHA_TIP, SHA_FLAGGED], boundary)
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] expected one boundary commit")
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+
+    def test_a_findings_file_naming_no_commit_is_refused(self, tmp_path: Path) -> None:
+        wu = self._seed(tmp_path, commits=(None,))
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] the findings file")
+        mock_ops.fold_fix_into_unpushed.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "content", [None, "not json", '["a list"]', '{"findings": []}'], ids=["missing", "garbage", "list", "no-flag"]
+    )
+    def test_an_unreadable_findings_file_is_refused(self, tmp_path: Path, content: str | None) -> None:
+        wu = _seed_wu_file(tmp_path)
+        _add_audit_comments(wu, _fail_comment(1, "push-range"))
+        if content is not None:
+            path = tmp_path / ".devbench" / "secret-findings" / f"{FIX_LOOP_UNIT}-1.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(content, encoding="utf-8")
+        mock_ops = self._ops()
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        assert rc == 1
+        assert _comment_messages(wu)[-1].startswith("[SECRET_HISTORY_REWRITE_FAILED] the findings file")
+        mock_ops.commit_and_push.assert_not_called()
+
+    def test_a_finding_left_after_the_fold_is_the_next_attempt(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wu = self._seed(tmp_path)
+        mock_ops = self._ops()
+        mock_ops.scan_before_push.side_effect = _fix_loop_findings("push-range", commit=SHA_TIP)
+
+        rc = self._run(tmp_path, mock_ops, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 4
+        assert json.loads(captured.out)["attempt"] == 2
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+        messages = _comment_messages(wu)
+        assert messages[-2].startswith("[SECRET_HISTORY_REWRITTEN]")
+        assert messages[-1].startswith("[SECRET_SCAN_FAIL] attempt=2/3 source=push-range")
+        assert cli._history_fold_pending(messages) is True
+        mock_ops.commit_and_push.assert_not_called()
+
+
+@pytest.mark.unit
+class TestFinalizeKeepsExitOne:
+    """P-42: ``git-ops-finalize`` has no unit to send a finding back to, so it never returns 4."""
+
+    def test_a_range_finding_in_finalize_exits_1_with_the_blocked_tag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_ops = MagicMock()
+        mock_ops.commit_and_push.side_effect = _fix_loop_findings("push-range", commit=SHA_FLAGGED)
+        wu = _seed_wu_file(tmp_path)
+        units = [TestGitOpsFinalizeSecretScanOutcomes._unit("E0-F1-S1-T1", WorkUnitStatus.DONE)]
+
+        rc = TestGitOpsFinalizeSecretScanOutcomes()._run(tmp_path, mock_ops, units, wu)
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert _comment_messages(wu)[-1].startswith("[SECRET_SCAN_BLOCKED] source=push-range")
+        assert not (tmp_path / ".devbench").exists()
+        _assert_no_secret_leak(tmp_path, wu, caplog, captured.out, captured.err)
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-15 (AC-59, AC-65): `devbench start` hosts the push broker
+# ---------------------------------------------------------------------------
+
+BROKER_TEST_TOKEN = "ghp_" + "b" * 36
+
+
+class _CapturingOptions:
+    """A stand-in for ``ClaudeAgentOptions`` that records the keyword arguments it was built with."""
+
+    instances: ClassVar[list[_CapturingOptions]] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        _CapturingOptions.instances.append(self)
+
+
+class TestCmdStartHostsTheBroker:
+    """AC-59: the broker starts before the first SDK call, serves the agent environment and stops on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _broker_state(self, monkeypatch: pytest.MonkeyPatch, verified_scanner: MagicMock) -> Path:
+        """The distinctive token these tests look for, a stub scanner and an empty list of captured options."""
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @staticmethod
+    def _sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    def _start(tmp_path: Path, sdk: Any, *argv: str) -> int:
+        import sys
+
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, [])),
+        ):
+            return cli.cmd_start(*argv)
+
+    def test_the_broker_answers_before_the_first_sdk_call_and_the_agent_gets_its_socket_and_key(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench import push_broker
+        from devbench.config import REPO_LOCAL_PATHS
+
+        repo = next(iter(REPO_LOCAL_PATHS))
+        answers: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            env = kwargs["options"].kwargs["env"]
+            agent_side = push_broker.RemoteBroker(env["DEVBENCH_BROKER_SOCKET"], env["DEVBENCH_BROKER_KEY"])
+            with pytest.raises(push_broker.BrokerRefused, match="unit id"):
+                agent_side.delete_checkpoint(repo, "bad id")
+            answers.append("the broker refused a bad unit id")
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.INFO, logger="devbench.push_broker"):
+            rc = self._start(tmp_path, self._sdk(mock_query))
+
+        assert rc == 0
+        assert answers == ["the broker refused a bad unit id"]
+        assert "[BROKER_STARTED]" in caplog.text
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_start_adds_no_token_to_the_environment_it_passes_to_the_agent_session(self, tmp_path: Path) -> None:
+        """What start passes holds the socket and the key, and the exported ``GH_TOKEN`` as an empty string: the SDK
+        builds the child environment from ``os.environ`` plus this mapping, so the empty value is what removes it."""
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        rc = self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert env["DEVBENCH_BROKER_SOCKET"].endswith("broker.sock")
+        assert len(env["DEVBENCH_BROKER_KEY"]) >= 32
+        assert not any(BROKER_TEST_TOKEN in value for value in env.values()), "the token reached the agent environment"
+        assert env["GH_TOKEN"] == ""
+
+    def test_the_token_is_in_no_log_record_and_no_file_the_broker_wrote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, _broker_state: Path
+    ) -> None:
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.DEBUG):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert BROKER_TEST_TOKEN not in caplog.text
+        for path in _broker_state.rglob("*"):
+            if path.is_file():
+                assert BROKER_TEST_TOKEN.encode() not in path.read_bytes()
+
+    def test_the_socket_and_the_staging_repositories_live_under_the_state_home(self, tmp_path: Path) -> None:
+        from devbench import push_broker
+
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        assert sockets == [str(push_broker.socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT))]
+        staging = push_broker.Broker.from_environment()._working_directory()
+        assert staging.is_relative_to(isolated_state_home())
+
+    def test_a_named_session_hosts_the_broker_on_a_socket_of_its_own(self, tmp_path: Path) -> None:
+        from devbench import push_broker
+
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query), "--name", "x")
+
+        expected = push_broker.socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT, "x")
+        assert sockets == [str(expected)]
+        assert expected.name != "broker.sock"
+
+    def test_a_run_directory_that_cannot_be_created_fails_the_run_with_the_start_tag_before_the_sdk_is_launched(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "[BROKER_START_FAILED]" in caplog.text
+        assert "cannot prepare the broker run directory" in capsys.readouterr().err
+
+    def test_the_socket_exists_while_the_session_runs_and_is_gone_after(self, tmp_path: Path) -> None:
+        seen: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            seen.append(Path(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"]).is_socket())
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert seen == [True]
+        assert not Path(env["DEVBENCH_BROKER_SOCKET"]).exists()
+
+    def test_the_broker_stops_when_the_run_raises(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        sockets: list[str] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            sockets.append(kwargs["options"].kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=ValueError("the run failed")),
+            caplog.at_level(logging.INFO, logger="devbench.push_broker"),
+            pytest.raises(ValueError, match="the run failed"),
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert "[BROKER_STARTED]" in caplog.text
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_the_broker_stops_on_sigterm_and_the_handler_uses_the_in_process_client(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC-65: the SIGTERM handler runs inside ``devbench start``, where the socket variable is unset."""
+        import signal
+
+        from devbench import push_broker
+
+        chosen: list[type] = []
+
+        def requeue(*_args: object, **_kwargs: object) -> None:
+            chosen.append(type(push_broker.client()))
+
+        def deliver_sigterm(_run: Any, _name: str) -> Any:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=deliver_sigterm),
+            patch("devbench.cli._requeue_in_flight_wu", side_effect=requeue),
+            patch("devbench.cli._find_in_flight_wu", return_value=object()),
+            caplog.at_level(logging.INFO, logger="devbench.push_broker"),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 0
+        assert chosen == [push_broker.Broker]
+        assert "[BROKER_STOPPED]" in caplog.text
+
+    def test_under_local_only_no_broker_starts_and_the_agent_gets_no_broker_variables(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", True)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with caplog.at_level(logging.INFO, logger="devbench.push_broker"):
+            rc = self._start(tmp_path, self._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert sorted(set(env) & {"DEVBENCH_BROKER_SOCKET"}) == []
+        assert "[BROKER_STARTED]" not in caplog.text
+
+    def test_a_broker_that_cannot_start_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.push_broker.BrokerServer.start", side_effect=RuntimeError("cannot bind the socket")),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "cannot bind the socket" in capsys.readouterr().err
+
+    def test_an_unusable_scanner_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], verified_scanner: MagicMock
+    ) -> None:
+        import sys
+
+        from devbench import secret_scan
+
+        verified_scanner.side_effect = secret_scan.SecretScanUnavailable("gitleaks is required")
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        sdk = self._sdk(mock_query)
+        with (
+            patch.dict(sys.modules, {"claude_agent_sdk": sdk}),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+            pytest.raises(SystemExit) as raised,
+        ):
+            cli.cmd_start()
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "gitleaks is required" in capsys.readouterr().err
+
+    def test_a_missing_token_fails_the_run_before_the_sdk_is_launched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        launched: list[bool] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert "GitHub token not found" in capsys.readouterr().err
+
+
+class TestGhApiRepoValueNamesTheTokenSource:
+    """The preflight read goes through the broker, so a failure points at the token source, not at ``gh auth``."""
+
+    def test_a_failed_read_says_to_check_the_token_file_or_gh_token(self, scripted_broker: ScriptedBroker) -> None:
+        scripted_broker.gh_answers["repo_default_branch"] = (1, "", "HTTP 401 Bad credentials")
+
+        value, error = cli._gh_api_repo_value("acme/a", "repo_default_branch", 5)
+
+        assert value == ""
+        assert error is not None
+        assert error.endswith(
+            "(stderr: HTTP 401 Bad credentials); check the GitHub token: the token file or GH_TOKEN, "
+            "see docs/cli-reference.md#github-token"
+        )
+        assert "gh auth status" not in error
+
+
+class TestCmdStartRunsAgentsInTheSandbox:
+    """``start`` builds the agent sandbox policy once, hands it to every session as the ``settings`` JSON, and removes
+    the run directory on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self, monkeypatch: pytest.MonkeyPatch, verified_scanner: MagicMock) -> Path:
+        """Override tests/conftest.py by name: the preflight and the sweep stay neutral (other classes pin them), but
+        the real ``_prepare_agent_sandbox`` builds the real policy. Also the token, a stub scanner and an empty list of
+        captured options, as in ``TestCmdStartHostsTheBroker``."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @pytest.fixture(autouse=True)
+    def _home_and_masked_directories_of_the_test(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """The real ``_prepare_agent_sandbox`` makes git's credential cache directories in the home directory and
+        refuses a state directory inside a masked one: give it a home of this test and no masked directory."""
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+
+    @pytest.fixture
+    def policies(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        """Every policy ``agent_sandbox.build_policy`` returned during the test."""
+        built: list[dict[str, Any]] = []
+        real = agent_sandbox.build_policy
+
+        def recording(**kwargs: Any) -> dict[str, Any]:
+            policy = real(**kwargs)
+            built.append(policy)
+            return policy
+
+        monkeypatch.setattr(agent_sandbox, "build_policy", recording)
+        return built
+
+    @pytest.fixture
+    def run_roots(self, monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        """Every per-run directory ``agent_sandbox.run_directory`` made during the test."""
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+        return roots
+
+    @staticmethod
+    def _sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    def _start(tmp_path: Path, sdk: Any, *, system: str | None = None, drive: Any = None) -> int:
+        import sys
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"claude_agent_sdk": sdk}))
+            stack.enter_context(patch("devbench.cli.WORKSPACE_ROOT", tmp_path))
+            stack.enter_context(
+                patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, []))
+            )
+            if system is not None:
+                stack.enter_context(patch.object(cli.platform, "system", return_value=system))
+            if drive is not None:
+                stack.enter_context(patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=drive))
+            return cli.cmd_start()
+
+    @staticmethod
+    async def _one_message(**_kwargs: Any) -> Any:
+        yield types.SimpleNamespace(result="")
+
+    @pytest.mark.parametrize("system", ["Linux", "Darwin"])
+    def test_every_session_gets_the_policy_as_settings_json_and_never_as_sandbox(
+        self, tmp_path: Path, policies: list[dict[str, Any]], system: str
+    ) -> None:
+        assert self._start(tmp_path, self._sdk(self._one_message), system=system) == 0
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        assert len(policies) == 1
+        assert kwargs["settings"] == json.dumps(policies[0])
+        assert "sandbox" not in kwargs
+
+    def test_the_policy_that_start_builds_cannot_be_switched_off(
+        self, tmp_path: Path, policies: list[dict[str, Any]]
+    ) -> None:
+        self._start(tmp_path, self._sdk(self._one_message), system="Linux")
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        assert sandbox["enabled"] is True
+        assert sandbox["failIfUnavailable"] is True
+        assert sandbox["allowUnsandboxedCommands"] is False
+        assert sandbox["excludedCommands"] == []
+        assert sandbox["network"]["deniedDomains"] == ["api.github.com", "uploads.github.com", "localhost", "127.0.0.1"]
+
+    def test_on_macos_the_policy_lists_the_broker_socket_and_the_docker_socket_of_the_run_directory(
+        self, tmp_path: Path
+    ) -> None:
+        self._start(tmp_path, self._sdk(self._one_message), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        broker_socket = Path(kwargs["env"]["DEVBENCH_BROKER_SOCKET"])
+        network = json.loads(kwargs["settings"])["sandbox"]["network"]
+        assert network["allowUnixSockets"] == [str(broker_socket), str(broker_socket.parent / "docker.sock")]
+        assert "allowAllUnixSockets" not in network
+
+    def test_on_linux_the_policy_allows_unix_sockets_without_listing_paths(self, tmp_path: Path) -> None:
+        self._start(tmp_path, self._sdk(self._one_message), system="Linux")
+
+        network = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]["network"]
+        assert network["allowAllUnixSockets"] is True
+        assert "allowUnixSockets" not in network
+
+    def test_under_local_only_there_is_no_broker_socket_and_the_sandbox_still_applies(self, tmp_path: Path) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            self._start(tmp_path, self._sdk(self._one_message), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        sandbox = json.loads(kwargs["settings"])["sandbox"]
+        assert "DEVBENCH_BROKER_SOCKET" not in kwargs["env"]
+        assert sandbox["network"]["allowUnixSockets"] == [
+            str(push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT))
+        ]
+        assert sandbox["enabled"] is True
+        assert sandbox["failIfUnavailable"] is True
+
+    def test_the_credential_variables_are_denied_to_every_sandboxed_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VSCODE_GIT_ASKPASS_MAIN", "/helper/main.js")
+
+        self._start(tmp_path, self._sdk(self._one_message))
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        denied = [entry["name"] for entry in sandbox["credentials"]["envVars"]]
+        assert {entry["mode"] for entry in sandbox["credentials"]["envVars"]} == {"deny"}
+        assert denied[:4] == ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+        assert {"DEVBENCH_GH_TOKEN_FILE", "GIT_ASKPASS", "SSH_AUTH_SOCK", "VIRTUAL_ENV"} <= set(denied)
+        assert "VSCODE_GIT_ASKPASS_MAIN" in denied
+
+    def test_a_quota_resume_reuses_the_policy_and_the_run_directory_and_logs_the_policy_once(
+        self,
+        tmp_path: Path,
+        policies: list[dict[str, Any]],
+        run_roots: list[Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def two_sessions(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+            asyncio.run(run())
+            return cli._OrchestrateLoopResult(terminal_rc=None, stop_reason="clean", quota_drain_requested=False)
+
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message), drive=two_sessions)
+
+        first, second = (instance.kwargs for instance in _CapturingOptions.instances)
+        assert len(policies) == 1
+        assert first["settings"] == second["settings"] == json.dumps(policies[0])
+        assert first["env"]["DOCKER_CONFIG"] == second["env"]["DOCKER_CONFIG"]
+        assert len(run_roots) == 1
+        assert caplog.text.count("[AGENT_SANDBOX] policy=") == 1
+
+    def test_the_log_line_names_the_policy_hash_and_the_path_counts(
+        self, tmp_path: Path, policies: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message))
+
+        filesystem = policies[0]["sandbox"]["filesystem"]
+        expected = (
+            f"[AGENT_SANDBOX] policy={agent_sandbox.policy_hash(policies[0])} "
+            f"deny_read={len(filesystem['denyRead'])} allow_write={len(filesystem['allowWrite'])}"
+        )
+        assert caplog.text.count(expected) == 1
+
+    def test_the_log_holds_no_path_and_no_token(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.DEBUG, logger="devbench.cli"):
+            self._start(tmp_path, self._sdk(self._one_message))
+
+        line = next(record.getMessage() for record in caplog.records if "[AGENT_SANDBOX]" in record.getMessage())
+        assert "/" not in line
+        assert BROKER_TEST_TOKEN not in caplog.text
+
+    def test_the_run_directory_holds_an_empty_docker_config_while_the_session_runs_and_is_gone_after(
+        self, tmp_path: Path, run_roots: list[Path]
+    ) -> None:
+        seen: list[tuple[bool, list[str], int]] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            docker_config = Path(kwargs["options"].kwargs["env"]["DOCKER_CONFIG"])
+            names = sorted(entry.name for entry in docker_config.iterdir())
+            seen.append((docker_config.is_dir(), names, docker_config.stat().st_mode & 0o777))
+            yield types.SimpleNamespace(result="")
+
+        self._start(tmp_path, self._sdk(mock_query))
+
+        assert seen == [(True, [], 0o700)]
+        assert len(run_roots) == 1
+        assert run_roots[0].name.startswith("devbench-run-")
+        assert not run_roots[0].exists()
+
+    def test_the_run_directory_is_removed_when_the_run_raises(self, tmp_path: Path, run_roots: list[Path]) -> None:
+        def explode(_run: Any, _name: str) -> Any:
+            assert run_roots[0].is_dir()
+            raise ValueError("the run failed")
+
+        with pytest.raises(ValueError, match="the run failed"):
+            self._start(tmp_path, self._sdk(self._one_message), drive=explode)
+
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_the_run_directory_is_removed_when_the_sdk_raises(self, tmp_path: Path, run_roots: list[Path]) -> None:
+        async def broken_query(**_kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+            raise ValueError("the sdk failed")
+
+        def drive_once(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+
+        with pytest.raises(cli._OrchestrateTransportError) as raised:
+            self._start(tmp_path, self._sdk(broken_query), drive=drive_once)
+
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_a_run_directory_that_cannot_be_removed_still_stops_the_orchestrator_cleanly(
+        self, tmp_path: Path, run_roots: list[Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.instances import pid_file_path
+
+        stops: list[str] = []
+        monkeypatch.setattr(cli, "_fire_orchestrator_stop_notification", stops.append)
+        during: list[bool] = []
+        pid_file = pid_file_path(tmp_path / "patched")
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            during.append(pid_file.is_file())
+            yield types.SimpleNamespace(result="")
+
+        for name in ("plain", "patched"):
+            (tmp_path / name).mkdir()
+        plain_rc = self._start(tmp_path / "plain", self._sdk(self._one_message))
+        plain_stops = list(stops)
+        stops.clear()
+
+        real_rmtree = shutil.rmtree
+
+        def refuse_the_run_directory(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path).name.startswith(agent_sandbox.AGENT_RUN_DIR_PREFIX):
+                raise OSError("device or resource busy")
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", refuse_the_run_directory)
+        patched_rc = self._start(tmp_path / "patched", self._sdk(mock_query))
+        monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+
+        assert patched_rc == plain_rc == 0
+        assert len(stops) == 1
+        assert stops == plain_stops
+        assert during == [True]
+        assert not pid_file.exists()
+        assert run_roots[-1].is_dir()
+        real_rmtree(run_roots[-1])
+
+    def test_no_run_directory_is_made_when_the_broker_cannot_start(
+        self, tmp_path: Path, run_roots: list[Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+        launched: list[bool] = []
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with pytest.raises(SystemExit) as raised:
+            self._start(tmp_path, self._sdk(mock_query))
+
+        assert raised.value.code == 1
+        assert launched == []
+        assert run_roots == []
+
+    def test_a_policy_that_cannot_be_built_exits_1_names_the_reason_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        run_roots: list[Path],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        hidden = str(Path.home() / ".ssh")
+        launched: list[bool] = []
+
+        async def mock_query(**_kwargs: Any) -> Any:
+            launched.append(True)
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch.object(cli.RUNTIME_CONFIG, "agent_sandbox", AgentSandboxConfig(allow_write=(hidden,))),
+            caplog.at_level(logging.ERROR, logger="devbench.cli"),
+            pytest.raises(SystemExit) as raised,
+        ):
+            self._start(tmp_path, self._sdk(mock_query))
+
+        reason = f"agent_sandbox.allow_write path '{hidden}' overlaps the protected path"
+        assert raised.value.code == 1
+        assert launched == []
+        assert f"[AGENT_SANDBOX] start refused: {reason}" in caplog.text
+        assert f"ERROR: {reason}" in capsys.readouterr().err
+        assert len(run_roots) == 1
+        assert not run_roots[0].exists()
+
+    def test_the_real_transport_removes_each_credential_from_the_child_process_and_passes_the_settings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policies: list[dict[str, Any]]
+    ) -> None:
+        """The SDK builds the child environment as ``os.environ`` plus ``options.env``. Feed the options ``start`` built
+        to the real transport and read what it would spawn: each credential is the empty string, git never prompts,
+        Docker reads the run directory, and the settings are the policy. A control with the names left out of
+        ``options.env`` (the plain ``_agent_environment``) shows the token still reaching the child, which is why
+        the empty strings are the removal."""
+        import dataclasses
+
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport import subprocess_cli
+
+        credentials = {
+            "GH_TOKEN": BROKER_TEST_TOKEN,
+            "GITHUB_TOKEN": BROKER_TEST_TOKEN,
+            "GH_ENTERPRISE_TOKEN": "synthetic-enterprise",
+            "GITHUB_ENTERPRISE_TOKEN": "synthetic-enterprise",
+            "DEVBENCH_GH_TOKEN_FILE": "/somewhere/token",
+            "GIT_ASKPASS": "/helper/askpass",
+            "SSH_ASKPASS": "/helper/askpass",
+            "SSH_AUTH_SOCK": "/agent.sock",
+            "GCM_CREDENTIAL_STORE": "cache",
+            "REMOTE_CONTAINERS_IPC": "/ipc",
+            "VSCODE_GIT_IPC_HANDLE": "/ipc",
+            "VSCODE_GIT_ASKPASS_MAIN": "/helper/main.js",
+            "VSCODE_GIT_ASKPASS_NODE": "/helper/node",
+            "VIRTUAL_ENV": "/harness/.venv",
+        }
+        for name, value in credentials.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("KEEP_ME", "kept")
+        monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+        monkeypatch.setenv("DOCKER_CONFIG", "/operator/.docker")
+        monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+        captured: list[Any] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            captured.append(kwargs["options"])
+            yield types.SimpleNamespace(result="")
+
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = ClaudeAgentOptions
+        sdk.query = mock_query
+        self._start(tmp_path, sdk)
+
+        spawned: list[dict[str, Any]] = []
+
+        async def open_process(cmd: list[str], **kwargs: Any) -> Any:
+            process = MagicMock(stdout=None, stdin=None, stderr=None)
+            spawned.append({"cmd": cmd, "process": process, **kwargs})
+            return process
+
+        monkeypatch.setattr(anyio, "open_process", open_process)
+
+        async def connect(options: Any) -> dict[str, Any]:
+            transport = subprocess_cli.SubprocessCLITransport(
+                prompt="p", options=dataclasses.replace(options, cli_path="/fake/claude")
+            )
+            await transport.connect()
+            subprocess_cli._ACTIVE_CHILDREN.discard(spawned[-1]["process"])
+            return spawned[-1]
+
+        child = asyncio.run(connect(captured[0]))
+        assert child["env"]["KEEP_ME"] == "kept"
+        assert {name: child["env"][name] for name in credentials} == dict.fromkeys(credentials, "")
+        assert child["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        assert child["env"]["DOCKER_CONFIG"] == captured[0].env["DOCKER_CONFIG"] != "/operator/.docker"
+        assert BROKER_TEST_TOKEN not in child["env"].values()
+        assert child["cmd"][child["cmd"].index("--settings") + 1] == json.dumps(policies[0])
+
+        without_names = {k: v for k, v in captured[0].env.items() if k not in credentials}
+        control = asyncio.run(connect(dataclasses.replace(captured[0], env=without_names)))
+        assert control["env"]["GH_TOKEN"] == BROKER_TEST_TOKEN
+
+
+def _sandbox_tool_shims(directory: Path) -> Path:
+    """A ``PATH`` folder holding ``bwrap`` and ``socat`` shims that exit 0, a ``node`` shim and an ``srt`` link into a
+    package of the pinned runtime, for the Linux sandbox preflight."""
+    import stat
+
+    directory.mkdir()
+    for tool in ("bwrap", "socat"):
+        shim = directory / tool
+        shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    _node_and_runtime_shims(directory)
+    return directory
+
+
+class TestAgentSandboxPreflight:
+    """``_sandbox_preflight_errors`` asks :func:`agent_sandbox.preflight_errors` about this platform and ``PATH``."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real preflight."""
+
+    def test_on_macos_nothing_is_asked_and_nothing_is_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PATH", "")
+
+        with (
+            patch.object(cli.platform, "system", return_value="Darwin"),
+            patch.object(agent_sandbox.subprocess, "run", side_effect=AssertionError("a command was run")),
+        ):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == []
+
+    def test_on_linux_each_missing_tool_is_one_message(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert len(errors) == 4
+        assert errors[0].startswith("agent sessions need bwrap on Linux and it is not on PATH. Install it with: ")
+        assert errors[1].startswith("agent sessions need socat on Linux and it is not on PATH. Install it with: ")
+        assert errors[2].startswith("agent sessions need node 20.11 or later on Linux and it is not on PATH. ")
+        assert errors[3].startswith("agent sessions need srt, the launcher of sandbox runtime 0.0.69, on Linux")
+
+    def test_on_linux_with_both_tools_and_a_working_trial_there_is_no_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", str(_sandbox_tool_shims(tmp_path / "bin")))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == []
+
+
+class TestTheRealCredentialSweepFunction:
+    """``_credential_sweep_errors`` is a stub in every other test of this file (tests/conftest.py). These run the real
+    function and replace only the scanner behind it."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @staticmethod
+    def _config(*repos: str, local_only: bool = False) -> Any:
+        from devbench.config_loader import GitOpsConfig, RepoConfig, RuntimeConfig
+
+        return RuntimeConfig(repos={repo: RepoConfig() for repo in repos}, git_ops=GitOpsConfig(local_only=local_only))
+
+    def test_the_real_sweep_function_reports_nothing_under_local_only_and_never_starts_the_scanner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _never(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("the scanner was started under local_only")
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _never)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", _never)
+
+        assert cli._credential_sweep_errors(self._config("org/repo-a", local_only=True)) == []
+
+    def test_the_real_sweep_function_hands_the_roots_hidden_list_and_environment_to_the_sweep_and_returns_its_messages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.secret_scan import SOURCE_AGENT_SWEEP, Finding
+
+        workspace = tmp_path / "work"
+        checkout = tmp_path / "running-checkout"
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", workspace)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", "an-exported-value")
+        findings = (
+            Finding("github-pat", "/work/repo/.env", 1, None, SOURCE_AGENT_SWEEP),
+            Finding("github-pat", "ENV:MY_KEY", 1, None, SOURCE_AGENT_SWEEP),
+        )
+        recorded: dict[str, Any] = {}
+
+        def _sweep(**kwargs: Any) -> tuple[Any, ...]:
+            recorded.update(kwargs)
+            return findings
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _sweep)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", lambda _variables, _package_dir: checkout)
+
+        errors = cli._credential_sweep_errors(self._config("org/repo-b", "org/repo-a"))
+
+        home = Path.home()
+        assert home == tmp_path / "home"
+        assert recorded["roots"] == [workspace, workspace / "repo-b", workspace / "repo-a", checkout]
+        assert recorded["home"] == home
+        assert recorded["hidden"] == agent_sandbox.hidden_read_paths(home, os.environ)
+        assert recorded["environment"] == cli._agent_environment(os.environ)
+        assert "GH_TOKEN" not in recorded["environment"]
+        assert errors == cli.secret_scan.sweep_messages(findings)
+        assert len(errors) == 2
+        assert "/work/repo/.env" in errors[0]
+        assert "ENV:MY_KEY" in errors[1]
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            pytest.param("SecretScanError", id="the-scanner-failed"),
+            pytest.param("SecretScanUnavailable", id="the-scanner-is-not-there"),
+        ],
+    )
+    def test_the_real_sweep_function_turns_a_scanner_problem_into_its_message(
+        self, monkeypatch: pytest.MonkeyPatch, problem: str
+    ) -> None:
+        exc = getattr(cli.secret_scan, problem)(f"{problem} on purpose")
+
+        def _fail(**_kwargs: Any) -> None:
+            raise exc
+
+        monkeypatch.setattr(cli.secret_scan, "sweep_agent_readable", _fail)
+        monkeypatch.setattr(cli.secret_scan, "running_checkout", lambda _variables, _package_dir: None)
+
+        assert cli._credential_sweep_errors(self._config("org/repo-a")) == [str(exc)]
+
+
+class TestAgentSandboxPreflightSubprocess:
+    """``devbench check`` and ``devbench start`` print the sandbox messages and refuse before the SDK.
+
+    Run as subprocesses against a seeded workspace and fake tools. ``platform.system()`` answers ``Linux`` or
+    ``Darwin`` in the child so the result does not depend on the machine the suite runs on."""
+
+    BWRAP_FAILS: ClassVar[str] = 'echo "bwrap: No permissions to create new namespace" >&2\nexit 1\n'
+    MISSING_BWRAP: ClassVar[str] = (
+        "agent sessions need bwrap on Linux and it is not on PATH. Install it with: "
+        "sudo apt-get install -y bubblewrap (Debian, Ubuntu), sudo dnf install -y bubblewrap (Fedora) "
+        "or sudo pacman -S bubblewrap (Arch)."
+    )
+    MISSING_SOCAT: ClassVar[str] = (
+        "agent sessions need socat on Linux and it is not on PATH. Install it with: "
+        "sudo apt-get install -y socat (Debian, Ubuntu), sudo dnf install -y socat (Fedora) "
+        "or sudo pacman -S socat (Arch)."
+    )
+    TRIAL_FAILED: ClassVar[str] = (
+        "the agent sandbox cannot start on this machine: bwrap: No permissions to create new namespace. "
+        "On Ubuntu 24.04 and later AppArmor restricts unprivileged user namespaces, and a container needs the "
+        "setting of its host; see docs/zero-to-ready.md#agent-sandbox-on-linux."
+    )
+
+    def test_check_names_both_missing_tools_and_exits_1(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in result.stdout
+        assert f"ERROR: {self.MISSING_SOCAT}" in result.stdout
+
+    def test_start_names_both_missing_tools_and_exits_1_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False).run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in result.stderr
+        assert f"ERROR: {self.MISSING_SOCAT}" in result.stderr
+        assert not marker.exists()
+
+    def test_check_reports_a_trial_run_that_fails_with_the_first_line_of_its_error(self, tmp_path: Path) -> None:
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), bwrap_body=self.BWRAP_FAILS)
+
+        result = sandbox.run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.TRIAL_FAILED}" in result.stdout
+
+    def test_start_reports_a_trial_run_that_fails_before_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), bwrap_body=self.BWRAP_FAILS)
+
+        result = sandbox.run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.TRIAL_FAILED}" in result.stderr
+        assert not marker.exists()
+
+    def test_a_passing_trial_prints_no_sandbox_message(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin()).run_check("Linux")
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "agent sandbox" not in result.stdout
+        assert "agent sessions need" not in result.stdout
+
+    def test_on_macos_neither_tool_is_needed_and_start_reaches_the_sdk(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), sandbox_tools=False)
+
+        checked = sandbox.run_check("Darwin")
+        started = sandbox.run_start(marker, "Darwin")
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "bwrap" not in started.stderr
+
+    def test_the_sandbox_is_checked_under_local_only_too(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, sandbox_tools=False)
+
+        checked = sandbox.run_check("Linux")
+        started = sandbox.run_start(marker, "Linux")
+
+        assert checked.returncode == 1, checked.stdout + checked.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in checked.stdout
+        assert started.returncode == 1, started.stdout + started.stderr
+        assert f"ERROR: {self.MISSING_BWRAP}" in started.stderr
+        assert not marker.exists()
+
+
+class TestCredentialSweepSubprocess:
+    """``devbench check`` and ``devbench start`` run the pinned scanner over what agent sessions can read, as
+    subprocesses against a temporary home, workspace, checkout and devbench checkout. A message names a path or a
+    variable and never a value."""
+
+    TOKEN = fake_token(seed=31)
+    LOCATIONS: ClassVar[tuple[str, ...]] = (
+        "home/.npmrc",
+        "home/.bashrc",
+        "home/.config/tool/settings.toml",
+        "ws/notes.env",
+        "clone-a/src/local.env",
+        "devbench-checkout/settings.env",
+    )
+
+    @staticmethod
+    def _sandbox(tmp_path: Path, **kwargs: Any) -> _CliSandbox:
+        return _CliSandbox(tmp_path, gitleaks_prints=None, real_gitleaks=True, **kwargs)
+
+    @staticmethod
+    def _write(path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path.resolve()
+
+    @staticmethod
+    def _found(where: object, rule: str = "github-pat") -> str:
+        return (
+            f"GitHub credential readable by agent sessions: {where} ({rule}). "
+            "Move it to GH_TOKEN_FILE or another hidden location (docs/git-ops-modes.md#who-can-push)."
+        )
+
+    def test_check_names_each_place_a_token_is_readable_and_prints_no_value(self, tmp_path: Path) -> None:
+        """One ``check``: a token in six places, in a variable that follows a value holding newlines, and in a file the
+        workspace ``.gitleaksignore`` hides. Eight messages, each naming a path or a variable and a rule, no value."""
+        sandbox = self._sandbox(tmp_path)
+        places = [self._write(tmp_path / relative, f"KEY={self.TOKEN}\n") for relative in self.LOCATIONS]
+        hidden = self._write(sandbox.workspace / "hidden.env", f"KEY={self.TOKEN}\n")
+        ignore = self._write(sandbox.workspace / ".gitleaksignore", f"{hidden}:github-pat:1\n")
+        sandbox.env.update({"AAA_NOTE": "first\nsecond\nthird", "BBB_SERVICE_KEY": self.TOKEN, "CCC_NOTE": "x"})
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Pre-flight check FAILED (8 error(s))" in result.stdout
+        for place in places:
+            assert f"  ERROR: {self._found(place)}" in result.stdout
+        assert f"  ERROR: {self._found('ENV:BBB_SERVICE_KEY')}" in result.stdout
+        assert (
+            f"  ERROR: a .gitleaksignore entry hides a GitHub credential finding from the sweep: {ignore}. "
+            "Remove the entry, or move the credential to GH_TOKEN_FILE or another hidden location "
+            "(docs/git-ops-modes.md#who-can-push)."
+        ) in result.stdout
+        assert "Pre-flight check passed" not in result.stdout
+        assert self.TOKEN not in result.stdout + result.stderr
+
+    def test_start_refuses_before_the_sdk_with_the_same_message(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = self._sandbox(tmp_path)
+        place = self._write(sandbox.home / ".npmrc", f"KEY={self.TOKEN}\n")
+
+        result = sandbox.run_start(marker)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self._found(place)}" in result.stderr
+        assert not marker.exists()
+        assert self.TOKEN not in result.stdout + result.stderr
+
+    def test_the_locations_agents_cannot_read_the_exported_token_and_another_service_do_not_block(
+        self, tmp_path: Path
+    ) -> None:
+        from test_secret_scan import _aws_key
+
+        sandbox = self._sandbox(tmp_path)
+        sandbox.env["GH_TOKEN"] = self.TOKEN
+        sandbox.env["GITHUB_TOKEN"] = self.TOKEN
+        token_file = self._write(sandbox.workspace / "secrets" / "gh_token", f"{self.TOKEN}\n")
+        sandbox.env["DEVBENCH_GH_TOKEN_FILE"] = str(token_file)
+        self._write(sandbox.home / ".config" / "gh" / "hosts.yml", f"oauth_token: {self.TOKEN}\n")
+        self._write(sandbox.home / ".git-credentials", f"https://u:{self.TOKEN}@github.com\n")
+        self._write(sandbox.home / ".bashrc", f"export AWS_ACCESS_KEY_ID={_aws_key()}\n")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Pre-flight check passed" in result.stdout
+
+    def test_a_checkout_inside_the_workspace_is_reported_once(self, tmp_path: Path) -> None:
+        sandbox = self._sandbox(tmp_path)
+        (sandbox.workspace / "repo-a").unlink()
+        sandbox.clone.rename(sandbox.workspace / "repo-a")
+        place = self._write(sandbox.workspace / "repo-a" / "src" / "local.env", f"KEY={self.TOKEN}\n")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stdout.count(self._found(place)) == 1
+        assert result.stdout.count("GitHub credential readable") == 1
+
+    def test_under_local_only_the_sweep_is_skipped_and_no_scanner_is_needed(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True)
+        self._write(sandbox.home / ".npmrc", f"KEY={self.TOKEN}\n")
+
+        checked = sandbox.run_check()
+        started = sandbox.run_start(marker)
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "GitHub credential readable" not in started.stderr
+
+    def test_a_scanner_that_fails_during_the_sweep_fails_the_check_and_the_start(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), scan_exit_code=2)
+
+        checked = sandbox.run_check()
+        started = sandbox.run_start(marker)
+
+        assert checked.returncode == 1, checked.stdout + checked.stderr
+        assert "Pre-flight check passed" not in checked.stdout
+        assert "  ERROR: " in checked.stdout
+        assert started.returncode == 1, started.stdout + started.stderr
+        assert "ERROR: " in started.stderr
+        assert not marker.exists()
+
+    def test_a_project_root_that_is_not_a_directory_is_an_error_not_a_skipped_scan(self, tmp_path: Path) -> None:
+        sandbox = self._sandbox(tmp_path)
+        sandbox.env["DEVBENCH_PROJECT_ROOT"] = str(tmp_path / "missing")
+
+        result = sandbox.run_check()
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"DEVBENCH_PROJECT_ROOT is set to '{tmp_path / 'missing'}', which is not a directory" in result.stdout
+
+
+@pytest.mark.usefixtures("in_process_gh_broker")
+class TestAgentSandboxPreflightNeutraliser:
+    """Pin the suite-wide ``_neutralise_agent_sandbox_preflight`` fixture in ``tests/conftest.py``.
+
+    That fixture patches ``cli._sandbox_preflight_errors``, ``cli._credential_sweep_errors`` and
+    ``cli._prepare_agent_sandbox`` with ``raising=False`` so the TDD RED gate can run a test against the pre-change
+    source, where the seams do not exist yet. A tolerant patch on a renamed or removed seam would silently stop
+    neutralising it, and every in-process ``cmd_check`` and ``cmd_start`` test would then run ``bwrap`` and scan the
+    machine's home directory. These tests fail in that case: each makes the real work raise, then drives ``cmd_check``,
+    the start preflight and ``cmd_start`` through the patched names. They run under the fixture (no override by name).
+    """
+
+    @staticmethod
+    def _real_work_raises() -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            patch("devbench.agent_sandbox.preflight_errors", side_effect=AssertionError("the real preflight ran"))
+        )
+        stack.enter_context(
+            patch("devbench.secret_scan.sweep_agent_readable", side_effect=AssertionError("the real sweep ran"))
+        )
+        stack.enter_context(
+            patch("devbench.agent_sandbox.build_policy", side_effect=AssertionError("the real policy was built"))
+        )
+        return stack
+
+    def test_check_asks_the_sandbox_and_the_sweep_through_the_patched_names(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clone = TestCmdCheckSecretScanPreflight._workspace(tmp_path, monkeypatch)
+
+        with (
+            self._real_work_raises(),
+            patch("devbench.cli.WORKSPACE_ROOT", tmp_path),
+            patch("devbench.cli.subprocess.run", side_effect=TestCmdCheckSecretScanPreflight._fake_run(clone)),
+            patch("devbench.cli.secret_scan.preflight_errors", return_value=[]),
+        ):
+            rc = cli.cmd_check()
+
+        assert rc == 0
+        assert "Pre-flight check passed" in capsys.readouterr().out
+
+    def test_the_start_preflight_asks_the_sandbox_and_the_sweep_through_the_patched_names(self) -> None:
+        from devbench.config_loader import RepoConfig
+
+        with (
+            self._real_work_raises(),
+            patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig()}),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
+        ):
+            errors = cli._start_preflight_errors(local_only=False)
+
+        assert errors == []
+
+    def test_start_builds_the_policy_through_the_patched_name(self, tmp_path: Path) -> None:
+        _CapturingOptions.instances.clear()
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            self._real_work_raises(),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
+        ):
+            rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
+
+        assert rc == 0
+        assert _CapturingOptions.instances[0].kwargs["settings"] == "{}"
+
+
+class TestAgentSessionEnvironment:
+    """``_agent_session_environment`` blanks every credential variable, quietens git, empties the Docker config and
+    adds the broker's variables."""
+
+    @staticmethod
+    def _server(tmp_path: Path) -> push_broker.BrokerServer:
+        broker = push_broker.Broker(
+            repos={},
+            token=BROKER_TEST_TOKEN,
+            state_home=tmp_path,
+            workspace_root=tmp_path,
+            remote_url=lambda repo: repo,
+        )
+        return push_broker.BrokerServer(broker)
+
+    def test_with_no_broker_there_are_no_broker_variables(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"A": "1", "VIRTUAL_ENV": "/v"}, None, tmp_path)
+
+        assert env == {
+            "A": "1",
+            "VIRTUAL_ENV": "",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+        }
+
+    def test_every_credential_variable_present_is_passed_as_an_empty_string(self, tmp_path: Path) -> None:
+        base = {
+            "KEEP": "value",
+            "GH_TOKEN": BROKER_TEST_TOKEN,
+            "GITHUB_TOKEN": BROKER_TEST_TOKEN,
+            "GH_ENTERPRISE_TOKEN": "synthetic",
+            "GITHUB_ENTERPRISE_TOKEN": "synthetic",
+            "DEVBENCH_GH_TOKEN_FILE": "/somewhere/token",
+            "GIT_ASKPASS": "/helper",
+            "SSH_ASKPASS": "/helper",
+            "SSH_AUTH_SOCK": "/agent.sock",
+            "GCM_CREDENTIAL_STORE": "cache",
+            "REMOTE_CONTAINERS_IPC": "/ipc",
+            "VSCODE_GIT_IPC_HANDLE": "/ipc",
+            "VSCODE_GIT_ASKPASS_MAIN": "/main.js",
+            "VSCODE_GIT_ASKPASS_NODE": "/node",
+            "VIRTUAL_ENV": "/v",
+        }
+
+        env = cli._agent_session_environment(base, None, tmp_path)
+
+        assert {name: value for name, value in env.items() if name in base and name != "KEEP"} == {
+            name: "" for name in base if name != "KEEP"
+        }
+        assert env["KEEP"] == "value"
+
+    def test_a_credential_variable_that_is_absent_is_not_added(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"PATH": "/usr/bin"}, None, tmp_path)
+
+        assert sorted(env) == ["DOCKER_CONFIG", "GIT_TERMINAL_PROMPT", "PATH"]
+
+    def test_the_token_value_is_in_no_value_of_the_environment(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment(
+            {"GH_TOKEN": BROKER_TEST_TOKEN, "GITHUB_TOKEN": BROKER_TEST_TOKEN}, self._server(tmp_path), tmp_path
+        )
+
+        assert not any(BROKER_TEST_TOKEN in value for value in env.values())
+
+    def test_git_never_prompts_for_a_credential(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"GIT_TERMINAL_PROMPT": "1"}, None, tmp_path)
+
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    def test_the_docker_config_names_the_run_directory_and_not_the_operators_directory(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"DOCKER_CONFIG": "/operator/.docker"}, None, tmp_path)
+
+        assert env["DOCKER_CONFIG"] == str(tmp_path / "docker-config")
+
+    def test_the_broker_variables_are_added_to_the_blanked_environment(self, tmp_path: Path) -> None:
+        server = self._server(tmp_path)
+
+        env = cli._agent_session_environment({"KEEP": "value", "GH_TOKEN": BROKER_TEST_TOKEN}, server, tmp_path)
+
+        assert env == {
+            "KEEP": "value",
+            "GH_TOKEN": "",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+            **server.environment,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-15 (AC-64): merge-batch-pr and pr-reply send the agents' merge and reply to the broker
+# ---------------------------------------------------------------------------
+
+
+BATCH_REPO = "example-org/git-repo"
+BATCH_PR_URL = "https://github.com/example-org/git-repo/pull/42"
+
+
+def _answer_that_the_batch_pr_is_open(broker: ScriptedBroker) -> None:
+    broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": BATCH_PR_URL}]), "")
+
+
+class TestMergeBatchPr:
+    """``devbench merge-batch-pr <repo>`` finds the open batch PR and merges it through the broker."""
+
+    @pytest.fixture(autouse=True)
+    def _single_branch(self, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker) -> str:
+        _answer_that_the_batch_pr_is_open(scripted_broker)
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", "feat/batch")
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", False)
+        return cli.format_single_branch_name(
+            "feat/batch", cli.get_effective_branch_prefix(BATCH_REPO, cli.RUNTIME_CONFIG)
+        )
+
+    def test_merges_the_open_pr_with_the_resolved_strategy_and_exits_0(
+        self, scripted_broker: ScriptedBroker, _single_branch: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from devbench.config import MergeStrategy
+
+        with patch("devbench.github.git_ops.resolve_merge_strategy", return_value=MergeStrategy.REBASE) as resolve:
+            rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 0
+        resolve.assert_called_once_with(BATCH_REPO)
+        assert scripted_broker.gh_calls() == [
+            ("find_open_pr", {"repo": BATCH_REPO, "branch": _single_branch}),
+            ("merge_pr", {"repo": BATCH_REPO, "pr": 42, "strategy": "rebase"}),
+        ]
+        printed = json.loads(capsys.readouterr().out)
+        assert printed == {"repo": BATCH_REPO, "pr_url": BATCH_PR_URL, "pr_number": 42, "merged": True}
+
+    def test_the_batch_branch_carries_the_branch_prefix_configured_for_the_repo(
+        self, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker
+    ) -> None:
+        from devbench.config_loader import GitOpsConfig, RepoConfig, RuntimeConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            RuntimeConfig(
+                repos={BATCH_REPO: RepoConfig(branch_prefix="wg_004")}, git_ops=GitOpsConfig(single_branch="feat/batch")
+            ),
+        )
+
+        assert cli.cmd_merge_batch_pr(BATCH_REPO) == 0
+        assert scripted_broker.gh_calls()[0] == ("find_open_pr", {"repo": BATCH_REPO, "branch": "wg_004/feat/batch"})
+
+    def test_a_short_repo_name_is_resolved(self, scripted_broker: ScriptedBroker) -> None:
+        assert cli.cmd_merge_batch_pr("git-repo") == 0
+        assert scripted_broker.gh_calls()[0][1]["repo"] == BATCH_REPO
+
+    def test_no_open_batch_pr_exits_1_naming_the_repo_and_merges_nothing(
+        self, scripted_broker: ScriptedBroker, _single_branch: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, "[]", "")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert BATCH_REPO in err
+        assert _single_branch in err
+        assert [op for op, _ in scripted_broker.gh_calls()] == ["find_open_pr"]
+
+    def test_a_merge_gh_refuses_exits_1_with_its_reason(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["merge_pr"] = (1, "", "Pull request is not mergeable")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "Pull request is not mergeable" in capsys.readouterr().err
+
+    def test_a_conflicting_pr_exits_1(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["merge_pr"] = (1, "", "GraphQL: CONFLICTING merge state")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "CONFLICTING" in capsys.readouterr().err
+
+    def test_a_pr_url_with_no_number_exits_1_and_merges_nothing(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": "https://github.com/x/y/pull/new"}]), "")
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "pull request number" in capsys.readouterr().err
+        assert [op for op, _ in scripted_broker.gh_calls()] == ["find_open_pr"]
+
+    def test_without_single_branch_it_exits_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", None)
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "git_ops.single_branch" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_under_local_only_it_exits_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr(cli.RUNTIME_CONFIG.git_ops, "local_only", True)
+
+        rc = cli.cmd_merge_batch_pr(BATCH_REPO)
+
+        assert rc == 1
+        assert "local_only" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_an_unknown_repo_exits_1(self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]) -> None:
+        rc = cli.cmd_merge_batch_pr("not-a-configured-repo")
+
+        assert rc == 1
+        assert "not-a-configured-repo" in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+
+    def test_an_unreachable_broker_is_not_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from devbench import push_broker
+
+        def unavailable() -> object:
+            raise push_broker.BrokerUnavailable("/run/x/broker.sock", "ConnectionRefusedError")
+
+        monkeypatch.setattr(push_broker, "client", unavailable)
+
+        with pytest.raises(push_broker.BrokerUnavailable):
+            cli.cmd_merge_batch_pr(BATCH_REPO)
+
+
+class TestPrReply:
+    """``devbench pr-reply <id> <thread-id> --message <text>`` posts through the broker and records it."""
+
+    @pytest.fixture
+    def unit_file(self, tmp_path: Path) -> Path:
+        path = tmp_path / "E1-F0-S3-T1.md"
+        path.write_text("# E1-F0-S3-T1: Sample\n\n## Status: in-review\n\n## Comments\n\n", encoding="utf-8")
+        return path
+
+    @pytest.fixture(autouse=True)
+    def _unit_context(
+        self, tmp_path: Path, unit_file: Path, monkeypatch: pytest.MonkeyPatch, scripted_broker: ScriptedBroker
+    ) -> None:
+        _answer_that_the_batch_pr_is_open(scripted_broker)
+        unit = types.SimpleNamespace(id="E1-F0-S3-T1", repo=BATCH_REPO)
+        monkeypatch.setattr(cli, "_resolve_git_ops_context", lambda _unit_id: (unit, BATCH_REPO, tmp_path))
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: unit_file)
+        monkeypatch.setattr("devbench.config.SINGLE_BRANCH", None)
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", lambda *_a, **_k: ())
+
+    def test_posts_the_reply_and_appends_pr_reply(
+        self, scripted_broker: ScriptedBroker, unit_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "Fixed in the next push.")
+
+        assert rc == 0
+        assert scripted_broker.replies() == [(BATCH_REPO, 42, "345", "Fixed in the next push.")]
+        assert "[PR_REPLY] 345" in unit_file.read_text(encoding="utf-8")
+        printed = json.loads(capsys.readouterr().out)
+        assert printed == {"unit_id": "E1-F0-S3-T1", "pr_number": 42, "thread_id": "345", "posted": True}
+
+    def test_the_pr_is_the_open_pr_on_the_units_own_branch(self, scripted_broker: ScriptedBroker) -> None:
+        cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        (op, params), *_ = scripted_broker.gh_calls()
+        assert op == "find_open_pr"
+        assert params["branch"] == cli.format_branch_name(
+            "E1-F0-S3-T1", cli.get_effective_branch_prefix(BATCH_REPO, cli.RUNTIME_CONFIG)
+        )
+
+    def test_a_secret_in_the_text_exits_1_with_the_blocked_tag_and_posts_nothing(
+        self,
+        scripted_broker: ScriptedBroker,
+        unit_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import secret_scan
+
+        finding = secret_scan.Finding("github-pat", None, 1, None, secret_scan.SOURCE_PR_TEXT)
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", lambda *_a, **_k: (finding,))
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "the key is ghp_secret")
+
+        assert rc == 1
+        assert "[SECRET_SCAN_BLOCKED] source=pr-text" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+        assert "[PR_REPLY]" not in unit_file.read_text(encoding="utf-8")
+        assert "ghp_secret" not in unit_file.read_text(encoding="utf-8")
+
+    def test_a_scanner_that_cannot_be_trusted_exits_1_and_posts_nothing(
+        self,
+        scripted_broker: ScriptedBroker,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import secret_scan
+
+        def broken(*_args: object, **_kwargs: object) -> tuple[()]:
+            raise secret_scan.SecretScanError("gitleaks timed out or could not start")
+
+        monkeypatch.setattr("devbench.github.git_ops.secret_scan.scan_text", broken)
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "[SECRET_SCAN_ERROR]" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+
+    def test_no_open_pr_exits_1_and_posts_nothing(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, "[]", "")
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "no open pull request" in capsys.readouterr().err
+        assert scripted_broker.replies() == []
+
+    def test_a_pr_url_with_no_number_exits_1(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        scripted_broker.gh_answers["find_open_pr"] = (0, json.dumps([{"url": "https://github.com/x/y/pull/new"}]), "")
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "pull request number" in capsys.readouterr().err
+
+    def test_a_reply_github_refuses_surfaces_as_exit_1(
+        self, scripted_broker: ScriptedBroker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def refuse(*_args: object) -> None:
+            raise RuntimeError("Failed to reply on review thread 345 of PR #42: HTTP 404")
+
+        monkeypatch.setattr(scripted_broker, "reply_review_thread", refuse)
+
+        rc = cli.cmd_pr_reply("E1-F0-S3-T1", "345", "--message", "ok")
+
+        assert rc == 1
+        assert "HTTP 404" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            pytest.param(("E1-F0-S3-T1", "345"), "--message", id="no-message"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message"), "--message requires a value", id="message-without-value"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message", "  "), "must not be empty", id="blank-message"),
+            pytest.param(("E1-F0-S3-T1", "345", "--message", "x", "--force"), "unknown flag", id="unknown-flag"),
+            pytest.param(("E1-F0-S3-T1", "--message", "x"), "<thread-id>", id="thread-id-is-a-flag"),
+            pytest.param(("E1-F0-S3-T1", "PRRT_abc", "--message", "x"), "numeric", id="thread-id-not-numeric"),
+            pytest.param(("E1-F0-S3-T1", "0", "--message", "x"), "GitHub supplied no id", id="thread-id-zero"),
+        ],
+    )
+    def test_bad_arguments_exit_1_with_usage(
+        self, scripted_broker: ScriptedBroker, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...], expected: str
+    ) -> None:
+        rc = cli.cmd_pr_reply(*argv)
+
+        assert rc == 1
+        assert expected in capsys.readouterr().err
+        assert scripted_broker.gh_calls() == []
+        assert scripted_broker.replies() == []
+
+
+class TestBrokerCommandRegistry:
+    """Section 14: the two new commands are registered with their ``--help`` descriptions."""
+
+    def test_merge_batch_pr(self) -> None:
+        func, min_args, description = cli._COMMANDS["merge-batch-pr"]
+
+        assert func is cli.cmd_merge_batch_pr
+        assert min_args == 1
+        assert description == ("Merge the open single-branch batch PR through the broker: merge-batch-pr <repo>")
+
+    def test_pr_reply(self) -> None:
+        func, min_args, description = cli._COMMANDS["pr-reply"]
+
+        assert func is cli.cmd_pr_reply
+        assert min_args == 2
+        assert description == (
+            "Reply to a PR review thread through the broker: pr-reply <id> <thread-id> --message <text>"
+        )
+        assert "pr-reply" in cli._VARIADIC_COMMANDS
+
+
+class TestEmitPrBotFeedbackCarriesTheCommentId:
+    """The feedback file is what the executor reads; ``pr-reply`` needs each comment's id from it."""
+
+    def test_an_id_of_zero_is_carried_unchanged_and_a_missing_id_is_not_invented(self, tmp_path: Path) -> None:
+        zero = {"id": 0, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"}
+        resolution = types.SimpleNamespace(review_decision="", unresolved_reviews=[], unresolved_comments=[zero])
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            path = cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 1)
+            resolution.unresolved_comments = [{"author": "bot"}]
+            with pytest.raises(KeyError):
+                cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 2)
+
+        assert json.loads(path.read_text(encoding="utf-8"))["unresolved_comments"] == [zero]
+
+    def test_each_unresolved_comment_keeps_its_id(self, tmp_path: Path) -> None:
+        resolution = types.SimpleNamespace(
+            review_decision="CHANGES_REQUESTED",
+            unresolved_reviews=[],
+            unresolved_comments=[
+                {"id": 555, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"},
+            ],
+        )
+
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            path = cli._emit_pr_bot_feedback("E1-F0-S3-T1", 42, resolution, 1)
+
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["unresolved_comments"] == [
+            {"id": 555, "author": "bot", "path": "a.py", "line": 3, "body": "fix", "created_at": "t"}
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Spec 2 FR-17: Docker for agent sessions, and the proof that the sandbox hides the operator's sockets
+# ---------------------------------------------------------------------------
+
+
+def _node_and_runtime_shims(directory: Path, *, node: bool = True, runtime: bool = True) -> None:
+    """Put a ``node`` shim that reports 20.11.1 and an ``srt`` link into a package of the pinned runtime on ``PATH``.
+
+    The package sits beside *directory*, as an npm global install lays it out: the link in ``directory`` points at a
+    launcher inside the package, and the package file names the pinned version.
+    """
+    import stat
+
+    from devbench.constants import SANDBOX_RUNTIME_PACKAGE_NAME, SANDBOX_RUNTIME_VERSION
+
+    def executable(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    if node:
+        executable(directory / "node", 'if [ "$1" = "--version" ]; then echo v20.11.1; fi\nexit 0\n')
+    if runtime:
+        package = directory.parent / "srt-package"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": SANDBOX_RUNTIME_PACKAGE_NAME, "version": SANDBOX_RUNTIME_VERSION}), encoding="utf-8"
+        )
+        executable(package / "bin" / "srt", "exit 0\n")
+        (directory / "srt").symlink_to(package / "bin" / "srt")
+
+
+class _StartHarness:
+    """The in-process ``start`` that the Docker and canary tests share: a captured SDK, the real policy and nothing of
+    the operator's home, mask roots or scanner."""
+
+    @staticmethod
+    def sdk(mock_query: Any) -> Any:
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = _CapturingOptions
+        sdk.query = mock_query
+        return sdk
+
+    @staticmethod
+    async def one_message(**_kwargs: Any) -> Any:
+        yield types.SimpleNamespace(result="")
+
+    @staticmethod
+    def start(tmp_path: Path, sdk: Any, *argv: str, system: str | None = None, drive: Any = None) -> int:
+        import sys
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"claude_agent_sdk": sdk}))
+            stack.enter_context(patch("devbench.cli.WORKSPACE_ROOT", tmp_path))
+            stack.enter_context(
+                patch("devbench.cli._should_auto_restart_after_no_actionable", return_value=(False, []))
+            )
+            if system is not None:
+                stack.enter_context(patch.object(cli.platform, "system", return_value=system))
+            if drive is not None:
+                stack.enter_context(patch("devbench.cli._drive_orchestrate_with_quota_resume", side_effect=drive))
+            return cli.cmd_start(*argv)
+
+
+class TestTheSandboxPreflightHoldsThePrerequisites:
+    """``_sandbox_preflight_errors`` is the earlier unit's messages and then the messages about Node.js and the
+    sandbox runtime."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    def test_the_two_parts_are_asked_about_this_platform_and_path_and_joined_in_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[tuple[str, str, str | None]] = []
+
+        def sandbox_part(system: str, path: str | None) -> list[str]:
+            asked.append(("sandbox", system, path))
+            return ["first"]
+
+        def prerequisite_part(system: str, path: str | None) -> list[str]:
+            asked.append(("prerequisites", system, path))
+            return ["second", "third"]
+
+        monkeypatch.setattr(agent_sandbox, "preflight_errors", sandbox_part)
+        monkeypatch.setattr(cli.sandbox_canary, "prerequisite_errors", prerequisite_part)
+        monkeypatch.setenv("PATH", "/some/bin")
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert errors == ["first", "second", "third"]
+        assert asked == [("sandbox", "Linux", "/some/bin"), ("prerequisites", "Linux", "/some/bin")]
+
+    def test_on_linux_with_nothing_on_the_path_all_four_tools_are_named_in_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            errors = cli._sandbox_preflight_errors()
+
+        assert [error.split(" on Linux")[0] for error in errors] == [
+            "agent sessions need bwrap",
+            "agent sessions need socat",
+            "agent sessions need node 20.11 or later",
+            "agent sessions need srt, the launcher of sandbox runtime 0.0.69,",
+        ]
+
+    def test_on_macos_nothing_is_asked_of_node_or_the_runtime(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PATH", "")
+
+        with patch.object(cli.platform, "system", return_value="Darwin"):
+            assert cli._sandbox_preflight_errors() == []
+
+
+class TestThePrerequisitesInTheSubprocess:
+    """``devbench check`` and ``devbench start`` print the Node.js and runtime messages and refuse before anything
+    starts. Run against a curated ``PATH`` whose shims stand in for the tools."""
+
+    NODE = "agent sessions need node 20.11 or later on Linux and it is not on PATH."
+    RUNTIME = "agent sessions need srt, the launcher of sandbox runtime 0.0.69, on Linux and it is not on PATH."
+
+    @pytest.mark.parametrize(
+        ("node", "runtime", "named", "absent"),
+        [
+            pytest.param(False, True, "NODE", "RUNTIME", id="no-node"),
+            pytest.param(True, False, "RUNTIME", "NODE", id="no-runtime"),
+        ],
+    )
+    def test_check_names_the_missing_tool_and_only_that_one(
+        self, tmp_path: Path, node: bool, runtime: bool, named: str, absent: str
+    ) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=node, runtime=runtime).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {getattr(self, named)}" in result.stdout
+        assert getattr(self, absent) not in result.stdout
+
+    def test_check_names_both_when_both_are_missing_node_first(self, tmp_path: Path) -> None:
+        result = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=False, runtime=False).run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stdout.index(self.NODE) < result.stdout.index(self.RUNTIME)
+
+    def test_start_names_the_missing_tool_and_exits_1_before_the_broker_serves_and_the_sdk_is_reached(
+        self, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), runtime=False)
+
+        result = sandbox.run_start(marker, "Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"ERROR: {self.RUNTIME}" in result.stderr
+        assert not marker.exists()
+        assert not list(Path(sandbox.env["XDG_STATE_HOME"]).rglob("*.sock"))
+        assert "[BROKER_STARTED]" not in result.stderr
+
+    def test_a_node_that_is_too_old_is_named_with_the_version_found(self, tmp_path: Path) -> None:
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin())
+        (sandbox.bin_dir / "node").write_text("#!/bin/sh\necho v18.19.1\n", encoding="utf-8")
+
+        result = sandbox.run_check("Linux")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "agent sessions need node 20.11 or later on Linux and the node on PATH is v18.19.1." in result.stdout
+
+    def test_the_prerequisites_are_checked_under_local_only_too(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=None, local_only=True, node=False)
+
+        checked = sandbox.run_check("Linux")
+        started = sandbox.run_start(marker, "Linux")
+
+        assert checked.returncode == started.returncode == 1, checked.stdout + started.stderr
+        assert f"ERROR: {self.NODE}" in checked.stdout
+        assert f"ERROR: {self.NODE}" in started.stderr
+        assert not marker.exists()
+
+    def test_on_macos_neither_is_needed(self, tmp_path: Path) -> None:
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin(), node=False, runtime=False, sandbox_tools=False)
+
+        checked = sandbox.run_check("Darwin")
+        started = sandbox.run_start(marker, "Darwin")
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+
+    def test_a_socket_that_exists_and_an_ssh_agent_variable_are_no_reason_to_refuse(self, tmp_path: Path) -> None:
+        import socket as socket_module
+
+        marker = tmp_path / "sdk-reached"
+        sandbox = _CliSandbox(tmp_path, gitleaks_prints=_pin())
+        listener = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        agent = Path(sandbox.env["HOME"]) / "a"
+        listener.bind(str(agent))
+        sandbox.env["SSH_AUTH_SOCK"] = str(agent)
+        try:
+            checked = sandbox.run_check("Linux")
+            started = sandbox.run_start(marker, "Linux")
+        finally:
+            listener.close()
+
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert marker.exists(), started.stdout + started.stderr
+        assert "ERROR" not in checked.stdout + started.stderr
+        assert "agent sandbox did not hide" not in started.stderr
+
+
+class TestTheSessionEnvironmentNamesDocker:
+    """Given the proxy's socket, the environment of an agent session points Docker at it and gives it a private temp
+    directory; without one it is the environment of the sandbox unit."""
+
+    SOCKET = Path("/state/devbench/run/abc/docker.sock")
+
+    def test_the_proxy_socket_the_per_run_tmp_and_the_emptied_selectors_are_added(self, tmp_path: Path) -> None:
+        env = cli._agent_session_environment({"A": "1"}, None, tmp_path, docker_socket=self.SOCKET)
+
+        assert env == {
+            "A": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+            "DOCKER_HOST": f"unix://{self.SOCKET}",
+            "DOCKER_CONTEXT": "",
+            "BUILDX_BUILDER": "",
+            "TMPDIR": str(tmp_path / "tmp"),
+            "CLAUDE_CODE_TMPDIR": str(tmp_path / "tmp"),
+        }
+
+    def test_without_a_socket_the_environment_is_what_it_was(self, tmp_path: Path) -> None:
+        base = {"A": "1", "VIRTUAL_ENV": "/v", "DOCKER_HOST": "tcp://operator.invalid:2375"}
+
+        plain = cli._agent_session_environment(base, None, tmp_path)
+
+        assert plain == cli._agent_session_environment(base, None, tmp_path, docker_socket=None)
+        assert plain == {
+            "A": "1",
+            "VIRTUAL_ENV": "",
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_CONFIG": str(tmp_path / "docker-config"),
+        }
+
+    def test_an_operators_docker_variables_and_temp_directory_are_replaced(self, tmp_path: Path) -> None:
+        base = {
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "DOCKER_CONTEXT": "operator",
+            "BUILDX_BUILDER": "operator",
+            "TMPDIR": "/operator/tmp",
+            "CLAUDE_CODE_TMPDIR": "/operator/tmp",
+        }
+
+        env = cli._agent_session_environment(base, None, tmp_path, docker_socket=self.SOCKET)
+
+        assert env["DOCKER_HOST"] == f"unix://{self.SOCKET}"
+        assert (env["DOCKER_CONTEXT"], env["BUILDX_BUILDER"]) == ("", "")
+        assert env["TMPDIR"] == env["CLAUDE_CODE_TMPDIR"] == str(tmp_path / "tmp")
+
+    def test_the_broker_variables_are_kept_next_to_the_docker_ones(self, tmp_path: Path) -> None:
+        server = TestAgentSessionEnvironment._server(tmp_path)
+
+        env = cli._agent_session_environment({}, server, tmp_path, docker_socket=self.SOCKET)
+
+        assert {**server.environment}.items() <= env.items()
+        assert env["DOCKER_HOST"] == f"unix://{self.SOCKET}"
+
+
+class _StartDockerProxyRig:
+    """What ``cli._start_docker_proxy`` needs: a run directory, an exit stack, a workspace and a home."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.workspace = tmp_path / "ws"
+        self.workspace.mkdir()
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        self.run_root = tmp_path / "devbench-run-abc123"
+        (self.run_root / "docker-config").mkdir(parents=True)
+        (self.run_root / "tmp").mkdir()
+        self.stack = contextlib.ExitStack()
+        self.asked: list[Path] = []
+        self.answering: set[Path] = set()
+        self.probes: list[dict[str, Any]] = []
+        self.probe_sees: list[tuple[bool, str | None]] = []
+        monkeypatch.setenv("HOME", str(self.home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run-user"))
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", self.workspace)
+        monkeypatch.setattr("devbench.docker_probe.ping_daemon", self._ping)
+        monkeypatch.setattr("devbench.docker_probe.run_startup_probe", self._probe)
+
+    def _ping(self, socket_file: Path) -> bool:
+        self.asked.append(socket_file)
+        return socket_file in self.answering
+
+    def _probe(self, proxy: Any, **kwargs: Any) -> None:
+        self.probes.append({"proxy": proxy, **kwargs})
+        self.probe_sees.append((proxy.socket.is_socket(), proxy.unavailable))
+
+    def start(self, session: str = "default") -> Any:
+        return cli._start_docker_proxy(session, self.run_root, self.stack)
+
+
+class TestStartDockerProxy:
+    """``_start_docker_proxy`` finds the daemon, starts the proxy on the run's exit stack and proves it."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_docker_proxy(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture
+    def rig(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_StartDockerProxyRig]:
+        rig = _StartDockerProxyRig(tmp_path, monkeypatch)
+        monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+        yield rig
+        rig.stack.close()
+
+    def test_on_linux_the_candidates_are_the_runtime_directory_socket_then_the_system_socket_in_that_order(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        rig.start()
+
+        assert rig.asked == [tmp_path / "run-user" / "docker.sock", Path("/var/run/docker.sock")]
+
+    def test_on_linux_an_unset_runtime_directory_drops_its_candidate(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR")
+
+        rig.start()
+
+        assert rig.asked == [Path("/var/run/docker.sock")]
+
+    def test_on_macos_the_candidates_are_the_four_desktop_sockets_under_the_home_in_order(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+
+        rig.start()
+
+        assert rig.asked == [
+            rig.home / ".docker/run/docker.sock",
+            rig.home / ".colima/default/docker.sock",
+            rig.home / ".orbstack/run/docker.sock",
+            rig.home / ".rd/docker.sock",
+        ]
+
+    def test_the_first_candidate_that_answers_is_the_daemon_and_later_ones_are_not_asked(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock", Path("/var/run/docker.sock")}
+
+        proxy = rig.start()
+
+        assert rig.asked == [tmp_path / "run-user" / "docker.sock"]
+        assert proxy.upstream == tmp_path / "run-user" / "docker.sock"
+        assert proxy.unavailable is None
+
+    def test_a_configured_socket_is_the_only_one_asked_and_is_never_replaced_by_a_default(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+        rig.answering = {Path("/var/run/docker.sock")}
+
+        proxy = rig.start()
+
+        assert rig.asked == [Path("/dev/ctr.sock")]
+        assert proxy.upstream is None
+        assert proxy.unavailable is not None
+        assert "the configured socket /dev/ctr.sock did not answer" in proxy.unavailable
+
+    def test_when_no_daemon_answers_the_proxy_answers_503_with_the_reason_and_no_probe_runs(
+        self, rig: _StartDockerProxyRig, tmp_path: Path
+    ) -> None:
+        proxy = rig.start()
+
+        run_user = tmp_path / "run-user" / "docker.sock"
+        assert proxy.unavailable == (
+            "[DOCKER_UNAVAILABLE] Docker is not available to agent sessions: no Docker daemon answered on "
+            f"{run_user}, /var/run/docker.sock. See docs/zero-to-ready.md, Docker for agents."
+        )
+        assert proxy.socket.is_socket()
+        assert rig.probes == []
+
+    def test_the_probe_runs_once_after_the_proxy_listens_with_the_workspace_the_run_config_and_the_environment(
+        self, rig: _StartDockerProxyRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock"}
+        link = tmp_path / "workspace-link"
+        link.symlink_to(rig.workspace)
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", link)
+
+        proxy = rig.start()
+
+        assert len(rig.probes) == 1
+        probe = rig.probes[0]
+        assert probe["proxy"] is proxy
+        assert probe["workspace_root"] == rig.workspace.resolve()
+        assert probe["workspace_root"] != link
+        assert probe["docker_config"] == rig.run_root / "docker-config"
+        assert probe["environ"] is os.environ
+        assert set(probe) == {"proxy", "workspace_root", "docker_config", "environ"}
+        assert rig.probe_sees == [(True, None)]
+
+    def test_a_probe_that_switches_docker_off_leaves_the_proxy_up_and_start_going(
+        self, rig: _StartDockerProxyRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig.answering = {tmp_path / "run-user" / "docker.sock"}
+        monkeypatch.setattr(
+            "devbench.docker_probe.run_startup_probe", lambda proxy, **_kwargs: proxy.disable("the probe said no")
+        )
+
+        proxy = rig.start()
+
+        assert proxy.unavailable == "the probe said no"
+        assert proxy.socket.is_socket()
+
+    def test_the_proxy_listens_in_the_run_directory_of_the_broker_under_the_session_name(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        default = rig.start()
+        named_stack = contextlib.ExitStack()
+        try:
+            named = cli._start_docker_proxy("x", rig.run_root, named_stack)
+            state = push_broker.state_home()
+            assert default.socket == push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT)
+            assert named.socket == push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT, "x")
+            assert default.socket.name == "docker.sock"
+            assert named.socket.name != "docker.sock"
+            assert default.socket.parent == named.socket.parent
+        finally:
+            named_stack.close()
+
+    def test_every_object_is_labelled_with_the_run_id(self, rig: _StartDockerProxyRig) -> None:
+        proxy = rig.start()
+
+        assert proxy.session == "abc123"
+        assert proxy.session == agent_sandbox.run_id(rig.run_root)
+
+    def test_the_mounts_are_the_workspace_the_checkouts_the_run_tmp_and_the_operators_additions(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(
+                cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig(None, ("/opt/fixtures", "/opt/more"))
+            ),
+        )
+        checkouts = [
+            cli.get_repo_local_path(repo, cli.RUNTIME_CONFIG, cli.WORKSPACE_ROOT).resolve()
+            for repo in cli.RUNTIME_CONFIG.repos
+        ]
+
+        mounts = rig.start().context.mounts
+
+        assert mounts.roots == (
+            rig.workspace.resolve(),
+            *checkouts,
+            (rig.run_root / "tmp").resolve(),
+            Path("/opt/fixtures"),
+            Path("/opt/more"),
+        )
+
+    def test_the_default_mounts_hold_no_operator_addition_and_no_default_hides_the_run_tmp(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        mounts = rig.start().context.mounts
+
+        assert (rig.run_root / "tmp").resolve() in mounts.roots
+        assert all(not str(root).startswith("/opt") for root in mounts.roots)
+
+    def test_the_hidden_locations_are_the_policys_hidden_list_and_the_docker_extras(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+
+        mounts = rig.start().context.mounts
+
+        expected = [
+            *agent_sandbox.hidden_read_paths(rig.home, os.environ),
+            *agent_sandbox.docker_hidden_paths(rig.home, "/dev/ctr.sock"),
+        ]
+        assert list(mounts.deny_read) == expected
+        assert Path("/dev/ctr.sock") in mounts.deny_read
+        assert rig.home / ".docker" / "desktop" in mounts.deny_read
+
+    def test_the_write_protected_locations_are_those_of_the_policys_deny_write_list(
+        self, rig: _StartDockerProxyRig
+    ) -> None:
+        mounts = rig.start().context.mounts
+
+        state = push_broker.state_home()
+        assert list(mounts.deny_write) == [
+            push_broker.staging_root(state, push_broker.WORKSPACE_ROOT),
+            push_broker.docker_socket_path(state, push_broker.WORKSPACE_ROOT).parent,
+            rig.workspace.resolve() / OPERATOR_GITLEAKS_RULES_SUBPATH,
+            *agent_sandbox.git_config_files(rig.home, os.environ),
+        ]
+
+    @pytest.mark.parametrize(("system", "ignores_case"), [("Linux", False), ("Darwin", True)])
+    def test_paths_compare_without_letter_case_on_macos_only(
+        self, rig: _StartDockerProxyRig, monkeypatch: pytest.MonkeyPatch, system: str, ignores_case: bool
+    ) -> None:
+        monkeypatch.setattr(cli.platform, "system", lambda: system)
+
+        assert rig.start().context.mounts.ignore_case is ignores_case
+
+    def test_the_proxy_stops_and_its_socket_goes_with_the_exit_stack(self, rig: _StartDockerProxyRig) -> None:
+        proxy = rig.start()
+        assert proxy.socket.is_socket()
+
+        rig.stack.close()
+
+        assert not proxy.socket.exists()
+
+    def test_a_socket_that_cannot_be_bound_exits_1_names_the_reason_and_logs_the_start_tag(
+        self,
+        rig: _StartDockerProxyRig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def cannot_bind(self: Any) -> None:
+            raise RuntimeError("cannot prepare the Docker proxy run directory /x: denied")
+
+        monkeypatch.setattr("devbench.docker_proxy.DockerProxy.start", cannot_bind)
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            rig.start()
+
+        reason = "cannot prepare the Docker proxy run directory /x: denied"
+        assert raised.value.code == 1
+        assert f"[DOCKER_PROXY_START_FAILED] {reason}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: the Docker proxy could not start: {reason}\n"
+        assert rig.probes == []
+
+    def test_a_relative_state_home_fails_the_same_way(
+        self,
+        rig: _StartDockerProxyRig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            rig.start()
+
+        assert raised.value.code == 1
+        assert "[DOCKER_PROXY_START_FAILED] XDG_STATE_HOME must be an absolute path" in caplog.text
+        assert (
+            "ERROR: the Docker proxy could not start: XDG_STATE_HOME must be an absolute path"
+            in capsys.readouterr().err
+        )
+
+
+class TestCmdStartRunsTheDockerProxy:
+    """``cmd_start`` starts the proxy on the run's exit stack after the broker and the run directory and before the
+    policy, the proof of the sockets and the SDK, and stops it on every exit path."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> Path:
+        """Override tests/conftest.py by name: the real ``_prepare_agent_sandbox`` builds the real policy against a
+        home of this test and no masked directory, with the preflight and the sweep neutral and the token set."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+        return isolated_state_home()
+
+    @pytest.fixture
+    def events(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """What ``start`` did, in order: the broker, the run directory, its tmp, the proxy, the policy, the proof."""
+        happened: list[str] = []
+        real_broker, real_prepare = cli._start_broker, cli._prepare_agent_sandbox
+        real_run_directory, real_tmp = agent_sandbox.run_directory, agent_sandbox.ensure_tmp_directory
+
+        def broker(session_name: str, stack: Any) -> Any:
+            happened.append("broker")
+            return real_broker(session_name, stack)
+
+        @contextlib.contextmanager
+        def run_directory() -> Iterator[Path]:
+            with real_run_directory() as root:
+                happened.append("run-directory")
+                yield root
+
+        def tmp(run_root: Path) -> Path:
+            happened.append("tmp")
+            return real_tmp(run_root)
+
+        def proxy(session_name: str, run_root: Path, stack: Any) -> None:
+            happened.append(f"proxy-start session={session_name} tmp={(run_root / 'tmp').is_dir()}")
+            stack.callback(happened.append, "proxy-stop")
+
+        def prepare(broker_server: Any, run_root: Path) -> Any:
+            happened.append("policy")
+            return real_prepare(broker_server, run_root)
+
+        def proof(sandbox_run: Any) -> None:
+            happened.append("proof")
+
+        monkeypatch.setattr(cli, "_start_broker", broker)
+        monkeypatch.setattr(agent_sandbox, "run_directory", run_directory)
+        monkeypatch.setattr(agent_sandbox, "ensure_tmp_directory", tmp)
+        monkeypatch.setattr(cli, "_start_docker_proxy", proxy)
+        monkeypatch.setattr(cli, "_prepare_agent_sandbox", prepare)
+        monkeypatch.setattr(cli, "_prove_sockets_hidden", proof)
+        return happened
+
+    @staticmethod
+    def _sdk(events: list[str]) -> Any:
+        async def mock_query(**_kwargs: Any) -> Any:
+            events.append("sdk")
+            yield types.SimpleNamespace(result="")
+
+        return _StartHarness.sdk(mock_query)
+
+    def test_the_order_is_broker_run_directory_tmp_proxy_policy_proof_sdk_and_the_proxy_stops_last(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        assert _StartHarness.start(tmp_path, self._sdk(events)) == 0
+
+        assert events == [
+            "broker",
+            "run-directory",
+            "tmp",
+            "proxy-start session=default tmp=True",
+            "policy",
+            "proof",
+            "sdk",
+            "proxy-stop",
+        ]
+
+    def test_a_named_session_hands_its_name_to_the_proxy(self, tmp_path: Path, events: list[str]) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), "--name", "x")
+
+        assert "proxy-start session=x tmp=True" in events
+
+    @pytest.mark.parametrize("how", ["normal", "the-run-raises", "the-policy-is-refused", "the-proof-refuses"])
+    def test_the_proxy_stops_on_every_exit_path(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch, how: str
+    ) -> None:
+        def explode(_run: Any, _name: str) -> Any:
+            raise ValueError("the run failed")
+
+        def refuse(*_args: Any) -> Any:
+            raise SystemExit(1)
+
+        if how == "the-policy-is-refused":
+            monkeypatch.setattr(cli, "_prepare_agent_sandbox", refuse)
+        if how == "the-proof-refuses":
+            monkeypatch.setattr(cli, "_prove_sockets_hidden", refuse)
+
+        if how == "normal":
+            _StartHarness.start(tmp_path, self._sdk(events))
+        else:
+            raised = ValueError if how == "the-run-raises" else SystemExit
+            with pytest.raises(raised):
+                _StartHarness.start(tmp_path, self._sdk(events), drive=explode if how == "the-run-raises" else None)
+
+        assert events.count("proxy-stop") == 1
+        assert events[-1] == "proxy-stop"
+
+    def test_a_broker_that_cannot_start_never_starts_the_proxy(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker / "state"))
+
+        with pytest.raises(SystemExit) as raised:
+            _StartHarness.start(tmp_path, self._sdk(events))
+
+        assert raised.value.code == 1
+        assert events == ["broker"]
+
+    def test_under_local_only_no_broker_variables_exist_and_the_proxy_still_starts(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert "DEVBENCH_BROKER_SOCKET" not in env
+        assert "proxy-start session=default tmp=True" in events
+        assert env["DOCKER_HOST"].startswith("unix://")
+
+    def test_under_local_only_on_macos_the_policy_lists_only_the_docker_socket(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        with patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        assert json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"] == [str(socket)]
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+
+    def test_a_quota_resume_starts_one_proxy_builds_one_policy_and_proves_the_sockets_once(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        def two_sessions(run: Any, _name: str) -> Any:
+            asyncio.run(run())
+            asyncio.run(run())
+            return cli._OrchestrateLoopResult(terminal_rc=None, stop_reason="clean", quota_drain_requested=False)
+
+        _StartHarness.start(tmp_path, self._sdk(events), drive=two_sessions)
+
+        assert events.count("policy") == events.count("proof") == 1
+        assert sum(event.startswith("proxy-start") for event in events) == 1
+        assert events.count("sdk") == 2
+
+    def test_the_per_run_tmp_directory_exists_while_the_sdk_runs_is_the_temp_directory_and_is_gone_after(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[tuple[bool, str, str, int]] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            env = kwargs["options"].kwargs["env"]
+            tmp = Path(env["TMPDIR"])
+            seen.append((tmp.is_dir(), env["TMPDIR"], env["CLAUDE_CODE_TMPDIR"], tmp.stat().st_mode & 0o777))
+            yield types.SimpleNamespace(result="")
+
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        _StartHarness.start(tmp_path, _StartHarness.sdk(mock_query))
+
+        assert len(roots) == 1
+        assert seen == [(True, str(roots[0] / "tmp"), str(roots[0] / "tmp"), 0o700)]
+        assert not roots[0].exists()
+
+    def test_the_session_environment_names_the_socket_the_policy_lists_for_the_run(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        listed = json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"]
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+        assert str(socket) in listed
+
+    def test_a_named_session_gets_a_docker_socket_of_its_own_in_the_environment_and_the_policy(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        _StartHarness.start(tmp_path, self._sdk(events), "--name", "x", system="Darwin")
+
+        kwargs = _CapturingOptions.instances[0].kwargs
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT, "x")
+        assert socket.name != "docker.sock"
+        assert kwargs["env"]["DOCKER_HOST"] == f"unix://{socket}"
+        assert str(socket) in json.loads(kwargs["settings"])["sandbox"]["network"]["allowUnixSockets"]
+
+    def test_the_policy_hides_the_configured_daemon_socket_and_docker_desktop_on_linux(
+        self, tmp_path: Path, events: list[str]
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        with patch.object(cli.RUNTIME_CONFIG, "agent_docker", AgentDockerConfig("/dev/ctr.sock")):
+            _StartHarness.start(tmp_path, self._sdk(events), system="Linux")
+
+        filesystem = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]["filesystem"]
+        assert "/dev/ctr.sock" in filesystem["denyRead"]
+        assert str(tmp_path / "home" / ".docker" / "desktop") in filesystem["denyRead"]
+
+    def test_the_policy_gets_the_run_directory_in_place_of_the_system_temp_directory_on_linux(
+        self, tmp_path: Path, events: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        _StartHarness.start(tmp_path, self._sdk(events), system="Linux")
+
+        sandbox = json.loads(_CapturingOptions.instances[0].kwargs["settings"])["sandbox"]
+        allowed = sandbox["filesystem"]["allowWrite"]
+        assert str(roots[0] / "tmp") in allowed
+        assert str(roots[0] / "docker-config") in allowed
+        assert sandbox["network"]["deniedDomains"][-2:] == ["localhost", "127.0.0.1"]
+
+
+class TestThePolicyPreparationHidesWhatTheCanaryProves:
+    """``_prepare_agent_sandbox`` makes git's credential cache directories, refuses a state directory inside a masked
+    one and hands the proof its roots."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture
+    def home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path / "ws")
+        (tmp_path / "ws").mkdir()
+        return home
+
+    @pytest.fixture
+    def run_root(self, tmp_path: Path) -> Path:
+        root = tmp_path / "devbench-run-abc123"
+        (root / "docker-config").mkdir(parents=True)
+        (root / "tmp").mkdir()
+        return root
+
+    def test_with_two_arguments_it_returns_a_run_with_the_socket_and_the_roots_of_the_proof(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        masked = tmp_path / "masked"
+        masked.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        assert sandbox_run.run_root == run_root
+        assert sandbox_run.docker_socket == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT
+        )
+        assert sandbox_run.canary_roots == (masked, home / ".cache" / "git" / "credential")
+        assert json.loads(sandbox_run.settings)["sandbox"]["enabled"] is True
+
+    def test_the_run_is_constructible_with_two_arguments_and_the_new_fields_default_to_nothing(self) -> None:
+        run = cli._AgentSandboxRun("{}", Path("/run"))
+
+        assert (run.docker_socket, run.canary_roots) == (None, ())
+
+    def test_both_credential_cache_directories_are_made_owner_only_and_are_roots_of_the_proof(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "xdg-cache"
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        first, second = home / ".cache" / "git" / "credential", cache / "git" / "credential"
+        assert sandbox_run.canary_roots == (first, second)
+        for directory in (first, second):
+            assert directory.is_dir()
+            assert directory.stat().st_mode & 0o777 == 0o700
+
+    def test_they_are_made_before_the_policy_is_built_with_the_home_and_the_environment(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        order: list[str] = []
+        real_ensure, real_build = agent_sandbox.ensure_credential_cache_directories, agent_sandbox.build_policy
+
+        def ensure(given_home: Path, env: Any) -> list[Path]:
+            order.append("directories")
+            assert (given_home, env) == (home, os.environ)
+            return real_ensure(given_home, env)
+
+        def build(**kwargs: Any) -> dict[str, Any]:
+            order.append("policy")
+            return real_build(**kwargs)
+
+        monkeypatch.setattr(agent_sandbox, "ensure_credential_cache_directories", ensure)
+        monkeypatch.setattr(agent_sandbox, "build_policy", build)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        assert order == ["directories", "policy"]
+
+    def test_a_credential_directory_that_cannot_be_made_exits_1_names_the_reason_and_builds_no_policy(
+        self,
+        home: Path,
+        run_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocker = home / ".cache" / "git" / "credential"
+        blocker.parent.mkdir(parents=True)
+        blocker.write_text("a file", encoding="utf-8")
+        monkeypatch.setattr(
+            agent_sandbox, "build_policy", lambda **_kwargs: pytest.fail("a policy was built after the refusal")
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            cli._prepare_agent_sandbox(None, run_root)
+
+        reason = (
+            f"{blocker} exists and is not a directory, so git's credential cache cannot be hidden there. Move it away."
+        )
+        assert raised.value.code == 1
+        assert f"[AGENT_SANDBOX] start refused: {reason}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {reason}\n"
+
+    def test_a_state_directory_inside_a_masked_directory_is_refused_with_the_state_and_the_root(
+        self,
+        home: Path,
+        run_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        state = isolated_state_home() / "devbench"
+        root = isolated_state_home().parent
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [root])
+        monkeypatch.setattr(
+            agent_sandbox, "build_policy", lambda **_kwargs: pytest.fail("a policy was built after the refusal")
+        )
+        message = (
+            f"the state directory ({state}) is inside a directory that devbench hides from agent commands ({root}), "
+            "so agent commands could not reach the broker or the Docker proxy. Set XDG_STATE_HOME to a directory "
+            "outside it."
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            cli._prepare_agent_sandbox(None, run_root)
+
+        assert raised.value.code == 1
+        assert f"[AGENT_SANDBOX] start refused: {message}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {message}\n"
+
+    def test_a_state_directory_outside_the_masked_directories_is_accepted(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [elsewhere])
+
+        assert cli._prepare_agent_sandbox(None, run_root).run_root == run_root
+
+    def test_the_masked_directories_are_asked_for_with_the_environment_and_the_user_id(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[tuple[object, int]] = []
+
+        def roots(environ: Any, euid: int, *, system: str | None = None) -> list[Path]:
+            asked.append((environ, euid))
+            return []
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        assert asked == [(os.environ, os.geteuid())]
+
+    def test_the_policy_is_built_with_the_four_product_inputs(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        masked = tmp_path / "masked"
+        masked.mkdir()
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+        monkeypatch.setattr(
+            cli,
+            "RUNTIME_CONFIG",
+            dataclasses.replace(cli.RUNTIME_CONFIG, agent_docker=AgentDockerConfig("/dev/ctr.sock")),
+        )
+        built: list[dict[str, Any]] = []
+        real = agent_sandbox.build_policy
+
+        def recording(**kwargs: Any) -> dict[str, Any]:
+            built.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(agent_sandbox, "build_policy", recording)
+
+        cli._prepare_agent_sandbox(None, run_root)
+
+        kwargs = built[0]
+        assert kwargs["run_root"] == run_root
+        assert kwargs["mask_roots"] == [masked]
+        assert kwargs["docker_socket"] == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT
+        )
+        assert kwargs["extra_deny_read"] == agent_sandbox.docker_hidden_paths(home, "/dev/ctr.sock")
+
+    def test_the_session_name_of_the_environment_names_the_docker_socket(
+        self, home: Path, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DEVBENCH_SESSION_NAME", "x")
+
+        sandbox_run = cli._prepare_agent_sandbox(None, run_root)
+
+        assert sandbox_run.docker_socket == push_broker.docker_socket_path(
+            isolated_state_home(), push_broker.WORKSPACE_ROOT, "x"
+        )
+
+
+class TestProvingThatTheSocketsAreHidden:
+    """``_prove_sockets_hidden`` runs the canary once, on Linux, after the policy and before the SDK, and refuses a
+    start in which a socket is reachable or the proof could not run."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_socket_proof(self) -> None:
+        """Override tests/conftest.py by name: these tests call the real function."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> None:
+        """Override tests/conftest.py by name: the real policy, against a home of this test and no masked directory."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+
+    @pytest.fixture
+    def proof(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        """Scripts ``locate_runtime`` and ``prove_hidden``; ``located`` and ``proved`` record the calls."""
+        from devbench import sandbox_canary
+
+        state: dict[str, Any] = {
+            "located": [],
+            "proved": [],
+            "reached": [],
+            "locate_raises": None,
+            "prove_raises": None,
+        }
+
+        def locate(path: str | None, expected_version: str) -> Any:
+            state["located"].append((path, expected_version))
+            if state["locate_raises"] is not None:
+                raise state["locate_raises"]
+            return sandbox_canary.Runtime(Path("/opt/srt"), expected_version)
+
+        def prove(**kwargs: Any) -> list[str]:
+            state["proved"].append(kwargs)
+            if state["prove_raises"] is not None:
+                raise state["prove_raises"]
+            return list(state["reached"])
+
+        monkeypatch.setattr(sandbox_canary, "locate_runtime", locate)
+        monkeypatch.setattr(sandbox_canary, "prove_hidden", prove)
+        return state
+
+    @staticmethod
+    def _run(tmp_path: Path, marker: list[str], *, system: str = "Linux") -> int:
+        async def mock_query(**_kwargs: Any) -> Any:
+            marker.append("sdk")
+            yield types.SimpleNamespace(result="")
+
+        return _StartHarness.start(tmp_path, _StartHarness.sdk(mock_query), system=system)
+
+    def test_a_pass_lets_the_sdk_run_and_logs_the_duration_the_runtime_and_the_roots(
+        self, tmp_path: Path, proof: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        marker: list[str] = []
+
+        with caplog.at_level(logging.INFO, logger="devbench.cli"):
+            assert self._run(tmp_path, marker) == 0
+
+        assert marker == ["sdk"]
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("[SANDBOX_CANARY]"))
+        assert re.fullmatch(r"\[SANDBOX_CANARY\] passed in \d+\.\d s \(runtime 0\.0\.69, roots .*\)", line)
+        assert str(tmp_path / "home" / ".cache" / "git" / "credential") in line
+
+    def test_the_proof_is_given_the_runtime_the_policy_start_gives_the_sdk_the_run_and_the_roots(
+        self, tmp_path: Path, proof: dict[str, Any]
+    ) -> None:
+        self._run(tmp_path, [])
+
+        ((path, version),) = proof["located"]
+        (kwargs,) = proof["proved"]
+        options = _CapturingOptions.instances[0].kwargs
+        assert (path, version) == (os.environ.get("PATH"), "0.0.69")
+        assert kwargs["runtime"].command == Path("/opt/srt")
+        assert kwargs["policy"] == json.loads(options["settings"])
+        run_root = Path(options["env"]["TMPDIR"]).parent
+        assert kwargs["run_root"] == run_root
+        assert kwargs["run_id"] == agent_sandbox.run_id(run_root)
+        assert kwargs["roots"] == (tmp_path / "home" / ".cache" / "git" / "credential",)
+        assert kwargs["environ"] is os.environ
+        assert set(kwargs) == {"runtime", "policy", "run_root", "run_id", "roots", "environ"}
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            ["a socket made before the sandbox started, in /tmp"],
+            ["a socket made after the sandbox started, in /run/user/1000", "a loopback TCP port"],
+            ["your ssh-agent socket (/tmp/ssh-x/agent.1)", "an abstract-namespace socket"],
+        ],
+    )
+    def test_a_reachable_socket_exits_1_names_every_target_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        proof: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        targets: list[str],
+    ) -> None:
+        proof["reached"] = targets
+        marker: list[str] = []
+        message = (
+            f"the agent sandbox did not hide: {'; '.join(targets)}. A command in the sandbox could connect to it, so "
+            "devbench refuses to start. See docs/git-ops-modes.md#who-can-push."
+        )
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert f"[SANDBOX_CANARY] reachable: {'; '.join(targets)}" in caplog.text
+        assert capsys.readouterr().err == f"ERROR: {message}\n"
+
+    def test_a_proof_that_could_not_run_exits_1_with_the_reason_and_never_reaches_the_sdk(
+        self,
+        tmp_path: Path,
+        proof: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from devbench import sandbox_canary
+
+        proof["prove_raises"] = sandbox_canary.CanaryCouldNotRunError("the canary child printed nothing")
+        marker: list[str] = []
+
+        with caplog.at_level(logging.ERROR, logger="devbench.cli"), pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert "[SANDBOX_CANARY] could not run: the canary child printed nothing" in caplog.text
+        assert capsys.readouterr().err == (
+            "ERROR: the sandbox canary could not run: the canary child printed nothing. devbench refuses to start "
+            "because it cannot show that agent commands are cut off from your sockets. See "
+            "docs/git-ops-modes.md#who-can-push.\n"
+        )
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            pytest.param("RuntimeMissingError", id="missing"),
+            pytest.param("RuntimeWrongVersionError", id="wrong-version"),
+            pytest.param("RuntimeUnreadableError", id="unreadable"),
+        ],
+    )
+    def test_a_runtime_that_cannot_be_found_again_is_a_proof_that_could_not_run(
+        self, tmp_path: Path, proof: dict[str, Any], capsys: pytest.CaptureFixture[str], problem: str
+    ) -> None:
+        from devbench import sandbox_canary
+
+        errors = {
+            "RuntimeMissingError": sandbox_canary.RuntimeMissingError("srt"),
+            "RuntimeWrongVersionError": sandbox_canary.RuntimeWrongVersionError(Path("/opt/srt"), "0.0.70"),
+            "RuntimeUnreadableError": sandbox_canary.RuntimeUnreadableError(Path("/opt/srt"), "no package file"),
+        }
+        proof["locate_raises"] = errors[problem]
+        marker: list[str] = []
+
+        with pytest.raises(SystemExit) as raised:
+            self._run(tmp_path, marker)
+
+        assert raised.value.code == 1
+        assert marker == []
+        assert proof["proved"] == []
+        error = capsys.readouterr().err
+        assert error.startswith("ERROR: the sandbox canary could not run: the sandbox runtime could not be found again")
+        assert str(errors[problem]) in error
+
+    def test_a_missing_runtime_in_the_proof_is_a_defect_that_is_not_caught(
+        self, tmp_path: Path, proof: dict[str, Any]
+    ) -> None:
+        proof["prove_raises"] = RuntimeError("the sandbox canary was given no sandbox runtime")
+        marker: list[str] = []
+
+        with pytest.raises(RuntimeError, match="no sandbox runtime"):
+            self._run(tmp_path, marker)
+
+        assert marker == []
+
+    def test_on_macos_nothing_is_located_or_proved(self, tmp_path: Path, proof: dict[str, Any]) -> None:
+        marker: list[str] = []
+
+        assert self._run(tmp_path, marker, system="Darwin") == 0
+
+        assert marker == ["sdk"]
+        assert proof["located"] == []
+        assert proof["proved"] == []
+
+    def test_a_failed_proof_unwinds_the_run_directory(
+        self, tmp_path: Path, proof: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        proof["reached"] = ["a loopback TCP port"]
+        roots: list[Path] = []
+        real = agent_sandbox.run_directory
+
+        @contextlib.contextmanager
+        def recording() -> Iterator[Path]:
+            with real() as root:
+                roots.append(root)
+                yield root
+
+        monkeypatch.setattr(agent_sandbox, "run_directory", recording)
+
+        with pytest.raises(SystemExit):
+            self._run(tmp_path, [])
+
+        assert len(roots) == 1
+        assert not roots[0].exists()
+
+    def test_the_log_holds_no_token(
+        self, tmp_path: Path, proof: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG):
+            self._run(tmp_path, [])
+
+        assert BROKER_TEST_TOKEN not in caplog.text
+
+
+class TestTheRealTransportCarriesTheDockerEnvironment:
+    """Fed to the SDK's own transport, the options ``start`` builds make the child use the proxy and the run's tmp."""
+
+    @pytest.fixture(autouse=True)
+    def _neutralise_agent_sandbox_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified_scanner: MagicMock
+    ) -> None:
+        """Override tests/conftest.py by name: the real policy, against a home of this test and no masked directory."""
+        monkeypatch.setattr("devbench.cli._sandbox_preflight_errors", list)
+        monkeypatch.setattr("devbench.cli._credential_sweep_errors", lambda config: [])
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [])
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("GH_TOKEN", BROKER_TEST_TOKEN)
+        _CapturingOptions.instances.clear()
+
+    def test_the_child_environment_has_the_proxy_the_tmp_and_the_emptied_selectors_over_the_operators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import anyio
+        from claude_agent_sdk import ClaudeAgentOptions
+        from claude_agent_sdk._internal.transport import subprocess_cli
+
+        operator = {
+            "DOCKER_HOST": "tcp://operator.invalid:2375",
+            "DOCKER_CONTEXT": "operator-context",
+            "BUILDX_BUILDER": "operator-builder",
+            "TMPDIR": "/operator/tmp",
+            "CLAUDE_CODE_TMPDIR": "/operator/claude-tmp",
+        }
+        for name, value in operator.items():
+            if name != "TMPDIR":
+                monkeypatch.setenv(name, value)
+        monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+        captured: list[Any] = []
+
+        async def mock_query(**kwargs: Any) -> Any:
+            captured.append(kwargs["options"])
+            yield types.SimpleNamespace(result="")
+
+        sdk: Any = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = ClaudeAgentOptions
+        sdk.query = mock_query
+        _StartHarness.start(tmp_path, sdk)
+        monkeypatch.setenv("TMPDIR", operator["TMPDIR"])
+
+        spawned: list[dict[str, Any]] = []
+
+        async def open_process(cmd: list[str], **kwargs: Any) -> Any:
+            process = MagicMock(stdout=None, stdin=None, stderr=None)
+            spawned.append({"cmd": cmd, "process": process, **kwargs})
+            return process
+
+        monkeypatch.setattr(anyio, "open_process", open_process)
+
+        async def connect(options: Any) -> dict[str, Any]:
+            transport = subprocess_cli.SubprocessCLITransport(
+                prompt="p", options=dataclasses.replace(options, cli_path="/fake/claude")
+            )
+            await transport.connect()
+            subprocess_cli._ACTIVE_CHILDREN.discard(spawned[-1]["process"])
+            return spawned[-1]
+
+        socket = push_broker.docker_socket_path(isolated_state_home(), push_broker.WORKSPACE_ROOT)
+        run_tmp = captured[0].env["TMPDIR"]
+        child = asyncio.run(connect(captured[0]))["env"]
+        assert child["DOCKER_HOST"] == f"unix://{socket}"
+        assert (child["DOCKER_CONTEXT"], child["BUILDX_BUILDER"]) == ("", "")
+        assert child["TMPDIR"] == child["CLAUDE_CODE_TMPDIR"] == run_tmp
+        assert run_tmp not in operator.values()
+
+        without_names = {k: v for k, v in captured[0].env.items() if k not in operator}
+        control = asyncio.run(connect(dataclasses.replace(captured[0], env=without_names)))["env"]
+        assert {name: control[name] for name in operator} == operator
+
+
+class TestDockerProxyAndSocketProofNeutralisers:
+    """Pin the suite-wide ``_neutralise_docker_proxy`` and ``_neutralise_socket_proof`` fixtures of conftest.
+
+    They patch ``cli._start_docker_proxy`` and ``cli._prove_sockets_hidden`` with ``raising=False`` so the TDD RED gate
+    can run a test against the pre-change source. A tolerant patch on a renamed or removed seam would silently stop
+    neutralising it, and every in-process ``cmd_start`` test would then look for a Docker daemon on the machine and
+    start the sandbox runtime. These tests fail in that case: each makes the real work raise and drives ``cmd_start``
+    through the patched names. They run under the fixtures (no override by name).
+    """
+
+    def test_start_reaches_neither_the_proxy_the_probe_the_detection_nor_the_proof(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _CapturingOptions.instances.clear()
+        monkeypatch.delenv("DOCKER_HOST", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_TMPDIR", raising=False)
+
+        async def mock_query(**kwargs: Any) -> Any:
+            yield types.SimpleNamespace(result="")
+
+        with (
+            patch("devbench.docker_proxy.DockerProxy", side_effect=AssertionError("a real proxy started")),
+            patch("devbench.docker_probe.ping_daemon", side_effect=AssertionError("a daemon was looked for")),
+            patch("devbench.docker_probe.run_startup_probe", side_effect=AssertionError("the probe ran")),
+            patch("devbench.sandbox_canary.locate_runtime", side_effect=AssertionError("the runtime was located")),
+            patch("devbench.sandbox_canary.prove_hidden", side_effect=AssertionError("the canary ran")),
+            patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
+            patch.object(cli.platform, "system", return_value="Linux"),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
+        ):
+            rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
+
+        env = _CapturingOptions.instances[0].kwargs["env"]
+        assert rc == 0
+        assert "DOCKER_HOST" not in env
+        assert "CLAUDE_CODE_TMPDIR" not in env
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint mirroring (E1-F2-S1-T1): the best-effort wrapper, a refused mirror, the seam
+# ---------------------------------------------------------------------------
+
+MIRROR_REPO = "example-org/git-repo"
+DEADLINE_TEXT = "checkpoint mirror did not finish within 20 s; the broker may still complete the push"
+MIRROR_FAILURES = [
+    pytest.param(
+        RuntimeError("git push failed (exit 1): To x\n ! [rejected] b -> b (fetch first)"),
+        "To x ! [rejected] b -> b (fetch first)",
+        id="rejected-non-fast-forward",
+    ),
+    pytest.param(RuntimeError(DEADLINE_TEXT), DEADLINE_TEXT, id="deadline"),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(ValueError("not a valid ref component"), "not a valid ref component", id="value-error"),
+    pytest.param(OSError("No space left on device"), "No space left on device", id="os-error"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("mirror_checkpoints", "the request is not valid"),
+        "[BROKER_REFUSED] mirror_checkpoints: the request is not valid",
+        id="broker-refused",
+    ),
+]
+
+
+def _mirror_with(
+    tmp_path: Path, failure: Exception | None, ids: Sequence[str] = ("B", "A", "A")
+) -> tuple[bool, MagicMock]:
+    """Run the wrapper with the toggle on and a primitive that raises *failure* (or returns); return both results."""
+    with patch("devbench.config.PUSH_CHECKPOINTS", True), patch("devbench.cli.GitOpsService") as ops_class:
+        ops_class.return_value.mirror_checkpoints.side_effect = failure
+        mirrored = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ids)
+    return mirrored, ops_class
+
+
+@pytest.mark.unit
+class TestMirrorCheckpointsBestEffort:
+    """AC-14, AC-16, AC-21 and AC-22: the wrapper mirrors when the toggle is on, and nothing it meets leaves it."""
+
+    def test_with_the_toggle_off_nothing_is_built_called_logged_or_sent(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        with patch("devbench.config.PUSH_CHECKPOINTS", False), patch("devbench.cli.GitOpsService") as ops_class:
+            mirrored = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A", "B"])
+
+        assert mirrored is False
+        assert ops_class.mock_calls == []
+        assert [r for r in caplog.records if r.name == "devbench.cli" and r.levelno > logging.DEBUG] == []
+        notify_durability.assert_not_called()
+
+    def test_a_success_returns_true_after_one_primitive_call_with_sorted_unique_ids(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, ops_class = _mirror_with(tmp_path, None, ids=("B", "A", "A"))
+
+        assert mirrored is True
+        ops_class.return_value.mirror_checkpoints.assert_called_once_with(MIRROR_REPO, tmp_path, ["A", "B"])
+        assert _infos_of_the_cli(caplog) == ["[CHECKPOINT_MIRRORED] ['A', 'B'] -> origin"]
+        assert _warnings_of_the_cli(caplog) == []
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), MIRROR_FAILURES)
+    def test_a_failure_returns_false_warns_and_notifies_once_with_the_same_reason(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, _ = _mirror_with(tmp_path, failure)
+
+        assert mirrored is False
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_MIRROR_FAILED] ['A', 'B']: {reason}"]
+        assert _infos_of_the_cli(caplog) == []
+        notify_durability.assert_called_once_with("A, B", "checkpoint-mirror-failed", reason)
+
+    def test_an_exception_that_is_not_a_mirror_failure_is_not_swallowed(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        """A defect (here a ``KeyError``) must stay visible: the wrapper absorbs the listed failures and no more."""
+        with pytest.raises(KeyError, match="defect"):
+            _mirror_with(tmp_path, KeyError("defect"))
+
+        notify_durability.assert_not_called()
+
+    def test_a_dead_broker_is_a_warning_and_never_leaves_the_wrapper(
+        self, tmp_path: Path, notify_durability: MagicMock
+    ) -> None:
+        """The inverted reading of the broker rule: an unreachable broker does not stop a claim, a stop or a block."""
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        mirrored, _ = _mirror_with(tmp_path, failure)
+
+        assert mirrored is False
+        notify_durability.assert_called_once()
+
+    def test_the_socket_path_of_an_unavailable_broker_reaches_neither_the_log_nor_the_notification(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        failure = push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused")
+
+        _mirror_with(tmp_path, failure)
+
+        assert "/run/user" not in caplog.text
+        assert "/run/user" not in str(notify_durability.call_args)
+
+    @pytest.mark.parametrize(
+        ("failure", "reason"),
+        [
+            pytest.param(secret_scan.SecretScanUnavailable("no scanner"), "no scanner", id="scanner-unavailable"),
+            pytest.param(
+                secret_scan.SecretScanError("untrusted result"),
+                "secret scan failed: untrusted result",
+                id="scanner-error",
+            ),
+            pytest.param(
+                secret_scan.SecretScanUnavailable("no scanner\n  on the path"),
+                "no scanner on the path",
+                id="scanner-text-on-two-lines",
+            ),
+            pytest.param(
+                secret_scan.SecretScanUnavailable("no scanner " + "x" * 600),
+                ("no scanner " + "x" * 600)[: cli.RAW_RESPONSE_PREVIEW_CHARS],
+                id="scanner-text-cut-at-the-preview-limit",
+            ),
+        ],
+    )
+    def test_a_scanner_problem_is_a_refusal_that_writes_no_file_and_no_comment(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        wu = _seed_wu_file(tmp_path, "A", files=("src/a.py",))
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: tmp_path / f"{unit_id}.md")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored, _ = _mirror_with(tmp_path, failure, ids=("A", "B"))
+
+        refused = f"secret scanner unavailable: {reason}"
+        assert mirrored is False
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: {refused}"]
+        notify_durability.assert_called_once_with("A, B", "checkpoint-mirror-refused", refused)
+        assert not (tmp_path / ".devbench").exists()
+        assert _comment_messages(wu) == []
+
+
+FINDINGS_PENDING_TAG = "[SECRET_SCAN_PENDING]"
+
+
+def _finding(rule: str, file: str | None, line: int, commit: str | None = None) -> Any:
+    from devbench.secret_scan import Finding
+
+    return Finding(rule, file, line, commit, "push-range")
+
+
+@pytest.fixture
+def refused_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Units A, B and C declare ``src/a.py``, ``src/b.py`` and ``src/c.py``; the workspace is *tmp_path*."""
+    for unit_id in ("A", "B", "C"):
+        _seed_wu_file(tmp_path, unit_id, files=(f"src/{unit_id.lower()}.py",))
+    manifests = {unit_id: [f"src/{unit_id.lower()}.py"] for unit_id in ("A", "B", "C")}
+    monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: manifests)
+    monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: tmp_path / f"{unit_id}.md")
+    return tmp_path
+
+
+def _refuse(workspace: Path, findings: list[Any], ids: Sequence[str] = ("A", "B")) -> bool:
+    """Run the wrapper against a primitive whose scan found *findings*; return what the wrapper returned."""
+    exc = secret_scan.SecretFindings(findings, "push-range")
+    with patch("devbench.config.PUSH_CHECKPOINTS", True), patch("devbench.cli.GitOpsService") as ops_class:
+        ops_class.return_value.mirror_checkpoints.side_effect = exc
+        return cli._mirror_checkpoints_best_effort(MIRROR_REPO, workspace, ids)
+
+
+def _findings_document(workspace: Path, name: str) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads((workspace / ".devbench" / "secret-findings" / name).read_text("utf-8"))
+    return document
+
+
+LINE_BREAKS = [
+    pytest.param("\n", id="lf"),
+    pytest.param("\r", id="cr"),
+    pytest.param("\r\n", id="crlf"),
+    pytest.param("\x0b", id="vertical-tab"),
+    pytest.param("\x0c", id="form-feed"),
+    pytest.param("\x1c", id="file-separator"),
+    pytest.param("\x1d", id="group-separator"),
+    pytest.param("\x1e", id="record-separator"),
+    pytest.param("\x85", id="next-line"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
+
+
+@pytest.mark.unit
+class TestARefusedCheckpointMirror:
+    """FR-12: findings reach the units that own the files, as a file and a pending comment; nothing is pushed."""
+
+    def test_findings_are_attributed_by_path_and_the_shared_ones_go_to_every_covered_unit(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        a_finding = _finding("rule-a", "src/a.py", 1)
+        b_finding = _finding("rule-b", "src/b.py", 2)
+        unowned = _finding("rule-x", "docs/x.md", 3)
+        message_only = _finding("rule-m", None, 4, "abc1234")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored = _refuse(refused_workspace, [a_finding, b_finding, unowned, message_only])
+
+        assert mirrored is False
+        for unit_id, own in (("A", a_finding), ("B", b_finding)):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert list(document) == [
+                "unit_id",
+                "attempt",
+                "max_attempts",
+                "source",
+                "history_rewrite_required",
+                "findings",
+            ]
+            assert document["unit_id"] == unit_id
+            assert document["attempt"] == 1
+            assert document["max_attempts"] == cli.SCAN_FIX_MAX_ATTEMPTS
+            assert document["source"] == "checkpoint"
+            assert document["history_rewrite_required"] is False
+            assert document["findings"] == [
+                {"rule_id": f.rule_id, "file": f.file, "line": f.line, "commit": f.commit}
+                for f in (own, unowned, message_only)
+            ]
+            assert _comment_messages(refused_workspace / f"{unit_id}.md") == [
+                f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/{unit_id}-checkpoint-1.json: "
+                + secret_scan.format_findings([own, unowned, message_only])
+            ]
+        assert _comment_messages(refused_workspace / "C.md") == []
+        assert _warnings_of_the_cli(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 4 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-1.json"
+        ]
+        notify_durability.assert_called_once_with(
+            "A, B",
+            "checkpoint-mirror-refused",
+            "secret scan found 4 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-1.json",
+        )
+
+    def test_a_single_owner_gets_its_own_and_the_shared_findings_and_the_other_unit_nothing(
+        self, refused_workspace: Path
+    ) -> None:
+        own = _finding("rule-a", "src/a.py", 1)
+        unowned = _finding("rule-x", "docs/x.md", 3)
+
+        assert _refuse(refused_workspace, [own, unowned], ids=("A",)) is False
+
+        assert [f["rule_id"] for f in _findings_document(refused_workspace, "A-checkpoint-1.json")["findings"]] == [
+            "rule-a",
+            "rule-x",
+        ]
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "B-checkpoint-1.json").exists()
+        assert _comment_messages(refused_workspace / "B.md") == []
+
+    def test_a_covered_unit_that_owns_no_finding_still_receives_the_unattributed_one(
+        self, refused_workspace: Path
+    ) -> None:
+        unowned = _finding("rule-x", "docs/x.md", 3)
+
+        assert _refuse(refused_workspace, [unowned]) is False
+
+        for unit_id in ("A", "B"):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert document["findings"] == [{"rule_id": "rule-x", "file": "docs/x.md", "line": 3, "commit": None}]
+            assert len(_comment_messages(refused_workspace / f"{unit_id}.md")) == 1
+
+    def test_a_finding_in_a_file_of_a_unit_the_snapshot_does_not_cover_goes_to_that_unit(
+        self, refused_workspace: Path
+    ) -> None:
+        """The owner of the file is told, whether or not its own ref was part of this mirror."""
+        theirs = _finding("rule-c", "src/c.py", 5)
+
+        assert _refuse(refused_workspace, [theirs], ids=("A",)) is False
+
+        assert _findings_document(refused_workspace, "C-checkpoint-1.json")["unit_id"] == "C"
+        assert len(_comment_messages(refused_workspace / "C.md")) == 1
+        assert _comment_messages(refused_workspace / "A.md") == []
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").exists()
+
+    @pytest.mark.parametrize("separator", LINE_BREAKS)
+    def test_a_line_break_in_a_file_name_cannot_forge_a_second_comment(
+        self, refused_workspace: Path, separator: str
+    ) -> None:
+        forged = "[2000-01-01 00:00 UTC] [agent/executor] [COMMIT_DEFERRED] forged"
+
+        _refuse(refused_workspace, [_finding("rule-x", f"src/x{separator}{forged}{separator}.py", 3)])
+
+        for unit_id in ("A", "B"):
+            wu = refused_workspace / f"{unit_id}.md"
+            (line,) = _raw_comment_lines(wu)
+            assert line.split("] ", 2)[2] == (
+                f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/{unit_id}-checkpoint-1.json: "
+                f"rule-x src/x {forged} .py:3"
+            )
+            assert not any(row.startswith("[2000-01-01") for row in wu.read_text(encoding="utf-8").splitlines())
+
+    def test_runs_of_whitespace_in_a_file_name_become_one_space_in_the_comment_and_stay_in_the_file(
+        self, refused_workspace: Path
+    ) -> None:
+        name = "src/two  words\tand a tab.py"
+
+        _refuse(refused_workspace, [_finding("rule-x", name, 3)], ids=("A",))
+
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        assert comment == (
+            f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/A-checkpoint-1.json: "
+            "rule-x src/two words and a tab.py:3"
+        )
+        assert _findings_document(refused_workspace, "A-checkpoint-1.json")["findings"][0]["file"] == name
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            pytest.param("../../escape-T1", id="leading-dots"),
+            pytest.param("E1/../../escape-T1", id="dots-after-a-valid-segment"),
+            pytest.param("A\n", id="trailing-line-break"),
+        ],
+    )
+    def test_an_owner_id_outside_the_unit_id_pattern_gets_no_file_and_the_covered_unit_still_does(
+        self, refused_workspace: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_id: str
+    ) -> None:
+        monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: {"A": ["src/a.py"], bad_id: ["src/e.py"]})
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: refused_workspace / "A.md")
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        findings = [_finding("rule-a", "src/a.py", 1), _finding("rule-e", "src/e.py", 2)]
+        assert _refuse(refused_workspace, findings, ids=("A",)) is False
+
+        document = _findings_document(refused_workspace, "A-checkpoint-1.json")
+        assert [f["rule_id"] for f in document["findings"]] == ["rule-a"]
+        written = sorted(
+            path.relative_to(refused_workspace).as_posix() for path in refused_workspace.rglob("*-checkpoint-*.json")
+        )
+        assert written == [".devbench/secret-findings/A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        assert _warnings_of_the_cli(caplog) == [
+            f"not telling {bad_id!r} about its checkpoint findings: it is not a valid unit id",
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 2 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json",
+        ]
+
+    def test_a_unit_without_a_work_unit_file_is_logged_and_passed_over(
+        self, refused_workspace: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def resolve(unit_id: str) -> Path | None:
+            return None if unit_id == "B" else refused_workspace / f"{unit_id}.md"
+
+        monkeypatch.setattr(cli, "_resolve_unit_file_by_id", resolve)
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        assert _refuse(refused_workspace, [_finding("rule-x", "docs/x.md", 3)]) is False
+
+        assert _warnings_of_the_cli(caplog) == [
+            "no work-unit file for B to tell about its checkpoint findings",
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json",
+        ]
+        assert not (refused_workspace / ".devbench" / "secret-findings" / "B-checkpoint-1.json").exists()
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+
+    def test_a_unit_the_snapshot_does_not_cover_gets_its_own_finding_and_not_the_unattributed_ones(
+        self, refused_workspace: Path
+    ) -> None:
+        unowned = _finding("rule-x", "docs/x.md", 3)
+        theirs = _finding("rule-c", "src/c.py", 5)
+
+        assert _refuse(refused_workspace, [unowned, theirs], ids=("A",)) is False
+
+        for unit_id, expected in (("A", ["rule-x"]), ("C", ["rule-c"])):
+            document = _findings_document(refused_workspace, f"{unit_id}-checkpoint-1.json")
+            assert [f["rule_id"] for f in document["findings"]] == expected
+
+    @pytest.mark.parametrize(
+        ("earlier", "expected"),
+        [
+            pytest.param((), 1, id="none-before"),
+            pytest.param((FINDINGS_PENDING_TAG, FINDINGS_PENDING_TAG), 3, id="two-pending-before"),
+            pytest.param(("[SECRET_SCAN_FAIL] attempt=1/3",), 1, id="a-fix-attempt-is-not-counted"),
+            pytest.param(("[SECRET_SCAN_FAIL] attempt=1/3", FINDINGS_PENDING_TAG), 2, id="only-the-pending-ones-count"),
+        ],
+    )
+    def test_the_index_is_one_more_than_the_pending_comments_the_unit_holds(
+        self, refused_workspace: Path, earlier: tuple[str, ...], expected: int
+    ) -> None:
+        _add_audit_comments(refused_workspace / "A.md", *earlier)
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        document = _findings_document(refused_workspace, f"A-checkpoint-{expected}.json")
+        assert document["attempt"] == expected
+        assert _comment_messages(refused_workspace / "A.md")[-1].startswith(
+            f"{FINDINGS_PENDING_TAG} findings=.devbench/secret-findings/A-checkpoint-{expected}.json: "
+        )
+
+    def test_a_large_scan_keeps_every_finding_in_the_file_and_the_bounded_text_in_the_comment(
+        self, refused_workspace: Path
+    ) -> None:
+        many = [_finding(f"rule-{i:02d}", "src/a.py", i + 1) for i in range(25)]
+
+        _refuse(refused_workspace, many, ids=("A",))
+
+        assert len(_findings_document(refused_workspace, "A-checkpoint-1.json")["findings"]) == 25
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        assert comment.endswith(secret_scan.format_findings(many))
+        assert comment.endswith("and 5 more")
+
+    def test_the_pending_comment_holds_none_of_the_words_the_stop_hook_reads(self, refused_workspace: Path) -> None:
+        """The stop hook classifies a unit's last comment by these words; the fixed text must not hold them."""
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        (comment,) = _comment_messages(refused_workspace / "A.md")
+        for word in ("executor", "REVIEW_FAIL", "COMMIT_DEFERRED", "PR_MERGED", "DONE"):
+            assert word not in comment
+        (raw,) = _raw_comment_lines(refused_workspace / "A.md")
+        assert "] [agent/orchestrator] [SECRET_SCAN_PENDING] findings=" in raw
+        assert "[agent/executor]" not in raw
+
+    def test_no_secret_value_reaches_the_comment_the_file_the_log_or_the_notification(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        _refuse(refused_workspace, [_finding("github-pat", "src/a.py", 1)], ids=("A",))
+
+        _assert_no_secret_leak(
+            refused_workspace, refused_workspace / "A.md", caplog, str(notify_durability.call_args), ""
+        )
+
+    def test_the_findings_directory_blocked_by_a_file_warns_and_still_refuses_notifies_and_returns_false(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        (refused_workspace / ".devbench").mkdir()
+        (refused_workspace / ".devbench" / "secret-findings").write_text("in the way\n", encoding="utf-8")
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        warnings = _warnings_of_the_cli(caplog)
+        assert mirrored is False
+        assert "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s)" in warnings
+        assert any("checkpoint findings file" in w for w in warnings)
+        notify_durability.assert_called_once_with("A", "checkpoint-mirror-refused", "secret scan found 1 finding(s)")
+        assert _comment_messages(refused_workspace / "A.md") == []
+
+    def test_a_comment_that_cannot_be_written_warns_and_still_refuses_notifies_and_returns_false(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        with patch("devbench.cli.BacklogManager") as manager:
+            manager.return_value._append_agent_comment.side_effect = OSError("read-only file system")
+            mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        warnings = _warnings_of_the_cli(caplog)
+        assert mirrored is False
+        assert (
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json"
+        ) in warnings
+        assert any("checkpoint pending comment" in w and "read-only file system" in w for w in warnings)
+        notify_durability.assert_called_once()
+        assert (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").is_file()
+
+    def test_the_default_writer_still_names_its_file_after_the_attempt(self, tmp_path: Path) -> None:
+        """The stem argument added for checkpoints defaults to today's ``<unit>-<attempt>.json``."""
+        assert cli._secret_findings_relative_path("UNIT", 2) == ".devbench/secret-findings/UNIT-2.json"
+        with patch("devbench.cli.WORKSPACE_ROOT", tmp_path):
+            written = cli._write_secret_findings_file(
+                "UNIT", 2, _fix_loop_findings("staged"), history_rewrite_required=False
+            )
+
+        assert written == tmp_path / ".devbench" / "secret-findings" / "UNIT-2.json"
+        assert json.loads(written.read_text(encoding="utf-8"))["source"] == "staged"
+
+    def test_the_stem_argument_gives_the_checkpoint_name(self, tmp_path: Path) -> None:
+        assert (
+            cli._secret_findings_relative_path("A", 3, stem="checkpoint")
+            == ".devbench/secret-findings/A-checkpoint-3.json"
+        )
+
+
+@pytest.mark.unit
+class TestTheCheckpointMirrorSeam:
+    """The autouse fixture of ``tests/conftest.py`` keeps the real mirror out; a test that wants it asks by name."""
+
+    def test_the_wrapper_reads_the_toggle_at_call_time(self, tmp_path: Path) -> None:
+        with patch("devbench.cli.GitOpsService") as ops_class:
+            with patch("devbench.config.PUSH_CHECKPOINTS", False):
+                first = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A"])
+            with patch("devbench.config.PUSH_CHECKPOINTS", True):
+                second = cli._mirror_checkpoints_best_effort(MIRROR_REPO, tmp_path, ["A"])
+
+        assert (first, second) == (False, True)
+        ops_class.return_value.mirror_checkpoints.assert_called_once_with(MIRROR_REPO, tmp_path, ["A"])
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint mirroring (E1-F2-S1-T1): the stop, claim and block call sites
+# ---------------------------------------------------------------------------
+
+STOP_UNIT = "E1-F1-S1-T1"
+CLAIMING_UNIT = "E0-F1-S1-T2"
+BLOCKING_UNIT = "E9-F1-S1-T1"
+FAILED_MIRROR_TAG = "[CHECKPOINT_MIRROR_FAILED]"
+REFUSED_MIRROR_TAG = "[CHECKPOINT_MIRROR_REFUSED]"
+
+
+def _stop_unit(tmp_path: Path, repo: str = MIRROR_REPO) -> WorkUnit:
+    """An in-progress unit with a real unit file, a real index row and the repository of the given name."""
+    wu_file = _seed_wu_file(tmp_path, STOP_UNIT, files=("src/foo.py",))
+    _make_backlog_index_for_tdd(tmp_path, STOP_UNIT, wu_file)
+    return WorkUnit(
+        id=STOP_UNIT,
+        title="Test Task",
+        status=WorkUnitStatus.IN_PROGRESS,
+        unit_type=WorkUnitType.TASK,
+        file_path=wu_file,
+        repo=repo,
+    )
+
+
+def _git_checkout(tmp_path: Path) -> Path:
+    """A real checkout holding one baseline commit of ``src/own.py`` and ``src/sibling.py``: a copy of a template."""
+    template = suite_support.TEMPLATES.get("cli-claim-quarantine", TestCmdClaimQuarantinesForeignWork._build_git_repo)
+    return suite_support.copy_repository_template(template, tmp_path / "checkout")
+
+
+def _recorded_stop(
+    tmp_path: Path, *, sha: str | None, mirrored: bool = True, checkout: bool = True, repo: str = MIRROR_REPO
+) -> list[tuple[Any, ...]]:
+    """Stop an in-progress unit with every step replaced by a double that records its call; return the call order."""
+    from devbench.backlog.manager import BacklogManager
+
+    order: list[tuple[Any, ...]] = []
+    wu = _stop_unit(tmp_path, repo)
+    (tmp_path / ".git").mkdir()
+
+    def checkpoint(unit: WorkUnit) -> str | None:
+        order.append(("checkpoint", unit.id))
+        return sha
+
+    def force_status(self: object, wu_path: Path, index: Path, unit_id: str, status: str, **kw: object) -> None:
+        order.append(("status", status))
+
+    def append(self: object, path: Path, agent: str, message: str) -> None:
+        order.append(("comment", agent, message))
+
+    def mirror(canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+        order.append(("mirror", canonical_repo, repo_path, list(ids)))
+        return mirrored
+
+    with (
+        patch.object(BacklogManager, "force_status", force_status),
+        patch.object(BacklogManager, "_append_agent_comment", append),
+        patch("devbench.cli._checkpoint_in_flight_work", side_effect=checkpoint),
+        patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=mirror),
+        patch("devbench.cli.BACKLOG_INDEX", tmp_path / "BACKLOG.md"),
+        patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path} if checkout else {}, clear=True),
+    ):
+        cli._requeue_in_flight_wu(wu, session_name="myrun")
+    return order
+
+
+@pytest.mark.unit
+class TestTheStopPathMirrorsLast:
+    """AC-20: the checkpoint, the status, the comment, and only then the mirror, which runs once and only for a ref."""
+
+    def test_the_order_is_checkpoint_status_comment_mirror(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123")
+
+        assert order == [
+            ("checkpoint", STOP_UNIT),
+            ("status", "in-queue"),
+            ("comment", "orchestrator", f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun checkpoint=abc123"),
+            ("mirror", MIRROR_REPO, tmp_path, [STOP_UNIT]),
+        ]
+
+    def test_without_a_snapshot_the_unit_is_still_released_and_nothing_is_mirrored(self, tmp_path: Path) -> None:
+        """A clean tree and a failed snapshot both give no sha: the comment loses its detail and no mirror is tried."""
+        order = _recorded_stop(tmp_path, sha=None)
+
+        assert order == [
+            ("checkpoint", STOP_UNIT),
+            ("status", "in-queue"),
+            ("comment", "orchestrator", f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun"),
+        ]
+
+    def test_a_checkout_that_cannot_be_found_mirrors_nothing_and_never_raises(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123", checkout=False)
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment"]
+
+    def test_a_mirror_that_reports_failure_changes_nothing(self, tmp_path: Path) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123", mirrored=False)
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment", "mirror"]
+
+    def test_a_unit_that_names_its_repository_short_is_mirrored_under_the_canonical_name(self, tmp_path: Path) -> None:
+        with patch.dict("devbench.config.REPO_SHORT_TO_FULL", {"git-repo": MIRROR_REPO}):
+            order = _recorded_stop(tmp_path, sha="abc123", repo="git-repo")
+
+        assert order[-1] == ("mirror", MIRROR_REPO, tmp_path, [STOP_UNIT])
+
+    def test_a_repository_that_cannot_be_resolved_keeps_the_skipped_log_and_never_raises(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+
+        order = _recorded_stop(tmp_path, sha="abc123", repo="no-such-org/none")
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment"]
+        (warning,) = _warnings_of_the_cli(caplog)
+        assert warning.startswith(f"[CHECKPOINT_SKIPPED] could not snapshot {STOP_UNIT}: Repository 'no-such-org/none'")
+
+
+class _FailingBroker:
+    """Stand-in for ``push_broker.client()``: every mirror call raises *failure*."""
+
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Sequence[str], snapshot_sha: str) -> None:
+        raise self.failure
+
+
+WIDE_NET = [
+    pytest.param(
+        RuntimeError("git push failed (exit 1): rejected"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "rejected",
+        id="runtime-error",
+    ),
+    pytest.param(
+        ValueError("not a valid ref component"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "not a valid ref component",
+        id="value-error",
+    ),
+    pytest.param(
+        OSError("No space left on device"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "No space left on device",
+        id="os-error",
+    ),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("mirror_checkpoints", "the request is not valid"),
+        FAILED_MIRROR_TAG,
+        "checkpoint-mirror-failed",
+        "[BROKER_REFUSED] mirror_checkpoints: the request is not valid",
+        id="broker-refused",
+    ),
+    pytest.param(
+        secret_scan.SecretScanUnavailable("no scanner"),
+        REFUSED_MIRROR_TAG,
+        "checkpoint-mirror-refused",
+        "secret scanner unavailable: no scanner",
+        id="scanner-unavailable",
+    ),
+    pytest.param(
+        secret_scan.SecretScanError("untrusted result"),
+        REFUSED_MIRROR_TAG,
+        "checkpoint-mirror-refused",
+        "secret scanner unavailable: secret scan failed: untrusted result",
+        id="scanner-error",
+    ),
+]
+
+
+def _status_of(unit_file: Path) -> str:
+    match = re.search(r"^## Status: (.+)$", unit_file.read_text(encoding="utf-8"), re.MULTILINE)
+    assert match is not None
+    return match.group(1).strip()
+
+
+def _stop_for_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, *, session: str = "myrun"
+) -> tuple[WorkUnit, Path]:
+    """Stop an in-progress unit whose checkout holds uncommitted work, with the real wrapper, primitive and git.
+
+    The broker client is a fake whose mirror call raises *failure*; the toggle is on for the duration of the test.
+    """
+    repo = make_bare_origin(tmp_path).clone
+    (repo / "base.txt").write_text("in flight\n", encoding="utf-8")
+    wu = _stop_unit(tmp_path)
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+    monkeypatch.setattr(cli, "BACKLOG_INDEX", tmp_path / "BACKLOG.md")
+    monkeypatch.setattr(cli, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "_resolve_unit_file_by_id", lambda unit_id: wu.file_path)
+    monkeypatch.setattr(cli, "_non_terminal_manifests", lambda _repo: {STOP_UNIT: ["src/foo.py"]})
+    monkeypatch.setattr(push_broker, "client", lambda: _FailingBroker(failure))
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    cli._requeue_in_flight_wu(wu, session_name=session)
+    return wu, repo
+
+
+@pytest.mark.unit
+class TestTheStopPathSurvivesEveryMirrorFailure:
+    """The real stop function, wrapper and primitive, with a broker that fails in each way the wrapper must absorb."""
+
+    @pytest.mark.parametrize(("failure", "tag", "event", "reason"), WIDE_NET)
+    def test_the_unit_is_released_the_comment_is_written_and_a_warning_names_the_ids(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        tag: str,
+        event: str,
+        reason: str,
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        wu, repo = _stop_for_real(tmp_path, monkeypatch, failure)
+
+        sha = find_checkpoint(repo, STOP_UNIT)
+        assert sha is not None
+        assert _status_of(wu.file_path) == "in-queue"
+        assert _comment_messages(wu.file_path) == [f"{cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX}myrun checkpoint={sha}"]
+        (warning,) = _warnings_of_the_cli(caplog)
+        assert warning == f"{tag} ['{STOP_UNIT}']: {reason}"
+        notify_durability.assert_called_once_with(STOP_UNIT, event, reason)
+
+    def test_a_secret_finding_also_writes_the_findings_file_and_the_pending_comment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        finding = _finding("rule-a", "src/foo.py", 7)
+
+        wu, repo = _stop_for_real(tmp_path, monkeypatch, secret_scan.SecretFindings([finding], "push-range"))
+
+        relative = f".devbench/secret-findings/{STOP_UNIT}-checkpoint-1.json"
+        assert (tmp_path / relative).is_file()
+        assert _status_of(wu.file_path) == "in-queue"
+        interrupted, pending = _comment_messages(wu.file_path)
+        assert interrupted.startswith(cli._INTERRUPTED_ON_STOP_AUDIT_PREFIX)
+        assert pending == f"{FINDINGS_PENDING_TAG} findings={relative}: {secret_scan.format_findings([finding])}"
+        assert _warnings_of_the_cli(caplog) == [
+            f"{REFUSED_MIRROR_TAG} ['{STOP_UNIT}']: secret scan found 1 finding(s); see {relative}"
+        ]
+        assert (repo / "base.txt").read_text(encoding="utf-8") == "in flight\n"
+
+
+@pytest.mark.unit
+class TestTheSharedCheckoutHelper:
+    """``_checkout_for_checkpoint`` resolves a unit's repository to its configured checkout, or to nothing."""
+
+    def test_a_configured_checkout_with_a_git_directory_is_returned_with_its_canonical_repo(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".git").mkdir()
+
+        with patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) == (MIRROR_REPO, tmp_path)
+
+    def test_an_unconfigured_repository_gives_nothing(self) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) is None
+
+    def test_a_path_without_a_git_directory_gives_nothing(self, tmp_path: Path) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: tmp_path}, clear=True):
+            assert cli._checkout_for_checkpoint(MIRROR_REPO) is None
+
+    def test_a_repository_that_is_not_recognised_raises_for_the_callers_to_log(self) -> None:
+        with pytest.raises(ValueError, match="is not recognised"):
+            cli._checkout_for_checkpoint("no-such-org/none")
+
+    @pytest.mark.parametrize("failure", [OSError("disk"), ValueError("bad repo"), RuntimeError("git")])
+    def test_the_snapshot_step_keeps_the_skipped_log_for_each_failure(
+        self, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        unit = TestCheckpointInFlightWork._unit()
+
+        with patch("devbench.cli._checkout_for_checkpoint", side_effect=failure):
+            assert cli._checkpoint_in_flight_work(unit) is None
+
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] could not snapshot {unit.id}: {failure}"]
+
+    @pytest.mark.parametrize("failure", [OSError("disk"), ValueError("bad repo"), RuntimeError("git")])
+    def test_the_mirror_step_keeps_the_skipped_log_for_each_failure_and_calls_no_wrapper(
+        self, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        unit = TestCheckpointInFlightWork._unit()
+
+        with (
+            patch("devbench.cli._checkout_for_checkpoint", side_effect=failure),
+            patch("devbench.cli._mirror_checkpoints_best_effort") as wrapper,
+        ):
+            cli._mirror_in_flight_checkpoint(unit)
+
+        wrapper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] could not snapshot {unit.id}: {failure}"]
+
+
+class _OrderRecorder:
+    """The calls of a claim or a block, in order, for the doubles of the snapshot, the mirror and the quarantine."""
+
+    def __init__(self) -> None:
+        self.order: list[tuple[Any, ...]] = []
+
+    def snapshot(self, repo_path: Path, ids: list[str]) -> str:
+        self.order.append(("snapshot", repo_path, list(ids)))
+        return "abc123"
+
+    def mirror(self, canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+        self.order.append(("mirror", canonical_repo, repo_path, list(ids)))
+        return False
+
+    def quarantine(self, repo_path: Path, paths: list[str], manifests: dict[str, list[str]], unit_id: str) -> list[Any]:
+        self.order.append(("quarantine", repo_path, unit_id))
+        return []
+
+
+@pytest.mark.unit
+class TestTheClaimMirrorsBeforeItQuarantines:
+    """AC-21: one snapshot covers the owners of the foreign paths, is mirrored, and only then are the paths stashed."""
+
+    @staticmethod
+    def _claim_with_doubles(tmp_path: Path, recorder: _OrderRecorder, manifests: dict[str, list[str]]) -> str | None:
+        wu_file = _seed_wu_file(tmp_path, CLAIMING_UNIT, files=("src/own.py",))
+        unit = WorkUnit(
+            id=CLAIMING_UNIT,
+            title="Second Task",
+            status=WorkUnitStatus.IN_QUEUE,
+            unit_type=WorkUnitType.TASK,
+            file_path=wu_file,
+            repo=MIRROR_REPO,
+        )
+        checkout = tmp_path / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        with (
+            patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: checkout}, clear=True),
+            patch("devbench.cli._non_terminal_manifests", return_value=manifests),
+            patch("devbench.git_quarantine.restore_quarantine", return_value=None),
+            patch(
+                "devbench.backlog.manifest.list_changed_files",
+                side_effect=[["src/a.py", "src/b.py", "src/orphan.py"], []],
+            ),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=recorder.snapshot),
+            patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=recorder.mirror),
+            patch("devbench.git_quarantine.quarantine_paths", side_effect=recorder.quarantine),
+        ):
+            return cli._prepare_worktree_for_claim(unit, wu_file, CLAIMING_UNIT)
+
+    def test_the_mirror_is_called_once_for_the_sorted_owners_before_the_quarantine(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"B": ["src/b.py"], "A": ["src/a.py"]})
+
+        checkout = tmp_path / "checkout"
+        assert result is None
+        assert recorder.order == [
+            ("snapshot", checkout, ["A", "B"]),
+            ("mirror", MIRROR_REPO, checkout, ["A", "B"]),
+            ("quarantine", checkout, CLAIMING_UNIT),
+        ]
+
+    def test_residue_nobody_owns_is_neither_snapshotted_nor_mirrored_but_is_still_quarantined(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        result = self._claim_with_doubles(tmp_path, recorder, {})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+    def test_the_info_line_names_the_snapshot_and_the_owners(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        self._claim_with_doubles(tmp_path, _OrderRecorder(), {"B": ["src/b.py"], "A": ["src/a.py"]})
+
+        assert "[WORK_CHECKPOINTED] pre-quarantine snapshot abc123 covers ['A', 'B']" in _infos_of_the_cli(caplog)
+
+    @pytest.mark.parametrize("failure", [RuntimeError("git exploded"), ValueError("bad id")])
+    def test_a_snapshot_failure_is_logged_and_calls_no_mirror_and_the_quarantine_goes_on(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: Exception
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(side_effect=failure)  # type: ignore[method-assign]
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"A": ["src/a.py"]})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+        assert _warnings_of_the_cli(caplog) == [f"[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: {failure}"]
+
+    def test_a_clean_snapshot_result_calls_no_mirror(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+        result = self._claim_with_doubles(tmp_path, recorder, {"A": ["src/a.py"]})
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+
+class _SpyBroker(ScriptedBroker):
+    """A scripted broker that also records which paths were still dirty in *checkout* when it was called."""
+
+    def __init__(self, checkout: Path) -> None:
+        super().__init__()
+        self.checkout = checkout
+        self.dirty_when_called: list[str] = []
+
+    def mirror_checkpoints(self, repo: str, unit_ids: Sequence[str], snapshot_sha: str) -> None:
+        status = subprocess.run(
+            ["git", "-C", str(self.checkout), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout
+        self.dirty_when_called = sorted(line[3:] for line in status.splitlines())
+        super().mirror_checkpoints(repo, unit_ids, snapshot_sha)
+
+
+@pytest.mark.unit
+class TestARealClaimMirrorsTwoOwnersFromOneSnapshot:
+    """The claim, the snapshot, the real primitive and real git, with a spy in place of the broker."""
+
+    def test_both_refs_point_at_one_commit_that_holds_both_files_and_the_mirror_saw_the_dirty_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("work of A\n", encoding="utf-8")
+        (repo / "src/other.py").write_text("work of B\n", encoding="utf-8")
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+        wu_file = _seed_wu_file(tmp_path, CLAIMING_UNIT, files=("src/own.py",))
+        unit = WorkUnit(
+            id=CLAIMING_UNIT,
+            title="Second Task",
+            status=WorkUnitStatus.IN_QUEUE,
+            unit_type=WorkUnitType.TASK,
+            file_path=wu_file,
+            repo=MIRROR_REPO,
+        )
+        manifests = {"A": ["src/sibling.py"], "B": ["src/other.py"]}
+
+        with patch("devbench.cli._non_terminal_manifests", return_value=manifests):
+            result = cli._prepare_worktree_for_claim(unit, wu_file, CLAIMING_UNIT)
+
+        sha = find_checkpoint(repo, "A")
+        assert result is None
+        assert sha is not None
+        assert find_checkpoint(repo, "B") == sha
+        assert spy.calls == [("mirror_checkpoints", MIRROR_REPO, ["A", "B"], sha)]
+        assert spy.dirty_when_called == ["src/other.py", "src/sibling.py"]
+        tree = subprocess.run(
+            ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", sha],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout.split()
+        assert {"src/other.py", "src/sibling.py"} <= set(tree)
+        stashes = subprocess.run(
+            ["git", "-C", str(repo), "stash", "list", "--format=%gs"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        ).stdout.splitlines()
+        assert len(stashes) == 2
+        assert (repo / "src/other.py").exists() is False
+
+
+def _block_unit_file(tmp_path: Path, checkout: Path, *, with_repo_line: bool = True) -> Path:
+    """A unit file whose ``Repo:`` and ``Local path:`` lines name the repository and the checkout."""
+    repo_line = f"- **Repo:** `{MIRROR_REPO}`\n" if with_repo_line else ""
+    unit_file = tmp_path / f"{BLOCKING_UNIT}.md"
+    unit_file.write_text(
+        f"# {BLOCKING_UNIT}: Blocked Task\n\n## Status: blocked\n\n{repo_line}- **Local path:** `{checkout}`\n",
+        encoding="utf-8",
+    )
+    return unit_file
+
+
+@pytest.mark.unit
+class TestBlockingMirrorsBeforeItQuarantines:
+    """AC-21 at block time: the snapshot and the mirror come first, and only for a repository that resolves."""
+
+    @staticmethod
+    def _block_with_doubles(tmp_path: Path, recorder: _OrderRecorder, *, with_repo_line: bool = True) -> int:
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        unit_file = _block_unit_file(tmp_path, checkout, with_repo_line=with_repo_line)
+        with (
+            patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/a.py"]}),
+            patch("devbench.backlog.manifest.list_changed_files", return_value=["src/a.py"]),
+            patch("devbench.git_quarantine.checkpoint_work_for", side_effect=recorder.snapshot),
+            patch("devbench.cli._mirror_checkpoints_best_effort", side_effect=recorder.mirror),
+            patch("devbench.git_quarantine.quarantine_paths", side_effect=recorder.quarantine),
+        ):
+            return cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+    def test_the_snapshot_then_the_mirror_then_the_quarantine(self, tmp_path: Path) -> None:
+        recorder = _OrderRecorder()
+
+        rc = self._block_with_doubles(tmp_path, recorder)
+
+        checkout = tmp_path / "checkout"
+        assert rc == 0
+        assert recorder.order == [
+            ("snapshot", checkout, [BLOCKING_UNIT]),
+            ("mirror", MIRROR_REPO, checkout, [BLOCKING_UNIT]),
+            ("quarantine", checkout, BLOCKING_UNIT),
+        ]
+
+    def test_without_a_repo_line_nothing_is_snapshotted_or_mirrored_and_the_quarantine_runs(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        rc = self._block_with_doubles(tmp_path, recorder, with_repo_line=False)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+
+    def test_a_snapshot_failure_never_stops_the_quarantine(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        recorder = _OrderRecorder()
+        recorder.snapshot = MagicMock(side_effect=RuntimeError("git exploded"))  # type: ignore[method-assign]
+
+        rc = self._block_with_doubles(tmp_path, recorder)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["quarantine"]
+        assert "[CHECKPOINT_SKIPPED] pre-quarantine snapshot failed: git exploded" in _warnings_of_the_cli(caplog)
+
+    def test_the_checkpoint_exists_although_the_tree_is_clean_afterwards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from devbench.git_quarantine import find_checkpoint
+
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("finished but uncommitted\n", encoding="utf-8")
+        unit_file = _block_unit_file(tmp_path, repo)
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, repo)
+
+        with patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/sibling.py"]}):
+            rc = cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+        sha = find_checkpoint(repo, BLOCKING_UNIT)
+        assert rc == 0
+        assert sha is not None
+        assert spy.calls == [("mirror_checkpoints", MIRROR_REPO, [BLOCKING_UNIT], sha)]
+        assert spy.dirty_when_called == ["src/sibling.py"]
+        assert (repo / "src/sibling.py").read_text(encoding="utf-8") == "baseline\n"
+
+    def test_a_local_path_that_is_not_the_configured_checkout_logs_a_failed_mirror_and_still_quarantines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="devbench.cli")
+        repo = _git_checkout(tmp_path)
+        (repo / "src/sibling.py").write_text("finished but uncommitted\n", encoding="utf-8")
+        unit_file = _block_unit_file(tmp_path, repo)
+        spy = _SpyBroker(repo)
+        monkeypatch.setattr(push_broker, "client", lambda: spy)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, tmp_path / "elsewhere")
+
+        with patch("devbench.cli._non_terminal_manifests", return_value={BLOCKING_UNIT: ["src/sibling.py"]}):
+            rc = cli._clean_target_repo_on_block(unit_file, BLOCKING_UNIT)
+
+        assert rc == 0
+        assert spy.calls == []
+        assert (repo / "src/sibling.py").read_text(encoding="utf-8") == "baseline\n"
+        (warning,) = [w for w in _warnings_of_the_cli(caplog) if w.startswith(FAILED_MIRROR_TAG)]
+        assert warning.startswith(f"{FAILED_MIRROR_TAG} ['{BLOCKING_UNIT}']: ")
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): the gated helper and its outcomes
+# ---------------------------------------------------------------------------
+
+RELEASE_UNIT = "E1-F1-S1-T9"
+RELEASE_DEADLINE_TEXT = "checkpoint delete did not finish within 20 s; the broker may still complete the push"
+
+
+def _task_to_release(
+    unit_id: str = RELEASE_UNIT, *, unit_type: WorkUnitType = WorkUnitType.TASK, repo: str = MIRROR_REPO
+) -> WorkUnit:
+    """A finished unit of the given type, whose repository is *repo*."""
+    return WorkUnit(
+        id=unit_id,
+        title="Finished",
+        status=WorkUnitStatus.DONE,
+        unit_type=unit_type,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo=repo,
+    )
+
+
+def _release(unit: Any) -> object:
+    """Run the helper and return what it returned."""
+    release: Callable[[Any], object] = cli._release_remote_checkpoint
+    return release(unit)
+
+
+def _release_warning(reason: str, unit_id: str = RELEASE_UNIT) -> str:
+    """The whole text of the warning of a failed delete, with the manual command it ends with."""
+    return (
+        f"[CHECKPOINT_REMOTE_DELETE_FAILED] {unit_id}: {reason}. "
+        f"Remove it with: git push origin --delete refs/devbench/checkpoint/{unit_id}"
+    )
+
+
+def _records_at_info_or_above(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+    """Every log record of INFO and above, whichever logger wrote it, as ``(logger, level, message)``."""
+    return [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.levelno >= logging.INFO]
+
+
+class _ReleaseRecorder:
+    """The doubles of one release and what each was asked, in call order."""
+
+    def __init__(self, checkout: Path, real_checkout: Callable[[str], tuple[str, Path] | None]) -> None:
+        self.checkout = checkout
+        self.real_checkout = real_checkout
+        self.real_find: Callable[[Path, str], str | None] | None = None
+        self.calls: list[tuple[Any, ...]] = []
+        self.found: str | None = "abc123"
+        self.checkout_failure: Exception | None = None
+        self.find_failure: Exception | None = None
+        self.delete_failure: Exception | None = None
+        self.ops_class = MagicMock()
+        self.ops_class.return_value.delete_remote_checkpoint.side_effect = self.delete
+
+    def lookup_checkout(self, repo: str) -> tuple[str, Path] | None:
+        self.calls.append(("checkout", repo))
+        if self.checkout_failure is not None:
+            raise self.checkout_failure
+        return self.real_checkout(repo)
+
+    def find(self, repo_path: Path, unit_id: str) -> str | None:
+        self.calls.append(("find", repo_path, unit_id))
+        if self.find_failure is not None:
+            raise self.find_failure
+        return self.found
+
+    def delete(self, repo: str, repo_path: Path, unit_id: str) -> None:
+        self.calls.append(("delete", repo, repo_path, unit_id))
+        if self.delete_failure is not None:
+            raise self.delete_failure
+
+
+@pytest.fixture
+def release_doubles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ReleaseRecorder:
+    """The toggle on, a configured checkout with a ``.git`` entry, and recorders for the lookups and the primitive."""
+    from devbench import git_quarantine
+
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    recorder = _ReleaseRecorder(checkout, cli._checkout_for_checkpoint)
+    recorder.real_find = git_quarantine.find_checkpoint
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+    monkeypatch.setattr(cli, "_checkout_for_checkpoint", recorder.lookup_checkout)
+    monkeypatch.setattr(git_quarantine, "find_checkpoint", recorder.find)
+    monkeypatch.setattr(cli, "GitOpsService", recorder.ops_class)
+    return recorder
+
+
+INVALID_RELEASE_IDS = [
+    pytest.param("bad id", id="space"),
+    pytest.param("x:refs/heads/main", id="refspec"),
+    pytest.param("../../escape-T1", id="leading-dots"),
+    pytest.param("E1/../../escape-T1", id="dots-after-a-valid-segment"),
+    pytest.param("A\n", id="trailing-line-break"),
+]
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseGates:
+    """The four gates of ``_release_remote_checkpoint``, in order; a closed gate is one DEBUG record and no more."""
+
+    @staticmethod
+    def _closed_gate(
+        recorder: _ReleaseRecorder, unit: Any, caplog: pytest.LogCaptureFixture, calls: list[tuple[Any, ...]]
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        assert _release(unit) is None
+
+        assert recorder.calls == calls
+        recorder.ops_class.assert_not_called()
+        records = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert [r.levelno for r in records] == [logging.DEBUG]
+        assert unit.id in records[0].getMessage()
+        assert _records_at_info_or_above(caplog) == []
+
+    def test_with_the_toggle_off_nothing_else_is_consulted(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [])
+
+    def test_the_toggle_is_asked_before_the_type_of_the_unit(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", False)
+
+        self._closed_gate(release_doubles, _task_to_release(unit_type=WorkUnitType.STORY), caplog, [])
+
+        (record,) = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert "git_ops.push_checkpoints is off" in record.getMessage()
+
+    @pytest.mark.parametrize("unit_type", [WorkUnitType.STORY, WorkUnitType.FEATURE, WorkUnitType.EPIC])
+    def test_a_unit_that_is_not_a_task_consults_nothing_after_the_type(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, unit_type: WorkUnitType
+    ) -> None:
+        self._closed_gate(release_doubles, _task_to_release(unit_type=unit_type), caplog, [])
+
+    def test_a_unit_that_only_claims_to_be_a_task_does_not_reach_the_checkout_lookup(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        unit = MagicMock()
+        unit.id = RELEASE_UNIT
+        unit.is_task.return_value = True
+
+        self._closed_gate(release_doubles, unit, caplog, [])
+
+    def test_an_unknown_repository_is_silent_and_finds_no_ref(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        unit = _task_to_release(repo="no-such-org/none")
+
+        self._closed_gate(release_doubles, unit, caplog, [("checkout", "no-such-org/none")])
+
+    def test_a_repository_with_no_configured_path_is_silent_and_finds_no_ref(
+        self, release_doubles: _ReleaseRecorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.delitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [("checkout", MIRROR_REPO)])
+
+    def test_a_checkout_without_a_git_entry_is_silent_and_finds_no_ref(
+        self,
+        release_doubles: _ReleaseRecorder,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, plain)
+
+        self._closed_gate(release_doubles, _task_to_release(), caplog, [("checkout", MIRROR_REPO)])
+
+    def test_a_unit_with_no_local_checkpoint_ref_is_silent_and_calls_no_primitive(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        release_doubles.found = None
+
+        self._closed_gate(
+            release_doubles,
+            _task_to_release(),
+            caplog,
+            [("checkout", MIRROR_REPO), ("find", release_doubles.checkout, RELEASE_UNIT)],
+        )
+
+    @pytest.mark.parametrize("unit_id", INVALID_RELEASE_IDS)
+    def test_an_invalid_id_is_silent_at_the_real_lookup_and_starts_no_subprocess(
+        self,
+        release_doubles: _ReleaseRecorder,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        unit_id: str,
+    ) -> None:
+        from devbench import git_quarantine
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("no subprocess may start")
+
+        monkeypatch.setattr(git_quarantine, "find_checkpoint", release_doubles.real_find)
+        monkeypatch.setattr(subprocess, "run", refuse)
+
+        self._closed_gate(release_doubles, _task_to_release(unit_id), caplog, [("checkout", MIRROR_REPO)])
+
+
+RELEASE_FAILURES = [
+    pytest.param(
+        RuntimeError("git push --quiet x --delete y failed (exit 1): To x\n ! [remote rejected] y"),
+        "To x ! [remote rejected] y",
+        id="git-rejection-on-two-lines",
+    ),
+    pytest.param(RuntimeError(RELEASE_DEADLINE_TEXT), RELEASE_DEADLINE_TEXT, id="deadline"),
+    pytest.param(
+        RuntimeError("git push --quiet x --delete y failed (exit 127): the command line : timed out after 600s"),
+        "git timed out after 600s",
+        id="git-timeout",
+    ),
+    pytest.param(RuntimeError("no GitHub token is configured"), "no GitHub token is configured", id="missing-token"),
+    pytest.param(ValueError("not a valid ref component"), "not a valid ref component", id="value-error"),
+    pytest.param(OSError("No space left on device"), "No space left on device", id="os-error"),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        "[BROKER_UNAVAILABLE] connection refused",
+        id="broker-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("delete_checkpoint", "the request is not valid"),
+        "[BROKER_REFUSED] delete_checkpoint: the request is not valid",
+        id="broker-refused",
+    ),
+    pytest.param(
+        subprocess.TimeoutExpired(["git", "rev-parse"], 60),
+        "Command '['git', 'rev-parse']' timed out after 60 seconds",
+        id="a-command-that-timed-out",
+    ),
+    pytest.param(RuntimeError("git push failed (exit 1): " + "x" * 600), "x" * 500, id="reason-cut-at-500"),
+    pytest.param(RuntimeError("git push failed (exit 1): rejected."), "rejected", id="reason-ends-in-a-full-stop"),
+    pytest.param(
+        OSError("error: unable to delete 'x': remote ref does not exist"),
+        "error: unable to delete 'x': remote ref does not exist",
+        id="the-absent-text-in-an-os-error-is-a-failure",
+    ),
+]
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseOutcomes:
+    """What ``_release_remote_checkpoint`` logs and returns when every gate is open: one record, never an exception."""
+
+    @staticmethod
+    def _run(recorder: _ReleaseRecorder, caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        assert _release(_task_to_release()) is None
+
+        return _records_at_info_or_above(caplog)
+
+    def test_a_delete_that_succeeds_is_one_primitive_call_and_one_info_line(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        records = self._run(release_doubles, caplog)
+
+        checkout = release_doubles.checkout
+        assert release_doubles.calls == [
+            ("checkout", MIRROR_REPO),
+            ("find", checkout, RELEASE_UNIT),
+            ("delete", MIRROR_REPO, checkout, RELEASE_UNIT),
+        ]
+        release_doubles.ops_class.assert_called_once_with()
+        assert records == [("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")]
+        notify_durability.assert_not_called()
+
+    def test_a_ref_that_git_reports_as_absent_counts_as_deleted_with_the_suffix(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        release_doubles.delete_failure = RuntimeError(
+            f"git push --quiet x --delete refs/devbench/checkpoint/{RELEASE_UNIT} failed (exit 1): "
+            f"error: unable to delete '{RELEASE_UNIT}': remote ref does not exist"
+        )
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT} (already absent)")
+        ]
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "reason"), RELEASE_FAILURES)
+    def test_a_failure_is_one_warning_with_the_reason_and_the_manual_command_and_raises_nothing(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        release_doubles.delete_failure = failure
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning(reason))]
+        assert "\n" not in records[0][2]
+        notify_durability.assert_not_called()
+
+    def test_the_token_file_path_is_shown_as_redacted(
+        self, release_doubles: _ReleaseRecorder, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from devbench.config import GH_TOKEN_FILE
+
+        release_doubles.delete_failure = RuntimeError(f"git push failed (exit 1): cannot read {GH_TOKEN_FILE} here")
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning("cannot read [redacted] here"))]
+
+    @pytest.mark.parametrize(
+        ("where", "failure", "reason"),
+        [
+            pytest.param("checkout", OSError("Input/output error"), "Input/output error", id="checkout-os-error"),
+            pytest.param("find", OSError("Input/output error"), "Input/output error", id="lookup-os-error"),
+            pytest.param(
+                "find",
+                subprocess.TimeoutExpired(["git", "rev-parse"], 60),
+                "Command '['git', 'rev-parse']' timed out after 60 seconds",
+                id="lookup-timeout",
+            ),
+        ],
+    )
+    def test_a_lookup_that_cannot_answer_is_a_warning_and_calls_no_primitive(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        where: str,
+        failure: Exception,
+        reason: str,
+    ) -> None:
+        setattr(release_doubles, f"{where}_failure", failure)
+
+        records = self._run(release_doubles, caplog)
+
+        assert records == [("devbench.cli", logging.WARNING, _release_warning(reason))]
+        looked_up = ["checkout"] if where == "checkout" else ["checkout", "find"]
+        assert [call[0] for call in release_doubles.calls] == looked_up
+        release_doubles.ops_class.assert_not_called()
+        notify_durability.assert_not_called()
+
+    @pytest.mark.parametrize("unit_id", INVALID_RELEASE_IDS)
+    def test_a_lookup_that_cannot_answer_for_an_invalid_id_is_one_debug_record_and_never_a_warning(
+        self,
+        release_doubles: _ReleaseRecorder,
+        caplog: pytest.LogCaptureFixture,
+        notify_durability: MagicMock,
+        unit_id: str,
+    ) -> None:
+        release_doubles.checkout_failure = OSError("Input/output error")
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        assert _release(_task_to_release(unit_id)) is None
+
+        assert _records_at_info_or_above(caplog) == []
+        (record,) = [r for r in caplog.records if r.name == "devbench.cli"]
+        assert record.levelno == logging.DEBUG
+        assert record.getMessage() == f"no remote checkpoint delete for {unit_id}: its id is not a valid checkpoint id"
+        assert release_doubles.calls == [("checkout", MIRROR_REPO)]
+        release_doubles.ops_class.assert_not_called()
+        notify_durability.assert_not_called()
+
+    def test_a_defect_is_not_swallowed(self, release_doubles: _ReleaseRecorder, notify_durability: MagicMock) -> None:
+        release_doubles.delete_failure = KeyError("defect")
+
+        with pytest.raises(KeyError, match="defect"):
+            _release(_task_to_release())
+
+        notify_durability.assert_not_called()
+
+
+def _hosted_delete_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    origin: Any,
+    *,
+    token: str,
+    remote_url: Callable[[str], str] | None = None,
+) -> push_broker.Broker:
+    """Route ``push_broker.client()`` to an in-process broker that pushes to *origin*'s bare repository."""
+    broker = push_broker.Broker(
+        repos={MIRROR_REPO: origin.clone},
+        token=token,
+        state_home=tmp_path / "state",
+        workspace_root=tmp_path / "workspace",
+        remote_url=remote_url or (lambda _repo: str(origin.bare)),
+    )
+    monkeypatch.setattr(push_broker, "client", lambda: broker)
+    return broker
+
+
+def _point_both_bindings_at(monkeypatch: pytest.MonkeyPatch, checkout: Path) -> None:
+    """Make the CLI and the git operations module both read *checkout* as the checkout of the mirror repository.
+
+    Each module binds ``REPO_LOCAL_PATHS`` at import, and four test files reload ``devbench.config``, so after one
+    of them the two dictionaries differ.
+    """
+    from devbench.github import git_ops as git_ops_module
+
+    monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+    monkeypatch.setitem(git_ops_module.REPO_LOCAL_PATHS, MIRROR_REPO, checkout)
+
+
+def _snapshot_to_local_refs(origin: Any, *unit_ids: str) -> str:
+    """Snapshot the clone's work to one local checkpoint ref per unit; return the snapshot sha."""
+    from devbench.git_quarantine import checkpoint_work_for
+
+    ensure_identity(origin.clone)
+    (origin.clone / "base.txt").write_text("in flight\n", encoding="utf-8")
+    sha = checkpoint_work_for(origin.clone, list(unit_ids))
+    assert sha is not None
+    return sha
+
+
+def _seed_remote_checkpoints(origin: Any, *unit_ids: str) -> str:
+    """Write the local ref of each unit and put every ref on the bare origin; return the snapshot sha."""
+    sha = _snapshot_to_local_refs(origin, *unit_ids)
+    for unit_id in unit_ids:
+        ref = f"refs/devbench/checkpoint/{unit_id}"
+        subprocess.run(
+            ["git", "-C", str(origin.clone), "push", "--quiet", str(origin.bare), f"{ref}:{ref}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    return sha
+
+
+def _local_ref_of(origin: Any, unit_id: str) -> str:
+    """The commit the clone's local checkpoint ref of *unit_id* resolves to."""
+    return subprocess.run(
+        ["git", "-C", str(origin.clone), "rev-parse", "--verify", f"refs/devbench/checkpoint/{unit_id}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    ).stdout.strip()
+
+
+@pytest.mark.unit
+class TestTheRemoteReleaseThroughARealBroker:
+    """The real helper, the real primitive and an in-process broker over a real bare origin."""
+
+    def test_a_delete_removes_only_that_ref_and_keeps_the_local_ref_and_a_second_delete_logs_the_plain_line(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        other = "E1-F1-S1-T8"
+        sha = _seed_remote_checkpoints(origin, RELEASE_UNIT, other)
+        _hosted_delete_broker(monkeypatch, tmp_path, origin, token=fake_token(3))
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+
+        assert _release(_task_to_release()) is None
+
+        first = f"refs/devbench/checkpoint/{RELEASE_UNIT}"
+        assert remote_refs(origin.bare) == {ref: value for ref, value in before.items() if ref != first}
+        assert _local_ref_of(origin, RELEASE_UNIT) == sha
+        assert _records_at_info_or_above(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")
+        ]
+
+        caplog.clear()
+        assert _release(_task_to_release()) is None
+
+        assert remote_refs(origin.bare) == {ref: value for ref, value in before.items() if ref != first}
+        assert _records_at_info_or_above(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {RELEASE_UNIT}")
+        ]
+
+    def test_the_token_reaches_neither_the_log_nor_stdout_nor_stderr_when_the_delete_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        token = fake_token(5)
+        origin = make_bare_origin(tmp_path)
+        _snapshot_to_local_refs(origin, RELEASE_UNIT)
+        _hosted_delete_broker(
+            monkeypatch,
+            tmp_path,
+            origin,
+            token=token,
+            remote_url=lambda _repo: str(tmp_path / token / "no-repository.git"),
+        )
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+
+        assert _release(_task_to_release()) is None
+
+        ((name, level, message),) = _records_at_info_or_above(caplog)
+        assert (name, level) == ("devbench.cli", logging.WARNING)
+        assert message.startswith(f"[CHECKPOINT_REMOTE_DELETE_FAILED] {RELEASE_UNIT}: ")
+        assert message.endswith(f"Remove it with: git push origin --delete refs/devbench/checkpoint/{RELEASE_UNIT}")
+        assert cli.BROKER_REDACTION_MARKER in message
+        captured = capsys.readouterr()
+        for channel in (caplog.text, captured.out, captured.err, message):
+            assert token not in channel
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): the six commands that call the helper
+# ---------------------------------------------------------------------------
+
+RELEASED_FIRST = "E1-F1-S1-T1"
+RELEASED_SECOND = "E1-F1-S1-T2"
+RELEASED_STORY = "E1-F1-S1"
+RELEASED_FEATURE = "E1-F1"
+RELEASED_EPIC = "E1"
+RELEASED_STATUSES = ["in-queue", "in-progress", "in-review", "blocked", "proposed", "hold", "draft", "done", "declined"]
+TERMINAL_RELEASED_STATUSES = ["done", "declined"]
+MERGED_PR = {"number": 42, "state": "MERGED", "mergedAt": "2026-05-07T00:00:00Z", "url": "u"}
+
+
+class _LockProbe:
+    """Tries to take the backlog lock through its own open file description and records whether it was held."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self.readings: list[str] = []
+
+    def read(self) -> str:
+        import fcntl
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                reading = "held"
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                reading = "free"
+        finally:
+            os.close(descriptor)
+        self.readings.append(reading)
+        return reading
+
+
+class _ReleaseDouble:
+    """Stands in for ``_release_remote_checkpoint``: records each call and the unit it was given."""
+
+    def __init__(self, calls: list[tuple[Any, ...]]) -> None:
+        self.calls = calls
+        self.units: list[WorkUnit] = []
+        self.probe: _LockProbe | None = None
+
+    def __call__(self, unit: WorkUnit) -> None:
+        self.calls.append(("release", unit.id))
+        self.units.append(unit)
+        if self.probe is not None:
+            self.probe.read()
+
+
+@pytest.fixture
+def release_double(monkeypatch: pytest.MonkeyPatch) -> _ReleaseDouble:
+    """Replace the helper the six commands call with a recording double."""
+    double = _ReleaseDouble([])
+    monkeypatch.setattr(cli, "_release_remote_checkpoint", double)
+    return double
+
+
+def _record_the_manager(
+    monkeypatch: pytest.MonkeyPatch, calls: list[tuple[Any, ...]], *, call_through: Sequence[str]
+) -> None:
+    """Make each write and comment method of the backlog manager append its name to *calls*.
+
+    Only the outermost wrapped call is recorded, so the comment a write appends itself is not listed. A method named
+    in *call_through* runs, so the files are written; any other is recorded and does not run.
+    """
+    from devbench.backlog.manager import BacklogManager
+
+    depth: list[int] = []
+    for name in (
+        "mark_done",
+        "mark_declined",
+        "force_status",
+        "bulk_set_status",
+        "remove_unit",
+        "_append_agent_comment",
+    ):
+        original = getattr(BacklogManager, name)
+
+        def recorder(self: Any, *args: Any, _name: str = name, _original: Any = original, **kwargs: Any) -> Any:
+            if not depth:
+                calls.append((_name,))
+            depth.append(1)
+            try:
+                return _original(self, *args, **kwargs) if _name in call_through else None
+            finally:
+                depth.pop()
+
+        monkeypatch.setattr(BacklogManager, name, recorder)
+
+
+class _ReleaseWorkspace:
+    """A backlog on disk, with the paths the CLI reads pointed at it: an index and one unit file per unit."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, units: Sequence[tuple[str, str, str]]) -> None:
+        from devbench.constants import ALL_REQUIRED_JUDGE_NAMES
+
+        self.root = root
+        self.index = root / "BACKLOG.md"
+        self.backlog = root / "backlog"
+        self.backlog.mkdir(parents=True, exist_ok=True)
+        rows = "".join(
+            f"| {unit_id} | Test | {kind} | {status} | None | {MIRROR_REPO} | `backlog/{unit_id}.md` |\n"
+            for unit_id, status, kind in units
+        )
+        self.index.write_text(
+            "# Backlog\n\n## Full Work Unit Index\n\n"
+            "| ID | Title | Type | Status | Dependencies | Repo | File Path |\n"
+            "|----|-------|------|--------|--------------|------|-----------|\n" + rows,
+            encoding="utf-8",
+        )
+        judges = "".join(
+            f"[2026-01-01 00:00 UTC] [judge/{j}] [REVIEW_PASS] ok\n" for j in sorted(ALL_REQUIRED_JUDGE_NAMES)
+        )
+        for unit_id, status, _kind in units:
+            (self.backlog / f"{unit_id}.md").write_text(
+                f"# {unit_id}: Test\n\n## Status: {status}\n\n## Task Type: test-only\n\n"
+                f"- **Repo:** `{MIRROR_REPO}`\n\n## Description\n\nx\n\n## TDD Cycle Log\n\n## Comments\n\n{judges}",
+                encoding="utf-8",
+            )
+        monkeypatch.setattr(cli, "BACKLOG_ROOT", self.backlog)
+        monkeypatch.setattr(cli, "BACKLOG_INDEX", self.index)
+        monkeypatch.setattr(cli, "WORKSPACE_ROOT", root)
+        self.lock = root / ".devbench" / "BACKLOG.lock"
+
+    def unit_file(self, unit_id: str) -> Path:
+        return self.backlog / f"{unit_id}.md"
+
+    def status(self, unit_id: str) -> str:
+        return _status_of(self.unit_file(unit_id))
+
+    def comments(self, unit_id: str) -> list[str]:
+        return _comment_messages(self.unit_file(unit_id))
+
+
+TWO_TASKS = [(RELEASED_FIRST, "in-review", "Task"), (RELEASED_SECOND, "in-review", "Task")]
+
+
+def _merged_pull_request(monkeypatch: pytest.MonkeyPatch, unit: WorkUnit) -> None:
+    """Make ``check-merge`` find *unit* with a merged pull request, without a repository or a host."""
+    monkeypatch.setattr(cli, "_resolve_git_ops_context", lambda _unit_id: (unit, MIRROR_REPO, Path()))
+    monkeypatch.setattr(cli, "_check_merge_fetch_pr_state", lambda *_args: (0, [MERGED_PR]))
+
+
+@pytest.mark.unit
+class TestTheSixSitesRelease:
+    """Each of the six commands calls the helper once its write and comment are done, with the unit it parsed."""
+
+    def test_the_nine_statuses_of_the_tables_are_the_valid_statuses(self) -> None:
+        from devbench.constants import TERMINAL_STATUSES, VALID_STATUSES
+
+        assert sorted(RELEASED_STATUSES) == sorted(VALID_STATUSES)
+        assert sorted(TERMINAL_RELEASED_STATUSES) == sorted(TERMINAL_STATUSES)
+
+    def test_mark_done_releases_after_the_write_and_the_comment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_done", "_append_agent_comment"))
+
+        rc = cli.cmd_mark_done(RELEASED_SECOND)
+
+        assert rc == 0
+        assert release_double.calls == [("mark_done",), ("_append_agent_comment",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == "done"
+        assert ws.status(RELEASED_FIRST) == "in-review"
+
+    def test_check_merge_releases_after_the_write_and_the_comment_with_the_unit_it_holds(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        unit = _task_to_release(RELEASED_SECOND)
+        _merged_pull_request(monkeypatch, unit)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_done", "_append_agent_comment"))
+
+        rc = cli.cmd_check_merge(RELEASED_SECOND)
+
+        assert rc == 0
+        assert release_double.calls == [("mark_done",), ("_append_agent_comment",), ("release", RELEASED_SECOND)]
+        assert release_double.units == [unit]
+        assert release_double.units[0] is unit
+        assert json.loads(capsys.readouterr().out) == {
+            "unit_id": RELEASED_SECOND,
+            "status": "done",
+            "pr_number": 42,
+            "pr_url": "u",
+        }
+        assert ws.status(RELEASED_SECOND) == "done"
+
+    def test_decline_releases_after_the_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("mark_declined", "_append_agent_comment"))
+
+        rc = cli.cmd_decline(RELEASED_SECOND, "--reason", "scope determined unnecessary")
+
+        assert rc == 0
+        assert release_double.calls == [("mark_declined",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == "declined"
+
+    @pytest.mark.parametrize("status", ["done", "declined", "Done", "DECLINED"])
+    def test_set_status_of_one_unit_releases_after_the_write_in_any_case(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("force_status",))
+
+        rc = cli.cmd_set_status(RELEASED_SECOND, status)
+
+        assert rc == 0
+        assert release_double.calls == [("force_status",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [(RELEASED_SECOND, WorkUnitType.TASK)]
+        assert ws.status(RELEASED_SECOND) == status.lower()
+        assert ws.status(RELEASED_FIRST) == "in-review"
+
+    def test_a_bulk_set_status_releases_each_written_unit_after_the_one_batch_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("bulk_set_status",))
+
+        rc = cli.cmd_set_status("--include", "E1", "--yes", "done")
+
+        assert rc == 0
+        assert release_double.calls == [
+            ("bulk_set_status",),
+            ("release", RELEASED_FIRST),
+            ("release", RELEASED_SECOND),
+        ]
+        assert [(unit.id, unit.unit_type) for unit in release_double.units] == [
+            (RELEASED_FIRST, WorkUnitType.TASK),
+            (RELEASED_SECOND, WorkUnitType.TASK),
+        ]
+        assert (ws.status(RELEASED_FIRST), ws.status(RELEASED_SECOND)) == ("done", "done")
+
+    @pytest.mark.parametrize(
+        ("status", "parsed_status"),
+        [("in-progress", WorkUnitStatus.IN_PROGRESS), ("done", WorkUnitStatus.DONE)],
+    )
+    def test_remove_releases_after_the_removal_whatever_the_status_with_the_unit_it_parsed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        status: str,
+        parsed_status: WorkUnitStatus,
+    ) -> None:
+        ws = _ReleaseWorkspace(
+            tmp_path, monkeypatch, [(RELEASED_FIRST, "in-review", "Task"), (RELEASED_SECOND, status, "Task")]
+        )
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("remove_unit",))
+
+        rc = cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded")
+
+        assert rc == 0
+        assert release_double.calls == [("remove_unit",), ("release", RELEASED_SECOND)]
+        assert [(unit.id, unit.unit_type, unit.status) for unit in release_double.units] == [
+            (RELEASED_SECOND, WorkUnitType.TASK, parsed_status)
+        ]
+        assert not ws.unit_file(RELEASED_SECOND).exists()
+        assert ws.unit_file(RELEASED_FIRST).exists()
+
+    def test_check_merge_calls_the_helper_outside_the_handler_of_a_refused_done_gate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        _merged_pull_request(monkeypatch, _task_to_release(RELEASED_SECOND))
+
+        def defect(_unit: WorkUnit) -> None:
+            raise RuntimeError("a defect of the helper")
+
+        monkeypatch.setattr(cli, "_release_remote_checkpoint", defect)
+
+        with pytest.raises(RuntimeError, match="a defect of the helper"):
+            cli.cmd_check_merge(RELEASED_SECOND)
+
+        assert ws.status(RELEASED_SECOND) == "done"
+
+    def test_remove_calls_the_helper_outside_the_handler_of_a_refused_removal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def defect(_unit: WorkUnit) -> None:
+            raise ValueError("a defect of the helper")
+
+        monkeypatch.setattr(cli, "_release_remote_checkpoint", defect)
+
+        with pytest.raises(ValueError, match="a defect of the helper"):
+            cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded")
+
+        assert not ws.unit_file(RELEASED_SECOND).exists()
+
+
+def _mark_done_is_refused(_unit: WorkUnit | None = None, *_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("not all required judges passed")
+
+
+NOTHING_WRITTEN_BY_MARK_DONE = [
+    pytest.param({}, lambda: cli.cmd_mark_done("NO-SUCH-ID"), id="unknown-unit"),
+    pytest.param(
+        {"devbench.cli._resolve_unit_file": lambda _unit: None},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="unit-file-not-found",
+    ),
+    pytest.param(
+        {"devbench.cli._outstanding_rejection_categories": lambda _unit_id, _wu_file: [("code_review", "BAD")]},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="outstanding-rejection-categories",
+    ),
+    pytest.param(
+        {"devbench.backlog.manager.BacklogManager.mark_done": _mark_done_is_refused},
+        lambda: cli.cmd_mark_done(RELEASED_SECOND),
+        id="the-write-is-refused",
+    ),
+]
+
+
+def _check_merge_with(*records: dict[str, Any], **patches: Any) -> dict[str, Any]:
+    """The patches of a ``check-merge`` of the second unit whose pull request query answers *records*."""
+    return {
+        "devbench.cli._resolve_git_ops_context": lambda _unit_id: (
+            _task_to_release(RELEASED_SECOND),
+            MIRROR_REPO,
+            Path(),
+        ),
+        "devbench.cli._check_merge_fetch_pr_state": lambda *_args: (0, list(records)),
+        **patches,
+    }
+
+
+NOTHING_WRITTEN_BY_CHECK_MERGE = [
+    pytest.param(
+        _check_merge_with(MERGED_PR, **{"devbench.cli._resolve_unit_file": lambda _unit: None}),
+        0,
+        id="no-unit-file",
+    ),
+    pytest.param(
+        _check_merge_with(MERGED_PR, **{"devbench.backlog.manager.BacklogManager.mark_done": _mark_done_is_refused}),
+        1,
+        id="the-done-gate-refuses",
+    ),
+    pytest.param(
+        _check_merge_with(
+            {"number": 42, "state": "CLOSED", "mergedAt": None, "url": "u"},
+            **{"devbench.backlog.manager.BacklogManager.mark_blocked": lambda *_args, **_kwargs: None},
+        ),
+        0,
+        id="closed-without-merge",
+    ),
+    pytest.param(_check_merge_with({"number": 42, "state": "OPEN", "mergedAt": None, "url": "u"}), 0, id="still-open"),
+    pytest.param(_check_merge_with(), 0, id="no-pull-request-found"),
+]
+
+
+@pytest.mark.unit
+class TestNothingIsReleasedWhenNothingWasWritten:
+    """A command that stops before its write, or whose write is refused, calls the helper never."""
+
+    @pytest.mark.parametrize(("patches", "run"), NOTHING_WRITTEN_BY_MARK_DONE)
+    def test_mark_done(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        patches: dict[str, Any],
+        run: Callable[[], int],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert run() == 1
+        assert release_double.calls == []
+
+    @pytest.mark.parametrize(("patches", "expected"), NOTHING_WRITTEN_BY_CHECK_MERGE)
+    def test_check_merge(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        capsys: pytest.CaptureFixture[str],
+        patches: dict[str, Any],
+        expected: int,
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_check_merge(RELEASED_SECOND) == expected
+        assert release_double.calls == []
+        assert ws.status(RELEASED_SECOND) == "in-review"
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        ("argv", "patches"),
+        [
+            pytest.param((RELEASED_SECOND,), {}, id="no-reason"),
+            pytest.param((RELEASED_SECOND, "--reason", "bad" + chr(0x2014) + "reason"), {}, id="em-dash"),
+            pytest.param((RELEASED_SECOND, "--reason", "already-satisfied elsewhere"), {}, id="no-citation"),
+            pytest.param(("NO-SUCH-ID", "--reason", "n/a"), {}, id="unknown-unit"),
+            pytest.param(
+                (RELEASED_SECOND, "--reason", "n/a"),
+                {"devbench.cli._resolve_unit_file": lambda _unit: None},
+                id="no-file",
+            ),
+        ],
+    )
+    def test_decline(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        argv: tuple[str, ...],
+        patches: dict[str, Any],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_decline(*argv) == 1
+        assert release_double.calls == []
+
+    def test_a_refused_decline_write_propagates_and_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise ValueError("cannot be declined")
+
+        monkeypatch.setattr("devbench.backlog.manager.BacklogManager.mark_declined", refuse)
+
+        with pytest.raises(ValueError, match="cannot be declined"):
+            cli.cmd_decline(RELEASED_SECOND, "--reason", "n/a")
+
+        assert release_double.calls == []
+
+    @pytest.mark.parametrize(
+        ("argv", "patches"),
+        [
+            pytest.param((RELEASED_SECOND, "bogus"), {}, id="invalid-status"),
+            pytest.param(("NO-SUCH-ID", "done"), {}, id="unknown-unit"),
+            pytest.param((RELEASED_STORY, "draft"), {}, id="draft-on-a-story"),
+            pytest.param(
+                (RELEASED_SECOND, "done"), {"devbench.cli._resolve_unit_file": lambda _unit: None}, id="no-file"
+            ),
+        ],
+    )
+    def test_set_status_of_one_unit(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        argv: tuple[str, ...],
+        patches: dict[str, Any],
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, [*TWO_TASKS, (RELEASED_STORY, "in-queue", "Story")])
+        for target, value in patches.items():
+            monkeypatch.setattr(target, value)
+
+        assert cli.cmd_set_status(*argv) == 1
+        assert release_double.calls == []
+
+    def test_remove_without_a_reason_or_for_an_unknown_unit_or_a_missing_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_remove(RELEASED_SECOND) == 1
+        assert cli.cmd_remove("NO-SUCH-ID", "--reason", "n/a") == 1
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: None)
+        assert cli.cmd_remove(RELEASED_SECOND, "--reason", "n/a") == 1
+
+        assert release_double.calls == []
+
+    def test_remove_refused_by_the_manager_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise ValueError("no BACKLOG.md row matches")
+
+        monkeypatch.setattr("devbench.backlog.manager.BacklogManager.remove_unit", refuse)
+
+        assert cli.cmd_remove(RELEASED_SECOND, "--reason", "n/a") == 1
+        assert release_double.calls == []
+        assert ws.unit_file(RELEASED_SECOND).exists()
+
+    def test_a_bulk_set_status_that_matches_nothing_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "ZZ", "--yes", "done") == 1
+        assert release_double.calls == []
+
+    def test_a_bulk_set_status_whose_files_are_all_missing_still_writes_once_and_releases_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        monkeypatch.setattr(cli, "_resolve_unit_file", lambda _unit: None)
+        _record_the_manager(monkeypatch, release_double.calls, call_through=("bulk_set_status",))
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+        assert release_double.calls == [("bulk_set_status",)]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(FileNotFoundError("a unit file is gone"), id="file-not-found"),
+            pytest.param(ValueError("Invalid status"), id="invalid-status"),
+            pytest.param(TimeoutError("BACKLOG.lock"), id="lock-timeout"),
+        ],
+    )
+    def test_a_bulk_write_that_fails_midway_propagates_and_releases_no_unit_already_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, failure: Exception
+    ) -> None:
+        from devbench.backlog.manager import BacklogManager
+
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        def write_one_then_fail(
+            self: BacklogManager,
+            unit_ids: list[tuple[str, Path]],
+            new_status: str,
+            index: Path,
+            *_args: object,
+            **_kw: object,
+        ) -> int:
+            first_id, first_file = unit_ids[0]
+            self._set_status(first_file, index, first_id, new_status)
+            raise failure
+
+        monkeypatch.setattr(BacklogManager, "bulk_set_status", write_one_then_fail)
+
+        with pytest.raises(type(failure)) as raised:
+            cli.cmd_set_status("--include", "E1", "--yes", "done")
+
+        assert raised.value is failure
+        assert ws.status(RELEASED_FIRST) == "done"
+        assert release_double.calls == []
+
+
+@pytest.mark.unit
+class TestOnlyTheTerminalStatusesRelease:
+    """Of the nine statuses, ``done`` and ``declined`` release the unit and no other does, one unit or many."""
+
+    @pytest.mark.parametrize("status", RELEASED_STATUSES)
+    def test_set_status_of_one_unit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        cleaned: list[str] = []
+
+        def clean_target_repo(_wu_file: Path, unit_id: str) -> int:
+            cleaned.append(unit_id)
+            return 0
+
+        monkeypatch.setattr(cli, "_clean_target_repo_on_block", clean_target_repo)
+
+        assert cli.cmd_set_status(RELEASED_SECOND, status) == 0
+
+        released = status in TERMINAL_RELEASED_STATUSES
+        assert release_double.calls == ([("release", RELEASED_SECOND)] if released else [])
+        assert cleaned == ([RELEASED_SECOND] if status == "blocked" else [])
+
+    @pytest.mark.parametrize("status", RELEASED_STATUSES)
+    def test_a_bulk_set_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", status) == 0
+
+        released = status in TERMINAL_RELEASED_STATUSES
+        assert release_double.calls == ([("release", RELEASED_FIRST), ("release", RELEASED_SECOND)] if released else [])
+
+    @pytest.mark.parametrize("status", ["Done", "DECLINED"])
+    def test_a_bulk_set_status_in_any_case(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble, status: str
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", status) == 0
+
+        assert release_double.calls == [("release", RELEASED_FIRST), ("release", RELEASED_SECOND)]
+        assert (ws.status(RELEASED_FIRST), ws.status(RELEASED_SECOND)) == (status.lower(), status.lower())
+
+    def test_a_bulk_set_status_releases_the_written_units_and_not_the_one_whose_file_is_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        third = "E1-F1-S1-T3"
+        _ReleaseWorkspace(tmp_path, monkeypatch, [*TWO_TASKS, (third, "in-review", "Task")])
+        real_resolve = cli._resolve_unit_file
+        monkeypatch.setattr(
+            cli, "_resolve_unit_file", lambda unit: None if unit.id == RELEASED_SECOND else real_resolve(unit)
+        )
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "declined") == 0
+
+        assert release_double.calls == [("release", RELEASED_FIRST), ("release", third)]
+
+    def test_a_bulk_done_over_units_of_every_type_asks_the_helper_about_each(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        units = [
+            (RELEASED_FIRST, "in-review", "Task"),
+            (RELEASED_STORY, "in-queue", "Story"),
+            (RELEASED_FEATURE, "in-queue", "Feature"),
+            (RELEASED_EPIC, "in-queue", "Epic"),
+        ]
+        _ReleaseWorkspace(tmp_path, monkeypatch, units)
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+
+        assert sorted(release_double.calls) == sorted(
+            ("release", unit_id) for unit_id in (RELEASED_FIRST, RELEASED_STORY, RELEASED_FEATURE, RELEASED_EPIC)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): nothing else changes, the lock is free, no other path deletes
+# ---------------------------------------------------------------------------
+
+
+def _nothing_to_set_up(_monkeypatch: pytest.MonkeyPatch) -> None:
+    """The setup of a command that needs none."""
+
+
+def _the_second_unit_has_a_merged_pull_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merged_pull_request(monkeypatch, _task_to_release(RELEASED_SECOND))
+
+
+SIX_COMMANDS = [
+    pytest.param(_nothing_to_set_up, lambda: cli.cmd_mark_done(RELEASED_SECOND), [RELEASED_SECOND], id="mark-done"),
+    pytest.param(
+        _the_second_unit_has_a_merged_pull_request,
+        lambda: cli.cmd_check_merge(RELEASED_SECOND),
+        [RELEASED_SECOND],
+        id="check-merge",
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_decline(RELEASED_SECOND, "--reason", "scope determined unnecessary"),
+        [RELEASED_SECOND],
+        id="decline",
+    ),
+    pytest.param(
+        _nothing_to_set_up, lambda: cli.cmd_set_status(RELEASED_SECOND, "done"), [RELEASED_SECOND], id="set-status"
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_set_status("--include", "E1", "--yes", "done"),
+        [RELEASED_FIRST, RELEASED_SECOND],
+        id="bulk-set-status",
+    ),
+    pytest.param(
+        _nothing_to_set_up,
+        lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+        [RELEASED_SECOND],
+        id="remove",
+    ),
+]
+
+RELEASE_OUTCOMES = [
+    pytest.param(
+        None, logging.INFO, lambda unit_id: f"[CHECKPOINT_REMOTE_DELETED] {unit_id}", id="the-delete-succeeds"
+    ),
+    pytest.param(
+        RuntimeError("git push failed (exit 1): rejected"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("rejected", unit_id),
+        id="a-runtime-error",
+    ),
+    pytest.param(
+        push_broker.BrokerUnavailableError("/run/user/1/devbench/broker.sock", "connection refused"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("[BROKER_UNAVAILABLE] connection refused", unit_id),
+        id="the-broker-is-unavailable",
+    ),
+    pytest.param(
+        push_broker.BrokerRefusedError("delete_checkpoint", "the request is not valid"),
+        logging.WARNING,
+        lambda unit_id: _release_warning("[BROKER_REFUSED] delete_checkpoint: the request is not valid", unit_id),
+        id="the-broker-refuses",
+    ),
+]
+
+
+def _build_a_checkout_with_two_checkpoints(directory: Path) -> None:
+    """Fill a template directory with a checkout that holds a local checkpoint ref of each of the first two units."""
+    from devbench.git_quarantine import checkpoint_work_for
+
+    base = suite_support.TEMPLATES.get("cli-claim-quarantine", TestCmdClaimQuarantinesForeignWork._build_git_repo)
+    repo = suite_support.copy_repository_template(base, directory / "repo")
+    (repo / "src/sibling.py").write_text("work in flight\n", encoding="utf-8")
+    assert checkpoint_work_for(repo, [RELEASED_FIRST, RELEASED_SECOND]) is not None
+
+
+class _MatrixCheckout:
+    """A real checkout with one local checkpoint ref per unit, the toggle on and a double for the primitive."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        template = suite_support.TEMPLATES.get("cli-release-checkpoints", _build_a_checkout_with_two_checkpoints)
+        self.path = suite_support.copy_repository_template(template / "repo", tmp_path / "checkout")
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        monkeypatch.setitem(cli.REPO_LOCAL_PATHS, MIRROR_REPO, self.path)
+        self.ops_class = MagicMock()
+        monkeypatch.setattr(cli, "GitOpsService", self.ops_class)
+
+    @property
+    def delete(self) -> MagicMock:
+        return self.ops_class.return_value.delete_remote_checkpoint
+
+    def state(self) -> dict[str, str]:
+        """The stash list and the index of the checkout."""
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(self.path), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            ).stdout
+
+        return {"stash": git("stash", "list"), "index": git("ls-files", "-s")}
+
+
+def _observation(ws: _ReleaseWorkspace, rc: int, captured: Any) -> dict[str, Any]:
+    """What a command leaves behind: exit code, output, each unit file's status and comments, the files, the index."""
+    return {
+        "rc": rc,
+        "stdout": captured.out,
+        "stderr": captured.err,
+        "units": {path.stem: (_status_of(path), _comment_messages(path)) for path in sorted(ws.backlog.glob("*.md"))},
+        "files": sorted(str(path.relative_to(ws.root)) for path in ws.root.rglob("*") if path.is_file()),
+        "index": ws.index.read_text(encoding="utf-8"),
+    }
+
+
+@pytest.mark.unit
+class TestTheDeleteChangesNothingTheCommandDoes:
+    """Whether the delete succeeds or fails, the six commands print, return and write what they do without it."""
+
+    @pytest.mark.parametrize(("failure", "level", "message_of"), RELEASE_OUTCOMES)
+    @pytest.mark.parametrize(("setup", "run", "unit_ids"), SIX_COMMANDS)
+    def test_the_output_the_exit_code_and_the_files_equal_those_of_a_no_op_helper(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        notify_durability: MagicMock,
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        unit_ids: list[str],
+        failure: Exception | None,
+        level: int,
+        message_of: Callable[[str], str],
+    ) -> None:
+        checkout = _MatrixCheckout(tmp_path, monkeypatch)
+        checkout.delete.side_effect = failure
+        before = checkout.state()
+        caplog.set_level(logging.INFO)
+        real_helper = cli._release_remote_checkpoint
+        runs: dict[str, tuple[dict[str, Any], list[tuple[str, int, str]]]] = {}
+        for name, helper in (("no-op", lambda _unit: None), ("real", real_helper)):
+            monkeypatch.setattr(cli, "_release_remote_checkpoint", helper)
+            ws = _ReleaseWorkspace(tmp_path / name, monkeypatch, TWO_TASKS)
+            setup(monkeypatch)
+            caplog.clear()
+            rc = run()
+            records = [
+                (logger_name, level_no, message.replace(str(ws.root), "<workspace>"))
+                for logger_name, level_no, message in _records_at_info_or_above(caplog)
+            ]
+            runs[name] = (_observation(ws, rc, capsys.readouterr()), records)
+
+        (no_op, no_op_records), (real, real_records) = runs["no-op"], runs["real"]
+        assert no_op["rc"] == 0
+        assert real == no_op
+        released = [record for record in real_records if record[2].startswith("[CHECKPOINT_REMOTE_")]
+        assert released == [("devbench.cli", level, message_of(unit_id)) for unit_id in unit_ids]
+        assert [record for record in real_records if record not in released] == no_op_records
+        assert [call.args for call in checkout.delete.call_args_list] == [
+            (MIRROR_REPO, checkout.path, unit_id) for unit_id in unit_ids
+        ]
+        assert checkout.state() == before
+        notify_durability.assert_not_called()
+
+
+@pytest.mark.unit
+class TestTheHelperRunsOutsideTheBacklogLock:
+    """The six commands call the helper once the backlog lock is released, so a slow delete blocks no other writer."""
+
+    def test_the_probe_sees_the_lock_when_it_is_held_and_when_it_is_free(self, tmp_path: Path) -> None:
+        from devbench.session import flock_backlog
+
+        probe = _LockProbe(tmp_path / ".devbench" / "BACKLOG.lock")
+
+        assert probe.read() == "free"
+        with flock_backlog(tmp_path):
+            assert probe.read() == "held"
+        assert probe.read() == "free"
+
+    @pytest.mark.parametrize(("setup", "run", "unit_ids"), SIX_COMMANDS)
+    def test_the_lock_is_free_at_each_call(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_double: _ReleaseDouble,
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        unit_ids: list[str],
+    ) -> None:
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        setup(monkeypatch)
+        probe = _LockProbe(ws.lock)
+        release_double.probe = probe
+
+        assert run() == 0
+
+        assert release_double.calls == [("release", unit_id) for unit_id in unit_ids]
+        assert probe.readings == ["free"] * len(unit_ids)
+
+    def test_the_lock_is_held_while_the_bulk_write_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_double: _ReleaseDouble
+    ) -> None:
+        """The control inside the real command: the same probe reads "held" during the batch write itself."""
+        from devbench.backlog.manager import BacklogManager
+
+        ws = _ReleaseWorkspace(tmp_path, monkeypatch, TWO_TASKS)
+        probe = _LockProbe(ws.lock)
+        real_set_status = BacklogManager._set_status
+
+        def set_status(self: BacklogManager, *args: Any, **kwargs: Any) -> Any:
+            probe.read()
+            return real_set_status(self, *args, **kwargs)
+
+        monkeypatch.setattr(BacklogManager, "_set_status", set_status)
+        release_double.probe = probe
+
+        assert cli.cmd_set_status("--include", "E1", "--yes", "done") == 0
+
+        assert probe.readings == ["held", "held", "free", "free"]
+
+
+def _called_name(function: Any) -> str:
+    """The name a call goes to: ``f`` for ``f(...)`` and ``f`` for ``anything.f(...)``."""
+    import ast
+
+    if isinstance(function, ast.Name):
+        return function.id
+    if isinstance(function, ast.Attribute):
+        return function.attr
+    return ""
+
+
+def _calls_in_source(source: str, callee: str) -> list[tuple[str, bool]]:
+    """Each call of *callee* in *source* as ``(enclosing function, inside a flock_backlog block)``, lexically."""
+    import ast
+
+    found: list[tuple[str, bool]] = []
+
+    def walk(node: ast.AST, function: str, locked: bool) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if isinstance(node, ast.With) and any(
+            isinstance(item.context_expr, ast.Call) and _called_name(item.context_expr.func) == "flock_backlog"
+            for item in node.items
+        ):
+            locked = True
+        if isinstance(node, ast.Call) and _called_name(node.func) == callee:
+            found.append((function, locked))
+        for child in ast.iter_child_nodes(node):
+            walk(child, function, locked)
+
+    walk(ast.parse(source), "<module>", False)
+    return found
+
+
+def _callers_in(sources: dict[str, str], callee: str) -> list[tuple[str, str]]:
+    """The ``(file, function)`` of each call of *callee* in *sources*, sorted."""
+    return sorted(
+        (name, function) for name, source in sources.items() for function, _locked in _calls_in_source(source, callee)
+    )
+
+
+@pytest.fixture(scope="module")
+def package_sources() -> dict[str, str]:
+    """The text of every module of the ``devbench`` package, by path relative to the package."""
+    root = Path(cli.__file__).parent
+    return {str(path.relative_to(root)): path.read_text(encoding="utf-8") for path in sorted(root.rglob("*.py"))}
+
+
+SIX_RELEASING_FUNCTIONS = [
+    "_apply_bulk_set_status",
+    "_check_merge_handle_merged",
+    "_cmd_set_status_single",
+    "cmd_decline",
+    "cmd_mark_done",
+    "cmd_remove",
+]
+
+
+@pytest.mark.unit
+class TestWhoMayCallTheHelperAndThePrimitive:
+    """The structure that keeps the delete to the six commands: the helper's callers and the primitive's caller."""
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            pytest.param("def f():\n    release()\n", [("f", False)], id="outside-a-lock"),
+            pytest.param("release()\n", [("<module>", False)], id="at-module-level"),
+            pytest.param("def f():\n    with flock_backlog(root):\n        release()\n", [("f", True)], id="inside"),
+            pytest.param(
+                "def f():\n    with session.flock_backlog(root):\n        release()\n", [("f", True)], id="by-attribute"
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        if x:\n            for y in z:\n"
+                "                release()\n",
+                [("f", True)],
+                id="deeper-in-the-block",
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        def g():\n            release()\n",
+                [("g", True)],
+                id="in-a-function-defined-in-the-block",
+            ),
+            pytest.param(
+                "def f():\n    with flock_backlog(root):\n        pass\n    release()\n", [("f", False)], id="after"
+            ),
+            pytest.param(
+                "def f():\n    with other(root):\n        release()\n", [("f", False)], id="another-context-manager"
+            ),
+            pytest.param("def f():\n    thing.release(x)\n", [("f", False)], id="a-method-of-that-name"),
+            pytest.param("def f():\n    other()\n", [], id="no-call"),
+        ],
+    )
+    def test_the_walker_finds_each_call_and_whether_a_lock_block_holds_it(
+        self, source: str, expected: list[tuple[str, bool]]
+    ) -> None:
+        assert _calls_in_source(source, "release") == expected
+
+    def test_the_walker_names_the_function_and_the_file_of_an_extra_caller(self) -> None:
+        sources = {
+            "cli.py": "def cmd_mark_done():\n    _release_remote_checkpoint(unit)\n",
+            "other.py": "def cmd_extra():\n    _release_remote_checkpoint(unit)\n",
+        }
+
+        assert _callers_in(sources, "_release_remote_checkpoint") == [
+            ("cli.py", "cmd_mark_done"),
+            ("other.py", "cmd_extra"),
+        ]
+
+    def test_the_helper_is_never_called_inside_a_flock_backlog_block_in_cli(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        calls = _calls_in_source(package_sources["cli.py"], "_release_remote_checkpoint")
+
+        assert [function for function, locked in calls if locked] == []
+        assert len(calls) == len(SIX_RELEASING_FUNCTIONS)
+
+    def test_the_helper_has_exactly_the_six_callers_and_each_calls_it_once(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        callers = _callers_in(package_sources, "_release_remote_checkpoint")
+
+        extra = [caller for caller in callers if caller[1] not in SIX_RELEASING_FUNCTIONS or caller[0] != "cli.py"]
+        assert extra == [], f"only the six commands may call the helper; these also do: {extra}"
+        assert callers == [("cli.py", function) for function in SIX_RELEASING_FUNCTIONS]
+
+    def test_the_helper_is_the_only_caller_of_the_primitive(self, package_sources: dict[str, str]) -> None:
+        callers = _callers_in(package_sources, "delete_remote_checkpoint")
+
+        assert callers == [("cli.py", "_release_remote_checkpoint")], f"callers of the primitive: {callers}"
+
+
+@pytest.fixture
+def release_recorders(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """The toggle on, and the helper and the primitive replaced by recorders; return the list they record into."""
+    from devbench.github.git_ops import GitOpsService
+
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+    monkeypatch.setattr(cli, "_release_remote_checkpoint", lambda unit: calls.append(("release", unit.id)))
+    monkeypatch.setattr(
+        GitOpsService, "delete_remote_checkpoint", lambda self, *args, **kwargs: calls.append(("delete", *args))
+    )
+    return calls
+
+
+@pytest.mark.unit
+class TestNoOtherPathDeletesARemoteRef:
+    """With the toggle on, a stop, a claim and a block mirror a snapshot and delete nothing from the remote."""
+
+    def test_a_stop_requeue(self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]) -> None:
+        order = _recorded_stop(tmp_path, sha="abc123")
+
+        assert [step[0] for step in order] == ["checkpoint", "status", "comment", "mirror"]
+        assert release_recorders == []
+
+    def test_a_claim_that_quarantines_foreign_work(
+        self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]
+    ) -> None:
+        recorder = _OrderRecorder()
+
+        result = TestTheClaimMirrorsBeforeItQuarantines._claim_with_doubles(
+            tmp_path, recorder, {"B": ["src/b.py"], "A": ["src/a.py"]}
+        )
+
+        assert result is None
+        assert [step[0] for step in recorder.order] == ["snapshot", "mirror", "quarantine"]
+        assert release_recorders == []
+
+    def test_a_block_that_quarantines_the_tree(self, tmp_path: Path, release_recorders: list[tuple[Any, ...]]) -> None:
+        recorder = _OrderRecorder()
+
+        rc = TestBlockingMirrorsBeforeItQuarantines._block_with_doubles(tmp_path, recorder)
+
+        assert rc == 0
+        assert [step[0] for step in recorder.order] == ["snapshot", "mirror", "quarantine"]
+        assert release_recorders == []
+
+
+# ---------------------------------------------------------------------------
+# Remote checkpoint delete (E1-F2-S2-T1): four commands against a real bare origin, and a dead broker
+# ---------------------------------------------------------------------------
+
+RELEASED_THIRD = "E1-F1-S1-T3"
+RELEASED_OTHER_EPIC = "E2-F1-S1-T1"
+FOUR_UNITS = [
+    (RELEASED_FIRST, "in-review", "Task"),
+    (RELEASED_SECOND, "in-review", "Task"),
+    (RELEASED_THIRD, "in-review", "Task"),
+    (RELEASED_OTHER_EPIC, "in-review", "Task"),
+]
+FOUR_UNITS_WITH_THE_SECOND_IN_PROGRESS = [
+    (RELEASED_FIRST, "in-review", "Task"),
+    (RELEASED_SECOND, "in-progress", "Task"),
+    (RELEASED_THIRD, "in-review", "Task"),
+    (RELEASED_OTHER_EPIC, "in-review", "Task"),
+]
+MERGED_OUTPUT = f'{{"unit_id": "{RELEASED_SECOND}", "status": "done", "pr_number": 42, "pr_url": "u"}}\n'
+REMOVED_OUTPUT = f'{{"task_id": "{RELEASED_SECOND}", "status": "removed", "reason": "superseded"}}\n'
+
+
+@pytest.fixture
+def asked_to_delete(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the unit id of each delete the in-process broker is asked for, and let the delete run."""
+    asked: list[str] = []
+    real_delete = push_broker.Broker.delete_checkpoint
+
+    def delete_checkpoint(self: push_broker.Broker, repo: str, unit_id: str) -> None:
+        asked.append(unit_id)
+        real_delete(self, repo, unit_id)
+
+    monkeypatch.setattr(push_broker.Broker, "delete_checkpoint", delete_checkpoint)
+    return asked
+
+
+def _checkpoint_records(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+    """The records of the delete: every record at INFO and above whose message starts with the tag family."""
+    return [record for record in _records_at_info_or_above(caplog) if record[2].startswith("[CHECKPOINT_REMOTE_")]
+
+
+@pytest.mark.unit
+class TestTheFourOtherCommandsDeleteTheRemoteRef:
+    """Four commands, the real helper, the real primitive, an in-process broker and a real bare origin.
+
+    ``set-status`` of one unit and ``decline`` are proved as processes in the integration suite.
+    """
+
+    @pytest.mark.parametrize(
+        ("setup", "run", "units", "stdout", "removed"),
+        [
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_mark_done(RELEASED_SECOND),
+                FOUR_UNITS,
+                f"Marked {RELEASED_SECOND} as done\n",
+                [RELEASED_SECOND],
+                id="mark-done",
+            ),
+            pytest.param(
+                _the_second_unit_has_a_merged_pull_request,
+                lambda: cli.cmd_check_merge(RELEASED_SECOND),
+                FOUR_UNITS,
+                MERGED_OUTPUT,
+                [RELEASED_SECOND],
+                id="check-merge",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_set_status("--include", "E1", "--yes", "done"),
+                FOUR_UNITS,
+                "Bulk set-status: updated 3 work unit(s) to 'done' (--include='E1' --exclude='')\n",
+                [RELEASED_FIRST, RELEASED_SECOND],
+                id="bulk-set-status",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+                FOUR_UNITS,
+                REMOVED_OUTPUT,
+                [RELEASED_SECOND],
+                id="remove",
+            ),
+            pytest.param(
+                _nothing_to_set_up,
+                lambda: cli.cmd_remove(RELEASED_SECOND, "--reason", "superseded"),
+                FOUR_UNITS_WITH_THE_SECOND_IN_PROGRESS,
+                REMOVED_OUTPUT,
+                [RELEASED_SECOND],
+                id="remove-of-a-unit-in-progress",
+            ),
+        ],
+    )
+    def test_only_the_refs_of_the_written_units_leave_the_remote(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        asked_to_delete: list[str],
+        setup: Callable[[pytest.MonkeyPatch], None],
+        run: Callable[[], int],
+        units: list[tuple[str, str, str]],
+        stdout: str,
+        removed: list[str],
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        _seed_remote_checkpoints(origin, RELEASED_FIRST, RELEASED_SECOND, RELEASED_OTHER_EPIC)
+        _hosted_delete_broker(monkeypatch, tmp_path, origin, token=fake_token(7))
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        _ReleaseWorkspace(tmp_path / "backlog-workspace", monkeypatch, units)
+        setup(monkeypatch)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+        kept_locally = {unit_id: _local_ref_of(origin, unit_id) for unit_id in (RELEASED_FIRST, RELEASED_SECOND)}
+
+        assert run() == 0
+
+        gone = {f"refs/devbench/checkpoint/{unit_id}" for unit_id in removed}
+        assert remote_refs(origin.bare) == {ref: sha for ref, sha in before.items() if ref not in gone}
+        assert {unit_id: _local_ref_of(origin, unit_id) for unit_id in kept_locally} == kept_locally
+        assert asked_to_delete == removed
+        assert capsys.readouterr().out == stdout
+        assert _checkpoint_records(caplog) == [
+            ("devbench.cli", logging.INFO, f"[CHECKPOINT_REMOTE_DELETED] {unit_id}") for unit_id in removed
+        ]
+
+    def test_a_dead_broker_changes_neither_what_the_command_prints_nor_returns_nor_writes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+        notify_durability: MagicMock,
+    ) -> None:
+        origin = make_bare_origin(tmp_path)
+        sha = _seed_remote_checkpoints(origin, RELEASED_SECOND)
+        socket = tmp_path / "no-broker.sock"
+        key = fake_token(9)
+        monkeypatch.setenv(push_broker.BROKER_SOCKET_ENV_VAR, str(socket))
+        monkeypatch.setenv(push_broker.BROKER_KEY_ENV_VAR, key)
+        _point_both_bindings_at(monkeypatch, origin.clone)
+        monkeypatch.setattr("devbench.config.PUSH_CHECKPOINTS", True)
+        ws = _ReleaseWorkspace(tmp_path / "backlog-workspace", monkeypatch, TWO_TASKS)
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        before = remote_refs(origin.bare)
+
+        rc = cli.cmd_set_status(RELEASED_SECOND, "done")
+
+        captured = capsys.readouterr()
+        assert (rc, captured.out, captured.err) == (0, f"Set {RELEASED_SECOND} to done\n", "")
+        assert ws.status(RELEASED_SECOND) == "done"
+        assert remote_refs(origin.bare) == before
+        assert _local_ref_of(origin, RELEASED_SECOND) == sha
+        ((name, level, message),) = _checkpoint_records(caplog)
+        assert (name, level) == ("devbench.cli", logging.WARNING)
+        assert message.startswith(f"[CHECKPOINT_REMOTE_DELETE_FAILED] {RELEASED_SECOND}: [BROKER_UNAVAILABLE] ")
+        assert message.endswith(f"Remove it with: git push origin --delete refs/devbench/checkpoint/{RELEASED_SECOND}")
+        for hidden in (str(socket), str(tmp_path), key):
+            assert hidden not in message
+        notify_durability.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: the shared helper and the log-tdd trigger
+# ---------------------------------------------------------------------------
+
+TRIGGER_UNIT_ID = "E231-F2-S1-T1"
+TRIGGER_REPO = "example-org/devbench"
+TRIGGER_SHA = "abc123"
+TRIGGER_NAMES = ["log-tdd-red", "log-tdd-green", "log-tdd-refactor", "quota-wait"]
+SNAPSHOT_FAILURES = [
+    pytest.param(OSError("No space left on device"), id="os-error"),
+    pytest.param(ValueError("not a valid ref component"), id="value-error"),
+    pytest.param(RuntimeError("quarantine: git add -A failed"), id="runtime-error"),
+]
+NOT_IN_PROGRESS = [status for status in WorkUnitStatus if status is not WorkUnitStatus.IN_PROGRESS]
+
+
+def _trigger_unit(
+    *, unit_id: str = TRIGGER_UNIT_ID, status: WorkUnitStatus = WorkUnitStatus.IN_PROGRESS, repo: str = TRIGGER_REPO
+) -> WorkUnit:
+    """A Task with the given id, status and repository, for the rows of the checkpoint helper."""
+    return WorkUnit(
+        id=unit_id,
+        title="TDD Test",
+        status=status,
+        unit_type=WorkUnitType.TASK,
+        file_path=Path(f"backlog/{unit_id}.md"),
+        repo=repo,
+        dependencies=[],
+    )
+
+
+class _EventLog(logging.Handler):
+    """Append each record of the logger it is attached to to a shared ``events`` list, in call order."""
+
+    def __init__(self, events: list[tuple[Any, ...]]) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.events = events
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.events.append(("log", record.levelno, record.getMessage()))
+
+
+@contextlib.contextmanager
+def _logged_into(events: list[tuple[Any, ...]]) -> Iterator[None]:
+    """Record every record of the ``devbench.cli`` logger into *events*, down to DEBUG, for the block."""
+    cli_logger = logging.getLogger("devbench.cli")
+    handler = _EventLog(events)
+    previous = cli_logger.level
+    cli_logger.setLevel(logging.DEBUG)
+    cli_logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        cli_logger.removeHandler(handler)
+        cli_logger.setLevel(previous)
+
+
+class _CheckpointDoubles:
+    """Recording doubles of the three pieces a trigger composes; every call and log record lands in ``events``."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.checkout: tuple[str, Path] | None = (TRIGGER_REPO, Path("checkout"))
+        self.checkout_failure: BaseException | None = None
+        self.sha: str | None = TRIGGER_SHA
+        self.snapshot_failure: BaseException | None = None
+        self.mirror_failure: BaseException | None = None
+        self.mirrored = True
+
+    def checkout_for(self, repo: str) -> tuple[str, Path] | None:
+        self.events.append(("checkout", repo))
+        if self.checkout_failure is not None:
+            raise self.checkout_failure
+        return self.checkout
+
+    def snapshot(self, repo_path: Path, unit_ids: Sequence[str]) -> str | None:
+        self.events.append(("snapshot", repo_path, list(unit_ids)))
+        if self.snapshot_failure is not None:
+            raise self.snapshot_failure
+        return self.sha
+
+    def mirror(self, canonical_repo: str, repo_path: Path, unit_ids: Sequence[str]) -> bool:
+        self.events.append(("mirror", canonical_repo, repo_path, list(unit_ids)))
+        if self.mirror_failure is not None:
+            raise self.mirror_failure
+        return self.mirrored
+
+    def calls(self, name: str) -> list[tuple[Any, ...]]:
+        """The recorded calls of one double: ``checkout``, ``snapshot`` or ``mirror``."""
+        return [event for event in self.events if event[0] == name]
+
+    def records(self, at_least: int = logging.DEBUG) -> list[tuple[int, str]]:
+        """The ``(level, message)`` of every log record at *at_least* or above, in order."""
+        return [(event[1], event[2]) for event in self.events if event[0] == "log" and event[1] >= at_least]
+
+    def position(self, kind: str, *, level: int | None = None) -> int:
+        """The index in ``events`` of the first call (or log record, with its level) of *kind*."""
+        return next(
+            index
+            for index, event in enumerate(self.events)
+            if event[0] == kind and (level is None or event[1] == level)
+        )
+
+
+def _installed_doubles(
+    monkeypatch: pytest.MonkeyPatch, *, checkout: bool = True, snapshot: bool = True
+) -> Iterator[_CheckpointDoubles]:
+    """Patch the checkout helper, the snapshot and the mirror wrapper (each on request) and record the logs."""
+    doubles = _CheckpointDoubles()
+    if checkout:
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+    if snapshot:
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+    monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+    with _logged_into(doubles.events):
+        yield doubles
+
+
+@pytest.fixture
+def checkpoint_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The checkout helper, the snapshot and the wrapper are doubles, so nothing starts a process."""
+    yield from _installed_doubles(monkeypatch)
+
+
+@pytest.fixture
+def real_checkout_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The snapshot and the wrapper are doubles; the checkout helper is the real one."""
+    yield from _installed_doubles(monkeypatch, checkout=False)
+
+
+@pytest.fixture
+def real_snapshot_doubles(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CheckpointDoubles]:
+    """The checkout helper and the wrapper are doubles; the snapshot function is the real one."""
+    yield from _installed_doubles(monkeypatch, snapshot=False)
+
+
+def _skipped(trigger: str, unit_id: str, reason: object) -> str:
+    return f"[CHECKPOINT_SKIPPED] {trigger} snapshot failed for {unit_id}: {reason}"
+
+
+@pytest.mark.unit
+class TestCheckpointAndMirrorUnit:
+    """The one helper both triggers call: gate, checkout, snapshot, log, mirror (AC-52, AC-53 failure rows)."""
+
+    @pytest.mark.parametrize("status", NOT_IN_PROGRESS, ids=lambda status: status.name)
+    def test_a_unit_that_is_not_in_progress_is_skipped_with_one_debug_record(
+        self, checkpoint_doubles: _CheckpointDoubles, status: WorkUnitStatus
+    ) -> None:
+        unit = _trigger_unit(status=status)
+
+        cli._checkpoint_and_mirror_unit(unit, "log-tdd-red")
+
+        assert [event for event in checkpoint_doubles.events if event[0] != "log"] == []
+        ((level, message),) = checkpoint_doubles.records()
+        assert level == logging.DEBUG
+        assert "log-tdd-red" in message
+        assert repr(unit.id) in message
+
+    def test_a_repository_with_no_checkout_is_skipped_with_one_debug_record_and_no_warning(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.checkout = None
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "quota-wait")
+
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+        ((level, message),) = checkpoint_doubles.records()
+        assert level == logging.DEBUG
+        assert "quota-wait" in message
+        assert repr(TRIGGER_UNIT_ID) in message
+
+    def test_a_configured_path_with_no_git_directory_is_a_debug_skip_and_nothing_more(
+        self, tmp_path: Path, real_checkout_doubles: _CheckpointDoubles
+    ) -> None:
+        with patch.dict(cli.REPO_LOCAL_PATHS, {TRIGGER_REPO: tmp_path}, clear=True):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-green")
+
+        assert real_checkout_doubles.calls("snapshot") == []
+        assert real_checkout_doubles.calls("mirror") == []
+        ((level, message),) = real_checkout_doubles.records()
+        assert level == logging.DEBUG
+        assert "log-tdd-green" in message
+
+    @pytest.mark.parametrize("trigger", ["log-tdd-red", "quota-wait"])
+    @pytest.mark.parametrize("repo", ["", "nowhere/unknown"])
+    def test_an_empty_or_unknown_repository_is_one_warning_and_nothing_else(
+        self, real_checkout_doubles: _CheckpointDoubles, repo: str, trigger: str
+    ) -> None:
+        with pytest.raises(ValueError, match="is not recognised") as refusal:
+            cli._checkout_for_checkpoint(repo)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(repo=repo), trigger)
+
+        assert real_checkout_doubles.calls("snapshot") == []
+        assert real_checkout_doubles.calls("mirror") == []
+        assert real_checkout_doubles.records() == [(logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, refusal.value))]
+
+    def test_a_clean_tree_writes_nothing_above_debug_and_mirrors_nothing(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.sha = None
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-refactor")
+
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+        assert checkpoint_doubles.calls("mirror") == []
+        assert checkpoint_doubles.records(logging.INFO) == []
+
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_snapshot_is_logged_first_and_then_mirrored_once_for_the_unit_id_the_backlog_holds(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str
+    ) -> None:
+        checkpoint_doubles.checkout = (TRIGGER_REPO, Path("the-checkout"))
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.calls("snapshot") == [("snapshot", Path("the-checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"[WORK_CHECKPOINTED] {trigger} snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']")
+        ]
+        assert checkpoint_doubles.calls("mirror") == [("mirror", TRIGGER_REPO, Path("the-checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.position("log", level=logging.INFO) < checkpoint_doubles.position("mirror")
+        assert checkpoint_doubles.records(logging.WARNING) == []
+
+    @pytest.mark.parametrize("failure", SNAPSHOT_FAILURES)
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_snapshot_that_fails_is_one_warning_with_no_info_and_no_mirror(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str, failure: BaseException
+    ) -> None:
+        checkpoint_doubles.snapshot_failure = failure
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, failure))
+        ]
+        assert checkpoint_doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("failure", SNAPSHOT_FAILURES)
+    @pytest.mark.parametrize("trigger", TRIGGER_NAMES)
+    def test_a_checkout_that_cannot_be_resolved_is_one_warning_with_no_snapshot_and_no_mirror(
+        self, checkpoint_doubles: _CheckpointDoubles, trigger: str, failure: BaseException
+    ) -> None:
+        checkpoint_doubles.checkout_failure = failure
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), trigger)
+
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped(trigger, TRIGGER_UNIT_ID, failure))
+        ]
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("stage", ["checkout", "snapshot", "mirror"])
+    def test_a_defect_in_any_of_the_three_pieces_propagates(
+        self, checkpoint_doubles: _CheckpointDoubles, stage: str
+    ) -> None:
+        setattr(checkpoint_doubles, f"{stage}_failure", TypeError("a defect"))
+
+        with pytest.raises(TypeError, match="a defect"):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-red")
+
+        assert not [message for level, message in checkpoint_doubles.records() if "[CHECKPOINT_SKIPPED]" in message]
+
+    def test_a_wrapper_that_reports_failure_is_not_an_error_and_the_helper_adds_no_log_of_its_own(
+        self, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        checkpoint_doubles.mirrored = False
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-green")
+
+        assert len(checkpoint_doubles.calls("mirror")) == 1
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"[WORK_CHECKPOINTED] log-tdd-green snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']")
+        ]
+
+    @pytest.mark.parametrize("unit_id", ["", "../x", "a b", "-x", "x\ny"])
+    def test_an_invalid_unit_id_is_one_debug_record_and_never_a_warning_or_a_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_snapshot_doubles: _CheckpointDoubles, unit_id: str
+    ) -> None:
+        def no_process(*args: object, **kwargs: object) -> None:
+            raise AssertionError("an invalid unit id started a process")
+
+        real_snapshot_doubles.checkout = (TRIGGER_REPO, tmp_path)
+        monkeypatch.setattr("devbench.git_quarantine.subprocess.run", no_process)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(unit_id=unit_id), "log-tdd-red")
+
+        assert real_snapshot_doubles.calls("mirror") == []
+        ((level, message),) = real_snapshot_doubles.records()
+        assert level == logging.DEBUG
+        assert "\n" not in message
+        assert repr(unit_id) in message
+
+    def test_an_os_error_from_the_first_git_calls_is_a_skipped_warning_and_not_a_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_snapshot_doubles: _CheckpointDoubles
+    ) -> None:
+        def no_git(*args: object, **kwargs: object) -> None:
+            raise FileNotFoundError("git")
+
+        real_snapshot_doubles.checkout = (TRIGGER_REPO, tmp_path)
+        monkeypatch.setattr("devbench.git_quarantine.subprocess.run", no_git)
+
+        cli._checkpoint_and_mirror_unit(_trigger_unit(), "quota-wait")
+
+        assert real_snapshot_doubles.calls("mirror") == []
+        assert real_snapshot_doubles.records(logging.INFO) == [
+            (logging.WARNING, _skipped("quota-wait", TRIGGER_UNIT_ID, FileNotFoundError("git")))
+        ]
+
+    @pytest.mark.parametrize(
+        "interrupt", [SystemExit(0), KeyboardInterrupt()], ids=["system-exit", "keyboard-interrupt"]
+    )
+    def test_an_interrupt_in_the_snapshot_is_not_a_failure(
+        self, checkpoint_doubles: _CheckpointDoubles, interrupt: BaseException
+    ) -> None:
+        checkpoint_doubles.snapshot_failure = interrupt
+
+        with pytest.raises(type(interrupt)):
+            cli._checkpoint_and_mirror_unit(_trigger_unit(), "log-tdd-red")
+
+        assert checkpoint_doubles.records(logging.INFO) == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    def test_no_configured_checkout_of_the_test_session_is_a_git_work_tree(self) -> None:
+        """The premise behind the rows of the existing log-tdd and quota tests that stay unedited."""
+        holding = sorted(repo for repo, path in cli.REPO_LOCAL_PATHS.items() if (path / ".git").exists())
+
+        assert holding == []
+
+
+class _LogTddRig:
+    """A unit file with a TDD Cycle Log section (or without), its index row and a parser double, for ``log-tdd``."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        unit: WorkUnit | None = None,
+        units: list[WorkUnit] | None = None,
+        tdd_section: bool = True,
+    ) -> None:
+        self.tmp_path = tmp_path
+        if tdd_section:
+            self.wu_file, self.index = _setup_tdd_unit_and_index(tmp_path, TRIGGER_UNIT_ID)
+        else:
+            backlog_dir = tmp_path / "backlog"
+            backlog_dir.mkdir()
+            self.wu_file = backlog_dir / f"{TRIGGER_UNIT_ID}.md"
+            self.wu_file.write_text(f"# {TRIGGER_UNIT_ID}\n\n## Status: in-progress\n\n## Comments\n", encoding="utf-8")
+            self.index = _make_backlog_index_for_tdd(tmp_path, TRIGGER_UNIT_ID, self.wu_file)
+        self.units = units if units is not None else [unit if unit is not None else _make_tdd_test_work_unit()]
+
+    def run(
+        self, typed_id: str, phase: str, message: str = "Tests: test_foo.py. Command: make test-unit. Exit: 1."
+    ) -> int:
+        parser = MagicMock()
+        parser.parse_index.return_value = self.units
+        with (
+            patch("devbench.cli.BacklogParser", return_value=parser),
+            patch("devbench.cli.BACKLOG_ROOT", self.tmp_path),
+            patch("devbench.cli.WORKSPACE_ROOT", self.tmp_path),
+            patch("devbench.cli.BACKLOG_INDEX", self.index),
+        ):
+            return cli.cmd_log_tdd(typed_id, phase, message)
+
+    def text(self) -> str:
+        return self.wu_file.read_text(encoding="utf-8")
+
+
+def _json_line(unit_id: str, phase: str) -> str:
+    return json.dumps({"unit_id": unit_id, "phase": phase}) + "\n"
+
+
+class _RecordingStdout:
+    """A stand-in for ``sys.stdout`` that appends each write and each flush to a shared ``events`` list."""
+
+    def __init__(self, events: list[tuple[Any, ...]]) -> None:
+        self.events = events
+
+    def write(self, text: str) -> int:
+        self.events.append(("write", text))
+        return len(text)
+
+    def flush(self) -> None:
+        self.events.append(("flush",))
+
+
+@pytest.mark.unit
+class TestLogTddCheckpointTrigger:
+    """``log-tdd`` takes the checkpoint after the entry is written and its JSON line is out (AC-52, AC-53)."""
+
+    @pytest.mark.parametrize("phase", ["RED", "GREEN", "REFACTOR", "red"])
+    def test_an_agent_phase_calls_the_helper_once_after_the_entry_is_written(self, tmp_path: Path, phase: str) -> None:
+        rig = _LogTddRig(tmp_path)
+        seen: list[tuple[WorkUnit, str, str]] = []
+
+        def helper(unit: WorkUnit, trigger: str) -> None:
+            seen.append((unit, trigger, rig.text()))
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit", side_effect=helper):
+            rc = rig.run(TRIGGER_UNIT_ID, phase)
+
+        assert rc == 0
+        ((unit, trigger, text),) = seen
+        assert unit is rig.units[0]
+        assert trigger == f"log-tdd-{phase.lower()}"
+        assert f"[{phase.upper()}]" in text.partition("## TDD Cycle Log")[2]
+
+    @pytest.mark.parametrize("phase", ["RED_OBSERVED", "GREEN_GREEN_OBSERVED", "BLUE"])
+    def test_a_machine_or_unknown_phase_is_rejected_before_any_write_and_never_reaches_the_helper(
+        self, tmp_path: Path, phase: str
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        before = rig.text()
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit") as helper:
+            rc = rig.run(TRIGGER_UNIT_ID, phase)
+
+        assert rc == 1
+        helper.assert_not_called()
+        assert rig.text() == before
+
+    @pytest.mark.parametrize(
+        ("rig_options", "typed_id", "message"),
+        [
+            pytest.param({"units": []}, TRIGGER_UNIT_ID, "Tests: test_foo.py.", id="unit-not-found"),
+            pytest.param({"tdd_section": False}, TRIGGER_UNIT_ID, "Tests: test_foo.py.", id="no-tdd-section"),
+            pytest.param({}, TRIGGER_UNIT_ID, "forged [RED_OBSERVED] tag", id="rejected-message"),
+        ],
+    )
+    def test_a_failed_write_or_lookup_exits_one_and_never_reaches_the_helper(
+        self, tmp_path: Path, rig_options: dict[str, Any], typed_id: str, message: str
+    ) -> None:
+        rig = _LogTddRig(tmp_path, **rig_options)
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit") as helper:
+            rc = rig.run(typed_id, "RED", message)
+
+        assert rc == 1
+        helper.assert_not_called()
+
+    def test_the_json_line_is_written_and_flushed_before_the_helper_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        events: list[tuple[Any, ...]] = []
+        monkeypatch.setattr("sys.stdout", _RecordingStdout(events))
+
+        with patch(
+            "devbench.cli._checkpoint_and_mirror_unit",
+            side_effect=lambda unit, trigger: events.append(("trigger", trigger)),
+        ):
+            rc = rig.run(TRIGGER_UNIT_ID, "RED")
+
+        assert rc == 0
+        at = events.index(("trigger", "log-tdd-red"))
+        assert "".join(event[1] for event in events if event[0] == "write") == _json_line(TRIGGER_UNIT_ID, "RED")
+        assert [event for event in events[at:] if event[0] != "trigger"] == []
+        assert ("flush",) in events[:at]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [OSError("No space left on device"), RuntimeError("quarantine: git add -A failed"), None],
+        ids=["os-error", "runtime-error", "clean-tree"],
+    )
+    def test_the_output_and_the_exit_code_are_those_of_a_run_without_the_checkpoint(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        checkpoint_doubles: _CheckpointDoubles,
+        failure: BaseException | None,
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+        with patch("devbench.cli._checkpoint_and_mirror_unit"):
+            bare_rc = rig.run(TRIGGER_UNIT_ID, "RED")
+        bare_out = capsys.readouterr().out
+        checkpoint_doubles.snapshot_failure = failure
+        checkpoint_doubles.sha = None if failure is None else TRIGGER_SHA
+
+        checked_rc = rig.run(TRIGGER_UNIT_ID, "RED")
+
+        checked_out = capsys.readouterr().out
+        assert (bare_rc, bare_out) == (0, _json_line(TRIGGER_UNIT_ID, "RED"))
+        assert (checked_rc, checked_out) == (bare_rc, bare_out)
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+
+    def test_a_defect_in_the_helper_propagates_after_the_line_is_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rig = _LogTddRig(tmp_path)
+
+        with patch("devbench.cli._checkpoint_and_mirror_unit", side_effect=TypeError("a defect")):
+            with pytest.raises(TypeError, match="a defect"):
+                rig.run(TRIGGER_UNIT_ID, "RED")
+
+        assert capsys.readouterr().out == _json_line(TRIGGER_UNIT_ID, "RED")
+
+    def test_a_unit_that_is_not_in_progress_keeps_its_entry_and_takes_no_snapshot(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        rig = _LogTddRig(tmp_path, unit=_trigger_unit(status=WorkUnitStatus.DONE))
+
+        rc = rig.run(TRIGGER_UNIT_ID, "GREEN")
+
+        assert rc == 0
+        assert "[GREEN]" in rig.text()
+        assert capsys.readouterr().out == _json_line(TRIGGER_UNIT_ID, "GREEN")
+        assert checkpoint_doubles.calls("snapshot") == []
+        assert checkpoint_doubles.calls("mirror") == []
+
+    def test_a_unit_id_typed_in_another_case_is_checkpointed_under_the_id_the_backlog_holds(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        typed = TRIGGER_UNIT_ID.lower()
+        rig = _LogTddRig(tmp_path)
+
+        rc = rig.run(typed, "red")
+
+        assert rc == 0
+        assert "[RED]" in rig.text()
+        assert capsys.readouterr().out == _json_line(typed, "RED")
+        assert checkpoint_doubles.calls("snapshot") == [("snapshot", Path("checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.calls("mirror") == [("mirror", TRIGGER_REPO, Path("checkout"), [TRIGGER_UNIT_ID])]
+        assert checkpoint_doubles.records(logging.INFO) == [
+            (logging.INFO, f"TDD RED entry logged for {typed}"),
+            (logging.INFO, f"[WORK_CHECKPOINTED] log-tdd-red snapshot {TRIGGER_SHA} covers ['{TRIGGER_UNIT_ID}']"),
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: the quota trigger
+# ---------------------------------------------------------------------------
+
+
+def _parsed_backlog(units: list[WorkUnit]) -> MagicMock:
+    """A ``BacklogParser`` class double whose instances parse to *units*."""
+    parser_class = MagicMock()
+    parser_class.return_value.parse_index.return_value = units
+    return parser_class
+
+
+@pytest.mark.unit
+class TestCheckpointBeforeQuotaWait:
+    """The quota entry point: the first in-progress unit of the backlog, or nothing (AC-53)."""
+
+    def test_with_no_in_progress_unit_nothing_runs_and_nothing_is_logged_above_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        backlog = [
+            _trigger_unit(status=WorkUnitStatus.DONE),
+            _trigger_unit(unit_id="E1-F1-S1-T2", status=WorkUnitStatus.IN_QUEUE),
+        ]
+        caplog.set_level(logging.DEBUG, logger="devbench.cli")
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog(backlog)),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == []
+        assert _infos_of_the_cli(caplog) == []
+
+    def test_one_in_progress_unit_is_checkpointed_under_the_quota_wait_trigger(self) -> None:
+        unit = _trigger_unit()
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog([unit])),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_called_once_with(unit, "quota-wait")
+
+    def test_with_two_in_progress_units_the_first_of_the_backlog_is_the_one_used(self) -> None:
+        first = _trigger_unit(unit_id="E1-F1-S1-T1")
+        second = _trigger_unit(unit_id="E1-F1-S1-T2")
+        queued = _trigger_unit(unit_id="E1-F1-S1-T0", status=WorkUnitStatus.IN_QUEUE)
+
+        with (
+            patch("devbench.cli.BacklogParser", _parsed_backlog([queued, first, second])),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_called_once_with(first, "quota-wait")
+
+    @pytest.mark.parametrize("failure", [FileNotFoundError("BACKLOG.md is missing"), ValueError("bad index row")])
+    @pytest.mark.parametrize("where", ["constructor", "parse"])
+    def test_a_backlog_that_cannot_be_read_is_one_warning_and_the_wait_is_left_alone(
+        self, caplog: pytest.LogCaptureFixture, where: str, failure: Exception
+    ) -> None:
+        parser_class = MagicMock()
+        if where == "constructor":
+            parser_class.side_effect = failure
+        else:
+            parser_class.return_value.parse_index.side_effect = failure
+
+        with (
+            patch("devbench.cli.BacklogParser", parser_class),
+            patch("devbench.cli._checkpoint_and_mirror_unit") as helper,
+        ):
+            cli._checkpoint_before_quota_wait()
+
+        helper.assert_not_called()
+        assert _warnings_of_the_cli(caplog) == [
+            f"[CHECKPOINT_SKIPPED] quota-wait could not read the backlog: {failure}"
+        ]
+
+    def test_a_defect_while_reading_the_backlog_propagates(self) -> None:
+        parser_class = MagicMock()
+        parser_class.return_value.parse_index.side_effect = TypeError("a defect")
+
+        with patch("devbench.cli.BacklogParser", parser_class), pytest.raises(TypeError, match="a defect"):
+            cli._checkpoint_before_quota_wait()
+
+
+class _PauseRig:
+    """``_handle_quota_pause`` with every collaborator replaced by a recorder that appends to one ``events`` list.
+
+    The clock is a stub whose ``now`` appends ``("now",)`` and returns a fixed aware time, so the rows read the order of
+    the two clock reads (the start of the pause and the start of the wait) without reading the real clock.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, real_trigger: bool = False) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.tmp_path = tmp_path
+        self.wait_result = True
+        self.wait_failure: BaseException | None = None
+        self.structured = True
+        events = self.events
+        monkeypatch.setattr(cli, "save_checkpoint", lambda checkpoint, root: events.append(("checkpoint",)))
+        monkeypatch.setattr(cli, "_quota_structured_events_enabled", lambda: self.structured)
+        monkeypatch.setattr(cli, "_fire_quota_waiting_notification", lambda reason, reset_at: events.append(("slack",)))
+        monkeypatch.setattr(cli, "_fire_quota_resumed_notification", lambda waited: events.append(("resumed-slack",)))
+        monkeypatch.setattr(cli, "_apply_resume_strategy", lambda strategy, root: events.append(("resume-strategy",)))
+        monkeypatch.setattr(cli, "_append_quota_audit_comment", lambda message: events.append(("audit", message)))
+        if not real_trigger:
+            monkeypatch.setattr(cli, "_checkpoint_before_quota_wait", lambda: events.append(("trigger",)))
+        monkeypatch.setattr(cli, "wait_for_reset", self._wait)
+        monkeypatch.setattr(cli, "datetime", types.SimpleNamespace(now=self._now))
+
+    def _now(self, tz: object = None) -> datetime:
+        self.events.append(("now",))
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def _wait(self, **kwargs: object) -> bool:
+        self.events.append(("wait",))
+        if self.wait_failure is not None:
+            raise self.wait_failure
+        return self.wait_result
+
+    def run(self, *, audit_comment_on_wait: bool = True) -> bool:
+        from devbench.config_loader import QuotaHandlingConfig
+        from devbench.quota import SubscriptionRateLimitError
+
+        exc = SubscriptionRateLimitError(reset_at=None, raw_error="raw", source="anthropic-api")
+        qh_cfg = QuotaHandlingConfig(audit_comment_on_wait=audit_comment_on_wait)
+        return asyncio.run(
+            cli._handle_quota_pause(exc=exc, qh_cfg=qh_cfg, workspace_root=self.tmp_path, session_name="s1")
+        )
+
+    def index(self, *event: Any) -> int:
+        return self.events.index(event)
+
+    def nth(self, event: tuple[Any, ...], n: int) -> int:
+        return [i for i, seen in enumerate(self.events) if seen == event][n]
+
+
+@pytest.fixture
+def pause_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_PauseRig]:
+    """The pause coroutine with the trigger as a recorder; the log records of ``devbench.cli`` join ``events``."""
+    rig = _PauseRig(monkeypatch, tmp_path)
+    with _logged_into(rig.events):
+        yield rig
+
+
+@pytest.fixture
+def real_trigger_pause_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_PauseRig]:
+    """The pause coroutine with the real trigger; the log records of ``devbench.cli`` join ``events``."""
+    rig = _PauseRig(monkeypatch, tmp_path, real_trigger=True)
+    with _logged_into(rig.events):
+        yield rig
+
+
+@pytest.mark.unit
+class TestHandleQuotaPauseCheckpoint:
+    """The checkpoint sits after the operator signals and before the wait clock starts (AC-53)."""
+
+    def test_the_trigger_follows_the_marker_the_slack_message_and_the_audit_comment_and_precedes_the_wait_clock(
+        self, pause_rig: _PauseRig
+    ) -> None:
+        assert pause_rig.run(audit_comment_on_wait=True) is True
+
+        marker = next(i for i, e in enumerate(pause_rig.events) if e[0] == "log" and "[QUOTA_WAITING]" in e[2])
+        audit = next(i for i, e in enumerate(pause_rig.events) if e[0] == "audit" and "[QUOTA_WAITING]" in e[1])
+        trigger = pause_rig.index("trigger")
+        assert marker < pause_rig.index("slack") < audit < trigger
+        assert trigger < pause_rig.nth(("now",), 1) < pause_rig.index("wait")
+        assert pause_rig.events.count(("trigger",)) == 1
+
+    @pytest.mark.parametrize("structured", [True, False])
+    @pytest.mark.parametrize("audit", [True, False])
+    def test_the_trigger_runs_whatever_the_audit_and_structured_event_toggles_say(
+        self, pause_rig: _PauseRig, audit: bool, structured: bool
+    ) -> None:
+        pause_rig.structured = structured
+
+        pause_rig.run(audit_comment_on_wait=audit)
+
+        assert pause_rig.events.count(("trigger",)) == 1
+        assert pause_rig.events.count(("slack",)) == 1
+        assert pause_rig.index("trigger") < pause_rig.index("wait")
+
+    @pytest.mark.parametrize("wait_result", [True, False])
+    @pytest.mark.parametrize("failure", [*SNAPSHOT_FAILURES, pytest.param(None, id="mirror-reports-failure")])
+    def test_a_checkpoint_that_fails_is_logged_and_the_wait_is_awaited_once_with_its_result_returned(
+        self,
+        real_trigger_pause_rig: _PauseRig,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: BaseException | None,
+        wait_result: bool,
+    ) -> None:
+        doubles = _CheckpointDoubles()
+        doubles.events = real_trigger_pause_rig.events
+        doubles.snapshot_failure = failure
+        doubles.mirrored = False
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+        real_trigger_pause_rig.wait_result = wait_result
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([_trigger_unit()])):
+            result = real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert result is wait_result
+        assert real_trigger_pause_rig.events.count(("wait",)) == 1
+        warnings = [message for level, message in doubles.records(logging.WARNING) if level == logging.WARNING]
+        if failure is None:
+            assert warnings == []
+            assert len(doubles.calls("mirror")) == 1
+        else:
+            assert warnings == [_skipped("quota-wait", TRIGGER_UNIT_ID, failure)]
+            assert doubles.calls("mirror") == []
+
+    @pytest.mark.parametrize("defect", [TypeError("a defect"), SystemExit(0)], ids=["defect", "system-exit"])
+    def test_a_defect_or_an_interrupt_in_the_snapshot_propagates_and_the_wait_is_never_awaited(
+        self, real_trigger_pause_rig: _PauseRig, monkeypatch: pytest.MonkeyPatch, defect: BaseException
+    ) -> None:
+        doubles = _CheckpointDoubles()
+        doubles.events = real_trigger_pause_rig.events
+        doubles.snapshot_failure = defect
+        monkeypatch.setattr(cli, "_checkout_for_checkpoint", doubles.checkout_for)
+        monkeypatch.setattr("devbench.git_quarantine.checkpoint_work_for", doubles.snapshot)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", doubles.mirror)
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([_trigger_unit()])), pytest.raises(type(defect)):
+            real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert ("wait",) not in real_trigger_pause_rig.events
+
+    def test_the_unit_file_is_byte_equal_and_no_status_function_of_the_manager_is_called(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_doubles: _CheckpointDoubles
+    ) -> None:
+        from devbench.backlog.manager import BacklogManager
+
+        wu_file = _seed_wu_file(tmp_path, TRIGGER_UNIT_ID)
+        unit = _trigger_unit()
+        unit.file_path = wu_file
+        before = wu_file.read_bytes()
+
+        def refused(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the quota trigger reached the backlog manager")
+
+        for name in (
+            "__init__",
+            "force_status",
+            "mark_done",
+            "mark_blocked",
+            "mark_declined",
+            "mark_held",
+            "unmark_held",
+            "bulk_set_status",
+            "_set_status",
+            "_append_agent_comment",
+        ):
+            monkeypatch.setattr(BacklogManager, name, refused)
+
+        with patch("devbench.cli.BacklogParser", _parsed_backlog([unit])):
+            cli._checkpoint_before_quota_wait()
+
+        assert len(checkpoint_doubles.calls("snapshot")) == 1
+        assert wu_file.read_bytes() == before
+
+
+def _references_in_source(source: str, name: str) -> list[str]:
+    """The enclosing function of each reference to *name* (a name or an attribute), bare ones and calls alike."""
+    import ast
+
+    found: list[str] = []
+
+    def walk(node: ast.AST, function: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if (isinstance(node, ast.Name) and node.id == name) or (isinstance(node, ast.Attribute) and node.attr == name):
+            found.append(function)
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(ast.parse(source), "<module>")
+    return found
+
+
+def _names_referenced_in_function(source: str, function: str, names: Sequence[str]) -> list[str]:
+    """The *names* that the body of the function called *function* refers to, in the order they are named."""
+    import ast
+
+    return [
+        name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function
+        for name in names
+        if _references_in_source(ast.unparse(node), name)
+    ]
+
+
+@pytest.mark.unit
+class TestCheckpointTriggerCallers:
+    """The helper has two callers, is never passed around, and never reaches the remote delete (AC-54)."""
+
+    def test_the_reference_walker_finds_a_bare_reference_a_call_and_an_attribute(self) -> None:
+        source = (
+            "def first():\n    run(partial(_helper, unit))\n\n"
+            "def second():\n    _helper(unit)\n\n"
+            "def third():\n    module._helper(unit)\n\n"
+            "registry = [_helper]\n"
+        )
+
+        assert _references_in_source(source, "_helper") == ["first", "second", "third", "<module>"]
+
+    def test_the_body_walker_finds_the_release_helper_and_the_primitive(self) -> None:
+        source = (
+            "def _helper(unit):\n    _release_remote_checkpoint(unit)\n    ops.delete_remote_checkpoint(a, b, c)\n\n"
+            "def other(unit):\n    _release_remote_checkpoint(unit)\n"
+        )
+
+        assert _names_referenced_in_function(
+            source, "_helper", ("_release_remote_checkpoint", "delete_remote_checkpoint")
+        ) == ["_release_remote_checkpoint", "delete_remote_checkpoint"]
+        assert _names_referenced_in_function(source, "_helper", ("nothing_here",)) == []
+
+    def test_exactly_the_log_tdd_command_and_the_quota_entry_call_the_helper(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        callers = _callers_in(package_sources, "_checkpoint_and_mirror_unit")
+
+        assert callers == [("cli.py", "_checkpoint_before_quota_wait"), ("cli.py", "cmd_log_tdd")]
+
+    def test_nothing_refers_to_the_helper_as_a_value_or_from_another_function(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        referenced = sorted(
+            (name, function)
+            for name, source in package_sources.items()
+            for function in _references_in_source(source, "_checkpoint_and_mirror_unit")
+        )
+
+        assert referenced == [("cli.py", "_checkpoint_before_quota_wait"), ("cli.py", "cmd_log_tdd")]
+
+    def test_the_helper_never_refers_to_the_release_helper_or_the_remote_delete(
+        self, package_sources: dict[str, str]
+    ) -> None:
+        names = _names_referenced_in_function(
+            package_sources["cli.py"],
+            "_checkpoint_and_mirror_unit",
+            ("_release_remote_checkpoint", "delete_remote_checkpoint"),
+        )
+
+        assert names == []
+
+
+@pytest.mark.unit
+class TestQuotaWaitRealCheckpoint:
+    """The one real-git row: the quota entry writes the real ref before the wait starts, and touches nothing else."""
+
+    @staticmethod
+    def _git(checkout: Path, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(checkout), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        return result.stdout
+
+    def test_the_wait_starts_only_after_the_snapshot_ref_holds_the_edited_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_trigger_pause_rig: _PauseRig
+    ) -> None:
+        checkout = _git_checkout(tmp_path)
+        (checkout / "src/own.py").write_text("edited while the quota was exhausted\n", encoding="utf-8")
+        status_before = self._git(checkout, "status", "--porcelain")
+        unit = _trigger_unit(unit_id=STOP_UNIT, repo=MIRROR_REPO)
+        ref = f"refs/devbench/checkpoint/{STOP_UNIT}"
+        seen_at_wait: list[str] = []
+        mirrored: list[tuple[str, Path, list[str]]] = []
+
+        async def wait(**kwargs: object) -> bool:
+            seen_at_wait.append(self._git(checkout, "show", f"{ref}:src/own.py"))
+            return False
+
+        def mirror(canonical_repo: str, repo_path: Path, ids: Sequence[str]) -> bool:
+            mirrored.append((canonical_repo, repo_path, list(ids)))
+            return True
+
+        monkeypatch.setattr(cli, "wait_for_reset", wait)
+        monkeypatch.setattr(cli, "_mirror_checkpoints_best_effort", mirror)
+
+        with (
+            patch.dict(cli.REPO_LOCAL_PATHS, {MIRROR_REPO: checkout}, clear=True),
+            patch("devbench.cli.BacklogParser", _parsed_backlog([unit])),
+        ):
+            result = real_trigger_pause_rig.run(audit_comment_on_wait=False)
+
+        assert result is False
+        assert seen_at_wait == ["edited while the quota was exhausted\n"]
+        assert mirrored == [(MIRROR_REPO, checkout, [STOP_UNIT])]
+        assert self._git(checkout, "status", "--porcelain") == status_before
+        assert self._git(checkout, "stash", "list") == ""
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint at every TDD phase and quota wait: a refusal that repeats is reported once
+# ---------------------------------------------------------------------------
+
+
+def _findings_listing(workspace: Path) -> list[str]:
+    """The names of the files in the findings directory of *workspace*, sorted; empty when there is no directory."""
+    directory = workspace / ".devbench" / "secret-findings"
+    return sorted(path.name for path in directory.iterdir()) if directory.exists() else []
+
+
+def _write_checkpoint_findings(workspace: Path, unit_id: str, attempt: int, findings: list[Any]) -> None:
+    """Write the findings file of a refused checkpoint mirror as the product writes it."""
+    with patch("devbench.cli.WORKSPACE_ROOT", workspace):
+        cli._write_secret_findings_file(
+            unit_id,
+            attempt,
+            secret_scan.SecretFindings(findings, "checkpoint"),
+            history_rewrite_required=False,
+            stem="checkpoint",
+        )
+
+
+def _unchanged_path(workspace: Path, unit_id: str, pending: int, findings: list[Any]) -> str | None:
+    with patch("devbench.cli.WORKSPACE_ROOT", workspace):
+        return cli._unchanged_pending_findings_path(unit_id, pending, findings)
+
+
+def _loose_finding(rule: Any, file: Any, line: Any) -> Any:
+    """A finding whose fields need not have the types the scanner gives them, to match a malformed file entry."""
+    return secret_scan.Finding(rule, file, line, None, "push-range")
+
+
+OLD_COMMIT = "a1b2c3d"
+NEW_COMMIT = "e5f6a7b"
+ONE_FINDING = [("rule-a", "src/a.py", 1)]
+MALFORMED_ENTRIES = [
+    pytest.param('{"file": "src/a.py", "line": 1}', _loose_finding(None, "src/a.py", 1), id="no-rule-id"),
+    pytest.param('{"rule_id": 7, "file": "src/a.py", "line": 1}', _loose_finding(7, "src/a.py", 1), id="rule-id-int"),
+    pytest.param('{"rule_id": "r", "file": 3, "line": 1}', _loose_finding("r", 3, 1), id="file-int"),
+    pytest.param('{"rule_id": "r", "line": 1}', _loose_finding("r", None, 1), id="no-file-key"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": "1"}', _loose_finding("r", "f", "1"), id="line-string"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": 1.0}', _loose_finding("r", "f", 1), id="line-float"),
+    pytest.param('{"rule_id": "r", "file": "f", "line": true}', _loose_finding("r", "f", 1), id="line-bool"),
+    pytest.param('{"rule_id": "r", "file": "f"}', _loose_finding("r", "f", None), id="no-line"),
+    pytest.param('"text"', _loose_finding("r", "f", 1), id="entry-is-a-string"),
+]
+MALFORMED_DOCUMENTS = [
+    pytest.param("not json at all", id="invalid-json"),
+    pytest.param("[]", id="array"),
+    pytest.param('{"unit_id": "A"}', id="no-findings-key"),
+    pytest.param('{"findings": {"rule_id": "r"}}', id="findings-not-a-list"),
+    pytest.param("", id="empty-file"),
+    pytest.param("[" * 200_000, id="nested-arrays"),
+    pytest.param(
+        '{"findings": [{"rule_id": "rule-a", "file": "src/a.py", "line": 1}], "extra": '
+        + "[" * 200_000
+        + "]" * 200_000
+        + "}",
+        id="valid-findings-and-a-deeply-nested-extra-key",
+    ),
+]
+
+
+@pytest.mark.unit
+class TestUnchangedPendingFindings:
+    """``_unchanged_pending_findings_path``: the newest findings file of an owner against the new findings."""
+
+    def _rule_file_line(self, *triples: tuple[str, str | None, int], commit: str | None = None) -> list[Any]:
+        return [secret_scan.Finding(rule, file, line, commit, "push-range") for rule, file, line in triples]
+
+    @pytest.mark.parametrize("pending", [1, 2, 5])
+    def test_the_same_findings_in_new_commits_give_the_path_of_the_newest_file(
+        self, tmp_path: Path, pending: int
+    ) -> None:
+        triples = [("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7)]
+        _write_checkpoint_findings(tmp_path, "A", pending, self._rule_file_line(*triples, commit=OLD_COMMIT))
+
+        found = _unchanged_path(tmp_path, "A", pending, self._rule_file_line(*triples, commit=NEW_COMMIT))
+
+        assert found == f".devbench/secret-findings/A-checkpoint-{pending}.json"
+
+    @pytest.mark.parametrize(
+        "new",
+        [
+            pytest.param([("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7), ("rule-c", "src/c.py", 2)], id="added"),
+            pytest.param([("rule-a", "src/a.py", 1)], id="removed"),
+            pytest.param([("rule-a", "src/a.py", 2), ("rule-b", "src/b.py", 7)], id="line-moved-by-one"),
+            pytest.param([("rule-z", "src/a.py", 1), ("rule-b", "src/b.py", 7)], id="rule-changed"),
+            pytest.param([("rule-a", "src/z.py", 1), ("rule-b", "src/b.py", 7)], id="file-changed"),
+            pytest.param([], id="empty-against-a-non-empty-file"),
+        ],
+    )
+    def test_any_change_of_the_set_gives_none(self, tmp_path: Path, new: list[tuple[str, str | None, int]]) -> None:
+        old = self._rule_file_line(("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7))
+        _write_checkpoint_findings(tmp_path, "A", 1, old)
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*new)) is None
+
+    def test_order_and_repeats_do_not_matter(self, tmp_path: Path) -> None:
+        triples = [("rule-a", "src/a.py", 1), ("rule-b", "src/b.py", 7)]
+        _write_checkpoint_findings(tmp_path, "A", 1, self._rule_file_line(*triples))
+
+        reordered = self._rule_file_line(*reversed(triples))
+        repeated = self._rule_file_line(*triples, triples[0])
+
+        assert _unchanged_path(tmp_path, "A", 1, reordered) == ".devbench/secret-findings/A-checkpoint-1.json"
+        assert _unchanged_path(tmp_path, "A", 1, repeated) == ".devbench/secret-findings/A-checkpoint-1.json"
+
+    def test_a_finding_with_no_file_equals_the_same_finding_read_back(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(("rule-m", None, 4), ("rule-a", "src/a.py", 1))
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 1, findings) == ".devbench/secret-findings/A-checkpoint-1.json"
+
+    def test_with_no_pending_comment_there_is_nothing_to_compare(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(*ONE_FINDING)
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 0, findings) is None
+
+    def test_a_missing_newest_file_is_different_and_an_older_file_does_not_count(self, tmp_path: Path) -> None:
+        findings = self._rule_file_line(*ONE_FINDING)
+        _write_checkpoint_findings(tmp_path, "A", 1, findings)
+
+        assert _unchanged_path(tmp_path, "A", 2, findings) is None
+
+    def test_only_the_newest_file_is_read(self, tmp_path: Path) -> None:
+        _write_checkpoint_findings(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING))
+        _write_checkpoint_findings(tmp_path, "A", 2, self._rule_file_line(("rule-other", "src/a.py", 9)))
+
+        assert _unchanged_path(tmp_path, "A", 2, self._rule_file_line(*ONE_FINDING)) is None
+
+    def test_the_file_of_another_owner_is_never_read(self, tmp_path: Path) -> None:
+        _write_checkpoint_findings(tmp_path, "B", 1, self._rule_file_line(*ONE_FINDING))
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    @pytest.mark.parametrize(("entry", "finding"), MALFORMED_ENTRIES)
+    def test_an_entry_of_the_wrong_shape_means_different_even_when_a_lenient_reader_would_match(
+        self, tmp_path: Path, entry: str, finding: Any
+    ) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(f'{{"findings": [{entry}]}}', encoding="utf-8")
+
+        assert _unchanged_path(tmp_path, "A", 1, [finding]) is None
+
+    @pytest.mark.parametrize(("entry", "_finding"), MALFORMED_ENTRIES)
+    def test_one_entry_of_the_wrong_shape_among_matching_entries_means_different(
+        self, tmp_path: Path, entry: str, _finding: Any
+    ) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f'{{"findings": [{{"rule_id": "rule-a", "file": "src/a.py", "line": 1}}, {entry}]}}', encoding="utf-8"
+        )
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    @pytest.mark.parametrize("text", MALFORMED_DOCUMENTS)
+    def test_a_document_of_the_wrong_shape_means_different_and_never_raises(self, tmp_path: Path, text: str) -> None:
+        path = tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+    def test_a_directory_in_place_of_the_file_means_different_and_never_raises(self, tmp_path: Path) -> None:
+        (tmp_path / ".devbench" / "secret-findings" / "A-checkpoint-1.json").mkdir(parents=True)
+
+        assert _unchanged_path(tmp_path, "A", 1, self._rule_file_line(*ONE_FINDING)) is None
+
+
+@pytest.mark.unit
+class TestRefusedMirrorDedupe:
+    """A refusal that repeats an owner's newest one writes no new findings file and no new comment."""
+
+    @staticmethod
+    def _refused_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [
+            message for message in _warnings_of_the_cli(caplog) if message.startswith("[CHECKPOINT_MIRROR_REFUSED]")
+        ]
+
+    def test_the_first_refusal_writes_the_file_and_the_comment(self, refused_workspace: Path) -> None:
+        assert _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, OLD_COMMIT)], ids=("A",)) is False
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+
+    def test_the_same_findings_in_a_new_commit_write_nothing_and_still_warn_notify_and_refuse(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture, notify_durability: MagicMock
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, OLD_COMMIT)], ids=("A",))
+        caplog.clear()
+        notify_durability.reset_mock()
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, NEW_COMMIT)], ids=("A",))
+
+        assert mirrored is False
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        reason = "secret scan found 1 finding(s); see .devbench/secret-findings/A-checkpoint-1.json"
+        assert self._refused_warnings(caplog) == [f"[CHECKPOINT_MIRROR_REFUSED] ['A']: {reason}"]
+        notify_durability.assert_called_once_with("A", "checkpoint-mirror-refused", reason)
+
+    def test_a_finding_moved_by_a_line_writes_the_next_file_and_comment_and_lists_the_new_path(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        caplog.clear()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 2)], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+        assert self._refused_warnings(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A']: secret scan found 1 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-2.json"
+        ]
+
+    def test_the_rule_applies_per_owner_and_each_new_file_takes_its_number_from_its_own_comments(
+        self, refused_workspace: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="devbench.cli")
+        a_finding = _finding("rule-a", "src/a.py", 1)
+        _refuse(refused_workspace, [a_finding], ids=("A", "B"))
+        _add_audit_comments(refused_workspace / "B.md", FINDINGS_PENDING_TAG, FINDINGS_PENDING_TAG)
+        caplog.clear()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1, NEW_COMMIT), _finding("rule-b", "src/b.py", 2)])
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "B-checkpoint-3.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 1
+        assert len(_comment_messages(refused_workspace / "B.md")) == 3
+        assert self._refused_warnings(caplog) == [
+            "[CHECKPOINT_MIRROR_REFUSED] ['A', 'B']: secret scan found 2 finding(s); see "
+            ".devbench/secret-findings/A-checkpoint-1.json, .devbench/secret-findings/B-checkpoint-3.json"
+        ]
+
+    def test_a_newest_file_deleted_between_refusals_is_written_again_with_a_comment(
+        self, refused_workspace: Path
+    ) -> None:
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        (refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json").unlink()
+
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+
+    def test_a_newest_file_replaced_by_deeply_nested_json_is_written_again_and_never_raises(
+        self, refused_workspace: Path
+    ) -> None:
+        _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+        newest = refused_workspace / ".devbench" / "secret-findings" / "A-checkpoint-1.json"
+        newest.write_text("[" * 200_000, encoding="utf-8")
+
+        mirrored = _refuse(refused_workspace, [_finding("rule-a", "src/a.py", 1)], ids=("A",))
+
+        assert mirrored is False
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json", "A-checkpoint-2.json"]
+        assert len(_comment_messages(refused_workspace / "A.md")) == 2
+
+    def test_fix_loop_comments_do_not_move_the_count_the_rule_reads(self, refused_workspace: Path) -> None:
+        _add_audit_comments(
+            refused_workspace / "A.md", *(f"[SECRET_SCAN_FAIL] attempt={n}/3 source=staged" for n in (1, 2, 3))
+        )
+        finding = _finding("rule-a", "src/a.py", 1)
+
+        _refuse(refused_workspace, [finding], ids=("A",))
+        _refuse(refused_workspace, [finding], ids=("A",))
+
+        assert _findings_listing(refused_workspace) == ["A-checkpoint-1.json"]
+        pending = [m for m in _comment_messages(refused_workspace / "A.md") if m.startswith(FINDINGS_PENDING_TAG)]
+        assert len(pending) == 1

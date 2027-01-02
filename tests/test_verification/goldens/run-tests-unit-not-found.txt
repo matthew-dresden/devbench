@@ -1,0 +1,6 @@
+exit: 1
+--- stdout ---
+
+--- stderr ---
+ERROR: Work unit 'EX-NO-SUCH-UNIT' not found in backlog
+

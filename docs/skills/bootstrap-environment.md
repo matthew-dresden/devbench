@@ -10,6 +10,9 @@ and runs the `make validate` baseline with a self-verify retry loop.
 - Each target repo cloned to its `checkout_directory` (if not already present).
 - Toolchain installed from `.tool-versions` via asdf (if the file exists).
 - `make validate` passing for each repo (green baseline).
+- The secret scanner confirmed: gitleaks at the pinned version on `PATH` and git 2.44 or later, checked once
+  after every repo is bootstrapped.
+- The Docker daemon, `docker` CLI and the buildx and compose plugins checked; the probe result is read from the first start's log.
 - A final summary table showing clone, toolchain, and validate status per repo.
 
 ## Prerequisites
@@ -76,7 +79,24 @@ run devbench:bootstrap-environment
        make validate: PASS / ESCALATED
      ```
 
-3. **Final summary table** -- printed after all repos are processed:
+3. **Verifies the secret scanner** -- once, after every repo is processed, runs
+   `uv run --locked devbench check` from the devbench checkout and reads its scanner and git
+   lines. devbench scans everything it pushes with a pinned gitleaks and refuses to push without it.
+   A scanner or git line is reported as `[SCANNER_MISSING]` with the fix: run
+   `make install-gitleaks` in the devbench checkout, put the directory it names on `PATH`, then
+   re-run the check. Under `git_ops.local_only: true` the check does not look for the scanner,
+   because nothing is pushed. A `GitHub token not found` line in the output means the token source
+   is missing, not the scanner; see [GitHub token](../cli-reference.md#github-token).
+
+   **Checks the Docker daemon for agents** (Step 3b of the skill, between the scanner check and the summary) -- once,
+   runs `command -v docker`, `docker buildx version`, `docker compose version` and
+   `docker version --format '{{.Server.Version}}'` and reports each result. A plugin kept only in the home directory
+   is not found by agent sessions, so a missing plugin is fixed by installing it system-wide. The startup probe runs
+   only inside `devbench start`; the skill tells the operator to look for `[DOCKER_PROXY_READY]` or
+   `[DOCKER_PROBE_FAILED]` in the log of the first start. A machine without Docker is not an error
+   ([Docker for agents](../zero-to-ready.md#docker-for-agents)).
+
+4. **Final summary table** -- printed after the scanner check:
 
    ```
    Bootstrap-environment complete.
@@ -98,6 +118,10 @@ entry and re-runs the step once. On a second consecutive failure it pauses, pres
 a `[ESCALATE]` message with a specific diagnostic and suggested fix, and asks the
 operator whether to skip this repo and continue with the rest.
 
+The secret scanner check has the same shape: after the operator reports the install, the skill
+re-runs `uv run --locked devbench check` once, and on a second failure escalates with the same
+diagnostic and continues to the summary.
+
 This loop ensures the skill does not silently leave repos in a broken state.
 
 ## Output contract
@@ -107,6 +131,7 @@ This loop ensures the skill does not silently leave repos in a broken state.
 | Cloned repos | Each `checkout_directory` has a valid `.git` |
 | Toolchains | `asdf current` lists every `.tool-versions` entry |
 | Baseline | `make validate` exits 0 for each non-escalated repo |
+| Scanner check | `uv run --locked devbench check` reports no secret scanner or git problem; otherwise `[SCANNER_MISSING]` is reported |
 | Summary table | Printed to stdout at skill exit |
 
 ## What to do if a repo is escalated

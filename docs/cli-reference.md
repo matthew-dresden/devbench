@@ -16,13 +16,28 @@ Two environment variables MUST be set before any command runs; commands that dep
 
 Optional: `--config <path>` (or `DEVBENCH_CONFIG_PATH` env var) overrides the default `backlog/config/devbench.yaml` lookup.
 
+## GitHub token
+
+The push broker reads one GitHub token, and every remote `git` operation and every `gh` call devbench makes uses it ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)). The broker that `devbench start` hosts reads it once, before the SDK is launched. Other readers read it for themselves: `start`'s preflight `gh api` checks, which run before the broker exists, and each command in your own shell when it first needs a remote operation. There are two sources, tried in this order, and the first that holds a non-empty value wins:
+
+1. **The token file.** `DEVBENCH_GH_TOKEN_FILE` names it, and the variable is optional: unset, devbench reads `~/.gh_token_env`. The file holds the token alone as plain text; whitespace around it is ignored. devbench does not parse shell syntax: the whole trimmed content is the token, so a file holding `export GH_TOKEN="..."` (the line `scripts/start.sh` writes to `~/.gh_token_env`) supplies that whole line, which is not a valid token. A path that is not a file, or a file with no token in it, is skipped and the next source is tried.
+2. **The `GH_TOKEN` environment variable.** Used when the file gives no token.
+
+Give the token the scopes `repo`, `workflow`, `read:org`, `admin:repo_hook` and `security_events`. Under `git_ops.local_only: true` nothing is pushed and no token is needed.
+
+When neither source holds a token the command fails with `GitHub token not found. Provide it via the file at '<path>' or the GH_TOKEN environment variable.`, and `devbench start` exits 1 before the SDK is launched. A token that only the `gh` keyring holds (the result of `gh auth login`) does not satisfy `start`: the broker hands its own token to `git` and `gh` and never asks `gh` for one. `devbench start` removes every GitHub token variable from the agent environment (see [Who can push](git-ops-modes.md#who-can-push)); the broker reads the token itself.
+
+## Broker state directory
+
+The push broker keeps its Unix socket and its staging repositories under `$XDG_STATE_HOME/devbench/`. `XDG_STATE_HOME` is optional: unset or empty, devbench uses `~/.local/state`. When you set it, it must be an absolute path (a relative value is refused) and short enough for the socket path: a Unix socket path is limited to about 100 bytes, and the broker's path adds `/devbench/run/<16 hex digits>/broker.sock` to the value, which is 42 bytes, or 51 bytes for a session started with `--name`. A value that breaks either rule makes `devbench start` exit 1 before the SDK is launched. A relative value fails the preflight, which prints `ERROR: <repo>: XDG_STATE_HOME must be an absolute path, got '<value>'` for each configured repo. A value that is too long passes the preflight and fails when the broker binds its socket: `start` prints `ERROR: the push broker could not start: <reason>` and logs `[BROKER_START_FAILED] <reason>`, and the reason says to set `XDG_STATE_HOME` to a shorter directory. The Docker proxy socket, `docker.sock` (`docker-<hash>.sock` for a named session), sits next to `broker.sock` in the run directory with the same modes. On Linux the directory must also not lie inside `/tmp`, the system temp directory or `/run/user/<uid>`, which agent commands see as empty private views; `start` then exits 1 and says so. Under `git_ops.local_only: true` no broker starts, but the Docker proxy still binds its socket in this directory, so both rules still apply and a value that breaks either one makes `start` exit 1 with `ERROR: the Docker proxy could not start: <reason>` and `[DOCKER_PROXY_START_FAILED] <reason>`. Commands in your own shell keep the broker's staging repositories in the same directory ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)). `<workspace-hash>` is the first 16 hex characters of the SHA-256 of the resolved workspace root. The staging root, `push-staging/<workspace-hash>` under `$XDG_STATE_HOME/devbench/`, is created mode 0700, private to your user (the directories above it take the default); the run directory is created mode 0755 (narrowed by the umask) and a directory that already exists is left as found. A stale socket file is cleared at the next start, and staging repositories are never pruned.
+
 ## Exit codes (all commands)
 
 - **0** -- success.
 - **1** -- application-level error (invalid state, refused guard, missing work unit, bad args after parse).
 - **2** -- argument-parsing error (unknown flag, missing required positional).
 
-Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above.
+Commands that run a blocking external process (git, tests, judges) propagate the process exit code through, subject to the 0/1/2 contract above. A command may add exit codes of its own, documented in its entry (`git-ops`, [`run-tests`](#run-tests) and [`run-verification`](#run-verification) do).
 
 ## Contents
 
@@ -144,6 +159,32 @@ Review rejections        E2-F5-S1-T2 changes_manifest 1/10, doc_review 2/10
 This row exists because a review-rejection loop is otherwise indistinguishable from steady progress: the process stays alive, the log keeps advancing, and no error is ever logged, while a single task can consume hours and a large token budget being rejected and reworked. A task showing `3/10` is not making progress in the way the rest of the report implies.
 
 The denominator is resolved by the same `backlog.manager.resolve_judge_retry_budget` that [`log-verdict`](#log-verdict) enforces, so the number displayed can never disagree with the budget actually applied. Audit-only workflow agents are excluded -- they own no review gate. Rendered only when some non-terminal task has a rejection; omitted entirely otherwise, so a clean run's report stays byte-identical.
+
+**Verification totals row:** rendered immediately below the review-rejections row (or the rows above it that are present), only when [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) is on for at least one repo:
+
+```
+Verification              full-tier runs 12, cache hits 31 of 43 (72%), minutes saved 184.5, disagreements 1
+```
+
+It counts the full-tier runs, the cache hits and the answers that the records and the markers of the shown units hold, finished units included. When the row is shown, what the rate and the unreadable suffix mean, and that the figures are lower bounds: [Figures and the listing](verification.md#figures-and-the-listing). It is absent with the feature off and with no repo enabled.
+
+**Suite wait row:** rendered immediately below the totals row, only when `verification.suite_wait_warning_share` is set and an active unit (in progress, in review, blocked or on hold) has spent more than that share of its elapsed time since its first claim waiting for verification runs:
+
+```
+Suite wait over limit     E1-F1-S1-T2 62.5% of 40.0 min (limit 50%); E1-F2-S1-T1 80.0% of 12.5 min (limit 50%)
+```
+
+One entry per unit over the share, in index order. Absent when no share is set or no active unit is over it.
+
+**Verification panel:** after the Declined listing and before the closing actionability line, one line per active unit that has a verification record or a valid marker, and the commit checks' line (`git-ops`) in a report with no `--include`, `--exclude` or `--session`:
+
+```
+Verification by unit (active units):
+  - E1-F1-S1-T2: full-tier runs 3, cache hits 5 of 8 (62%), suite wait 25.0 min, saved 12.5 min
+  - git-ops (commit checks): full-tier runs 2
+```
+
+Absent under `--since`, with the feature off, and when there is nothing to list. Why a stored snapshot can lag it: [Figures and the listing](verification.md#figures-and-the-listing).
 
 **Required environment variables (issue #221 B7):** every `devbench` subcommand -- including `report` -- requires both `DEVBENCH_WORKSPACE_ROOT` and `DEVBENCH_CLAUDE_MODEL` to be set before invocation. The check fires at module-import time (`src/devbench/config.py::_require_env`); when either variable is missing devbench prints a single actionable line to stderr (`devbench: DEVBENCH_WORKSPACE_ROOT environment variable is not set. Set it to the absolute path of your workspace root.`) and exits with code 2. Before the issue #221 B7 fix this path raised a Python traceback to stderr instead, which stdout-only consumers (`devbench report > out.txt`) saw as "rc=0, empty output" -- the symptom that the issue is filed against. The current behaviour is fail-fast (CLAUDE.md): non-zero exit, no traceback, no silent fallback.
 
@@ -370,9 +411,9 @@ Convert an ended session's JSONL log to a Parquet cold archive at `<workspace>/l
 uv run devbench check
 ```
 
-Pre-flight verifier for orchestrator launch readiness. For every repo in `backlog/config/devbench.yaml`'s `repos:` map, confirms (1) symlink at `$DEVBENCH_WORKSPACE_ROOT/<checkout_directory>` exists, (2) the local clone has an `origin` remote, (3) the remote's `default_branch` matches `devbench.yaml` (when set), and (4) no open PR already targets `git_ops.single_branch` (when single-branch mode is on). Exits 0 when every repo passes; exits 1 with one actionable error per failure otherwise. The `gh api` / `gh pr list` calls use the timeout in `DEVBENCH_CHECK_GH_API_TIMEOUT` (seconds, default `30`).
+Pre-flight verifier for orchestrator launch readiness. For every repo in `backlog/config/devbench.yaml`'s `repos:` map, confirms (1) symlink at `$DEVBENCH_WORKSPACE_ROOT/<checkout_directory>` exists, (2) the local clone has an `origin` remote, (3) the remote's `default_branch` matches `devbench.yaml` (when set), (4) the GitHub token can push (the token comes from the token file or `GH_TOKEN`, see [GitHub token](#github-token); a `gh auth login` keyring login alone fails with `<repo>: GitHub token not found`; `permissions.push` is read from `gh api repos/<repo>`; the message is `<repo>: the GitHub token cannot push (permissions.push is false)`), and (5) no open PR already targets `git_ops.single_branch` (when single-branch mode is on). It then verifies the secret scanner: gitleaks at the pinned version on `PATH`, git 2.44 or later, and, when an operator `backlog/config/gitleaks.toml` exists, that it has the [required form](git-ops-modes.md#what-a-repository-cannot-change), each failure printed with its fix (install with `make install-gitleaks`; see [Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push)). On Linux it also checks that `bwrap` and `socat` are on `PATH` and runs a trial that starts the agent sandbox, printing the reason when it cannot start (see [Agent sandbox on Linux](zero-to-ready.md#agent-sandbox-on-linux)). On Linux it also checks that `node` (20.11 or later) and `srt` (the pinned sandbox runtime version) are on `PATH`, and refuses to run without them. It also sweeps what an agent session can read for a GitHub token and fails on a finding, naming the path and the rule ([Who can push](git-ops-modes.md#who-can-push)); under `git_ops.local_only: true` the sweep does not run. Exits 0 when everything passes; exits 1 with one actionable error per failure otherwise. The `gh api` / `gh pr list` calls use the timeout in `DEVBENCH_CHECK_GH_API_TIMEOUT` (seconds, default `30`, at most 86400, the longest `gh` timeout the push broker accepts).
 
-Under `git_ops.local_only: true`, the origin check inverts: the local clone MUST NOT have an `origin` remote (presence is a misconfiguration). Checks (3) and (4) are skipped because there is no remote to query through `gh`.
+Under `git_ops.local_only: true`, the origin check inverts: the local clone MUST NOT have an `origin` remote (presence is a misconfiguration). Checks (3), (4) and (5), the scanner and git checks and the credential sweep are skipped because there is no remote to query through `gh` and nothing is pushed; the sandbox checks still run.
 
 ### `read-unit`
 
@@ -380,7 +421,7 @@ Under `git_ops.local_only: true`, the origin check inverts: the local clone MUST
 uv run devbench read-unit [--strip-comments] <id>
 ```
 
-Print the work-unit content (the `.md` file body) plus the resolved repo path as JSON. Used by agents to fetch work-unit context for their prompts. `--strip-comments` omits the `## Comments` audit history, useful for first-round review agents that do not need prior feedback context.
+Print the work-unit content (the `.md` file body) plus the resolved repo path as JSON. Used by agents to fetch work-unit context for their prompts. `--strip-comments` omits the `## Comments` audit history, useful for first-round review agents that do not need prior feedback context. With verification enabled for the repo, both forms also add a last key, `verification`, a read-only report of the full tier's record of this code state, for every caller ([its keys](verification.md#how-judges-read-a-record)). The plain form adds one more key after it, `guidance`, when a `fast` tier is declared for the repo ([what it says](verification.md#the-fast-tier)). With the feature off, neither key is added.
 
 ---
 
@@ -418,6 +459,8 @@ $ git stash apply stash@{0}     # recover it whenever you want
 
 One entry is created per owning unit, so each unit's work stays recoverable as a unit. Paths that no work unit declares are quarantined under the `unattributed` key: they are still outside the claiming unit's scope and would corrupt its commit just the same. The owning unit also receives a `[WORK_QUARANTINED]` audit comment naming the stash.
 
+Before the stash entries are written, `claim` takes one snapshot of the whole checkout to a `refs/devbench/checkpoint/<owner-id>` ref per displaced owner (all pointing at the same commit) and, when `git_ops.push_checkpoints` is on, mirrors those refs to `origin` through the push broker. A failed or refused mirror is logged and never stops the claim, even when the broker cannot be reached. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
+
 Nothing is restored automatically. A blocked unit re-executes from its Changes Manifest when it unblocks, and silently re-injecting a superseded attempt into a later run's tree would recreate the contamination the quarantine removed.
 
 `claim` fails, and does not claim, only when the quarantine itself fails or leaves residue behind. Both mean the checkout was not actually cleared, and proceeding would hand the unit exactly the contaminated tree the quarantine was meant to remove. When the unit's repo has no configured local checkout there is no shared tree to guard; the step is logged as skipped and `git-ops` still fails fast on the same missing configuration at commit time.
@@ -430,6 +473,10 @@ uv run devbench set-status --include "<tokens>" [--exclude "<tokens>"] [--dry-ru
 ```
 
 Force any status on a work unit. Skips the done-gate and other workflow checks. Used for recovery (unblock a stuck unit, resurrect a declined unit) and for orchestrator-internal lifecycle transitions. Accepted values: `draft`, `in-queue`, `in-progress`, `in-review`, `done`, `blocked`, `proposed`, `declined`, `hold`.
+
+Setting a unit to `blocked` first snapshots the target checkout (one checkpoint ref per unit that owns a displaced path, mirrored when `git_ops.push_checkpoints` is on) and then quarantines the residue, when the unit file names its checkout with a `Local path:` line and its repository with a `Repo:` line; a unit file without a `Local path:` line is not quarantined or checkpointed, and one without a `Repo:` line is quarantined but not checkpointed. See [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin).
+
+Setting a Task to `done` or `declined`, one unit or many with `--include` and `--exclude`, also deletes each written unit's checkpoint ref on `origin` once the status is written and the backlog lock is released, when the unit has a local checkpoint ref and `git_ops.push_checkpoints` is on; any other status leaves the ref alone, and a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 Note: to transition `draft -> in-queue` on one or more units, prefer `devbench promote` (which validates the source status and writes the `[PROMOTED] draft -> in-queue` audit comment). Use `set-status draft` only for ad-hoc recovery or for setting a new work unit's initial state when the default-status config is not sufficient.
 
@@ -509,6 +556,8 @@ Mark the unit as `done`. Enforces the done-gate: all four review judges (`code_r
 
 This invariant check is deliberately implemented once in `BacklogManager.mark_done` -- not in a CLI-layer wrapper -- so every caller inherits it identically; see `check-merge` below.
 
+When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes the unit's checkpoint ref on `origin` once the unit is marked done; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
+
 ### `decline`
 
 ```
@@ -518,6 +567,8 @@ uv run devbench decline <id> --reason "<message>" [--citation <commit-hash-or-ta
 Mark a work unit `declined`: it will never be done. Used when the operator decides the unit's scope is being removed, the functionality is being deleted instead, or a different task delivered the same outcome. Declined children count as terminal-complete for parent rollup. See [ADR-05](adr/05-declined-status.md).
 
 **`--citation` (FR-4.5, E4-F4-S1-T2).** When `--reason` contains the routing keyword `already-satisfied` (case-insensitive), an already-satisfied decline is an unfalsifiable claim without proof it was checked, so `--citation <value>` is REQUIRED too. `<value>` must be either a 7-40 character lowercase hex commit hash or a canonical work-unit id (validated by `BacklogManager.is_valid_citation`); an uncited already-satisfied decline is rejected (rc=1) with a message naming all three FR-4.5 remedies. On success the citation is folded into the persisted `[DECLINED]` comment as `"... (citing <value>)"`, which `validate-backlog` check 22 re-verifies independently on read (see [backlog-contract.md](backlog-contract.md)).
+
+When the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on, it also deletes the unit's checkpoint ref on `origin` once the unit is declined; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 ### `hold`
 
@@ -544,6 +595,8 @@ uv run devbench remove <id> --reason "<message>"
 Remove a work unit through the managed path (db-303): deletes the work-unit `.md` file and its `BACKLOG.md` index row under a single `flock(BACKLOG.lock)`, re-rolls the `## Status Summary` table, and appends a `[WU_REMOVED] <id> -- <reason>` line to the workspace audit log (`BacklogManager.remove_unit`). Unlike `decline`, which keeps a unit visible with a terminal `declined` status, `remove` is the managed path to make a superseded unit disappear from the backlog entirely. `BACKLOG.md` is otherwise protected by `guard-work-unit-write.sh`: a raw `Write`/`Edit` to it is blocked by default (see [architecture.md](architecture.md#9-hooks-layer)) unless the operator sets `DEVBENCH_ALLOW_BACKLOG_EDIT=1`, so `remove` -- which writes through Python I/O, not the `Write`/`Edit` tools -- is the normal path to drop a unit.
 
 The `--reason` is REQUIRED (rc=1 with no write when missing); em-dashes in the reason text are rejected at the input boundary, same as `hold`/`unhold`/`decline`. An unknown `<id>` fails fast with rc=1 before any file is touched -- the index row is only deleted after the id is confirmed to exist, and the row delete itself raises before the work-unit file delete runs, so there is no partial-removal state.
+
+It also deletes the unit's checkpoint ref on `origin`, whatever the unit's status, when the unit is a Task with a local checkpoint ref and `git_ops.push_checkpoints` is on; a failed delete logs a warning and does not change the output or the exit code. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 **Exit codes:**
 
@@ -710,7 +763,9 @@ See [Scope selectors](#scope-selectors-printer-pages-syntax) for the full token 
 uv run devbench start [--daemon] [--include "<tokens>"] [--exclude "<tokens>"] [--name <name>] [--allow-overlap]
 ```
 
-Run the orchestrate SKILL non-interactively via the Agent SDK. Invoked by `make start` (the recommended way to run DevBench). Loads the plugin ad-hoc from the devbench checkout; no global `make plugin-install` required. When the workspace's `backlog/config/devbench.yaml` declares an `agents:` block (see [`docs/adr/25-per-agent-model-overrides.md`](adr/25-per-agent-model-overrides.md)), `start` materialises a workspace-local shadow plugin tree at `<workspace>/.devbench/plugin-shadow/devbench/` and passes that path to the SDK in place of the canonical plugin.
+Run the orchestrate SKILL non-interactively via the Agent SDK. Invoked by `make start` (the recommended way to run DevBench). Before it daemonises, writes any state or launches the SDK, `start` checks the secret scanner exactly as `check` does (gitleaks at the pinned version on `PATH`, git 2.44 or later, and an operator `backlog/config/gitleaks.toml`, when one exists, in the [required form](git-ops-modes.md#what-a-repository-cannot-change)) and exits 1 with the same messages when the scanner is missing, another version, git is too old, or the rules file is not in that form. It also asks GitHub whether the token can push to each configured repo (`permissions.push` read from `gh api repos/<repo>`, one call per repo, each bounded by `DEVBENCH_CHECK_GH_API_TIMEOUT` in seconds) and exits 1 with `<repo>: the GitHub token cannot push (permissions.push is false)` when it cannot. It runs the sandbox checks and the credential sweep of `check` too, with the same messages. Under `git_ops.local_only: true` the scanner, token and sweep checks are skipped because nothing is pushed; the sandbox checks still run. Loads the plugin ad-hoc from the devbench checkout; no global `make plugin-install` required. When the workspace's `backlog/config/devbench.yaml` declares an `agents:` block (see [`docs/adr/25-per-agent-model-overrides.md`](adr/25-per-agent-model-overrides.md)), `start` materialises a workspace-local shadow plugin tree at `<workspace>/.devbench/plugin-shadow/devbench/` and passes that path to the SDK in place of the canonical plugin.
+
+**Push broker (spec 2 FR-15):** after the preflight and before the first SDK call, `start` hosts the push broker: the broker reads the GitHub token once, verifies gitleaks once and listens on a Unix socket at `$XDG_STATE_HOME/devbench/run/<workspace-hash>/broker.sock` (a named session gets its own socket beside it, `broker-<8 hex digits>.sock`, the digits being the start of the SHA-256 of the session name; [`XDG_STATE_HOME`](#broker-state-directory) must be absolute and short). The agent environment gets `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY`, and `start` removes every GitHub token variable from the agent environment ([GitHub token](#github-token)). Every agent session runs in the operating system sandbox with a fixed policy, and `[AGENT_SANDBOX] policy=<hash> deny_read=<n> allow_write=<n>` is logged once at start ([Who can push](git-ops-modes.md#who-can-push)). `[BROKER_STARTED] <socket path>` is logged at start and `[BROKER_STOPPED]` on every exit path (a normal end, an exception, SIGTERM). The preflight above reports a missing [GitHub token](#github-token) and an unusable gitleaks first, each with its own message ([GitHub token](#github-token), [Requirements and preflight](git-ops-modes.md#requirements-and-preflight)), so the broker is not attempted for either. A broker that cannot start for a reason the preflight cannot see (another broker already serving the socket, a socket that cannot be bound) exits 1 with `ERROR: the push broker could not start: <reason>` before the SDK is launched, and logs `[BROKER_START_FAILED] <reason>`. Under `git_ops.local_only: true` no broker starts. `start` then runs the Docker proxy: it listens on a socket next to the broker's, sets `DOCKER_HOST`, `TMPDIR` and `CLAUDE_CODE_TMPDIR` for agent sessions, probes the daemon and logs `[DOCKER_PROXY_READY]` or `[DOCKER_PROBE_FAILED]`, and on every exit path it removes the session's Docker objects ([Docker for agents](zero-to-ready.md#docker-for-agents)). `TMPDIR` and `CLAUDE_CODE_TMPDIR` name the `tmp` directory of a per-run directory that `start` makes under the system temp directory and removes when the run stops. On Linux it then proves with canary connections that agent commands cannot reach your sockets and logs `[SANDBOX_CANARY] passed`, or refuses to run and names what was reachable or why the proof could not run; the proof and the Docker proxy still run under `git_ops.local_only: true`. See [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation).
 
 **Premature-turn-end recovery:** the orchestrate loop is designed to stop on exactly three conditions -- `ALL_DONE`, `NO_ACTIONABLE`, or an operator drain. A fourth path used to end it: the model ending its own turn while backlog work remained. The SDK generator reports `StopAsyncIteration`, and `start` used to treat that as a normal exit, so the fastest-firing failure mode was the only one with no recovery, while a model going *silent* for the inactivity window (a slower form of the same failure) already earned a bounded fresh-session restart. A genuine end-of-run never reaches this path: the loop returns the moment a terminal sentinel is observed. `start` now raises an internal `_OrchestratePrematureTurnEnd` carrying the model's last result text, logs it at ERROR with its restart ordinal and cap, and opens a brand-new SDK session on the remaining backlog. This restart is bounded by its own `DEVBENCH_MAX_PREMATURE_TURN_END_RESTARTS` cap (default 10), deliberately far below the shared 1000-resume ceiling: quota and inactivity faults each self-throttle, whereas a model that ends its turn immediately can do so again immediately, so this cap is a cost guard and its exhaustion is itself the signal that a human is needed. A transport fault does not self-throttle either, and carries its own cap and backoff for the same reason (see below). Once exhausted, `start` fails fast and the `orchestrator_stop` notification carries the premature-turn-end stop class.
 
@@ -975,13 +1030,13 @@ uv run devbench sessions --cleanup
 uv run devbench stop --session <name>
 ```
 
-Send SIGTERM to a running session's orchestrator process, forcing it to exit after the in-flight work unit is marked `blocked`. The SIGTERM is delivered via the session's `pid` file located at `<workspace>/.devbench/sessions/<name>/pid`.
+Send SIGTERM to a running session's orchestrator process, which returns its in-flight work unit to `in-queue` and exits. The SIGTERM is delivered via the session's `pid` file located at `<workspace>/.devbench/sessions/<name>/pid`.
 
 **What happens when stop runs:**
 
 1. `devbench stop` reads the session's `pid` file.
 2. Sends SIGTERM to the process.
-3. The SIGTERM handler in `cmd_start` intercepts the signal, writes an `[INTERRUPTED_ON_STOP] session=<name>` audit comment to the in-flight work unit, returns the work unit to `in-queue`, and exits with rc=0. The unit is released rather than blocked because a stop is not a dependency problem: the next run claims it again and the claim path restores whatever work was displaced, so an interrupted unit resumes instead of restarting.
+3. The SIGTERM handler in `cmd_start` intercepts the signal, writes an `[INTERRUPTED_ON_STOP] session=<name>` audit comment to the in-flight work unit, returns the work unit to `in-queue`, and exits with rc=0. Before that it snapshots the unit's uncommitted work to its checkpoint ref, and as its last step it mirrors that ref to `origin` (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)); a failed mirror is logged and never fails the stop. The unit is released rather than blocked because a stop is not a dependency problem: the next run claims it again and the claim path restores whatever work was displaced, so an interrupted unit resumes instead of restarting.
 4. The session directory is NOT cleaned up automatically -- run `devbench sessions --cleanup` afterward to remove the stale entry.
 
 **Flags:**
@@ -1001,9 +1056,9 @@ Send SIGTERM to a running session's orchestrator process, forcing it to exit aft
 **Worked example:**
 
 ```bash
-# Stop the session named "alpha" and block its in-flight work unit:
+# Stop the session named "alpha" and return its in-flight work unit to the queue:
 uv run devbench stop --session alpha
-# The orchestrator for session "alpha" receives SIGTERM, blocks its WU, and exits.
+# The orchestrator for session "alpha" receives SIGTERM, returns its WU to in-queue, and exits.
 # The in-flight WU now carries: [INTERRUPTED_ON_STOP] session=alpha
 
 # Clean up the stale session entry:
@@ -1208,10 +1263,59 @@ Exists because `get-diff` is now Manifest-scoped (above): a staged-but-unmanifes
 ### `run-tests`
 
 ```
-uv run devbench run-tests <id>
+uv run devbench run-tests <id> [--tier fast|full] [--no-cache]
 ```
 
-Run the test suite in the work unit's target repo. Uses the repo's `make test` target when present; falls back to bare `pytest`. Used by `test_review`. Returns the test runner's exit code.
+Give the test evidence for the work unit's target repo. Used by `test_review`.
+
+With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for the repo, `run-tests` is the reader of a verification record: it prints the record of this exact code state for the tier and starts the one shared run only when there is none, and it never runs `make test` or bare `pytest`. `--tier` defaults to `full`, and without `--tier fast` the `fast` tier is never read or run. With `--tier fast` the request is resolved as [the fast tier](verification.md#the-fast-tier) says: it may run the `full` tier instead, and the block then says so. `--no-cache` runs the tier again, shared with a run already in flight. It waits for the tier to end or for the wait bound that [`run-verification`](#run-verification) states, prints the block that `run-verification` prints (its hint names `run-tests`), appends the marker `run-verification` appends, and exits with the codes of `run-verification`. What the record means, how a judge reads it, and the guard on the records directory are in [`verification.md`](verification.md#how-judges-read-a-record).
+
+With the feature off, or off for the repo, `--tier` and `--no-cache` are accepted and ignored, and the command is unchanged: it uses the repo's `make test` target when present, else bare `pytest`, and returns the test runner's exit code.
+
+In both modes the arguments are read first. A missing or repeated unit id, an unknown flag, or a tier other than `fast` or `full` prints one `ERROR` line that ends with the usage, to standard error, and exits 2 before the unit is looked up and before anything runs (with no argument at all the shared argument count check answers with exit 1 first).
+
+### `run-verification`
+
+```
+uv run devbench run-verification <id> --tier fast|full [--no-cache]
+```
+
+Run a verification tier once per code state of the work unit's repo, or read the record of a run that already happened. Off unless `verification.enabled` is true for the repo ([`verification:`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)); how the key, the records and the results work is in [`verification.md`](verification.md). `--tier` is required and names a tier the repo declares. `--no-cache` runs the tier again even when a `pass` or `fail` record of this code state exists; a run already in flight is shared, not repeated. No other flag exists: a result, key, duration or marker text cannot be supplied.
+
+Output: `verification: pass|fail|aborted|running`, `tier` (the tier that ran), then for a fast request `tier_requested: fast`, `reason` and, for a fallback only, `fallback` ([the reasons](verification.md#the-fast-tier)), then `key` (the first 12 hex digits), `cached`, `duration_seconds`, `log` (workspace-relative), then `abort_reason` and one `drift` line per changed path when present, a `hint` where one helps, and the last 50 lines of the log under `--- log tail ---`. When the wait ended with another caller's run still going (exit 4), only five lines are printed, plus the fast request lines after `tier` when there are any: `verification: running`, `tier`, `key`, `cached` and the `hint`, and no marker is appended. Otherwise a result is also appended to the unit's comments as a `[VERIFICATION_RUN]` marker ([format](verification.md#the-command-and-its-marker)). With `suite_wait_warning_share` set, it prints one `warning:` line before the log tail, after any hint, when the unit's suite wait is over the share; see [the budget](verification.md#figures-and-the-listing). The line, with example numbers:
+
+```
+warning: suite wait for E1-F1-S1-T2 is 62.5% of its elapsed time (25.0 of 40.0 minutes); the limit is 50%
+```
+
+Exit codes:
+
+- **0** -- the tier passed.
+- **1** -- the tier failed, or the command refused: verification is not enabled for the repo (`ERROR: verification is not enabled for <repo>`, with nothing run and nothing written), the tier is not declared, the unit or repo is unknown, the index has unmerged paths, a key file is not a regular file, a record or a `running.json` is corrupt ([the remedy](verification.md#records)), or the marker could not be appended (the record exists). With no argument at all the shared argument count check answers with exit 1 before this command runs.
+- **2** -- bad arguments: no `--tier`, a tier other than `fast` or `full`, an unknown flag, or not exactly one unit id when at least one other argument is given.
+- **3** -- the result is `aborted`, for any of the reasons of the [`abort_reason` field](verification.md#records): this caller's run ended that way (a crash of this caller's own run is raised again instead), or another caller's did and its record was served to this caller.
+- **4** -- another caller's run of the same state had not finished when the wait ended (the tier's time bound plus 60 seconds); call again to wait for it.
+
+### `verification-runs`
+
+```
+uv run devbench verification-runs [--repo <org/repo>] [--unit <id>]
+```
+
+List every verification record and every cached answer of the workspace, read only. Off unless `verification.enabled` is true for at least one repo ([`verification:`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state)). One line per record and one per cached answer that a unit's comments hold, oldest first by the UTC minute, records before cached answers inside a minute, then by key, sequence and unit:
+
+```
+2026-12-29T10:05Z ran tier=full result=pass key=7f3a7f3a7f3a seq=0001 duration=412.8s abort_reason=- disagreement=false unit="E1-F1-S1-T2" repo="org/repo"
+2026-12-29T10:31Z cached tier=full result=pass key=7f3a7f3a7f3a seq=- duration=412.8s abort_reason=- disagreement=- unit="E1-F1-S1-T3" repo="org/repo"
+```
+
+The provenance is `ran`, `aborted` or `cached`; `unit` and `repo` are JSON strings; the other fields are fixed, and no command and no log text is printed ([what each field is](verification.md#figures-and-the-listing)). `--repo` and `--unit` keep the lines whose field equals the value exactly; the unit is not looked up, so `--unit git-ops` lists the records of the check before a commit. The last of a repeated flag wins. A key directory that cannot be read is skipped, and standard error then says `warning: <n> key directories could not be read`. Nothing is written and nothing is run.
+
+Exit codes:
+
+- **0** -- listed, also when nothing matched.
+- **1** -- refused: verification is not enabled for any repo (`ERROR: verification is not enabled for any repository`), or not for the repo that `--repo` names (`ERROR: verification is not enabled for <repo>`), or the backlog index cannot be read. Nothing is read or written when it is off.
+- **2** -- bad arguments: an unknown flag, a flag without a value, or a positional argument; the usage line is on standard error. The arguments are read first, so this also holds with the feature off.
 
 ### `log`
 
@@ -1286,6 +1390,8 @@ uv run devbench log-tdd <id> <RED|GREEN|REFACTOR> <message>
 
 Append a TDD phase entry to the work-unit's `## TDD Cycle Log` section. `devbench.constants.VALID_TDD_PHASES` names five phases -- `RED`, `GREEN`, `REFACTOR`, `RED_OBSERVED`, `GREEN_GREEN_OBSERVED` -- but this agent-facing verb accepts only the agent-writable subset (`devbench.constants.AGENT_WRITABLE_TDD_PHASES`): `RED`, `GREEN`, `REFACTOR` (case-insensitive). The other two are `devbench.constants.ORCHESTRATOR_ONLY_TDD_PHASES`.
 
+On success `log-tdd` prints one JSON line, `{"unit_id": "<id>", "phase": "<PHASE>"}`, and exits 0. After that line is printed it snapshots the unit's checkout to its `refs/devbench/checkpoint/<unit-id>` ref and, with `git_ops.push_checkpoints` on, mirrors the ref to `origin` (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)). The output and the exit code are those of a run without the checkpoint: a snapshot or mirror that fails is logged to stderr and never changes the result. The local ref is written whatever `push_checkpoints` says, and only for a unit that is `in-progress` and has a checkout; `RED_OBSERVED` and `GREEN_GREEN_OBSERVED` never take one.
+
 `RED_OBSERVED` is orchestrator-only. An agent invocation naming `RED_OBSERVED` -- for example `uv run devbench log-tdd <id> RED_OBSERVED <message>` -- is always rejected: `cmd_log_tdd` exits 1 and writes nothing to the `## TDD Cycle Log` section, printing:
 
 ```
@@ -1330,6 +1436,8 @@ Exits 1 (writing nothing) when: the tree is dirty outside the declared Changes M
 
 ## Git operations
 
+Every remote git operation and every `gh` call of these commands is a request to the push broker, which `devbench start` hosts (spec 2 FR-15). Inside an agent session `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY` are set and each command sends its remote work to the broker over that Unix socket; a command that cannot reach it exits 1 with `[BROKER_UNAVAILABLE] <socket>: <reason>` and nothing falls back to a direct `git` or `gh` call. A request the broker refuses exits 1 with `[BROKER_REFUSED] <op>: <reason>`. A client that connects and stops sending is dropped after 60 seconds; one that stops during the request body is also logged as `[BROKER_REFUSED] <op>: the request was not received in time`. Outside a session (your own shell, and `make start-interactive`, which hosts no broker) the same operations run in process with your token. See [Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation) and [Who can push](git-ops-modes.md#who-can-push).
+
 ### `ensure-branch`
 
 ```
@@ -1346,7 +1454,7 @@ Under `git_ops.local_only: true`, branch creation skips `git fetch origin` entir
 uv run devbench git-ops <id>
 ```
 
-Commit, push, create PR, wait for CI, merge. The full git-ops sequence runs after every review judge passes and before `mark-done`. In single-branch + `defer_pr: true` mode, commits locally only (no push, no PR); the shared branch is pushed by `git-ops-finalize` after every unit is done. Under `git_ops.local_only: true` (which requires `defer_pr: true`), git-ops also commits locally only -- and `git-ops-finalize` is **never** run, since there is no remote to push to.
+Commit, push, create PR, wait for CI, merge. The full git-ops sequence runs after every review judge passes and before `mark-done`. In single-branch + `defer_pr: true` mode, commits and pushes the shared branch (no PR; the JSON line carries `"push": "ok" | "failed" | "off"`, see [git-ops-modes.md](git-ops-modes.md#branch-pushes-in-deferred-mode)); `git-ops-finalize` creates the PR after every unit is done. Under `git_ops.local_only: true` (which requires `defer_pr: true`), git-ops also commits locally only -- and `git-ops-finalize` is **never** run, since there is no remote to push to.
 
 Enforces three deterministic safety rails:
 - **Manifest-scope:** staged files must exactly match the work unit's Changes Manifest (AC-FINAL-015). `git-ops` stages only the paths the work unit's own Changes Manifest declares -- it no longer runs a whole-tree `git add -A`. A caller that cannot resolve a Manifest for the unit, or whose Manifest holds only execution-time sentinels, is refused (exit 1) rather than silently given a whole-tree commit; previously this case warned and committed anyway. `git-ops-finalize`, which batches many units and legitimately has no single Manifest, opts into whole-tree staging explicitly via its `stage_all` behaviour -- this is the one intentional exception to Manifest-scoped staging.
@@ -1355,20 +1463,25 @@ Enforces three deterministic safety rails:
 
 Each rail exits 1 with a clear diagnostic when violated.
 
+**Verification before every commit.** With [`verification.enabled`](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state) on for the repo, the staged tree must be the worktree tree and the `full` tier must have a passing record for it, after the files are staged and before the secret scan, the commit and any push. A tree without one runs the tier once, shared with any caller already running it. A refusal exits 1 with `[VERIFICATION_REFUSED] <phrase>: ...` in the unit's audit comments, and nothing is committed or pushed. With the feature off the check returns before any git command. With `canary_every_n_units` set, one check in N runs the full tier again before it decides; see [The canary](verification.md#the-canary). See [Before every commit](verification.md#before-every-commit).
+
+**Secret scan (spec 2).** Every push is scanned first: the staged changes before the commit (not under `git_ops.local_only: true`, which pushes nothing), the commits the server lacks and their messages before a branch push, those and a tag's message before a tag, and the pull request title and body before `gh pr create`. A finding in the staged changes or an unpushed commit returns exit `4` while the fix budget lasts and is sent to the executor ([When a secret is found](git-ops-modes.md#when-a-secret-is-found)). A finding in pull request text exits 1 with a redacted audit comment `[SECRET_SCAN_BLOCKED] source=pr-text: <entries>`; a finding once the budget is spent exits 1 with `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] source=<s> findings=<path>: <entries>`. Either comment holds at most 20 entries and never the secret value. Each entry is `<rule> <file>:<line>`, or `<rule> line <n>` for a commit message or pull request text, which have no file; a finding in a commit adds `@<commit>` (its first seven characters), and after 20 entries the comment ends with `and <n> more`. A scanner that is missing, another version, or whose result cannot be trusted exits 1 with `[SECRET_SCAN_ERROR] <reason>`. Nothing is pushed in either case. See [Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push).
+
 #### Exit code contract
 
 The orchestrator skill ([`plugin/devbench-orchestrate/skills/orchestrate/SKILL.md`](../plugin/devbench-orchestrate/skills/orchestrate/SKILL.md) step 8) handles each non-zero exit code distinctly:
 
 | rc | Meaning |
 |----|---------|
-| 0 | PR merged (or commit landed locally in deferred mode). |
+| 0 | PR merged (or commit landed in deferred mode: pushed unless the push failed or is off). |
 | 1 | Hard failure -- block the task with a `[BLOCKED]` audit comment. |
 | 2 | CI failed; executor retry budget not exhausted. Audit comment `[CI_FAIL]` names the trimmed log under `.devbench/ci-failures/<id>-<n>.log`. Re-invoke the executor with `ci-fail` feedback, then re-run git-ops. (Issue #115; **default on**. Disable via `git_ops.ci_failure_retry: false` in `devbench.yaml` or env `DEVBENCH_CI_FAILURE_RETRY_ENABLED=0`.) |
 | 3 | PR has unresolved review feedback; executor retry budget not exhausted. Audit comment `[PR_BOT_FAIL]` names the JSON feedback file under `.devbench/pr-bot-feedback/<id>-<n>.json`. Re-invoke the executor with `pr-bot` feedback, then re-run git-ops. (Issue #116; opt-in. Enable via `git_ops.pr_review_resolution.enabled: true` in `devbench.yaml` or env `DEVBENCH_PR_REVIEW_RESOLUTION_ENABLED=1`.) |
+| 4 | A secret was found in the staged changes or an unpushed commit; the secret-fix budget is not exhausted and nothing was pushed. Audit comment `[SECRET_SCAN_FAIL]` names the redacted findings file `.devbench/secret-findings/<id>-<n>.json`. Re-invoke the executor with `secret-scan` feedback, return to the review leg (a second security review follows), then re-run git-ops. See [When a secret is found](git-ops-modes.md#when-a-secret-is-found). |
 
-The retry budget for rc=2 / rc=3 is shared with the existing review-judge retry budget (`MAX_RETRY_ATTEMPTS`); when exhausted, git-ops returns rc=1 instead of 2/3 and writes a `[CI_FAIL_BLOCKED]` / `[PR_BOT_FAIL_BLOCKED]` marker so the operator sees the full failure surface.
+The retry budget for rc=2 / rc=3 is shared with the existing review-judge retry budget (`MAX_RETRY_ATTEMPTS`); when exhausted, git-ops returns rc=1 instead of 2/3 and writes a `[CI_FAIL_BLOCKED]` / `[PR_BOT_FAIL_BLOCKED]` marker so the operator sees the full failure surface. rc=4 has its own budget, `SCAN_FIX_MAX_ATTEMPTS` (three attempts); when exhausted, git-ops returns rc=1 and appends `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]`. `git-ops-finalize` never returns 4.
 
-Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`.
+Every toggle below resolves with **env > YAML > default** precedence. Boolean env values are case-insensitive: truthy = `1`/`true`/`yes`/`on`; falsy = `0`/`false`/`no`/`off`. Any other value fails fast at process start with a `ValueError`. `git_ops.push_after_commit` has no environment override (YAML > default). `git_ops.push_checkpoints` has no environment override either.
 
 #### CI-failure retry (issue #115, default on)
 
@@ -1428,11 +1541,35 @@ Both knobs resolve with the standard **env > default** precedence (`devbench.con
 uv run devbench git-ops-finalize <repo>
 ```
 
-Single-branch mode only: push the shared branch and create one PR for every accumulated commit. Use once, after every work unit targeting this repo is done. See [architecture.md §6](architecture.md#6-multi-pr-vs-single-pr-mode) for the full single-branch mode reference.
+Single-branch mode only: create one PR for every accumulated commit, pushing anything `origin` still lacks (usually nothing, when the per-unit pushes succeeded). Use once, after every work unit targeting this repo is done. See [architecture.md §6](architecture.md#6-multi-pr-vs-single-pr-mode) for the full single-branch mode reference.
 
 Not applicable under `git_ops.local_only: true` -- the target repo has no remote to push to. The local single branch is the deliverable; running `git-ops-finalize` against a local-only workspace is an error.
 
+**Verification before the batch commit.** With verification on for the repo, the batch commit is checked exactly as for `git-ops`: the staged tree must be the worktree tree and the `full` tier must have a passing record for it, before the secret scan, the commit and the push. A refusal exits 1 with `[VERIFICATION_REFUSED] <phrase>: ...` recorded on the most recent in-review or done unit, because `git-ops-finalize` has no unit of its own, and a human acts on it. See [Before every commit](verification.md#before-every-commit).
+
+**Secret scan (spec 2).** The batch commit, the branch push and the pull request text are scanned before they leave the machine, exactly as for `git-ops`. A finding exits 1 with `[SECRET_SCAN_BLOCKED] source=<s>: ...`; a scanner problem exits 1 with `[SECRET_SCAN_ERROR] <reason>`. `git-ops-finalize` has no unit to send a finding back to, so the comment is recorded on the most recent in-review or done unit and a human acts on it. See [Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push).
+
 **Slack notifications** (issue #219): when the operator has the corresponding `notifications.events.*` toggle enabled, `git-ops-finalize` fires `pr_opened` immediately after `gh pr create` succeeds, then fires `ci_failure` (FAILED_KNOWN_TASK or FAILED_UNKNOWN) or `ci_pass` (GREEN) when the CI watch resolves. `pr_merged` is NOT fired from this path because `auto_merge: false` leaves the squashed PR open for manual merge. The new `ci_pass` toggle defaults to `false` on upgrade.
+
+### `merge-batch-pr`
+
+```
+uv run --locked devbench merge-batch-pr <repo>
+```
+
+Single-branch mode only: merge the open batch PR of `<repo>` (short or fully-qualified name) through the push broker. The orchestrate skill's auto-merge step (11c-f) calls it to merge the PR: the merge is a broker request (agent sessions started by `devbench start` hold no GitHub credential; see [Who can push](git-ops-modes.md#who-can-push)). It finds the open PR on the configured `git_ops.single_branch` (with the branch prefix applied, as `git-ops-finalize` names it) and merges it with the resolved `merge_strategy` (`DEVBENCH_MERGE_STRATEGY`, then the per-repo `repos.<org/repo>.merge_strategy`, then the top-level `merge_strategy`, then `squash`).
+
+Exit `0`: the PR was merged; one JSON line `{"repo", "pr_url", "pr_number", "merged": true}` is printed. Exit `1`: nothing was merged, with the reason on stderr: the repo is unknown, `git_ops.single_branch` is not set, `git_ops.local_only` is true (there is no PR), no open batch PR exists (the message names the repo and the branch), the PR is `CONFLICTING`, or GitHub refused the merge.
+
+### `pr-reply`
+
+```
+uv run --locked devbench pr-reply <id> <thread-id> --message <text>
+```
+
+Reply to a pull-request review thread through the push broker (agent sessions started by `devbench start` hold no GitHub credential; see [Who can push](git-ops-modes.md#who-can-push)). The executor calls it to reply (see the PR-bot feedback section of `agents/executor.md`). `<id>` is the work unit, whose open PR the reply goes to; `<thread-id>` is the numeric id of a review comment in the thread, the `id` of an entry in `unresolved_comments` of the `.devbench/pr-bot-feedback/<id>-<attempt>.json` file.
+
+The text is scanned for secrets first, here and again in the broker. A finding exits 1 with `[SECRET_SCAN_BLOCKED] source=pr-text` and a scanner that cannot be trusted exits 1 with `[SECRET_SCAN_ERROR]`; nothing is posted, and each refusal is also appended to the unit as an audit comment (rule, file and line only, never the secret), the way `git-ops` records its own. Otherwise the reply is posted, `[PR_REPLY] <thread-id>` is appended to the unit's comments, and one JSON line `{"unit_id", "pr_number", "thread_id", "posted": true}` is printed. Exit `1` also covers a missing or blank `--message`, a `<thread-id>` that is not numeric, no open PR for the unit, and a reply GitHub refuses.
 
 ### `check-merge`
 
@@ -1440,7 +1577,7 @@ Not applicable under `git_ops.local_only: true` -- the target repo has no remote
 uv run devbench check-merge <id>
 ```
 
-Issue #101 reconciliation step for `pause_before_merge: true` workspaces. Queries `gh pr list --head <branch> --json number,state,merged,url` for the PR associated with the work unit's branch and dispatches:
+Issue #101 reconciliation step for `pause_before_merge: true` workspaces. Queries GitHub through the push broker (`gh pr list --head <branch> --state all --json number,state,mergedAt,url`) for the PRs on the work unit's branch and dispatches:
 
 - **PR merged externally**: promote the work unit to `done` via the existing done-gate (every required judge must have passed in the most recent round, AND the task's own `## Task Type:` completion invariant is satisfied). Logs `[PR_MERGED]` audit comment.
 - **PR closed without merge**: transition the work unit to `blocked` with a `[BLOCKED]` audit comment naming the PR.
@@ -1448,6 +1585,8 @@ Issue #101 reconciliation step for `pause_before_merge: true` workspaces. Querie
 - **No PR found for branch**: prints `{"pr_state": "no-pr-found"}` and returns 0; the orchestrator treats it the same as "still open".
 
 Returns rc=0 in every normal case; rc=1 only on hard failure (gh API failure, malformed JSON, done-gate refusal). Output is a single JSON line so the orchestrator skill's step 1b reconciliation can parse it.
+
+When it finds the pull request merged and moves the unit to done, it also deletes the unit's checkpoint ref on `origin`, as `mark-done` does. See [Checkpoint ref lifecycle](git-ops-modes.md#checkpoint-ref-lifecycle).
 
 **Same task-type invariant as `mark-done` (FR-4.5/FR-4.6, E4-F4-S1-T2).** The merged-PR path promotes through the identical `BacklogManager.mark_done` call `cmd_mark_done` uses -- not a separate, possibly-divergent status write -- so a gated task (`behavior-fix` / `feature`) merged externally with no `RED_OBSERVED` record, or a `refactor` task merged with no `GREEN_GREEN_OBSERVED` record, is refused (rc=1) exactly as `mark-done` would refuse it. See `mark-done` above for the full invariant.
 

@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench.tdd_gate import (
     REMEDY_1,
@@ -49,19 +50,16 @@ def run_scratch_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[s
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
 
-def init_scratch_repo(
-    tmp_path: Path,
-    *,
-    dir_name: str = "repo",
-    author_email: str = "gate-test@example.com",
-    author_name: str = "Gate Test",
-) -> Path:
-    """Create and ``git init`` a throwaway repository under *tmp_path*."""
+def init_scratch_repo(tmp_path: Path, *, dir_name: str = "repo") -> Path:
+    """Create and ``git init`` a throwaway repository under *tmp_path*.
+
+    The repository commits as whatever identity git resolves for it;
+    ``ensure_identity`` writes the fallback only when git resolves none.
+    """
     repo = tmp_path / dir_name
     repo.mkdir()
     run_scratch_git(["init"], repo)
-    run_scratch_git(["config", "user.email", author_email], repo)
-    run_scratch_git(["config", "user.name", author_name], repo)
+    ensure_identity(repo)
     return repo
 
 

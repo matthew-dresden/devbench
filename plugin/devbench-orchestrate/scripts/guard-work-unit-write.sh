@@ -11,6 +11,28 @@
 #   - backlog/config/AGENT-INSTRUCTIONS.md and other non-.md files in backlog/
 #   - Non-.md files anywhere under backlog/
 #
+# Scope of "backlog/": when DEVBENCH_WORKSPACE_ROOT names a workspace (it is
+# set and holds more than slashes), the work-unit tree, for an absolute target,
+# is that workspace's own <root>/backlog/ directory and nothing else. For an
+# absolute target the index is BACKLOG.md at the workspace root or under that
+# directory. A target repository checked out anywhere else is never work-unit
+# space, even when its path contains a directory that happens to be named
+# "backlog" (for example a workspace root that is itself called "backlog", or a
+# repo with its own backlog/ folder). The root is accepted as given and in its
+# symlink-resolved form, and trailing slashes on it are ignored. The target
+# path is matched in its normalised form (python3 os.path.normpath, which
+# collapses "..", "." and doubled slashes, two leading slashes being read as
+# one), so such a spelling is judged by the path it names once they are
+# collapsed; without python3 the path is matched as given. Symlinks in the
+# target are not resolved. A relative path is not resolved against the
+# workspace: after normalisation it is a work unit when it is a .md file under
+# a leading "backlog/" (not "backlog/config/") and the index when it is
+# BACKLOG.md, whichever workspace root is set.
+#
+# When DEVBENCH_WORKSPACE_ROOT is unset, empty or only slashes, the hook cannot
+# know the workspace, so it matches any path component named backlog, as it
+# always did.
+#
 # BACKLOG.md is the top-level tracking index. It is normally written only
 # by managed verbs (devbench remove/set-status/decline/mark-done/...), which
 # go through Python I/O -- not the Edit/Write tools -- so they are never
@@ -53,11 +75,92 @@ if [[ -z "$FILE_PATH" ]]; then
   exit 0
 fi
 
-# BACKLOG.md at any level (db-303, spec 4.A, FR-16): block a raw Edit/Write
+# Workspace roots this hook is scoped to: the logical DEVBENCH_WORKSPACE_ROOT
+# without its trailing slashes and, when different, its physical
+# (symlink-resolved) form, so a workspace reached through a symlink is still
+# recognised. Empty when the variable is unset, is empty or holds only slashes,
+# which selects the legacy matching below.
+WORKSPACE_ROOTS=()
+if [[ -n "${DEVBENCH_WORKSPACE_ROOT:-}" ]]; then
+  _ws_logical="$DEVBENCH_WORKSPACE_ROOT"
+  while [[ "$_ws_logical" == */ ]]; do
+    _ws_logical="${_ws_logical%/}"
+  done
+  if [[ -n "$_ws_logical" ]]; then
+    WORKSPACE_ROOTS+=("$_ws_logical")
+    _ws_physical=$(cd "$_ws_logical" 2>/dev/null && pwd -P || true)
+    if [[ -n "$_ws_physical" && "$_ws_physical" != "$_ws_logical" ]]; then
+      WORKSPACE_ROOTS+=("$_ws_physical")
+    fi
+  fi
+fi
+
+# The path the predicates below test. With a workspace root it is the target in
+# its lexically normalised form (python3 os.path.normpath), so for an absolute
+# path a "..", "." or doubled-slash spelling cannot step around the anchored
+# patterns; the path as given is used when python3 yields nothing. Every
+# message that names the path names it as given.
+MATCH_PATH="$FILE_PATH"
+if [[ ${#WORKSPACE_ROOTS[@]} -gt 0 ]]; then
+  _normalised=$(python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$FILE_PATH" 2>/dev/null || true)
+  # normpath keeps exactly two leading slashes, which name the same file as one.
+  if [[ "$_normalised" == //* ]]; then
+    _normalised="${_normalised#/}"
+  fi
+  if [[ -n "$_normalised" ]]; then
+    MATCH_PATH="$_normalised"
+  fi
+fi
+
+# _path_in_workspace <path> <glob>: succeed when <path> matches <root>/<glob>
+# for any workspace root. The root is quoted so its characters are literal; the
+# glob is deliberately unquoted so it is a pattern. Only called when
+# WORKSPACE_ROOTS is non-empty.
+_path_in_workspace() {
+  local root
+  for root in "${WORKSPACE_ROOTS[@]}"; do
+    case "$1" in
+      "$root"/$2) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# _is_backlog_index <path>: the BACKLOG.md tracking index.
+_is_backlog_index() {
+  if [[ ${#WORKSPACE_ROOTS[@]} -eq 0 ]]; then
+    [[ "$1" == "BACKLOG.md" || "$1" == */BACKLOG.md ]]
+    return
+  fi
+  [[ "$1" == "BACKLOG.md" ]] \
+    || _path_in_workspace "$1" "BACKLOG.md" \
+    || _path_in_workspace "$1" "backlog/BACKLOG.md" \
+    || _path_in_workspace "$1" "backlog/*/BACKLOG.md"
+}
+
+# _is_backlog_config <path>: configuration files under backlog/config/.
+_is_backlog_config() {
+  if [[ ${#WORKSPACE_ROOTS[@]} -eq 0 ]]; then
+    [[ "$1" == */backlog/config/* || "$1" == backlog/config/* ]]
+    return
+  fi
+  [[ "$1" == backlog/config/* ]] || _path_in_workspace "$1" "backlog/config/*"
+}
+
+# _is_work_unit_path <path>: a work unit .md file under the backlog/ tree.
+_is_work_unit_path() {
+  if [[ ${#WORKSPACE_ROOTS[@]} -eq 0 ]]; then
+    [[ "$1" == */backlog/*.md || "$1" == backlog/*.md ]]
+    return
+  fi
+  [[ "$1" == backlog/*.md ]] || _path_in_workspace "$1" "backlog/*.md"
+}
+
+# BACKLOG.md as scoped above (db-303, spec 4.A, FR-16): block a raw Edit/Write
 # unless the operator opts in with DEVBENCH_ALLOW_BACKLOG_EDIT=1. Managed
 # verbs (devbench remove/set-status/decline/mark-done/...) write BACKLOG.md
 # via Python I/O, not the Edit/Write tools, so they never reach this hook.
-if [[ "$FILE_PATH" == "BACKLOG.md" ]] || [[ "$FILE_PATH" == */BACKLOG.md ]]; then
+if _is_backlog_index "$MATCH_PATH"; then
   if [[ "${DEVBENCH_ALLOW_BACKLOG_EDIT:-0}" == "1" ]]; then
     printf 'guard-backlog: ALLOWED via DEVBENCH_ALLOW_BACKLOG_EDIT=1: %s\n' "$FILE_PATH" >&2
     exit 0
@@ -68,13 +171,13 @@ fi
 
 # Allow writes to files inside backlog/config/ -- these are configuration artifacts,
 # not work unit files. Config files are managed by the workspace setup.
-if [[ "$FILE_PATH" == */backlog/config/* ]] || [[ "$FILE_PATH" == backlog/config/* ]]; then
+if _is_backlog_config "$MATCH_PATH"; then
   exit 0
 fi
 
 # Block writes to .md files under backlog/ -- these are work unit files.
 # Work unit files are managed exclusively by the orchestrate skill.
-if [[ "$FILE_PATH" == */backlog/*.md ]] || [[ "$FILE_PATH" == backlog/*.md ]]; then
+if _is_work_unit_path "$MATCH_PATH"; then
   # Extract the proposed content from the tool input for content validation.
   CONTENT=$(printf '%s' "$INPUT" | python3 -c "
 import sys, json

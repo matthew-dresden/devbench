@@ -28,6 +28,7 @@ For the wider context (component architecture, judge tier, multi-PR vs single-PR
 | Live observation | **Yes** -- via `devbench hook-tail` (streams every tool call, judge verdict, status transition) + `devbench report` (live dashboard) + `devbench status`. Same firehose interactive mode shows, without opening Claude Code. | Same firehose, rendered inside Claude Code's UI |
 | Human control | Background -- mutate the backlog between runs via the `devbench` CLI + Claude in a separate session (two-track workflow) | Foreground -- you CAN type instructions mid-claim, but **do not** (interjection disturbs the executor's reasoning; corrections belong in the backlog) |
 | Git operations | `devbench:executor` agent via `devbench git-ops` CLI command | Same |
+| Push broker | Hosted by `devbench start`; remote git and `gh` operations of the commands in the session are requests to it ([Push broker and agent isolation](architecture.md#push-broker-and-agent-isolation)); agent commands run in the sandbox and hold no GitHub credential ([Who can push](git-ops-modes.md#who-can-push)) | None: no broker and no sandbox; the commands act in process with the token they read |
 | Best for | Production runs, CI-like pipelines, overnight orchestration -- with side-terminal observation via hook-tail + report | A guided walk-through of how one task progresses through the judge cycle (educational); almost never operational |
 
 ---
@@ -87,9 +88,9 @@ Both modes execute the same logical steps in the same order.
     [devbench:executor AGENT RESPONSIBILITY for per-task; orchestrate finalizes]
     ├── ensure-branch creates/checks out the shared branch (same for every task)
     ├── Stage files
-    ├── Commit locally: "<unit-id>: <title>" (no push, no PR, no merge)
-    └── After ALL tasks are done: `devbench git-ops-finalize <repo>` pushes the
-        accumulated commits and creates one PR for the batch
+    ├── Commit and push the shared branch (no PR, no merge; see git-ops-modes.md)
+    └── After ALL tasks are done: `devbench git-ops-finalize <repo>`
+        creates one PR for the batch
 
     Note: In this mode `devbench get-diff` returns the current task's
     commit-local scope only (staged + unstaged + untracked, or `git show
@@ -151,6 +152,8 @@ Branch name is resolved once at parse time. See the canonical rules in the [back
 
 ```text
 uv run devbench start
+    │
+    ├── hosts the push broker: remote git and gh operations of the session's commands go to it
     │
     └── Agent SDK query() runs orchestrate SKILL.md non-interactively
             │

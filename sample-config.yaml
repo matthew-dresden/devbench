@@ -115,9 +115,17 @@ git_ops:
   # per-repo by repos.<org/repo>.branch_prefix above. Unset = no prefix
   # (original behaviour).
   # branch_prefix: wg_004
-  # Defer-PR mode: commits stay local until `devbench git-ops-finalize` runs.
+  # Defer-PR mode: defers only the PR to `devbench git-ops-finalize`; the
+  # branch is pushed after each commit unless push_after_commit is false.
   # Requires single_branch to be set.
   defer_pr: false
+  # Push the shared branch after each deferred commit (defer_pr mode). false
+  # keeps it local until git-ops-finalize. Resolves to false under
+  # local_only; true with local_only is a load error. No environment
+  # override.
+  push_after_commit: true
+  # Mirror refs/devbench/checkpoint/<unit-id> snapshots of in-progress work to origin. A snapshot holds the whole working tree, including untracked files .gitignore does not exclude, so on a public repo anyone can read it; false keeps them local. Resolves to false under local_only; true with local_only is a load error. No environment override.
+  push_checkpoints: true
   # Issue #101: when true, cmd_git_ops pushes the PR + waits for green CI,
   # then transitions the work unit to in-review instead of merging. The
   # orchestrator's loop reconciles in-review tasks via cmd_check_merge.
@@ -145,9 +153,10 @@ git_ops:
   # A marker file at <workspace>/.devbench/auto-finalize-fired-<repo>.marker
   # prevents duplicate invocations. Default: false.
   auto_finalize: false
-  # When true, the orchestrate skill automatically invokes
-  # `gh pr merge --<merge_strategy>` once the post-E7 CI watcher reports
-  # GREEN. Requires auto_finalize: true AND defer_pr: true.
+  # When true, the orchestrate skill automatically runs
+  # `devbench merge-batch-pr <repo>` once the post-E7 CI watcher reports
+  # GREEN. The command merges the batch PR through the push broker with the
+  # resolved merge_strategy. Requires auto_finalize: true AND defer_pr: true.
   # Incompatible with local_only: true. When the E7 watcher is absent,
   # emits [AUTO_MERGE_SKIPPED] no_ci_watcher and skips. A marker file at
   # <workspace>/.devbench/auto-merge-fired-<repo>.marker prevents duplicates.
@@ -237,6 +246,21 @@ orchestrate:
   # DEVBENCH_TRANSPORT_RESTART_BACKOFF_MAX_SECONDS env vars.
   transport_restart_backoff_base_seconds: 1.0
   transport_restart_backoff_max_seconds: 60.0
+
+  # Load the operator's Claude Code settings (user, project, local) into the
+  # orchestrator session. false (default): the session loads none; only the
+  # devbench plugin is present and the model is DEVBENCH_CLAUDE_MODEL.
+  # true: today's behavior; the operator's env block, plugins, skills, MCP
+  # servers and CLAUDE.md apply, including any git hooks they install.
+  #
+  # Trade-off: an isolated session does not get the operator's git variables,
+  # so its commits are not checked by the operator's own commit guard; their
+  # identity comes from plain git config. Set true to keep that guard on
+  # unattended commits.
+  # Only add this key to a config read by a devbench that knows it; an older
+  # release rejects it as an unknown key under orchestrate:.
+  # Override via DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS env var.
+  inherit_user_settings: false
 
 # ---------------------------------------------------------------------------
 # Report / cost estimation
@@ -636,3 +660,98 @@ skills:
 #   # signal. Tasks whose most recent [BLOCKED] audit-comment is older than
 #   # this fall through to NEEDS_OPERATOR_ATTENTION.
 #   blocked_recovery_window_seconds: 1800
+
+# ---------------------------------------------------------------------------
+# Agent sandbox (devbench start runs every agent session in it; it cannot be turned off)
+# ---------------------------------------------------------------------------
+# allow_write adds absolute paths that agent commands may write, beyond the workspace, each repository
+# checkout, the temp directory and the tool caches. A path that overlaps a hidden location (a credential
+# location, the broker's state directory, ~/.gitconfig, ~/.config/git/config or ~/.ssh) or that holds a wildcard
+# character is refused when this file loads.
+agent_sandbox:
+  allow_write: []                # e.g. [/opt/data]
+
+# ---------------------------------------------------------------------------
+# Agent Docker (devbench start lets agent sessions use Docker only through a filtering proxy)
+# ---------------------------------------------------------------------------
+# daemon_socket names the Docker daemon that the proxy forwards to; leave it out to use the first default
+# socket of your platform that answers (Docker Desktop, Colima, OrbStack or Rancher Desktop on macOS; the
+# rootless or rootful socket on Linux). A devcontainer names its daemon here.
+# allow_mounts adds absolute paths that containers may bind-mount, beyond the workspace, each repository
+# checkout and the per-run temp directory. A path that overlaps a hidden location is refused when this file loads.
+agent_docker:
+  allow_mounts: []                 # e.g. [/opt/fixtures]
+  # daemon_socket: /path/to/docker.sock
+
+# ---------------------------------------------------------------------------
+# Verification: run each declared tier once per code state (devbench run-verification).
+# ---------------------------------------------------------------------------
+# Off by default: with the section absent, or enabled: false, no command runs and no file is written; the few
+# differences that remain are listed in docs/verification.md.
+# `devbench run-verification <unit-id> --tier fast|full [--no-cache]` runs the
+# tier's commands once for the exact code state of the unit's repository
+# (staged, unstaged and untracked non-ignored files, plus the command list and
+# key_files) and keeps the result as a record under
+# .devbench/verification-records/. The same state asked for again reads the
+# record instead of running the commands. Commands run without a shell, each
+# split by shell quoting rules in the repository checkout; declare a pipeline
+# as `sh -c '...'`. The full tier is required wherever verification is enabled.
+# A record is audit evidence, not tamper-proof: see docs/verification.md.
+#   enabled: turn verification on (default false).
+#     It also requires a passing full tier record before each commit: see docs/verification.md.
+#   tiers.<fast|full>.commands: commands run in order; the first non-zero
+#     exit ends the tier.
+#   tiers.<fast|full>.timeout_seconds: seconds the whole tier may run before it
+#     is stopped and recorded as aborted (default: timeouts.test).
+#   tiers.fast.select: a command that reads the changed paths on standard input
+#     and prints one selector per line; the lines replace the placeholder
+#     {selected} in the fast commands, one argument each (docs/verification.md).
+#   tiers.fast.select_timeout_seconds: seconds the selector may run (default 60).
+#   key_files: repo-relative files whose contents join the code-state key. A
+#     tracked file is already in the key: list a file only when it is ignored
+#     or lives outside the tracked content. No absolute path, no `..`, no glob.
+#   exclude: git pathspec globs, relative to the repo root. Untracked files and
+#     unstaged changes under them are left out of the key (generated output).
+#     devbench's own state files are always left out.
+#   escalate_paths: git pathspec globs, relative to the repo root. A changed path
+#     that matches one makes a fast request run the full tier.
+#   suite_wait_warning_share: a number above 0 and up to 1, project level only. When the time that callers
+#     spent waiting for the runs of a unit, summed, is more than this share of the unit's elapsed time since its
+#     first claim, report lists the unit and run-verification prints a warning (default: no warning).
+#   canary_every_n_units: an integer from 1, project level only. Every Nth code state that the check before a
+#     commit looks at, when it already has a passing record, is verified again; a failure is logged as a defect
+#     of the mechanism (default: no canary).
+#   repos.<org/repo>: per-repo override. A list (key_files, exclude,
+#     escalate_paths, a tier's commands) replaces the project list; a tier
+#     replaces that whole tier; a tier not named is inherited; enabled overrides
+#     the project value.
+# ---------------------------------------------------------------------------
+# verification:
+#   enabled: true
+#   tiers:
+#     fast:
+#       commands:
+#         - make lint
+#         - check-tool -- {selected}
+#       timeout_seconds: 300
+#       select: scripts/select-checks
+#       select_timeout_seconds: 60
+#     full:
+#       commands:
+#         - make lint
+#         - make test
+#       timeout_seconds: 1800
+#   key_files:
+#     - uv.lock
+#   exclude:
+#     - "generated/**"
+#   escalate_paths:
+#     - "config/**"
+#   suite_wait_warning_share: 0.5
+#   canary_every_n_units: 5
+#   repos:
+#     matthew-dresden/devbench:
+#       tiers:
+#         full:
+#           commands:
+#             - make validate

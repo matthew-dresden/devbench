@@ -59,6 +59,7 @@ from devbench.constants import (
     DEFAULT_MAX_TRANSPORT_RESTARTS,
     DEFAULT_MODEL_RATES,
     DEFAULT_ORCHESTRATE_EFFORT,
+    DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS,
     DEFAULT_ORCHESTRATE_MAX_THINKING_TOKENS,
     DEFAULT_ORCHESTRATOR_INACTIVITY_SECONDS,
     DEFAULT_ORCHESTRATOR_POLL_INTERVAL,
@@ -77,6 +78,7 @@ from devbench.constants import (
     DEFAULT_TEST_TIMEOUT,
     DEFAULT_TRANSPORT_RESTART_BACKOFF_BASE_SECONDS,
     DEFAULT_TRANSPORT_RESTART_BACKOFF_MAX_SECONDS,
+    GH_TOKEN_FILE_DEFAULT_NAME,
     VALID_ORCHESTRATE_EFFORTS,
     ModelRates,
 )
@@ -376,11 +378,6 @@ class MergeStrategy(StrEnum):
     SQUASH = "squash"
     REBASE = "rebase"
 
-    @property
-    def flag(self) -> str:
-        """Return the ``gh pr merge`` flag for this strategy."""
-        return f"--{self.value}"
-
 
 # Merge strategy for PRs. Defaults to squash.
 _merge_strategy = _read_env("DEVBENCH_MERGE_STRATEGY") or "squash"
@@ -426,6 +423,8 @@ def resolve_merge_strategy(repo: str) -> MergeStrategy:
 UPDATE_SUBMODULE: bool = RUNTIME_CONFIG.git_ops.update_submodule
 SINGLE_BRANCH: str | None = RUNTIME_CONFIG.git_ops.single_branch
 DEFER_PR: bool = RUNTIME_CONFIG.git_ops.defer_pr
+PUSH_AFTER_COMMIT: bool = RUNTIME_CONFIG.git_ops.push_after_commit and not RUNTIME_CONFIG.git_ops.local_only
+PUSH_CHECKPOINTS: bool = RUNTIME_CONFIG.git_ops.push_checkpoints and not RUNTIME_CONFIG.git_ops.local_only
 AUTO_FINALIZE: bool = RUNTIME_CONFIG.git_ops.auto_finalize
 AUTO_MERGE: bool = RUNTIME_CONFIG.git_ops.auto_merge
 MANIFEST_AMENDMENT_CONFIG = RUNTIME_CONFIG.manifest_amendment
@@ -551,6 +550,14 @@ if ORCHESTRATE_MAX_THINKING_TOKENS <= 0:
         f"{ORCHESTRATE_MAX_THINKING_TOKENS}. Remove the key to accept the default of "
         f"{DEFAULT_ORCHESTRATE_MAX_THINKING_TOKENS}."
     )
+
+# Whether the orchestrator session loads the operator's Claude Code settings.
+# env > YAML > default (isolated); see DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS.
+ORCHESTRATE_INHERIT_USER_SETTINGS: bool = _resolve_bool(
+    "DEVBENCH_ORCHESTRATE_INHERIT_USER_SETTINGS",
+    RUNTIME_CONFIG.orchestrate.inherit_user_settings,
+    DEFAULT_ORCHESTRATE_INHERIT_USER_SETTINGS,
+)
 
 TRANSPORT_RESTART_BACKOFF_BASE_SECONDS: float = _resolve_float(
     "DEVBENCH_TRANSPORT_RESTART_BACKOFF_BASE_SECONDS",
@@ -740,7 +747,7 @@ ORCHESTRATOR_POLL_INTERVAL: int = _resolve_int(
 # ---------------------------------------------------------------------------
 # Credentials
 # ---------------------------------------------------------------------------
-GH_TOKEN_FILE: Path = Path(_read_env("DEVBENCH_GH_TOKEN_FILE") or str(Path.home() / ".gh_token_env"))
+GH_TOKEN_FILE: Path = Path(_read_env("DEVBENCH_GH_TOKEN_FILE") or str(Path.home() / GH_TOKEN_FILE_DEFAULT_NAME))
 CLAUDE_CREDENTIALS_FILE: Path = Path(
     _read_env("DEVBENCH_CLAUDE_CREDENTIALS_FILE") or str(Path.home() / ".claude" / ".credentials.json")
 )

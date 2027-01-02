@@ -36,11 +36,13 @@ graph LR
   Backlog --> Orchestrate[orchestrate skill]
   Orchestrate --> Agents["Executor +<br/>4 review judges +<br/>security judge"]
   Agents --> CLI[devbench CLI]
-  CLI --> TargetRepos["Target repos<br/>(git + GitHub)"]
+  CLI --> Checkouts["Target repo checkouts<br/>(local git)"]
+  CLI --> Broker["Push broker<br/>(hosted by devbench start)"]
+  Broker --> TargetRepos["Target repos<br/>(git + GitHub)"]
   CLI --> Backlog
 ```
 
-The arrows back to BACKLOG.md represent status writes and audit comments -- every action by every agent is recorded in the work unit file's `## Comments` section so the loop can resume from any point after a restart.
+The arrows back to BACKLOG.md represent status writes and audit comments -- every action by every agent is recorded in the work unit file's `## Comments` section so the loop can resume from any point after a restart. Local git work (edits, staging, commits) happens in the target repo checkouts; every push, fetch and `gh` call is a request to the push broker module, the component that holds the GitHub token (hosted by `devbench start`; commands outside a session run the same code in process) ([Push broker and agent isolation](#push-broker-and-agent-isolation)).
 
 ---
 
@@ -77,6 +79,7 @@ What devbench does today, grouped by theme:
 - **Inline orphan-cleanup commit** (Phase 1 of the orphan-cascade fix): when `git-ops` detects build / state artefact paths that would otherwise pollute the task's commit, it runs the cleanup as a devbench-authored chore commit on the same branch BEFORE the task's own commit. Two commits land per `git-ops` invocation: `chore(cleanup): untrack devbench-managed orphan paths and update .gitignore` (canonical message) followed by the task commit. The cleanup is no longer a backlog work unit; it is a maintenance commit the engine makes on its own. Eliminates the pathological cascade where multiple parents emitted duplicate cleanup proposals and those proposals themselves got blocked by the manifest amender on predecessor staging. Operators set `DEVBENCH_DISABLE_INLINE_ORPHAN_CLEANUP=1` to fall back to the legacy proposal flow with cross-task de-duplication. See [`backlog-contract.md` Orphan-Pattern Rule](backlog-contract.md#orphan-pattern-rule-git-ops-self-defense) for the full contract.
 - **CI-failure executor retry** (issue #115, **default on** as of v-next; opt out via `git_ops.ci_failure_retry: false` in `devbench.yaml` or env `DEVBENCH_CI_FAILURE_RETRY_ENABLED=0`): `cmd_git_ops` calls `wait_for_checks_and_classify(pr_url, repo_path)` which returns a `CIResult` enum value. When the result is `CIResult.FAILED_KNOWN_TASK`, `CIResult.FAILED_UNKNOWN`, or `CIResult.TIMEOUT`, `cmd_git_ops` writes the trimmed failing-job log to `.devbench/ci-failures/<task-id>-<attempt>.log`, appends a `[CI_FAIL]` audit comment, and returns rc=2 to signal the orchestrator to re-invoke the executor with a `ci-fail` feedback payload. After `MAX_RETRY_ATTEMPTS` retries the path transitions to rc=1 + `[CI_FAIL_BLOCKED]`. The retry budget is shared with the existing review-judge retry budget so total per-task work is bounded.
 - **PR review-comment polling** (issue #116, opt-in via `git_ops.pr_review_resolution.enabled: true` in `devbench.yaml` or env `DEVBENCH_PR_REVIEW_RESOLUTION_ENABLED=1`): when `wait_for_checks_and_classify` returns `CIResult.GREEN`, `cmd_git_ops` polls `gh pr view --json reviewDecision,reviews` and `gh api repos/<repo>/pulls/<n>/comments` for up to `DEVBENCH_PR_REVIEW_SETTLE_SECONDS` (default 60) seconds before calling `merge_pr`, exiting early on the first signal. A blocking signal is `reviewDecision == CHANGES_REQUESTED` (when `decision_blocks: true`, the default once the phase is enabled) or any unresolved comment authored by a login in the configured `agents:` allowlist. On signal, returns rc=3 + writes a `pr-bot` JSON feedback payload under `.devbench/pr-bot-feedback/<task-id>-<attempt>.json` so the executor can address each thread; same shared retry budget as #115.
+- **Secret-scan executor retry** (always on; it has no toggle): when the staged scan or the unpushed-range scan finds a secret, `cmd_git_ops` writes a redacted findings file (rule, file, line and commit only) to `.devbench/secret-findings/<task-id>-<attempt>.json`, appends a `[SECRET_SCAN_FAIL]` audit comment, and returns rc=4 so the orchestrator re-invokes the executor with a `secret-scan` feedback payload; the four review judges and then a second security review run before `git-ops` runs again. The budget is `SCAN_FIX_MAX_ATTEMPTS` (3), a budget of its own and not the shared one; the fourth finding returns rc=1 + `[SECRET_SCAN_BLOCKED]`. A secret already in an unpushed commit is folded out of local history, never force-pushed. `git-ops-finalize` keeps rc=1 for every finding. See [When a secret is found](git-ops-modes.md#when-a-secret-is-found).
 
 ### Multi-repo support
 - One workspace can drive work across multiple target repos.
@@ -93,7 +96,8 @@ What devbench does today, grouped by theme:
 - **Multi-target proposal wiring (ADR-10)**: the proposal JSON carries an optional `affected_task_ids: list[str]` field. When an operator runs `promote-proposal`, the `[BLOCKED_PENDING_PROPOSAL]` marker + Dependencies row is written on `[source_task_id] + affected_task_ids`, so a single fix can unblock multiple sibling tasks via the ADR-07 cascade. The `devbench add-dep <blocked-id> <blocker-id>` CLI covers post-promote corrections + hand-authored cross-task dep wiring. See [ADR-10: Multi-target proposal wiring](adr/10-multi-target-proposal-wiring.md).
 - **Declined status**: `devbench decline <id> --reason "<msg>"` marks a work unit terminal-closed when the operator decides it will never be done (spec rewritten, scope removed, etc.). Declined children roll up as terminal-complete. Declined tasks are excluded from `tasks_remaining` and projection ETAs but are visible in a `Declined (N):` panel in `devbench report`. See [ADR-05](adr/05-declined-status.md).
 - **Managed removal (db-303)**: `devbench remove <id> --reason "<msg>"` sits alongside `set-status` / `decline` / `mark-done` / `hold` / `unhold` as a managed verb -- the only sanctioned way to make a superseded work unit disappear from the backlog entirely, rather than persist with a terminal status. `BacklogManager.remove_unit` deletes the `BACKLOG.md` index row and the work-unit `.md` file under a single `flock(BACKLOG.lock)`, re-rolls the Status Summary, and appends a `[WU_REMOVED] <id> -- <reason>` audit line. `--reason` is required and em-dashes in it are rejected at the input boundary; an unknown `<id>` fails fast (rc=1) before any file is touched. Because every managed verb writes `BACKLOG.md` via Python I/O rather than the `Write`/`Edit` tools, none of them are ever blocked by the `guard-work-unit-write.sh` PreToolUse hook's block-by-default raw-edit guard on `BACKLOG.md` (see [Hooks layer](#9-hooks-layer) below).
-- **Git-ops safety rails (universal)**: every commit path asserts HEAD is on the expected branch before committing (rejects orphan-branch commits) and every staged file is in the work unit's Changes Manifest (rejects scope-violation pollution). Both are deterministic fail-fast checks, no LLM involved. See `GitOpsService.assert_on_branch` and `devbench.backlog.manifest.assert_staged_matches_manifest`.
+- **Git-ops safety rails (universal)**: every commit path asserts HEAD is on the expected branch before committing (rejects orphan-branch commits) and every staged file is in the work unit's Changes Manifest (rejects scope-violation pollution). Both are deterministic fail-fast checks, no LLM involved. See `GitOpsService.assert_on_branch` and `devbench.backlog.manifest.assert_staged_matches_manifest`. Outside `git_ops.local_only`, every push and PR is also gated by a local secret scan that fails closed (`devbench.secret_scan`), and agents never push: see [Secret scan before every push](git-ops-modes.md#secret-scan-before-every-push).
+- **Verification before every commit (universal)**: with `verification.enabled` on for a repository, `git-ops` and `git-ops-finalize` stage, then require that the staged tree is the worktree tree and that the `full` tier has a passing record for it, before the secret scan, the commit and any push. A refusal exits 1 with a `[VERIFICATION_REFUSED]` audit comment. With the feature off the check returns before any git command. See `devbench.verification.commit_check` and [Before every commit](verification.md#before-every-commit).
 - **Auto-requeue cascade (universal)**: when a task transitions to a terminal status (`done` OR `declined` -- broadened in issue #147), `BacklogManager._set_status` invokes `_auto_requeue_marker_dependents` which scans for `blocked` tasks carrying `[BLOCKED_PENDING_PROPOSAL]` markers (written by `promote-proposal` at wiring time) and auto-flips them to `in-queue` once every marker ID is terminal. Symmetric sideways complement to the upward parent-rollup cascade. The transition trigger is centralised in `_set_status` so every public API (`mark_done`, `mark_declined`, `force_status`, `set-status`) fires the cascade, not just `mark_done`. Idempotent: a per-instance `(backlog_index, unit_id)` guard prevents redundant re-scans. The cascade audit comment reads `[AUTO_UNBLOCKED] [CASCADE_RESOLVED] ...` so the status-detail panel filter (issue #153) can supersede the earlier `[BLOCKED]` row. See [ADR-07](adr/07-auto-requeue-on-proposal-completion.md). Per-draft `reject-proposal` strips the rejected draft's marker from the source before re-invoking the cascade, so a reject-then-unblock chain is automatic. See [ADR-08](adr/08-proposal-lifecycle-observability.md). Operator-driven recovery for cascade-missed cases (process crash mid-write, missing declared dep) lives in `devbench reconcile-cascade` (issue #150) -- it walks every blocked task, evaluates marker target + regular dep state, flips eligible ones to `in-queue` with a `[CASCADE_RECONCILED]` audit, and emits a JSON envelope of flips + skips. That tag supersedes an earlier `[BLOCKED]` row in the status-detail panel filter exactly as `[UNBLOCKED]` and `[CASCADE_RESOLVED]` do; every tag meaning "this block is over" must be recognised by the reader that consumes blocks, or the report contradicts the lifecycle for the rest of the unit's life.
 - **Recovery-cascade hardening (universal)**: four lifecycle gates make the recovery cascade idempotent and bounded.
   (1) `cmd_write_proposal` computes a stable `fix_signature` (SHA-256 over `(target_repo, sorted(files_to_own), normalised intent_phrase)`) and reuses any non-terminal pending proposal carrying the same signature -- the new source task is auto-wired via `add-dep` and a `[RECOVERY_REUSED]` audit comment is logged instead of writing a duplicate JSON (issue #141).
@@ -146,10 +150,13 @@ graph TB
     CLI["cli.py<br/>(dispatch table)"]
     Backlog["backlog/<br/>(parser, manager,<br/>work_unit)"]
     GitHub["github/<br/>(git_ops, security)"]
+    Broker["push_broker.py<br/>(push broker)"]
     Reporting["reporting/<br/>(report)"]
     Config["config.py<br/>config_loader.py<br/>constants.py"]
     Logging["log_setup.py"]
   end
+
+  Remote["Target repo remotes<br/>(git + GitHub)"]
 
   Skill --> CLI
   Agents --> CLI
@@ -158,12 +165,15 @@ graph TB
   Scripts --> CLI
   CLI --> Backlog
   CLI --> GitHub
+  CLI --> Broker
+  GitHub --> Broker
+  Broker --> Remote
   CLI --> Reporting
   CLI --> Config
   CLI --> Logging
 ```
 
-The CLI is the single entry point that the runtime prompts (skill, agents, hooks) call into. All Python logic lives behind the CLI. The plugin layer above the CLI is data -- markdown prompts and JSON config -- not code.
+The CLI is the single entry point that the runtime prompts (skill, agents, hooks) call into. All Python logic lives behind the CLI. The plugin layer above the CLI is data -- markdown prompts and JSON config -- not code. The `github/` package and the CLI call no remote git or `gh` command themselves: every push, fetch and `gh` call is a request to the push broker module ([Push broker and agent isolation](#push-broker-and-agent-isolation)).
 
 ### Module map
 
@@ -178,8 +188,11 @@ The CLI is the single entry point that the runtime prompts (skill, agents, hooks
 | Backlog manager | `src/devbench/backlog/manager.py` | Status writes, done-gate, rollup, validation |
 | Work unit model | `src/devbench/backlog/work_unit.py` | `WorkUnit`, `WorkUnitStatus`, `WorkUnitType` dataclasses |
 | Git ops | `src/devbench/github/git_ops.py` | Branch, commit, push, PR create/wait/merge, submodule update |
+| Secret scan | `src/devbench/secret_scan.py` | The only code that runs gitleaks: verifies the pinned version, scans exactly the content a push or PR would upload, fails closed; also supplies the scanner and git-version preflight for `check` and `start` |
+| Push broker | `src/devbench/push_broker.py` | The component that holds the GitHub token and runs every remote git and `gh` operation; `devbench start` hosts it, commands inside a session call it, and commands outside a session run the same code in process (see [Push broker and agent isolation](#push-broker-and-agent-isolation)) |
 | Security | `src/devbench/github/security.py` | CodeQL / Dependabot / secret scanning queries |
 | Reporting | `src/devbench/reporting/report.py` | Velocity + token + cost report generator |
+| Verification | `src/devbench/verification/` | Runs each declared verification tier once per code state and keeps the result as a record: key, store, single flight, the check before a commit, figures and the canary; see [verification.md](verification.md) |
 | Logging | `src/devbench/log_setup.py` | Stdout + file logging |
 | Scope filter | `src/devbench/scope.py` | `ScopeFilter` dataclass + `InvalidScopeError`; allow/deny scope filter with `parse`/`allows`/`to_file`/`from_file`/`clear` API; persists to `scope.json` |
 | Plugin: skill | `plugin/devbench-orchestrate/skills/orchestrate/SKILL.md` | The autonomous orchestration loop |
@@ -187,6 +200,60 @@ The CLI is the single entry point that the runtime prompts (skill, agents, hooks
 | Plugin: judges | `plugin/devbench-orchestrate/agents/review_team/` | Four parallel review judges |
 | Plugin: hooks | `plugin/devbench-orchestrate/hooks/hooks.json` | Maps Claude Code hook events to scripts |
 | Plugin: scripts | `plugin/devbench-orchestrate/scripts/` | Bash hook implementations (guards, circuit breaker, logger) |
+
+### Push broker and agent isolation
+
+Agents run `devbench` commands in their own shells, so the CLI cannot be where the GitHub credential lives. `devbench start` hosts a **push broker** instead: a Python component that runs in the `start` process, not in an agent shell. It reads the GitHub token once, holds it in memory, hands it only to the environment of the `git` or `gh` subprocess that needs it, and performs every remote git and GitHub operation as a typed, validated request. Pushes leave from a broker-owned staging repository after the broker's own secret scan.
+
+```mermaid
+graph LR
+  subgraph Start["devbench start (the operator's process)"]
+    Broker["Push broker<br/>holds the token, runs gitleaks,<br/>keeps the staging repositories"]
+  end
+  subgraph Session["agent session (orchestrator, executor, judges)"]
+    Agent["agent shell"]
+    Cli["devbench CLI commands<br/>(git-ops, check-merge,<br/>merge-batch-pr, pr-reply)"]
+  end
+  Agent --> Cli
+  Cli -- "HTTP on a Unix socket<br/>+ per-run key" --> Broker
+  Broker -- "git fetch / push, gh" --> GitHub["GitHub"]
+  Checkout["working checkout<br/>(agent-writable)"] -. "objects fetched into staging" .-> Broker
+```
+
+**Transport.** The broker listens on a Unix socket at `$XDG_STATE_HOME/devbench/run/<workspace-hash>/broker.sock` (the format of `XDG_STATE_HOME` and what happens when it is unusable are in [Broker state directory](cli-reference.md#broker-state-directory); the socket file is mode 0600). Every request must carry a per-run random key. `devbench start` puts `DEVBENCH_BROKER_SOCKET` and `DEVBENCH_BROKER_KEY` in the agent environment; the key is not a GitHub credential and only unlocks the typed operations below. A named session (`--name`) gets a socket of its own in the same directory. Loopback TCP is not used.
+
+**What is enforced, and what is not.** Enforced now: the socket is mode 0600, every request carries the per-run key, the staging repositories live under the [staging root](cli-reference.md#broker-state-directory), outside the checkout an agent writes, the broker accepts only the typed operations below (each validated before anything runs), and `devbench start` runs every agent session in the operating system sandbox, with every GitHub token variable removed from its environment, after a sweep for a readable token ([Who can push](git-ops-modes.md#who-can-push)). Not enforced: agents and the broker still run as the same operating-system user, so five limits remain, the `PATH` of `devbench start` that the broker finds `git`, `gh` and `sh` through, the file tools (Read, Edit, Write, Grep and Glob) that run outside the sandbox, other processes on macOS, a Unix socket outside the three directories that Linux hides, and `orchestrate.inherit_user_settings: true`; [Who can push](git-ops-modes.md#who-can-push) states each and [Current gaps](#10-current-gaps-known-limitations) lists them.
+
+**Typed operations.** The broker accepts only these, each validated before anything runs (the repository must be configured, IDs and branch names must match their patterns, and no name field may hold a path; free text such as a PR title or body may look like a path and is scanned for secrets instead):
+
+| Operation | Called by | Content check |
+| --- | --- | --- |
+| `push(repo, kind, ref, expected_sha)`, `kind` is `branch`, `tag` or `lease` | the `git_ops` push paths (`GitOpsService._push`) | secret scan in the staging repository, and for a tag the message of the annotated tag and of every tag it points to, even when the commit at the end is already published; the broker pushes the object id it scanned, so a ref that moves after the scan changes nothing; `lease` is `--force-with-lease` against the value the broker last saw for the branch (its last `fetch`, or its own last push of it), or against no branch at all when it has never seen one, so a commit pushed to the branch since that fetch is never overwritten |
+| `mirror_checkpoints(repo, unit_ids, snapshot_sha)` | `GitOpsService.mirror_checkpoints`, called wherever devbench writes a checkpoint (see [Checkpoint refs on origin](git-ops-modes.md#checkpoint-refs-on-origin)) | secret scan |
+| `delete_checkpoint(repo, unit_id)` | the checkpoint ref delete in `GitOpsService._git` | none (no objects) |
+| `fetch(repo, ref)` and `ls_remote(repo, patterns)` | `GitOpsService._fetch_origin` and the push scan | none; fetched objects land in staging and the CLI fetches from there over the file protocol |
+| `gh(op, params)` | every `GitOpsService._gh` site, the preflight's three reads (`repo_default_branch`, `repo_push_permission` and `list_open_prs`) and `security._gh_api` | a fixed table maps each `op` to its exact `gh` argv; free text (a PR title and body) goes through `gitleaks stdin` first |
+| `reply_review_thread(repo, pr, thread_id, body)` | `pr-reply` | `gitleaks stdin` |
+
+Anything else (an unknown operation or repository, a bad ID, a name field holding a path, a missing or wrong key) is refused with HTTP 400 or 403 and a `[BROKER_REFUSED] <op>: <reason>` warning. No response carries a credential.
+
+**Staging repository.** For each target repo the broker keeps a bare repository at `$XDG_STATE_HOME/devbench/push-staging/<workspace-hash>/<org>__<repo>.git`. A push request fetches the named ref from the working checkout into staging (run in staging, so the checkout's hooks and `.git/config` play no part), mirrors the remote's branches and tags into a scan namespace so the scan excludes exactly what the remote holds (a `fetch` request mirrors into a separate namespace that the CLI fetches `origin` from and a `lease` push reads, so the scan's refresh never moves what a lease expects), repeats the secret scan there with the gitleaks it verified at start (never the caller's `PATH`), and pushes to `https://github.com/<org>/<repo>.git`, a URL the broker builds from the canonical repo name and never reads from the checkout. All the git commands of one request share a single `BROKER_REQUEST_TIMEOUT_SECONDS` budget, the deadline the HTTP client holds, so the broker never finishes a push after the client has reported a failure; the exceptions are a checkpoint mirror and a checkpoint delete, which the command stops waiting for after `CHECKPOINT_PUSH_TIMEOUT_SECONDS` and which the broker may still complete.
+
+**Clients.** `push_broker.client()` returns the HTTP client when `DEVBENCH_BROKER_SOCKET` is set (any process started inside an agent session) and the same operations in process otherwise (the operator's own shell, `devbench start` itself, and `make start-interactive`, which hosts no broker). An unreachable broker is `[BROKER_UNAVAILABLE] <socket>: <reason>` and the command exits 1; there is no fallback to a direct `git` or `gh` call. Under `git_ops.local_only: true` no remote operation exists, so no broker starts.
+
+**Agent sandbox.** `src/devbench/agent_sandbox.py` builds the sandbox policy that `devbench start` passes to Claude Code for every agent session, and the preflight that `check` and `start` run before any agent starts: the Linux tools and a trial of the sandbox, and the sweep with the pinned gitleaks of what an agent can read for a GitHub token. [Who can push](git-ops-modes.md#who-can-push) says what the policy hides and denies, and what it leaves open.
+
+**Docker for agents.** Agent sessions reach Docker only through a proxy that `devbench start` runs for the whole session, with or without a broker. It listens on `docker.sock` in the broker's run directory (mode 0600), `DOCKER_HOST` points at it, and the sandbox hides the daemon sockets that devbench knows (the default sockets of the platform and `agent_docker.daemon_socket`), so agent commands are given the proxy, not the daemon. It forwards a request to the daemon only when a deny-by-default rule table allows it and refuses the rest with HTTP 403 and `[DOCKER_REFUSED]`.
+
+Every container, network and volume created through it carries the label `devbench.session=<run id>`, and later operations on objects outside the session are refused, so the operator's own containers and volumes stay out of reach. Bind sources must resolve inside the workspace, a repository checkout, the per-run temp directory or `agent_docker.allow_mounts`, and may not contain or lie inside a hidden location. When the run stops, the session's objects are removed.
+
+Before the SDK starts, a probe pulls its image, tries a bind outside the allowed roots, checks that the daemon sees the workspace at the same path, that a container and a host-network build step cannot reach the cloud metadata address, and that no credential variable is in a container. Any failed check, and a machine with no daemon, makes every Docker request answer 503 and the run continues without Docker. The rules, the checks and the host setup are in [Docker for agents](zero-to-ready.md#docker-for-agents).
+
+**Hidden sockets.** On Linux the sandbox policy masks `/tmp`, the system temp directory and `/run/user/<uid>` with empty views and binds back the per-run `tmp` and `docker-config` directories, so agent commands see no socket that anything else made there. `devbench start` proves it with canary connections before the SDK starts and refuses to run when one connects or when the proof cannot run. See [Who can push](git-ops-modes.md#who-can-push).
+
+#### Why the broker holds the credential
+
+An agent can plant anything in the checkout it can write: a `pre-push` hook, `core.fsmonitor`, `url.<base>.insteadOf` and `remote.origin.pushurl` all run commands or redirect a push the moment a push is made from that checkout. A scan that runs on the agent's `PATH` can be replaced by a fake that always reports clean. A credential readable by an agent can be used by an agent. So the broker component holds the credential and the verified scanner in the `devbench start` process, does the work from a staging repository outside the checkout, and accepts only typed, validated requests. devbench adds no GitHub credential to the agent environment and removes any you exported, so the broker is the one holder of the token. Agents run as the same operating-system user as the broker, so the sandbox and its deny rules hide the credential locations from agent commands and the file tools and deny writes to the broker's directories; the limits that remain are in [Who can push](git-ops-modes.md#who-can-push).
 
 ---
 
@@ -202,6 +269,7 @@ sequenceDiagram
   participant Judges as 4 review judges<br/>(first-level, direct)
   participant RS as review-supervisor<br/>(aggregator only)
   participant Sec as security-reviewer
+  participant Broker as push broker<br/>(hosted by devbench start)
   participant Git as git + GitHub
 
   Skill->>CLI: validate-backlog
@@ -222,8 +290,12 @@ sequenceDiagram
     Skill->>Sec: invoke with <id>
     Sec-->>Skill: SECURITY_PASS or SECURITY_FAIL
     alt SECURITY_PASS
-      Skill->>Git: git-ops <id>
-      Git-->>Skill: PR merged (or commit_local in single-branch mode)
+      Skill->>CLI: git-ops <id>
+      CLI->>Broker: typed push and gh requests
+      Broker->>Git: scan in staging, then push, PR, merge
+      Git-->>Broker: result
+      Broker-->>CLI: result
+      CLI-->>Skill: PR merged (or commit_local in single-branch mode)
       Skill->>CLI: mark-done <id>
     else SECURITY_FAIL
       Skill->>CLI: log [REVIEW_REJECTED]<br/>mark blocked
@@ -309,7 +381,7 @@ There is no special "single-repo mode" -- the multi-repo model handles both case
 
 ### How the CLI resolves repos
 
-When a CLI command receives a repo argument (or reads the `repo:` field of a work unit), `config.resolve_repo()` accepts either the full `org/repo` name or the short name (the part after the slash) and returns the canonical full name. It then looks up the local filesystem path in `REPO_LOCAL_PATHS`. All git operations execute with `cwd` set to that path.
+When a CLI command receives a repo argument (or reads the `repo:` field of a work unit), `config.resolve_repo()` accepts either the full `org/repo` name or the short name (the part after the slash) and returns the canonical full name. It then looks up the local filesystem path in `REPO_LOCAL_PATHS`. Local git operations execute with `cwd` set to that path. Remote operations run in the push broker's staging repository, which fetches the objects it needs from that path.
 
 ---
 
@@ -323,7 +395,7 @@ DevBench supports several git workflow patterns. They share the same review pipe
 | --- | --- | --- | --- |
 | Branch per work unit | `backlog/<id>` (one branch each) | one shared branch from `git_ops.single_branch` | one shared branch from `git_ops.single_branch` |
 | Commit cadence | Per work unit | Per work unit | Per work unit |
-| Push cadence | Per work unit, immediately after commit | Deferred until `git-ops-finalize` | Never (no remote) |
+| Push cadence | Per work unit, immediately after commit | Per work unit, after the deferred commit (unless `push_after_commit: false`) | Never (no remote) |
 | PR creation | After each unit's review passes | Once via `git-ops-finalize` after all units done | Never |
 | CI checks | One CI run per PR | One CI run on the whole batch | None |
 | Merge | Auto-merge each PR after CI passes | No auto-merge by default; opt-in via `git_ops.auto_merge: true` (requires `auto_finalize: true`; fires after CI watcher reports GREEN) | N/A -- local commit history is the deliverable |
@@ -339,7 +411,7 @@ git_ops:
   update_submodule: false   # set true if the target repo is a submodule
 ```
 
-For each work unit, `devbench git-ops <id>` runs the full sequence: commit → push → create PR → wait for CI → merge → checkout default branch → optionally update parent submodule pointer.
+For each work unit, `devbench git-ops <id>` runs the full sequence: commit → push → create PR → wait for CI → merge → checkout default branch → optionally update parent submodule pointer. The staged changes are scanned for secrets before the commit, the unpushed commits before the push, and the title and body before the PR is created; a finding in the staged changes or the unpushed commits exits 4 so the executor can remove the secret (exit 1 once the fix budget is spent), and a finding in the pull request text or a scanner problem exits 1; nothing is sent in any of them ([details](git-ops-modes.md#secret-scan-before-every-push), [the fix loop](git-ops-modes.md#when-a-secret-is-found)).
 
 ### Single-PR mode
 
@@ -350,9 +422,9 @@ git_ops:
 ```
 
 - Every work unit's `ensure-branch` checks out `feat/embed-repo-tool` instead of `backlog/<id>`.
-- Every work unit's `git-ops` runs `commit_local()` only -- no push, no PR.
+- Every work unit's `git-ops` commits and pushes the shared branch (no PR); see [git-ops-modes.md](git-ops-modes.md#branch-pushes-in-deferred-mode).
 - A `[COMMIT_DEFERRED]` comment is appended to each work unit so the audit trail shows what was committed.
-- After all work units are complete (or any time you want to flush the batch), run `devbench git-ops-finalize <repo>`. This pushes the accumulated commits, creates the single PR, and waits for CI. The PR is left open for human merge by default; set `git_ops.auto_merge: true` (requires `git_ops.auto_finalize: true`) to have the orchestrator invoke `gh pr merge` automatically once the CI watcher reports GREEN.
+- After all work units are complete (or any time you want to flush the batch), run `devbench git-ops-finalize <repo>`. This pushes anything `origin` still lacks, creates the single PR, and waits for CI. The PR is left open for human merge by default; set `git_ops.auto_merge: true` (requires `git_ops.auto_finalize: true`) to have the orchestrator run `devbench merge-batch-pr <repo>` (a merge through the [push broker](#push-broker-and-agent-isolation)) automatically once the CI watcher reports GREEN.
 
 ### Validation rule
 
@@ -557,6 +629,8 @@ limits:
 
 For the cost values under `report:`, see [model-pricing.md](model-pricing.md) for the right values per model.
 
+The `verification:` section is not in this example because it is off by default and needs a `full` tier; see [the yaml reference](devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state).
+
 ---
 
 ## 9. Hooks layer
@@ -565,9 +639,9 @@ DevBench registers hooks for Claude Code events via `plugin/devbench-orchestrate
 
 | Hook event | Matcher | Script(s) | Purpose |
 | --- | --- | --- | --- |
-| `PreToolUse` | `Bash` | `hook-logger.sh`, `guard-bash.sh`, `guard-verdict-format.sh`, `guard-git-stage.sh` | Audit log + block destructive bash + validate verdict format + require git stage before commit |
-| `PreToolUse` | `Write` | `guard-work-unit-write.sh` | Block direct edits to work-unit markdown files (only orchestrate skill should modify them); also blocks raw edits to `BACKLOG.md` itself by default (db-303, see below) |
-| `PreToolUse` | `Edit` | `guard-work-unit-write.sh` | Same |
+| `PreToolUse` | `Bash` | `hook-logger.sh`, `guard-bash.sh`, `guard-verdict-format.sh`, `guard-comment-format.sh`, `guard-git-stage.sh`, `guard-destructive-git.sh`, `guard-review-supervisor-scope.sh`, `guard-verification-evidence.sh` | Audit log + block destructive bash + validate verdict and comment format + require git stage before commit + block destructive git + keep the review supervisor read-only + deny write-shaped commands that target the verification records |
+| `PreToolUse` | `Write` | `guard-work-unit-write.sh`, `guard-verification-evidence.sh` | Block direct edits to work-unit markdown files (only orchestrate skill should modify them); also blocks raw edits to `BACKLOG.md` itself by default (db-303, see below); deny writes to the verification records |
+| `PreToolUse` | `Edit` | `guard-work-unit-write.sh`, `guard-verification-evidence.sh` | Same |
 | `PreToolUse` | `.*` | `hook-logger.sh` | Catch-all audit log |
 | `PostToolUse` | `Bash` | `hook-logger.sh`, `assert-tests-pass.sh` | Audit log + fail loop if test command exited non-zero |
 | `PostToolUse` | `.*` | `hook-logger.sh` | Catch-all audit log |
@@ -581,6 +655,8 @@ DevBench registers hooks for Claude Code events via `plugin/devbench-orchestrate
 | `Notification` | `.*` | `hook-logger.sh` | Audit log |
 
 `${CLAUDE_PLUGIN_ROOT}` in the hooks.json command strings is interpolated by Claude Code at runtime to the absolute path of the loaded plugin directory (the value passed to `--plugin-dir`).
+
+Which paths `guard-work-unit-write.sh` guards depends on `DEVBENCH_WORKSPACE_ROOT`. When it names a workspace (it is set and holds more than slashes), an absolute path is guarded only under that workspace: the work-unit `.md` files under its own `backlog/` directory (`backlog/config/` excepted) and `BACKLOG.md` at its root or under `backlog/`. A repository checked out elsewhere under the workspace stays writable, also when its path contains a directory named `backlog`, and a workspace root that is itself named `backlog` does not widen the match. The root is accepted as given and in its symlink-resolved form, and trailing slashes on it are ignored. The target path is matched in its normalised form (`os.path.normpath` of python3, which collapses `..`, `.` and doubled slashes, two leading slashes being read as one; as given when python3 is missing), so such a spelling is judged by the path it names once they are collapsed; symlinks in the target are not resolved. A relative path is not resolved against the workspace: after normalisation it is a work unit when it is a `.md` file under a leading `backlog/` (not `backlog/config/`) and the index when it is `BACKLOG.md`, whichever workspace root is set. When the variable is unset, empty or holds only slashes, any `.md` file below a directory named `backlog` (`backlog/config/` excepted) is a work unit and any `BACKLOG.md` is the index, as it always did. The script header states the same scope.
 
 ### Caller-role indicator: `DEVBENCH_AGENT_ROLE` (issue #160, ADR-15)
 
@@ -598,7 +674,7 @@ Content rules (rule 10 em-dash, rule 11 checkout_directory prefix) ALWAYS fire r
 
 ### `BACKLOG.md` write-guard: block-by-default with operator override (db-303)
 
-`guard-work-unit-write.sh` also carries a separate check, evaluated before the `DEVBENCH_AGENT_ROLE` gate above and independent of it, for a raw `Write`/`Edit` targeting `BACKLOG.md` itself (at the workspace root or nested under a subdirectory). `BACKLOG.md` is normally written only by managed verbs (`devbench remove`/`set-status`/`decline`/`mark-done`/`hold`/`unhold`/...), which write through Python I/O -- not the `Write`/`Edit` tools -- so a managed verb never reaches this hook. A raw `Write`/`Edit` bypasses `flock(BACKLOG.lock)`, the Status-Summary rollup, and the `[WU_REMOVED]`/`[BULK_STATUS_UPDATE]`-style audit trail, so the hook blocks it with exit 2 by default:
+`guard-work-unit-write.sh` also carries a separate check, evaluated before the `DEVBENCH_AGENT_ROLE` gate above and independent of it, for a raw `Write`/`Edit` targeting `BACKLOG.md` itself (the workspace's own, at its root or under its `backlog/` directory, as scoped above). `BACKLOG.md` is normally written only by managed verbs (`devbench remove`/`set-status`/`decline`/`mark-done`/`hold`/`unhold`/...), which write through Python I/O -- not the `Write`/`Edit` tools -- so a managed verb never reaches this hook. A raw `Write`/`Edit` bypasses `flock(BACKLOG.lock)`, the Status-Summary rollup, and the `[WU_REMOVED]`/`[BULK_STATUS_UPDATE]`-style audit trail, so the hook blocks it with exit 2 by default:
 
 ```
 guard-backlog: blocked Edit/Write to BACKLOG.md. Use a managed verb
@@ -608,6 +684,13 @@ to hand-repair.
 ```
 
 The operator override is `DEVBENCH_ALLOW_BACKLOG_EDIT=1` (modeled on `DEVBENCH_ALLOW_DESTRUCTIVE_GIT=1`), for a one-off hand-repair; the hook accepts only the exact literal string `1` -- no truthy-string fallback (`true`, `yes`, `on` still block), matching the fail-fast no-silent-acceptance rule. The override is scoped to `BACKLOG.md` only -- it does not extend to the `DEVBENCH_AGENT_ROLE` block-or-allow gate that governs individual work-unit `.md` files under `backlog/`.
+
+### Verification records write-guard
+
+`guard-verification-evidence.sh` denies the `Write` and `Edit` tools, and write-shaped `Bash` commands, that target
+`.devbench/verification-records/`. It is registered whether the feature is on or off and has no override. What it denies,
+what it leaves open and why a record is still only audit evidence are in
+[`verification.md`](verification.md#how-judges-read-a-record).
 
 ### The Stop hook circuit breaker (the headline reliability feature)
 
@@ -655,6 +738,11 @@ Current gaps are tracked as GitHub issues on [matthew-dresden/devbench](https://
 
 **Remaining gaps (open issues)**:
 
+- **Same-user `PATH` lookup**: the broker finds `git`, `gh` and the credential helper's `sh` through the `PATH` of `devbench start`, so an agent that can write a directory on it can run its own `git` with the token until the broker resolves the executables when it starts. `check` and `start` also run `node` and `srt` from that `PATH`, outside the sandbox.
+- **The file tools run outside the sandbox**: deny rules cover the hidden locations, the broker's directories, the git configuration files and the whole of `/proc`, Grep and Glob apply them on a best-effort basis, and any other path is as writable to Edit and Write as it is to the operator.
+- **macOS process table**: the sandbox is not shown to hide other processes on macOS, so the token in the environment of a running `git` or `gh` child may be visible to a sandboxed command there.
+- **Linux sockets**: a sandboxed command can connect to a Unix socket outside `/tmp`, the system temp directory and `/run/user/<uid>` if it can see the path; devbench hides those three and proves it at every start.
+- **`inherit_user_settings`**: `orchestrate.inherit_user_settings: true` loads the operator's settings, hooks and MCP servers, which run outside the sandbox, so the guarantee does not hold under it.
 - **No topological sort for parallel candidates**: `get_parallel_candidates` returns units in linear order rather than running a topological sort over the dep graph. This affects ordering when many parallel candidates exist.
 - **Per-judge retry limits don't exist**: `max_executor_retries` is global; you can't configure "retry the executor 5 times if test-reviewer fails but only 2 times if doc-reviewer fails."
 - **Cost report doesn't split by role**: Aggregate cost only; no per-agent (executor vs judge) cost breakdown.
@@ -689,6 +777,7 @@ If you find a new issue, open a GitHub issue (or PR with the fix) rather than am
 - **REVIEW_PASS** -- Successful judge verdict, written to the work unit's Comments section.
 - **REVIEW_FAIL** -- Failed judge verdict, triggers retry of the executor with prior feedback injected.
 - **REVIEW_REJECTED** -- Sentinel comment that resets the done-gate window. Written when security fails to force the review tier to re-evaluate after a security fix.
+- **Push broker** -- The component (`push_broker.py`) that holds the GitHub token and runs every remote git and `gh` operation as a typed, validated request. `devbench start` hosts it on a Unix socket; commands outside a session run the same code in process. See [Push broker and agent isolation](#push-broker-and-agent-isolation).
 - **Multi-PR mode** -- Default git workflow: one branch and one PR per work unit.
 - **Single-PR mode** -- `git_ops.single_branch` + `git_ops.defer_pr: true`. All work units commit to one branch; one PR for the batch.
 - **Stop hook** -- Claude Code hook (`continue-orchestration.sh`) that blocks unintended stops mid-loop, with a circuit breaker to prevent infinite block-stop loops.
@@ -696,6 +785,7 @@ If you find a new issue, open a GitHub issue (or PR with the fix) rather than am
 - **Auto-rollup** -- When all children of a parent work unit are done, the parent is automatically marked done with an audit comment.
 - **Traceability matrix** -- Table of `Spec Ref | Test Ref | Verified At` rows maintained by `BacklogManager.log_to_traceability_matrix()`.
 - **Comments section** -- The `## Comments` block in each work-unit markdown file. All judge verdicts and agent comments are appended here as the audit trail.
+- **Verification terms** -- The terms of the verification feature (code state, key, record, full tier, canary and others) are in [the glossary](glossary.md#verification-terms).
 
 ---
 

@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+Print out-of-Manifest staged paths and exit non-zero on mismatch (read-only, deterministic; spec 4.C): check-manifest-scope <id>
+
+--- stderr ---
+

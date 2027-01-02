@@ -43,6 +43,8 @@ import conventional_title as ct
 import pytest
 import python_versions as pv
 import release_ops as ro
+import suite_support
+from git_identity import ensure_identity
 
 pytestmark = pytest.mark.unit
 
@@ -2407,15 +2409,16 @@ class ReleaseRepo:
             self._build()
         else:
             # A copy of a built fixture is far cheaper than building one: only the remote's address changes.
-            shutil.copytree(template, root, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(
+                template, root, symlinks=True, dirs_exist_ok=True, ignore=suite_support.without_the_maintenance_lock
+            )
             self.git("remote", "set-url", "origin", str(self.origin))
         self.before = self.head()
 
     def _build(self) -> None:
         run_git(self.root, "init", "--quiet", "--bare", "--initial-branch=main", str(self.origin))
         run_git(self.root, "init", "--quiet", "--initial-branch=main", str(self.work))
-        self.git("config", "user.email", "release-tests@example.com")
-        self.git("config", "user.name", "Release Tests")
+        ensure_identity(self.work)
         self.git("remote", "add", "origin", str(self.origin))
         self.commit(
             "chore: start the fixture project",
@@ -2512,6 +2515,24 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, built_repo: Path) -> R
     fixture = ReleaseRepo(tmp_path, template=built_repo)
     monkeypatch.chdir(fixture.work)
     return fixture
+
+
+class TestACopyOfTheBuiltFixture:
+    def test_it_leaves_out_the_lock_of_git_maintenance_in_both_repositories_and_is_usable(
+        self, built_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in GIT_ENVIRONMENT:
+            monkeypatch.delenv(name, raising=False)
+        template = suite_support.copy_repository_template(built_repo, tmp_path / "template")
+        locks = (Path("origin.git", "objects", "maintenance.lock"), Path("work", ".git", "objects", "maintenance.lock"))
+        for lock in locks:
+            (template / lock).write_text("", encoding="utf-8")
+
+        fixture = ReleaseRepo(tmp_path / "copy", template=template)
+
+        assert [lock for lock in locks if (fixture.root / lock).exists()] == []
+        assert fixture.git("cat-file", "-t", fixture.before) == "commit"
+        assert fixture.origin_refs()
 
 
 def new_release_routes(tag: str = NEXT) -> dict[Key, list[Reply]]:
@@ -3276,8 +3297,7 @@ class TestAtomicPush:
     ) -> None:
         other = tmp_path / "other"
         run_git(tmp_path, "clone", "--quiet", str(repo.origin), str(other))
-        run_git(other, "config", "user.email", "other@example.com")
-        run_git(other, "config", "user.name", "Other")
+        ensure_identity(other)
         (other / "late.txt").write_text("late\n", encoding="utf-8")
         run_git(other, "add", "--", "late.txt")
         run_git(other, "commit", "--quiet", "-m", "fix: a merge that landed first")

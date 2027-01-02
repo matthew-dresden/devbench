@@ -7,15 +7,21 @@ configured branch lookup, and PR base-branch wiring.
 from __future__ import annotations
 
 import dataclasses
+import importlib
+import inspect
 import json
+import os
 import re
 import textwrap
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import jsonschema
 import pytest
 import yaml
 
+from devbench import config
 from devbench.config_loader import (
     DEFAULT_CONFIG_SUBPATH,
     BacklogConfig,
@@ -4328,6 +4334,133 @@ class TestOrchestrateEffortAndThinkingBudget:
 
 
 # ---------------------------------------------------------------------------
+# orchestrate: inheriting the operator's Claude Code settings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestOrchestrateInheritUserSettings:
+    """``orchestrate.inherit_user_settings`` loads as ``None`` or a bool.
+
+    It must stay ``None`` when absent so ``config.py``'s env > YAML > default
+    chain reaches the isolated default instead of being pinned by a stray
+    ``False``. A non-boolean is rejected by the schema, at load, naming the key
+    and the file: a quoted ``"yes"`` is a string in YAML, and silently
+    coercing it would let a typo flip an unattended run between isolated and
+    inheriting the operator's settings.
+    """
+
+    @staticmethod
+    def _write(path: Path, content: str) -> Path:
+        path.write_text(textwrap.dedent(content), encoding="utf-8")
+        return path
+
+    def test_inherit_user_settings_absent_key_loads_as_none(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              max_cascade_depth: 3
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is None
+
+    def test_inherit_user_settings_absent_orchestrate_block_loads_as_none(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is None
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_inherit_user_settings_boolean_values_load_as_booleans(self, tmp_path: Path, value: bool) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            f"""\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_settings: {str(value).lower()}
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is value
+
+    def test_inherit_user_settings_coexists_with_sibling_orchestrate_keys(self, tmp_path: Path) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              effort: low
+              inherit_user_settings: true
+              max_transport_restarts: 7
+            """,
+        )
+
+        result = load_runtime_config(cfg, {})
+
+        assert result.orchestrate.inherit_user_settings is True
+        assert result.orchestrate.effort == "low"
+        assert result.orchestrate.max_transport_restarts == 7
+
+    @pytest.mark.parametrize("bad_value", ['"yes"', '"true"', "1", "0", "null"])
+    def test_inherit_user_settings_non_boolean_fails_schema_naming_key_and_file(
+        self, tmp_path: Path, bad_value: str
+    ) -> None:
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            f"""\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_settings: {bad_value}
+            """,
+        )
+
+        with pytest.raises(ValueError, match=r"orchestrate\.inherit_user_settings") as excinfo:
+            load_runtime_config(cfg, {})
+
+        assert str(cfg) in str(excinfo.value)
+        assert "failed schema validation" in str(excinfo.value)
+
+    def test_inherit_user_settings_unknown_sibling_key_is_still_rejected(self, tmp_path: Path) -> None:
+        """Adding the key must not loosen ``additionalProperties: false``."""
+        cfg = self._write(
+            tmp_path / "cfg.yaml",
+            """\
+            repos:
+              org/repo:
+                default_branch: main
+            orchestrate:
+              inherit_user_setting: true
+            """,
+        )
+
+        with pytest.raises(ValueError, match="inherit_user_setting"):
+            load_runtime_config(cfg, {})
+
+
+# ---------------------------------------------------------------------------
 # git_ops: per-unit worktree isolation
 # ---------------------------------------------------------------------------
 
@@ -4412,3 +4545,1074 @@ class TestGitOpsIsolateWorktrees:
 
         assert result.git_ops.single_branch == "feat/everything"
         assert result.git_ops.isolate_worktrees is False
+
+
+@pytest.mark.unit
+class TestAutoMergeDescriptionsNameTheBrokerCommand:
+    """The three places an operator reads what ``git_ops.auto_merge`` does say what the orchestrate skill runs now.
+
+    The skill's auto-merge step (11c-f) runs ``devbench merge-batch-pr <repo>``, which merges through the push broker
+    with the resolved ``merge_strategy``. The skill no longer runs ``gh pr merge`` itself (spec 2 FR-15, AC-64), so no
+    description of the setting may say it does.
+    """
+
+    REPO_ROOT = Path(__file__).parent.parent
+    SOURCES = ("the GitOpsConfig docstring", "sample-config.yaml", "config-schema.json")
+
+    @staticmethod
+    def _docstring_entry() -> str:
+        doc = inspect.cleandoc(GitOpsConfig.__doc__ or "")
+        match = re.search(r"^    auto_merge: (.*?)(?=^    \w+: |\Z)", doc, flags=re.MULTILINE | re.DOTALL)
+        assert match is not None, "the GitOpsConfig docstring has no auto_merge entry"
+        return " ".join(match.group(1).split())
+
+    @classmethod
+    def _sample_comment(cls) -> str:
+        lines = (cls.REPO_ROOT / "sample-config.yaml").read_text(encoding="utf-8").splitlines()
+        setting = lines.index("  auto_merge: false")
+        comment: list[str] = []
+        for line in reversed(lines[:setting]):
+            if not line.startswith("  #"):
+                break
+            comment.append(line.removeprefix("  #").strip())
+        assert comment, "sample-config.yaml has no comment above git_ops.auto_merge"
+        return " ".join(reversed(comment))
+
+    @classmethod
+    def _schema_description(cls) -> str:
+        schema = json.loads((cls.REPO_ROOT / "src" / "devbench" / "config-schema.json").read_text(encoding="utf-8"))
+        return " ".join(schema["properties"]["git_ops"]["properties"]["auto_merge"]["description"].split())
+
+    @classmethod
+    def _description(cls, source: str) -> str:
+        return {
+            "the GitOpsConfig docstring": cls._docstring_entry,
+            "sample-config.yaml": cls._sample_comment,
+            "config-schema.json": cls._schema_description,
+        }[source]()
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_says_the_skill_runs_merge_batch_pr(self, source: str) -> None:
+        assert "devbench merge-batch-pr <repo>" in self._description(source)
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_says_the_merge_goes_through_the_push_broker_with_the_resolved_strategy(
+        self, source: str
+    ) -> None:
+        description = self._description(source)
+
+        assert "push broker" in description
+        assert "merge_strategy" in description
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_does_not_say_the_skill_invokes_gh_pr_merge(self, source: str) -> None:
+        assert "gh pr merge" not in self._description(source)
+
+    @pytest.mark.parametrize("source", SOURCES)
+    def test_the_description_keeps_the_conditions_of_the_setting(self, source: str) -> None:
+        description = self._description(source)
+
+        assert "auto_finalize: true" in description
+        assert "defer_pr: true" in description
+        assert "local_only: true" in description
+        assert "[AUTO_MERGE_SKIPPED] no_ci_watcher" in description
+        assert "auto-merge-fired-<repo>.marker" in description
+
+    def test_the_helpers_find_the_text_they_describe(self) -> None:
+        """Guard the extraction: each helper returns the whole description, not an empty or truncated slice."""
+        for source in self.SOURCES:
+            assert "post-E7 CI" in self._description(source), source
+
+
+# ---------------------------------------------------------------------------
+# agent_sandbox: extra writable paths for agent sessions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAgentSandboxConfig:
+    """``agent_sandbox.allow_write`` adds writable paths; nothing in the section can weaken the sandbox."""
+
+    @staticmethod
+    def _config(tmp_path: Path, entries: str | None) -> Path:
+        body = "repos:\n  org/repo:\n    default_branch: main\n"
+        if entries is not None:
+            body += f"agent_sandbox:\n  allow_write: {entries}\n"
+        path = tmp_path / "cfg.yaml"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+        return {"HOME": str(tmp_path / "home"), **extra}
+
+    def test_the_defaults_are_empty_at_every_level(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        assert AgentSandboxConfig().allow_write == ()
+        assert RuntimeConfig().agent_sandbox == AgentSandboxConfig()
+
+    def test_the_section_is_frozen(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        field_name = "allow_write"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(AgentSandboxConfig(), field_name, ("/x",))
+
+    def test_an_absent_key_gives_the_default_section(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        loaded = load_runtime_config(self._config(tmp_path, None), self._env(tmp_path))
+        assert loaded.agent_sandbox == AgentSandboxConfig()
+
+    def test_the_policy_after_a_fresh_import_of_the_config_holds_the_defaults_when_the_key_is_absent(
+        self, tmp_path: Path
+    ) -> None:
+        """Rule 3 of the spec's test section: the default is checked at the point of use, not only in the loader."""
+        import importlib
+
+        from devbench import agent_sandbox, config
+
+        importlib.reload(config)
+        try:
+            assert config.RUNTIME_CONFIG.agent_sandbox.allow_write == ()
+            home = tmp_path.resolve() / "home"
+            kwargs: dict[str, Any] = {
+                "system": "Linux",
+                "home": home,
+                "env": {},
+                "workspace_root": tmp_path.resolve() / "work",
+                "checkouts": [],
+                "temp_dir": tmp_path.resolve() / "tmp",
+                "staging_root": home / "staging",
+                "run_dir": home / "run",
+                "broker_socket": None,
+                "denied_env_names": [],
+            }
+            defaults = agent_sandbox.build_policy(allow_write=[], **kwargs)
+            used = agent_sandbox.build_policy(allow_write=config.RUNTIME_CONFIG.agent_sandbox.allow_write, **kwargs)
+            assert used["sandbox"]["filesystem"]["allowWrite"] == defaults["sandbox"]["filesystem"]["allowWrite"]
+            assert used["sandbox"]["filesystem"]["allowWrite"][-1] == str(home / ".cargo")
+        finally:
+            importlib.reload(config)
+
+    def test_a_listed_path_is_added_exactly_as_given(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._config(tmp_path, "[/opt/data]"), self._env(tmp_path))
+        assert loaded.agent_sandbox.allow_write == ("/opt/data",)
+
+    def test_a_listed_path_reaches_the_policy_last(self, tmp_path: Path) -> None:
+        from devbench import agent_sandbox
+
+        loaded = load_runtime_config(self._config(tmp_path, "[/opt/data, /opt/more]"), self._env(tmp_path))
+        home = tmp_path.resolve() / "home"
+        policy = agent_sandbox.build_policy(
+            system="Linux",
+            home=home,
+            env={},
+            workspace_root=tmp_path.resolve() / "work",
+            checkouts=[],
+            temp_dir=tmp_path.resolve() / "tmp",
+            allow_write=loaded.agent_sandbox.allow_write,
+            staging_root=home / "staging",
+            run_dir=home / "run",
+            broker_socket=None,
+            denied_env_names=[],
+        )
+        assert policy["sandbox"]["filesystem"]["allowWrite"][-2:] == ["/opt/data", "/opt/more"]
+
+    def test_writing_the_key_for_the_first_time_loads(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._config(tmp_path, "[]"), self._env(tmp_path))
+        assert loaded.agent_sandbox.allow_write == ()
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            ".config/gh",
+            ".config/gh/hosts.yml",
+            ".git-credentials",
+            ".netrc",
+            ".ssh",
+            ".ssh/id_x",
+            ".gcm/store",
+            ".docker/config.json",
+            ".local/share/gh/x",
+            ".colima",
+            ".local/state/devbench",
+            ".local/state/devbench/push-staging/abc/repo.git",
+            ".local/state/devbench/run/abc",
+            ".gitconfig",
+            ".config/git/config",
+            ".git-credential-cache",
+            ".cache/git/credential",
+            ".gh_token_env",
+        ],
+    )
+    def test_a_path_on_or_inside_a_protected_location_is_refused_and_named(self, tmp_path: Path, relative: str) -> None:
+        offender = str(tmp_path / "home" / relative)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), self._env(tmp_path))
+        assert offender in str(raised.value)
+        assert "overlaps the protected path" in str(raised.value)
+
+    def test_the_overlap_refusal_names_the_git_configuration_files(self, tmp_path: Path) -> None:
+        offender = str(tmp_path / "home" / ".ssh")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), self._env(tmp_path))
+        assert str(raised.value).endswith(
+            "Choose a path outside the credential locations, the broker state directory, the git configuration "
+            "files and ~/.ssh."
+        )
+
+    @pytest.mark.parametrize("entry", ["/opt/*", "/opt/?x", "/opt/[ab]", "/opt/a]"])
+    def test_an_entry_with_a_wildcard_character_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        config_path = self._config(tmp_path, f"['{entry}']")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_sandbox.allow_write path '{entry}' must not hold a wildcard "
+            "character (*, ?, [ or ])."
+        )
+
+    def test_the_checks_run_in_the_order_absolute_then_wildcard_then_overlap(self, tmp_path: Path) -> None:
+        relative = "relative/*"
+        with pytest.raises(ValueError, match="must be an absolute path"):
+            load_runtime_config(self._config(tmp_path, f"['{relative}']"), self._env(tmp_path))
+        protected_with_wildcard = str(tmp_path / "home" / ".ssh" / "*")
+        with pytest.raises(ValueError, match="must not hold a wildcard character"):
+            load_runtime_config(self._config(tmp_path, f"['{protected_with_wildcard}']"), self._env(tmp_path))
+
+    def test_the_parent_of_a_protected_location_is_refused(self, tmp_path: Path) -> None:
+        parent = str(tmp_path / "home")
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{parent}']"), self._env(tmp_path))
+        assert parent in str(raised.value)
+
+    def test_the_token_file_of_the_environment_argument_is_protected(self, tmp_path: Path) -> None:
+        token = str(tmp_path / "secrets" / "gh-token")
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=token)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{token}']"), env)
+        assert token in str(raised.value)
+
+    def test_the_default_token_file_is_not_protected_when_another_file_is_named(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=str(tmp_path / "secrets" / "gh-token"))
+        default_token = str(tmp_path / "home" / ".gh_token_env")
+        loaded = load_runtime_config(self._config(tmp_path, f"['{default_token}']"), env)
+        assert loaded.agent_sandbox.allow_write == (default_token,)
+
+    def test_the_state_directory_follows_the_state_home_of_the_environment_argument(self, tmp_path: Path) -> None:
+        state = tmp_path / "custom-state"
+        env = self._env(tmp_path, XDG_STATE_HOME=str(state))
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{state}/devbench/run/x']"), env)
+        loaded = load_runtime_config(self._config(tmp_path, f"['{tmp_path}/home/.local/state/devbench']"), env)
+        assert loaded.agent_sandbox.allow_write == (f"{tmp_path}/home/.local/state/devbench",)
+
+    def test_the_runtime_directory_of_the_environment_argument_is_protected(self, tmp_path: Path) -> None:
+        runtime = tmp_path / "runtime"
+        env = self._env(tmp_path, XDG_RUNTIME_DIR=str(runtime))
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{runtime}/sock']"), env)
+
+    def test_a_path_without_a_home_variable_resolves_against_the_real_home_directory(self, tmp_path: Path) -> None:
+        offender = str(Path.home() / ".ssh")
+        with pytest.raises(ValueError, match="overlaps the protected path"):
+            load_runtime_config(self._config(tmp_path, f"['{offender}']"), {})
+
+    @pytest.mark.parametrize("entry", ["relative/dir", "~/data", "~", "./here", ""])
+    def test_a_relative_tilde_or_empty_path_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            load_runtime_config(self._config(tmp_path, f"['{entry}']"), self._env(tmp_path))
+        assert f"'{entry}'" in str(raised.value)
+        assert "absolute" in str(raised.value)
+
+    def test_a_relative_state_home_is_an_error_that_names_the_variable(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        with pytest.raises(ValueError, match="XDG_STATE_HOME"):
+            load_runtime_config(self._config(tmp_path, "[/opt/data]"), env)
+
+    def test_the_state_home_is_not_read_when_nothing_is_listed(self, tmp_path: Path) -> None:
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        assert load_runtime_config(self._config(tmp_path, None), env).agent_sandbox.allow_write == ()
+
+    @pytest.mark.parametrize(
+        "section",
+        ["{enabled: false}", "{allow_read: []}", "{allowed_domains: []}", "{allow_write: [/x], enabled: true}"],
+    )
+    def test_no_other_key_loads(self, tmp_path: Path, section: str) -> None:
+        path = tmp_path / "cfg.yaml"
+        path.write_text(f"repos:\n  org/repo:\n    default_branch: main\nagent_sandbox: {section}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="schema validation"):
+            load_runtime_config(path, self._env(tmp_path))
+
+    def test_the_schema_object_has_exactly_the_one_property_and_closes_the_rest(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        section = schema["properties"]["agent_sandbox"]
+        assert list(section["properties"]) == ["allow_write"]
+        assert section["additionalProperties"] is False
+        assert section["properties"]["allow_write"]["type"] == "array"
+        assert section["properties"]["allow_write"]["items"] == {"type": "string"}
+        assert section["properties"]["allow_write"]["default"] == []
+        assert section["description"] == (
+            "Agent sandbox settings. The sandbox itself cannot be turned off; this section only adds writable paths."
+        )
+        assert section["properties"]["allow_write"]["description"] == (
+            "Absolute paths agent commands may write, in addition to the workspace, each repository checkout, the "
+            "temp directory and the tool caches. A path that overlaps a hidden location is refused at load."
+        )
+
+    def test_the_schema_places_the_section_before_verification(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        names = list(json.loads(schema_path.read_text(encoding="utf-8"))["properties"])
+        assert names.index("agent_sandbox") == names.index("verification") - 1
+
+    def test_the_sample_config_loads_with_the_default_section(self) -> None:
+        from devbench.config_loader import AgentSandboxConfig
+
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        assert load_runtime_config(sample, {}).agent_sandbox == AgentSandboxConfig()
+
+    def test_the_sample_config_writes_the_key_as_an_active_empty_default(self) -> None:
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        loaded = yaml.safe_load(sample.read_text(encoding="utf-8"))
+        assert loaded["agent_sandbox"] == {"allow_write": []}
+
+
+# ---------------------------------------------------------------------------
+# The directories that agent commands see only as an empty private view
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAllowWriteAndTheMaskedDirectories:
+    """An ``agent_sandbox.allow_write`` entry that equals or contains such a directory is refused at load."""
+
+    @pytest.fixture
+    def masked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        root = tmp_path / "masks" / "tmp"
+        root.mkdir(parents=True)
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [root])
+        return root
+
+    @staticmethod
+    def _load(tmp_path: Path, entry: str) -> tuple[Path, RuntimeConfig]:
+        path = tmp_path / "cfg.yaml"
+        path.write_text(
+            f"repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: ['{entry}']\n",
+            encoding="utf-8",
+        )
+        return path, load_runtime_config(path, {"HOME": str(tmp_path / "home")})
+
+    def test_an_entry_equal_to_a_masked_directory_is_refused_with_both_paths(
+        self, tmp_path: Path, masked: Path
+    ) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(masked))
+        assert str(raised.value) == (
+            f"Config file '{tmp_path / 'cfg.yaml'}': agent_sandbox.allow_write path '{masked}' equals or contains "
+            f"'{masked}', which agent commands see only as an empty private directory."
+        )
+
+    def test_an_entry_that_contains_a_masked_directory_is_refused(self, tmp_path: Path, masked: Path) -> None:
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(masked.parent))
+        assert f"path '{masked.parent}' equals or contains '{masked}'" in str(raised.value)
+
+    def test_a_link_to_a_masked_directory_is_refused_under_the_name_it_was_given(
+        self, tmp_path: Path, masked: Path
+    ) -> None:
+        link = tmp_path / "link"
+        link.symlink_to(masked)
+        with pytest.raises(ValueError, match=r"agent_sandbox\.allow_write") as raised:
+            self._load(tmp_path, str(link))
+        assert f"path '{link}' equals or contains '{masked}'" in str(raised.value)
+
+    def test_an_entry_strictly_inside_a_masked_directory_loads(self, tmp_path: Path, masked: Path) -> None:
+        inside = str(masked / "inside")
+        assert self._load(tmp_path, inside)[1].agent_sandbox.allow_write == (inside,)
+
+    def test_an_entry_beside_a_masked_directory_loads(self, tmp_path: Path, masked: Path) -> None:
+        beside = str(masked.parent / "other")
+        assert self._load(tmp_path, beside)[1].agent_sandbox.allow_write == (beside,)
+
+    def test_the_protected_location_message_comes_first_when_both_rules_apply(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ssh = tmp_path / "home" / ".ssh"
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [ssh / "inner"])
+        with pytest.raises(ValueError, match="overlaps the protected path") as raised:
+            self._load(tmp_path, str(ssh))
+        assert "equals or contains" not in str(raised.value)
+
+    def test_the_roots_are_asked_for_with_the_environment_and_the_user_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        asked: list[tuple[object, int]] = []
+
+        def roots(environ: object, euid: int, *, system: str | None = None) -> list[Path]:
+            asked.append((environ, euid))
+            return []
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+        path = tmp_path / "cfg.yaml"
+        path.write_text(
+            "repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: [/opt/data]\n",
+            encoding="utf-8",
+        )
+        env = {"HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path)}
+        load_runtime_config(path, env)
+        assert asked == [(env, os.geteuid())]
+
+    def test_nothing_is_asked_when_no_entry_is_listed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        def roots(environ: object, euid: int, *, system: str | None = None) -> list[Path]:
+            raise AssertionError("the masked directories were looked up for an empty list")
+
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", roots)
+        path = tmp_path / "cfg.yaml"
+        path.write_text("repos:\n  org/repo:\n    default_branch: main\nagent_sandbox:\n  allow_write: []\n", "utf-8")
+        assert load_runtime_config(path, {"HOME": str(tmp_path / "home")}).agent_sandbox.allow_write == ()
+
+
+# ---------------------------------------------------------------------------
+# agent_docker: the daemon and the mounts of agent sessions
+# ---------------------------------------------------------------------------
+
+
+AGENT_DOCKER_SECTION_DESCRIPTION = (
+    "Docker access for agent sessions. Agents reach Docker only through a filtering proxy that devbench runs; this "
+    "section names the daemon and adds mount sources. The filter itself cannot be turned off."
+)
+AGENT_DOCKER_DAEMON_SOCKET_DESCRIPTION = (
+    "Absolute path of the Docker daemon socket that the proxy forwards to. When absent, devbench uses the first "
+    "default socket of the platform that answers. A devcontainer names its daemon here. The path is hidden from agent "
+    "commands."
+)
+AGENT_DOCKER_ALLOW_MOUNTS_DESCRIPTION = (
+    "Absolute paths that containers started by agents may bind-mount, in addition to the workspace, each repository "
+    "checkout and the per-run temp directory. A path that overlaps a hidden location is refused at load."
+)
+
+
+@pytest.mark.unit
+class TestAgentDockerConfig:
+    """``agent_docker`` names the daemon and adds mount sources; nothing in it can weaken the filter."""
+
+    @staticmethod
+    def _config(tmp_path: Path, section: str | None) -> Path:
+        body = "repos:\n  org/repo:\n    default_branch: main\n"
+        if section is not None:
+            body += f"agent_docker: {section}\n"
+        path = tmp_path / "cfg.yaml"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    @classmethod
+    def _mounts(cls, tmp_path: Path, *entries: str) -> Path:
+        listed = ", ".join(f"'{entry}'" for entry in entries)
+        return cls._config(tmp_path, f"{{allow_mounts: [{listed}]}}")
+
+    @staticmethod
+    def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+        return {"HOME": str(tmp_path / "home"), **extra}
+
+    @pytest.fixture
+    def temp_and_masks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        """A system temp directory and a masked directory of their own, neither near the home directory."""
+        system_temp, masked = tmp_path / "s" / "tmp", tmp_path / "m" / "run"
+        system_temp.mkdir(parents=True)
+        masked.mkdir(parents=True)
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(system_temp))
+        monkeypatch.setattr("devbench.agent_sandbox.mask_roots", lambda environ, euid, *, system=None: [masked])
+        return system_temp, masked
+
+    def test_the_defaults_are_nothing_at_every_level(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        assert AgentDockerConfig() == AgentDockerConfig(None, ())
+        assert AgentDockerConfig().daemon_socket is None
+        assert AgentDockerConfig().allow_mounts == ()
+        assert RuntimeConfig().agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_section_is_frozen(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        field_name = "daemon_socket"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(AgentDockerConfig(), field_name, "/x")
+
+    def test_an_absent_key_gives_the_default_section(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        loaded = load_runtime_config(self._config(tmp_path, None), self._env(tmp_path))
+        assert loaded.agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_config_after_a_fresh_import_holds_the_defaults_when_the_key_is_absent(self) -> None:
+        """Rule 3 of the spec's test section: the default is checked at the point of use, not only in the loader."""
+        import importlib
+
+        from devbench import config
+        from devbench.config_loader import AgentDockerConfig
+
+        importlib.reload(config)
+        try:
+            assert config.RUNTIME_CONFIG.agent_docker == AgentDockerConfig(None, ())
+        finally:
+            importlib.reload(config)
+
+    def test_writing_the_key_for_the_first_time_loads(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        for section in ("{}", "{allow_mounts: []}"):
+            loaded = load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+            assert loaded.agent_docker == AgentDockerConfig(None, ())
+
+    def test_a_daemon_socket_and_the_mounts_load_exactly_as_given(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        section = "{daemon_socket: /opt/daemon/docker.sock, allow_mounts: [/opt/fixtures, /opt/more]}"
+        loaded = load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+        assert loaded.agent_docker == AgentDockerConfig("/opt/daemon/docker.sock", ("/opt/fixtures", "/opt/more"))
+
+    @pytest.mark.parametrize(
+        "socket", ["/var/run/docker.sock", "/run/docker.sock", "{home}/.colima/default/docker.sock"]
+    )
+    def test_a_daemon_socket_inside_a_hidden_location_loads_because_that_is_where_daemons_listen(
+        self, tmp_path: Path, socket: str
+    ) -> None:
+        named = socket.format(home=tmp_path / "home")
+        loaded = load_runtime_config(self._config(tmp_path, f"{{daemon_socket: '{named}'}}"), self._env(tmp_path))
+        assert loaded.agent_docker.daemon_socket == named
+
+    @pytest.mark.parametrize("socket", ["docker.sock", "relative/docker.sock", "~/docker.sock", "~", "", "./here.sock"])
+    def test_a_daemon_socket_that_is_not_absolute_is_refused_with_its_value(self, tmp_path: Path, socket: str) -> None:
+        config_path = self._config(tmp_path, f"{{daemon_socket: '{socket}'}}")
+        with pytest.raises(ValueError, match=r"agent_docker\.daemon_socket") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.daemon_socket path '{socket}' must be an absolute path "
+            "(no '~', no relative path, not empty)."
+        )
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            ".config/gh",
+            ".config/gh/hosts.yml",
+            ".gh_token_env",
+            ".ssh",
+            ".ssh/id_x",
+            ".git-credentials",
+            ".netrc",
+            ".docker/config.json",
+            ".docker/desktop",
+            ".docker/desktop/docker.sock",
+            ".colima",
+            ".colima/default/docker.sock",
+            ".local/state/devbench",
+            ".local/state/devbench/run/abc/docker.sock",
+            ".local/state/devbench/push-staging/abc",
+            ".gitconfig",
+            ".config/git/config",
+            ".cache/git/credential",
+            "",
+        ],
+    )
+    def test_a_mount_on_a_hidden_or_protected_location_or_above_one_is_refused_and_named(
+        self, tmp_path: Path, relative: str
+    ) -> None:
+        offender = str(tmp_path / "home" / relative).rstrip("/")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, offender), self._env(tmp_path))
+        assert f"path '{offender}' overlaps the hidden location '" in str(raised.value)
+
+    def test_the_overlap_refusal_has_this_text(self, tmp_path: Path) -> None:
+        offender = str(tmp_path / "home" / ".config" / "gh")
+        config_path = self._mounts(tmp_path, offender)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.allow_mounts path '{offender}' overlaps the hidden location "
+            f"'{offender}'. Choose a path outside the credential locations, the Docker daemon sockets, the broker "
+            "state directory, the git configuration files and ~/.ssh."
+        )
+
+    def test_the_token_file_of_the_environment_argument_is_hidden(self, tmp_path: Path) -> None:
+        token = str(tmp_path / "secrets" / "gh-token")
+        env = self._env(tmp_path, DEVBENCH_GH_TOKEN_FILE=token)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, token), env)
+        assert f"path '{token}'" in str(raised.value)
+
+    def test_the_state_directory_follows_the_state_home_of_the_environment_argument(self, tmp_path: Path) -> None:
+        state = str(tmp_path / "custom-state" / "devbench")
+        env = self._env(tmp_path, XDG_STATE_HOME=str(tmp_path / "custom-state"))
+        for offender in (state, f"{state}/run/x"):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, offender), env)
+            assert f"path '{offender}'" in str(raised.value)
+
+    @pytest.mark.parametrize("suffix", ["", "/x"])
+    def test_the_configured_daemon_socket_and_a_path_inside_it_are_refused_as_mounts(
+        self, tmp_path: Path, suffix: str
+    ) -> None:
+        offender = f"/opt/daemon/docker.sock{suffix}"
+        config_path = self._config(
+            tmp_path, f"{{daemon_socket: /opt/daemon/docker.sock, allow_mounts: ['{offender}']}}"
+        )
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert f"path '{offender}' overlaps the hidden location '/opt/daemon/docker.sock'" in str(raised.value)
+
+    def test_the_directory_that_holds_the_configured_daemon_socket_is_refused_as_a_mount(self, tmp_path: Path) -> None:
+        config_path = self._config(tmp_path, "{daemon_socket: /opt/daemon/docker.sock, allow_mounts: [/opt/daemon]}")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts"):
+            load_runtime_config(config_path, self._env(tmp_path))
+
+    def test_a_mount_that_names_no_daemon_socket_is_not_refused_for_one(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._mounts(tmp_path, "/opt/daemon"), self._env(tmp_path))
+        assert loaded.agent_docker.allow_mounts == ("/opt/daemon",)
+
+    def test_the_system_temp_directory_and_a_parent_of_it_are_refused_as_mounts_and_a_child_is_not(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        system_temp, _ = temp_and_masks
+        for offender in (system_temp, system_temp.parent):
+            config_path = self._mounts(tmp_path, str(offender))
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(config_path, self._env(tmp_path))
+            assert str(raised.value) == (
+                f"Config file '{config_path}': agent_docker.allow_mounts path '{offender}' equals or contains "
+                f"'{system_temp}', which agent commands see only as an empty private directory."
+            )
+        child = str(system_temp / "fixtures")
+        assert load_runtime_config(self._mounts(tmp_path, child), self._env(tmp_path)).agent_docker.allow_mounts == (
+            child,
+        )
+
+    def test_a_masked_directory_and_a_parent_of_it_are_refused_as_mounts_and_a_child_is_not(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        _, masked = temp_and_masks
+        for offender in (masked, masked.parent):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, str(offender)), self._env(tmp_path))
+            assert f"path '{offender}' equals or contains '{masked}'" in str(raised.value)
+        child = str(masked / "fixtures")
+        assert load_runtime_config(self._mounts(tmp_path, child), self._env(tmp_path)).agent_docker.allow_mounts == (
+            child,
+        )
+
+    def test_a_link_to_the_system_temp_directory_is_refused_under_the_name_it_was_given(
+        self, tmp_path: Path, temp_and_masks: tuple[Path, Path]
+    ) -> None:
+        system_temp, _ = temp_and_masks
+        link = tmp_path / "link"
+        link.symlink_to(system_temp)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(self._mounts(tmp_path, str(link)), self._env(tmp_path))
+        assert f"path '{link}' equals or contains '{system_temp}'" in str(raised.value)
+
+    def test_the_real_system_temp_directory_and_the_root_are_refused_as_mounts(self, tmp_path: Path) -> None:
+        import tempfile
+
+        for offender in (tempfile.gettempdir(), "/"):
+            with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+                load_runtime_config(self._mounts(tmp_path, offender), self._env(tmp_path))
+            assert f"path '{offender}'" in str(raised.value)
+
+    @pytest.mark.parametrize("entry", ["relative/dir", "~/data", "~", "./here", ""])
+    def test_a_mount_that_is_not_absolute_is_refused_with_its_value(self, tmp_path: Path, entry: str) -> None:
+        config_path = self._mounts(tmp_path, entry)
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert str(raised.value) == (
+            f"Config file '{config_path}': agent_docker.allow_mounts path '{entry}' must be an absolute path "
+            "(no '~', no relative path, not empty)."
+        )
+
+    def test_the_first_bad_mount_is_the_one_named(self, tmp_path: Path) -> None:
+        config_path = self._mounts(tmp_path, "/opt/fine", "relative", str(tmp_path / "home" / ".ssh"))
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts") as raised:
+            load_runtime_config(config_path, self._env(tmp_path))
+        assert "path 'relative'" in str(raised.value)
+
+    def test_the_state_home_is_not_read_when_nothing_is_listed(self, tmp_path: Path) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        env = self._env(tmp_path, XDG_STATE_HOME="relative/state")
+        assert load_runtime_config(self._config(tmp_path, "{}"), env).agent_docker == AgentDockerConfig()
+
+    def test_a_mount_without_a_home_variable_resolves_against_the_real_home_directory(self, tmp_path: Path) -> None:
+        offender = str(Path.home() / ".ssh")
+        with pytest.raises(ValueError, match=r"agent_docker\.allow_mounts"):
+            load_runtime_config(self._mounts(tmp_path, offender), {})
+
+    @pytest.mark.parametrize(
+        "section",
+        [
+            "{privileged: true}",
+            "{enabled: false}",
+            "{filter: off}",
+            "{allow_mounts: [], socket: /x}",
+            "{allow_mounts: /opt/fixtures}",
+            "{daemon_socket: 5}",
+            "[]",
+        ],
+    )
+    def test_no_other_key_or_shape_loads(self, tmp_path: Path, section: str) -> None:
+        with pytest.raises(ValueError, match="schema validation"):
+            load_runtime_config(self._config(tmp_path, section), self._env(tmp_path))
+
+    def test_the_schema_object_has_exactly_the_two_properties_and_closes_the_rest(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        section = json.loads(schema_path.read_text(encoding="utf-8"))["properties"]["agent_docker"]
+        assert list(section["properties"]) == ["daemon_socket", "allow_mounts"]
+        assert section["type"] == "object"
+        assert section["additionalProperties"] is False
+        assert section["description"] == AGENT_DOCKER_SECTION_DESCRIPTION
+        assert section["properties"]["daemon_socket"] == {
+            "type": "string",
+            "description": AGENT_DOCKER_DAEMON_SOCKET_DESCRIPTION,
+        }
+        assert section["properties"]["allow_mounts"] == {
+            "type": "array",
+            "description": AGENT_DOCKER_ALLOW_MOUNTS_DESCRIPTION,
+            "items": {"type": "string"},
+            "default": [],
+        }
+
+    def test_the_schema_places_the_docker_section_directly_before_the_sandbox_section(self) -> None:
+        schema_path = Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json"
+        names = list(json.loads(schema_path.read_text(encoding="utf-8"))["properties"])
+        assert names.index("agent_docker") == names.index("agent_sandbox") - 1
+
+    def test_the_sample_config_loads_with_the_default_section(self) -> None:
+        from devbench.config_loader import AgentDockerConfig
+
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        assert load_runtime_config(sample, {}).agent_docker == AgentDockerConfig(None, ())
+
+    def test_the_sample_config_writes_the_mounts_as_an_active_empty_default_and_the_socket_as_a_comment(self) -> None:
+        sample = Path(__file__).parent.parent / "sample-config.yaml"
+        text = sample.read_text(encoding="utf-8")
+        assert yaml.safe_load(text)["agent_docker"] == {"allow_mounts": []}
+        assert "  # daemon_socket: /path/to/docker.sock\n" in text
+
+    def test_the_sample_config_block_is_between_the_sandbox_block_and_the_verification_block(self) -> None:
+        text = (Path(__file__).parent.parent / "sample-config.yaml").read_text(encoding="utf-8")
+        sandbox = text.index("\nagent_sandbox:\n")
+        docker = text.index("\nagent_docker:\n")
+        verification = text.index("# Verification: run each declared tier once per code state")
+        assert sandbox < docker < verification
+        assert text.index("# Agent Docker (devbench start lets agent sessions use Docker") > sandbox
+
+
+# ---------------------------------------------------------------------------
+# git_ops.push_after_commit: the key, its resolution and its schema entry
+# ---------------------------------------------------------------------------
+
+PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION = (
+    "When true (the default), the defer_pr commit path pushes the branch to origin right after each work-unit commit, "
+    "so git-ops defers only the PR. Modes that open a PR per unit push regardless. A failed push logs "
+    "[PUSH_AFTER_COMMIT_FAILED] and the unit still completes. Resolves to false under local_only: true; setting it "
+    "true alongside local_only is a load error. No environment override. Default: true."
+)
+DEFER_PR_SCHEMA_DESCRIPTION = (
+    "When true, git-ops commits on the shared branch and defers the PR to git-ops-finalize, which creates the PR after "
+    "all work units are complete. The branch itself is pushed after each commit unless push_after_commit is false. "
+    "Only meaningful when single_branch is set."
+)
+PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE = (
+    "Config file '{path}': git_ops.push_after_commit: true is incompatible with git_ops.local_only: true. "
+    "Local-only repos have no origin remote to push to. Remove git_ops.push_after_commit "
+    "(it resolves to false under local_only) or set it to false."
+)
+PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION = (
+    "When true (the default), every refs/devbench/checkpoint/<unit-id> snapshot devbench writes (stop handler, "
+    "claim-time and block-time quarantine) is mirrored to the same ref on origin, and the remote ref is deleted when "
+    "the unit reaches done or declined. A snapshot holds the whole working tree, including untracked files "
+    ".gitignore does not exclude, so anyone who can read the repository can read it; set false where in-progress "
+    "work must not be exposed. Mirror and delete failures log a warning and never fail the unit. Resolves to false "
+    "under local_only: true; setting it true alongside local_only is a load error. No environment override. "
+    "Default: true."
+)
+PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE = (
+    "Config file '{path}': git_ops.push_checkpoints: true is incompatible with git_ops.local_only: true. "
+    "Local-only repos have no origin remote to push to. Remove git_ops.push_checkpoints "
+    "(it resolves to false under local_only) or set it to false."
+)
+_DEFER_PR_BLOCK = "git_ops:\n  single_branch: feat/batch\n  defer_pr: true\n"
+_LOCAL_ONLY_BLOCK = f"{_DEFER_PR_BLOCK}  local_only: true\n"
+_REPOS_BLOCK = "repos:\n  org/repo:\n    default_branch: main\n"
+
+
+@pytest.mark.unit
+class TestPushAfterCommitConfig:
+    """``git_ops.push_after_commit``: the field, what an absent key resolves to, and the schema entry."""
+
+    @staticmethod
+    def _write(tmp_path: Path, git_ops: str) -> Path:
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text(f"{_REPOS_BLOCK}{git_ops}", encoding="utf-8")
+        return cfg
+
+    def test_the_dataclass_default_is_true(self) -> None:
+        assert GitOpsConfig().push_after_commit is True
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param("", True, id="no-git_ops-section"),
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-in-defer-pr-mode"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", False, id="explicit-false"),
+            pytest.param("git_ops:\n  push_after_commit: true\n", True, id="true-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  push_after_commit: false\n", False, id="false-as-the-only-git_ops-key"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-key-absent"),
+            pytest.param(f"{_LOCAL_ONLY_BLOCK}  push_after_commit: false\n", False, id="local-only-explicit-false"),
+        ],
+    )
+    def test_the_loaded_value_follows_the_file(self, tmp_path: Path, git_ops: str, expected: bool) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, git_ops), {})
+
+        assert loaded.git_ops.push_after_commit is expected
+
+    def test_explicit_true_with_local_only_fails_naming_both_keys_and_the_remedy(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_after_commit: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=cfg)
+        assert "git_ops.push_after_commit" in str(raised.value)
+        assert "git_ops.local_only" in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("local_only", "raw_push_after_commit", "raw_push_checkpoints", "resolved"),
+        [
+            pytest.param(False, None, None, (True, True), id="open-absent-absent"),
+            pytest.param(False, None, True, (True, True), id="open-absent-true"),
+            pytest.param(False, None, False, (True, False), id="open-absent-false"),
+            pytest.param(False, True, None, (True, True), id="open-true-absent"),
+            pytest.param(False, True, True, (True, True), id="open-true-true"),
+            pytest.param(False, True, False, (True, False), id="open-true-false"),
+            pytest.param(False, False, None, (False, True), id="open-false-absent"),
+            pytest.param(False, False, True, (False, True), id="open-false-true"),
+            pytest.param(False, False, False, (False, False), id="open-false-false"),
+            pytest.param(True, None, None, (False, False), id="local-only-absent-absent"),
+            pytest.param(True, None, False, (False, False), id="local-only-absent-false"),
+            pytest.param(True, False, None, (False, False), id="local-only-false-absent"),
+            pytest.param(True, False, False, (False, False), id="local-only-false-false"),
+        ],
+    )
+    def test_the_validator_resolves_each_row_of_the_table_in_the_order_after_commit_then_checkpoints(
+        self,
+        local_only: bool,
+        raw_push_after_commit: bool | None,
+        raw_push_checkpoints: bool | None,
+        resolved: tuple[bool, bool],
+    ) -> None:
+        from devbench.config_loader import _validate_push_toggles
+
+        result = _validate_push_toggles(Path("cfg.yaml"), local_only, raw_push_after_commit, raw_push_checkpoints)
+
+        assert result == resolved
+
+    @pytest.mark.parametrize(
+        ("raw_push_after_commit", "raw_push_checkpoints", "message"),
+        [
+            pytest.param(None, True, PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE, id="local-only-absent-true"),
+            pytest.param(True, None, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-absent"),
+            pytest.param(True, False, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-false"),
+            pytest.param(False, True, PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE, id="local-only-false-true"),
+            pytest.param(
+                True, True, PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE, id="local-only-true-true-names-the-first-key"
+            ),
+        ],
+    )
+    def test_the_validator_refuses_each_true_under_local_only_with_the_exact_text_of_the_first_key_that_is_true(
+        self, raw_push_after_commit: bool | None, raw_push_checkpoints: bool | None, message: str
+    ) -> None:
+        from devbench.config_loader import _validate_push_toggles
+
+        path = Path("cfg.yaml")
+        with pytest.raises(ValueError) as raised:
+            _validate_push_toggles(path, True, raw_push_after_commit, raw_push_checkpoints)
+
+        assert str(raised.value) == message.format(path=path)
+
+    def test_a_non_boolean_value_fails_the_schema_check_naming_the_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f'{_DEFER_PR_BLOCK}  push_after_commit: "yes"\n')
+
+        with pytest.raises(ValueError, match=r"git_ops\.push_after_commit: 'yes' is not of type 'boolean'"):
+            load_runtime_config(cfg, {})
+
+    @staticmethod
+    def _constant_after_a_fresh_import(cfg: Path) -> bool:
+        """``config.PUSH_AFTER_COMMIT`` as the code reads it after ``devbench.config`` is imported again on *cfg*."""
+        try:
+            with patch.dict(os.environ, {"DEVBENCH_CONFIG_PATH": str(cfg)}):
+                importlib.reload(config)
+                return config.PUSH_AFTER_COMMIT
+        finally:
+            importlib.reload(config)
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-is-the-documented-default"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", False, id="explicit-false-takes-effect"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-forces-false-when-absent"),
+        ],
+    )
+    def test_the_constant_the_code_reads_follows_the_file_at_the_point_of_use(
+        self, tmp_path: Path, git_ops: str, expected: bool
+    ) -> None:
+        assert self._constant_after_a_fresh_import(self._write(tmp_path, git_ops)) is expected
+
+    def test_a_hand_built_local_only_config_still_resolves_to_false(self) -> None:
+        """The ``and not local_only`` term of the constant: a built ``GitOpsConfig`` bypasses the loader."""
+        built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=GitOpsConfig(local_only=True))
+        assert built.git_ops.push_after_commit is True
+        try:
+            with patch("devbench.config_loader.load_runtime_config", return_value=built):
+                importlib.reload(config)
+                assert config.PUSH_AFTER_COMMIT is False
+        finally:
+            importlib.reload(config)
+
+    @staticmethod
+    def _git_ops_schema() -> dict[str, Any]:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        properties: dict[str, Any] = schema["properties"]["git_ops"]["properties"]
+        return properties
+
+    def test_the_schema_entry_is_a_boolean_with_the_spec_text(self) -> None:
+        entry = self._git_ops_schema()["push_after_commit"]
+
+        assert entry == {"type": "boolean", "description": PUSH_AFTER_COMMIT_SCHEMA_DESCRIPTION}
+
+    def test_the_defer_pr_description_says_it_defers_only_the_pr(self) -> None:
+        assert self._git_ops_schema()["defer_pr"]["description"] == DEFER_PR_SCHEMA_DESCRIPTION
+
+
+@pytest.mark.unit
+class TestPushCheckpointsConfig:
+    """``git_ops.push_checkpoints``: the field, an absent key, the local-only rule and the schema entry."""
+
+    @staticmethod
+    def _write(tmp_path: Path, git_ops: str) -> Path:
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text(f"{_REPOS_BLOCK}{git_ops}", encoding="utf-8")
+        return cfg
+
+    def test_the_dataclass_default_is_true(self) -> None:
+        assert GitOpsConfig().push_checkpoints is True
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param("", True, id="no-git_ops-section"),
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-in-defer-pr-mode"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n", False, id="explicit-false"),
+            pytest.param("git_ops:\n  push_checkpoints: true\n", True, id="true-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  push_checkpoints: false\n", False, id="false-as-the-only-git_ops-key"),
+            pytest.param("git_ops:\n  defer_pr: false\n  push_checkpoints: true\n", True, id="true-with-defer-pr-off"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-key-absent"),
+            pytest.param(f"{_LOCAL_ONLY_BLOCK}  push_checkpoints: false\n", False, id="local-only-explicit-false"),
+            pytest.param(
+                f"{_DEFER_PR_BLOCK}  push_after_commit: false\n", True, id="push-after-commit-off-leaves-it-true"
+            ),
+        ],
+    )
+    def test_the_loaded_value_follows_the_file(self, tmp_path: Path, git_ops: str, expected: bool) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, git_ops), {})
+
+        assert loaded.git_ops.push_checkpoints is expected
+
+    def test_the_two_toggles_are_independent(self, tmp_path: Path) -> None:
+        loaded = load_runtime_config(self._write(tmp_path, f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n"), {})
+
+        assert (loaded.git_ops.push_after_commit, loaded.git_ops.push_checkpoints) == (True, False)
+
+    def test_explicit_true_with_local_only_fails_naming_both_keys_and_the_remedy(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_checkpoints: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_CHECKPOINTS_LOCAL_ONLY_MESSAGE.format(path=cfg)
+        assert "git_ops.push_checkpoints" in str(raised.value)
+        assert "git_ops.local_only" in str(raised.value)
+
+    def test_both_explicit_true_with_local_only_name_the_first_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f"{_LOCAL_ONLY_BLOCK}  push_after_commit: true\n  push_checkpoints: true\n")
+
+        with pytest.raises(ValueError) as raised:
+            load_runtime_config(cfg, {})
+
+        assert str(raised.value) == PUSH_AFTER_COMMIT_LOCAL_ONLY_MESSAGE.format(path=cfg)
+
+    def test_a_non_boolean_value_fails_the_schema_check_naming_the_key(self, tmp_path: Path) -> None:
+        cfg = self._write(tmp_path, f'{_DEFER_PR_BLOCK}  push_checkpoints: "yes"\n')
+
+        with pytest.raises(ValueError, match=r"git_ops\.push_checkpoints: 'yes' is not of type 'boolean'"):
+            load_runtime_config(cfg, {})
+
+    @staticmethod
+    def _constant_after_a_fresh_import(cfg: Path) -> bool:
+        """``config.PUSH_CHECKPOINTS`` as the code reads it after ``devbench.config`` is imported again on *cfg*."""
+        try:
+            with patch.dict(os.environ, {"DEVBENCH_CONFIG_PATH": str(cfg)}):
+                importlib.reload(config)
+                return config.PUSH_CHECKPOINTS
+        finally:
+            importlib.reload(config)
+
+    @pytest.mark.parametrize(
+        ("git_ops", "expected"),
+        [
+            pytest.param(_DEFER_PR_BLOCK, True, id="key-absent-is-the-documented-default"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: true\n", True, id="explicit-true"),
+            pytest.param(f"{_DEFER_PR_BLOCK}  push_checkpoints: false\n", False, id="explicit-false-takes-effect"),
+            pytest.param(_LOCAL_ONLY_BLOCK, False, id="local-only-forces-false-when-absent"),
+        ],
+    )
+    def test_the_constant_the_code_reads_follows_the_file_at_the_point_of_use(
+        self, tmp_path: Path, git_ops: str, expected: bool
+    ) -> None:
+        assert self._constant_after_a_fresh_import(self._write(tmp_path, git_ops)) is expected
+
+    def test_a_hand_built_local_only_config_still_resolves_to_false(self) -> None:
+        """The ``and not local_only`` term of the constant: a built ``GitOpsConfig`` bypasses the loader."""
+        built = dataclasses.replace(config.RUNTIME_CONFIG, git_ops=GitOpsConfig(local_only=True))
+        assert built.git_ops.push_checkpoints is True
+        try:
+            with patch("devbench.config_loader.load_runtime_config", return_value=built):
+                importlib.reload(config)
+                assert config.PUSH_CHECKPOINTS is False
+        finally:
+            importlib.reload(config)
+
+    def test_the_schema_entry_is_a_boolean_with_the_spec_text(self) -> None:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        entry = schema["properties"]["git_ops"]["properties"]["push_checkpoints"]
+
+        assert entry == {"type": "boolean", "description": PUSH_CHECKPOINTS_SCHEMA_DESCRIPTION}
+
+    def test_the_schema_entry_sits_right_after_push_after_commit(self) -> None:
+        schema = json.loads(
+            (Path(__file__).parent.parent / "src" / "devbench" / "config-schema.json").read_text("utf-8")
+        )
+        names = list(schema["properties"]["git_ops"]["properties"])
+
+        assert names.index("push_checkpoints") == names.index("push_after_commit") + 1

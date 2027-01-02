@@ -24,6 +24,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from git_identity import ensure_identity
 
 CHANGES_MANIFEST_JUDGE = (
     Path(__file__).parent.parent.parent
@@ -110,8 +111,7 @@ class TestChangesManifestJudgeCommitAttributionContract:
             return result.stdout.strip()
 
         git("init")
-        git("config", "user.email", "test@example.com")
-        git("config", "user.name", "Test")
+        ensure_identity(repo)
         git("checkout", "-b", "main")
 
         # Initial commit on main (the origin/main baseline).

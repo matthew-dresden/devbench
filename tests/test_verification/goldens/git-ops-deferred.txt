@@ -1,0 +1,11 @@
+exit: 0
+--- stdout ---
+{"unit_id": "EX-F1-S1-T1", "mode": "deferred", "branch": "feat/combined", "push": "off"}
+
+--- stderr ---
+<time> [devbench.git_ops] INFO Already on branch feat/combined -- no-op
+<time> [devbench.git_ops] INFO Committed locally to feat/combined on org/repo-a
+<time> [devbench.cli] INFO Committed locally (deferred PR): EX-F1-S1-T1 on feat/combined
+
+--- unit comments ---
+[<time>] [agent/git_ops] [COMMIT_DEFERRED] EX-F1-S1-T1: Sample Task

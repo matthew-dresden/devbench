@@ -9,11 +9,14 @@ Config value precedence:
 - YAML values override code defaults.  Environment variable overrides are applied
   by ``config.py``, not by this module.
 
-This module is parse/validate only -- it does not read environment variables.
+This module is parse/validate only -- it reads no environment variable to set a value.
 All env-var-driven defaults for operational parameters (timeouts, limits, model
 identifiers, region) are applied by ``config.py``.  Optional fields in the
 dataclasses default to ``None``; callers are responsible for substituting
-environment-driven values when ``None`` is encountered.
+environment-driven values when ``None`` is encountered.  The ``env`` mapping that
+``load_runtime_config`` receives is read only to find the workspace root and, for the
+``agent_sandbox.allow_write`` and ``agent_docker.allow_mounts`` refusal rules, the home directory, the state home, the
+runtime directory and the token file.
 
 YAML schema::
 
@@ -55,6 +58,13 @@ YAML schema::
     git_ops:                             # optional -- git workflow settings
       update_submodule: false            # set true only when repos are git submodules of a parent repo
 
+    agent_sandbox:                       # optional -- extra writable paths for agent sessions
+      allow_write: []                    # absolute paths; a path over a hidden location is refused at load
+
+    agent_docker:                        # optional -- the Docker daemon and extra mount sources for agent sessions
+      daemon_socket: <absolute-path>     # optional -- omit to use the first default socket of the platform that answers
+      allow_mounts: []                   # absolute paths; a path over a hidden location is refused at load
+
 Example config file (``backlog/config/devbench.yaml``)::
 
     repos:
@@ -67,14 +77,21 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
+import os
+import shlex
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import yaml
 
+from devbench import agent_sandbox
 from devbench.constants import (
+    AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE,
     ALL_REQUIRED_JUDGE_NAMES,
     ALLOWED_AGENT_MODEL_SHORT_NAMES,
     ANTHROPIC_AGENT_MODEL_PATTERN,
@@ -86,6 +103,11 @@ from devbench.constants import (
     DEFAULT_STOP_HOOK_WINDOW_SECONDS,
     STATUS_DRAFT,
     STATUS_IN_QUEUE,
+    VERIFICATION_KEY_FILE_GLOB_CHARACTERS,
+    VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS,
+    VERIFICATION_SELECTED_PLACEHOLDER,
+    VERIFICATION_TIER_FAST,
+    VERIFICATION_TIER_FULL,
     ModelRates,
 )
 
@@ -146,6 +168,9 @@ def _load_per_judge_retries(raw_value: object) -> dict[str, int]:
 
 # Relative path from WORKSPACE_ROOT to the default config file location.
 DEFAULT_CONFIG_SUBPATH: str = "backlog/config/devbench.yaml"
+
+# An `agent_sandbox.allow_write` entry names one path: the runtime takes a path with any of these as a pattern.
+_ALLOW_WRITE_WILDCARD_CHARACTERS: str = "*?[]"
 
 # Load the JSON Schema once at module import time.
 _SCHEMA_PATH: Path = Path(__file__).parent / "config-schema.json"
@@ -252,11 +277,30 @@ class GitOpsConfig:
             of per-unit ``backlog/<id>`` branches.  Enables accumulating
             multiple commits on one branch for a single PR.  Defaults to
             ``None`` (per-unit branches).
-        defer_pr: When ``True``, ``git-ops`` commits and stages only --
-            it does not push, create a PR, or merge.  Use
-            ``git-ops-finalize`` to push and create the PR after all work
-            units are complete.  Only meaningful when ``single_branch``
-            is set.  Defaults to ``False``.
+        defer_pr: When ``True``, ``git-ops`` commits on the shared branch and
+            defers the PR to ``git-ops-finalize``, which creates the PR after
+            all work units are complete.  The branch itself is pushed after
+            each commit unless ``push_after_commit`` is ``False``.  Only
+            meaningful when ``single_branch`` is set.  Defaults to ``False``.
+        push_after_commit: When ``True`` (the default), the ``defer_pr``
+            commit path pushes the shared branch to ``origin`` right after
+            each work-unit commit, so ``defer_pr`` defers only the PR.  Modes
+            that open a PR per unit push regardless of it.  A failed push logs
+            a warning and the unit still completes.  Resolves to ``False``
+            under ``local_only: true``; setting it ``True`` alongside
+            ``local_only`` is a load error.  Has no environment override and
+            no per-repo override.  Defaults to ``True``.
+        push_checkpoints: When ``True`` (the default), every
+            ``refs/devbench/checkpoint/<unit-id>`` snapshot of in-progress
+            work is mirrored to the same ref on ``origin`` through the push
+            broker.  A snapshot holds the whole working tree, including
+            untracked files ``.gitignore`` does not exclude, so anyone who
+            can read the repository can read it; set ``False`` where that
+            exposure is not acceptable.  A failed mirror logs a warning and
+            never fails the unit.  Resolves to ``False`` under
+            ``local_only: true``; setting it ``True`` alongside
+            ``local_only`` is a load error.  Has no environment override and
+            no per-repo override.  Defaults to ``True``.
         pause_before_merge: Issue #101 -- when ``True``, ``cmd_git_ops``
             pushes the PR + waits for green CI, then transitions the
             work unit to ``in-review`` instead of merging. The
@@ -292,8 +336,10 @@ class GitOpsConfig:
             ``<workspace>/.devbench/auto-finalize-fired-<repo>.marker``
             prevents duplicate invocations. Defaults to ``False``.
         auto_merge: When ``True``, the orchestrate skill automatically
-            invokes ``gh pr merge --<merge_strategy>`` once the post-E7
-            CI watcher reports GREEN. Requires ``auto_finalize: true``
+            runs ``devbench merge-batch-pr <repo>`` once the post-E7
+            CI watcher reports GREEN. The command merges the batch PR
+            through the push broker with the resolved ``merge_strategy``.
+            Requires ``auto_finalize: true``
             AND ``defer_pr: true``. Incompatible with ``local_only: true``.
             When the E7 watcher is absent, emits
             ``[AUTO_MERGE_SKIPPED] no_ci_watcher`` and skips. A marker
@@ -322,6 +368,8 @@ class GitOpsConfig:
     update_submodule: bool = False
     single_branch: str | None = None
     defer_pr: bool = False
+    push_after_commit: bool = True
+    push_checkpoints: bool = True
     pause_before_merge: bool | None = None
     inline_orphan_cleanup: bool | None = None
     ci_failure_retry: bool | None = None
@@ -589,11 +637,20 @@ class OrchestrateConfig:
     climbs sharply and the run reaches its quota limit sooner. Bounding the
     thinking budget keeps a turn inside the cache window.
 
+    ``inherit_user_settings`` chooses whether the orchestrator session loads
+    the operator's Claude Code settings sources (user, project and local).
+    Unset or ``false``, the session loads none: only the devbench plugin is
+    present and the model is ``DEVBENCH_CLAUDE_MODEL``, so the operator's
+    model, ``env`` block, plugins, skills, MCP servers and ``CLAUDE.md`` do
+    not reach an unattended run. ``true`` restores the inherited behavior,
+    including any git hooks the operator's settings install.
+
     Every field is ``None`` when absent from YAML; ``config.py`` resolves
     env > YAML > default for the module-level ``MAX_CASCADE_DEPTH``,
     ``MAX_TRANSPORT_RESTARTS``, ``TRANSPORT_RESTART_BACKOFF_BASE_SECONDS``,
-    ``TRANSPORT_RESTART_BACKOFF_MAX_SECONDS``, ``ORCHESTRATE_EFFORT`` and
-    ``ORCHESTRATE_MAX_THINKING_TOKENS`` constants.
+    ``TRANSPORT_RESTART_BACKOFF_MAX_SECONDS``, ``ORCHESTRATE_EFFORT``,
+    ``ORCHESTRATE_MAX_THINKING_TOKENS`` and
+    ``ORCHESTRATE_INHERIT_USER_SETTINGS`` constants.
     """
 
     max_cascade_depth: int | None = None
@@ -602,6 +659,7 @@ class OrchestrateConfig:
     transport_restart_backoff_max_seconds: float | None = None
     effort: str | None = None
     max_thinking_tokens: int | None = None
+    inherit_user_settings: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -717,6 +775,111 @@ class QuotaHandlingConfig:
     audit_comment_on_wait: bool = True
     audit_comment_on_resume: bool = True
     log_structured_events: bool = True
+
+
+@dataclass(frozen=True)
+class VerificationTierConfig:
+    """One declared verification tier.
+
+    Attributes:
+        commands: Commands run in order, each split by shell quoting rules and run without a shell. A ``fast`` command
+            may hold the placeholder ``{selected}`` as one whole argument.
+        timeout_seconds: Seconds the whole tier may run. ``None`` means the ``timeouts.test`` setting.
+        select: The selector of the ``fast`` tier: a command line that reads the changed paths on standard input and
+            prints one selector per line. ``None`` when none is declared; always ``None`` for ``full``.
+        select_timeout_seconds: Seconds the selector may run.
+    """
+
+    commands: tuple[str, ...]
+    timeout_seconds: int | None = None
+    select: str | None = None
+    select_timeout_seconds: int = VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS
+
+
+@dataclass(frozen=True)
+class VerificationRepoConfig:
+    """Per-repo override of the ``verification`` section; ``None`` and an absent tier mean "inherit"."""
+
+    enabled: bool | None = None
+    tiers: dict[str, VerificationTierConfig] = field(default_factory=dict)
+    key_files: tuple[str, ...] | None = None
+    exclude: tuple[str, ...] | None = None
+    escalate_paths: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    """Loaded from the ``verification:`` YAML section: run each declared tier once per code state.
+
+    Attributes:
+        enabled: Master switch. ``False`` (the default) leaves every behaviour as it was.
+        tiers: The declared tiers by name (``fast``, ``full``).
+        key_files: Repo-relative files whose contents join the code-state key.
+        exclude: Git pathspec globs; untracked files and unstaged changes under them are left out of the code-state key.
+        repos: Per-repo overrides keyed ``org/repo``.
+        escalate_paths: Git pathspec globs, relative to the repository root; a changed path that matches one makes a
+            request for the ``fast`` tier run the ``full`` tier instead.
+        suite_wait_warning_share: A number above 0 and up to 1, project level only: the share of a unit's elapsed time
+            that its callers may spend waiting for verification runs before ``report`` lists the unit and
+            ``run-verification`` warns. ``None`` means no warning.
+        canary_every_n_units: An integer from 1, project level only: every this many code states that the check before
+            a commit looks at, one that already has a passing record is verified again. ``None`` means no canary.
+    """
+
+    enabled: bool = False
+    tiers: dict[str, VerificationTierConfig] = field(default_factory=dict)
+    key_files: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    repos: dict[str, VerificationRepoConfig] = field(default_factory=dict)
+    escalate_paths: tuple[str, ...] = ()
+    suite_wait_warning_share: float | None = None
+    canary_every_n_units: int | None = None
+
+
+@dataclass(frozen=True)
+class EffectiveVerification:
+    """The verification settings of one repo after its override is applied to the project section."""
+
+    enabled: bool
+    tiers: dict[str, VerificationTierConfig]
+    key_files: tuple[str, ...]
+    exclude: tuple[str, ...]
+    escalate_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentSandboxConfig:
+    """Loaded from the ``agent_sandbox:`` YAML section: extra writable paths for agent sessions.
+
+    ``devbench start`` runs every agent session in an operating system sandbox with a fixed policy. This section only
+    adds writable paths; no key turns the sandbox off, makes a path readable or adds a socket or a domain.
+
+    Attributes:
+        allow_write: Absolute paths agent commands may write, in addition to the workspace, each repository checkout,
+            the temp directory and the tool caches. Each was checked at load against the hidden locations.
+    """
+
+    allow_write: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentDockerConfig:
+    """Loaded from the ``agent_docker:`` YAML section: the Docker daemon and the extra mount sources of agent sessions.
+
+    ``devbench start`` lets agent sessions use Docker only through a filtering proxy. This section only names the
+    daemon the proxy forwards to and adds mount sources; no key turns the filter off or lets a container mount a hidden
+    location.
+
+    Attributes:
+        daemon_socket: Absolute path of the Docker daemon socket the proxy forwards to; ``None`` means the first
+            default socket of the platform that answers.
+        allow_mounts: Absolute paths that containers started by agents may bind-mount, in addition to the workspace,
+            each repository checkout and the per-run temp directory. Each was checked at load against the hidden
+            locations.
+    """
+
+    daemon_socket: str | None = None
+    allow_mounts: tuple[str, ...] = ()
 
 
 def _parse_model_rates(model_id: str, raw: object, source: str) -> ModelRates:
@@ -1177,6 +1340,272 @@ def _parse_notifications_config(raw: dict) -> NotificationsConfig:
     )
 
 
+def _command_tokens(path: Path, label: str, command: str) -> list[str]:
+    """The arguments of the command line at ``label``, split by shell quoting rules.
+
+    Raises:
+        ValueError: The text is not valid by shell quoting rules, or holds no command.
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"Config file '{path}': {label} is not a valid command line: {exc}.") from exc
+    if not tokens:
+        raise ValueError(f"Config file '{path}': {label} holds no command.")
+    return tokens
+
+
+def _parse_verification_commands(
+    path: Path, label: str, commands: list[str], *, placeholder_allowed: bool
+) -> tuple[str, ...]:
+    """Check that every command of ``label`` is a parseable command line that uses the placeholder as it may.
+
+    Raises:
+        ValueError: A command is not valid by shell quoting rules, holds no command, or holds the placeholder in a
+            tier that is not ``fast``, inside a longer argument, or more than once.
+    """
+    placeholder = VERIFICATION_SELECTED_PLACEHOLDER
+    for index, command in enumerate(commands):
+        where = f"{label}.commands[{index}]"
+        uses = [token for token in _command_tokens(path, where, command) if placeholder in token]
+        if not uses:
+            continue
+        if not placeholder_allowed:
+            raise ValueError(
+                f"Config file '{path}': {where} holds '{placeholder}', which only the {VERIFICATION_TIER_FAST} tier "
+                "can use."
+            )
+        if any(token != placeholder for token in uses):
+            raise ValueError(
+                f"Config file '{path}': {where} holds '{placeholder}' inside a longer argument; "
+                "it must be an argument of its own."
+            )
+        if len(uses) > 1:
+            raise ValueError(f"Config file '{path}': {where} holds '{placeholder}' more than once.")
+    return tuple(commands)
+
+
+def _parse_verification_selector(
+    path: Path, label: str, raw: Mapping[str, Any], commands: tuple[str, ...]
+) -> str | None:
+    """The ``select`` of the tier at ``label``, checked against its commands and its ``select_timeout_seconds``.
+
+    Raises:
+        ValueError: ``select_timeout_seconds`` is declared without ``select``, ``select`` is not a command line, or
+            no command of the tier holds the placeholder that ``select`` would fill.
+    """
+    select = raw.get("select")
+    if select is None:
+        if "select_timeout_seconds" in raw:
+            raise ValueError(
+                f"Config file '{path}': {label}.select_timeout_seconds is declared without {label}.select."
+            )
+        return None
+    _command_tokens(path, f"{label}.select", select)
+    if not any(VERIFICATION_SELECTED_PLACEHOLDER in shlex.split(command) for command in commands):
+        raise ValueError(
+            f"Config file '{path}': {label}.select is declared but no command of {label} holds "
+            f"'{VERIFICATION_SELECTED_PLACEHOLDER}', so the selector would never be used."
+        )
+    return str(select)
+
+
+def _parse_verification_tiers(
+    path: Path, label: str, raw: Mapping[str, Mapping[str, Any]]
+) -> dict[str, VerificationTierConfig]:
+    """Parse the ``tiers`` mapping at ``label`` (schema-validated) into tier configs."""
+    tiers: dict[str, VerificationTierConfig] = {}
+    for name, tier_raw in raw.items():
+        tier_label = f"{label}.{name}"
+        commands = _parse_verification_commands(
+            path, tier_label, tier_raw["commands"], placeholder_allowed=name == VERIFICATION_TIER_FAST
+        )
+        timeout = tier_raw.get("timeout_seconds")
+        tiers[name] = VerificationTierConfig(
+            commands=commands,
+            timeout_seconds=int(timeout) if timeout is not None else None,
+            select=_parse_verification_selector(path, tier_label, tier_raw, commands),
+            select_timeout_seconds=int(
+                tier_raw.get("select_timeout_seconds", VERIFICATION_SELECT_TIMEOUT_DEFAULT_SECONDS)
+            ),
+        )
+    return tiers
+
+
+def _parse_verification_key_files(path: Path, label: str, entries: list[str]) -> tuple[str, ...]:
+    """Check that every ``key_files`` entry names one file inside the repository; return them as a tuple.
+
+    Raises:
+        ValueError: An entry is absolute, climbs out with ``..`` or holds a glob character.
+    """
+    for entry in entries:
+        if (
+            Path(entry).is_absolute()
+            or ".." in Path(entry).parts
+            or any(char in entry for char in VERIFICATION_KEY_FILE_GLOB_CHARACTERS)
+        ):
+            raise ValueError(
+                f"Config file '{path}': {label}.key_files entry '{entry}' must be a file path relative to the "
+                "repository root, with no '..' and no glob characters."
+            )
+    return tuple(entries)
+
+
+def _parse_verification_repo(path: Path, repo: str, raw: Mapping[str, Any]) -> VerificationRepoConfig:
+    label = f"verification.repos.{repo}"
+    return VerificationRepoConfig(
+        enabled=raw.get("enabled"),
+        tiers=_parse_verification_tiers(path, f"{label}.tiers", raw.get("tiers") or {}),
+        key_files=_parse_verification_key_files(path, label, raw["key_files"]) if "key_files" in raw else None,
+        exclude=tuple(raw["exclude"]) if "exclude" in raw else None,
+        escalate_paths=tuple(raw["escalate_paths"]) if "escalate_paths" in raw else None,
+    )
+
+
+def _parse_verification_share(path: Path, raw: Mapping[str, Any]) -> float | None:
+    """The ``suite_wait_warning_share`` of ``raw`` (already schema-validated), or ``None`` when it is absent.
+
+    The schema bounds the share above 0 and up to 1, which a NaN passes because every comparison with it is false.
+
+    Raises:
+        ValueError: The share is not a finite number.
+    """
+    if "suite_wait_warning_share" not in raw:
+        return None
+    share = float(raw["suite_wait_warning_share"])
+    if not math.isfinite(share):
+        raise ValueError(
+            f"Config file '{path}': verification.suite_wait_warning_share must be a number above 0 and up to 1, "
+            f"not {share}."
+        )
+    return share
+
+
+def _parse_verification_config(
+    path: Path, raw: Mapping[str, Any], repos: Mapping[str, RepoConfig]
+) -> VerificationConfig:
+    """Build the ``verification`` section (already schema-validated) and check it against the configured repos.
+
+    Raises:
+        ValueError: A command or ``key_files`` entry is invalid, or a repo for which verification is effectively
+            enabled has no ``full`` tier.
+    """
+    config = VerificationConfig(
+        enabled=bool(raw.get("enabled", False)),
+        tiers=_parse_verification_tiers(path, "verification.tiers", raw.get("tiers") or {}),
+        key_files=_parse_verification_key_files(path, "verification", raw.get("key_files") or []),
+        exclude=tuple(raw.get("exclude") or []),
+        repos={
+            repo: _parse_verification_repo(path, repo, repo_raw) for repo, repo_raw in (raw.get("repos") or {}).items()
+        },
+        escalate_paths=tuple(raw.get("escalate_paths") or []),
+        suite_wait_warning_share=_parse_verification_share(path, raw),
+        canary_every_n_units=int(raw["canary_every_n_units"]) if "canary_every_n_units" in raw else None,
+    )
+    for repo in repos:
+        effective = _resolve_effective_verification(repo, config)
+        if effective.enabled and VERIFICATION_TIER_FULL not in effective.tiers:
+            raise ValueError(
+                f"Config file '{path}': verification is enabled for '{repo}' but "
+                f"verification.tiers.{VERIFICATION_TIER_FULL} is not declared for it "
+                "(at the project level or under verification.repos)."
+            )
+    return config
+
+
+def _parse_agent_sandbox_config(path: Path, raw: Mapping[str, Any], env: Mapping[str, str]) -> AgentSandboxConfig:
+    """Build the ``agent_sandbox`` section (already schema-validated) and refuse a path over a protected location.
+
+    The home directory, the state home, the runtime directory and the token file come from *env*, falling back to the
+    real home directory only when ``HOME`` is unset. Nothing is read when no path is listed.
+
+    Raises:
+        ValueError: An ``allow_write`` entry is not an absolute path, holds a wildcard character (``*``, ``?``, ``[``
+            or ``]``), or equals, contains or lies inside a hidden location, the broker's state directory, a git
+            configuration file (``~/.gitconfig``, ``~/.config/git/config`` and the file under ``$XDG_CONFIG_HOME``) or
+            ``~/.ssh``. The checks run in that order, and the comparison ignores case on macOS.
+    """
+    entries: list[str] = raw.get("allow_write") or []
+    if not entries:
+        return AgentSandboxConfig()
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    masked = agent_sandbox.mask_roots(env, os.geteuid())
+    for entry in entries:
+        if not entry or entry.startswith("~") or not Path(entry).is_absolute():
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' must be an absolute path "
+                "(no '~', no relative path, not empty)."
+            )
+        if any(character in entry for character in _ALLOW_WRITE_WILDCARD_CHARACTERS):
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' must not hold a wildcard "
+                "character (*, ?, [ or ])."
+            )
+        protected = agent_sandbox.refused_overlap(Path(entry), home, env)
+        if protected is not None:
+            raise ValueError(
+                f"Config file '{path}': agent_sandbox.allow_write path '{entry}' overlaps the protected path "
+                f"'{protected}'. Choose a path outside the credential locations, the broker state directory, "
+                "the git configuration files and ~/.ssh."
+            )
+        if (root := agent_sandbox.covered_root(Path(entry), masked)) is not None:
+            template = AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE.format(
+                key="agent_sandbox.allow_write", entry=entry, root=root
+            )
+            raise ValueError(f"Config file '{path}': {template}.")
+    return AgentSandboxConfig(allow_write=tuple(entries))
+
+
+def _agent_docker_path_error(path: Path, key: str, entry: str) -> str | None:
+    """Return why *entry* cannot be an ``agent_docker`` path, or ``None`` when it is absolute."""
+    if entry and not entry.startswith("~") and Path(entry).is_absolute():
+        return None
+    return f"Config file '{path}': {key} path '{entry}' must be an absolute path (no '~', no relative path, not empty)."
+
+
+def _parse_agent_docker_config(path: Path, raw: Mapping[str, Any], env: Mapping[str, str]) -> AgentDockerConfig:
+    """Build the ``agent_docker`` section (already schema-validated) and refuse a mount over a hidden location.
+
+    The ``daemon_socket`` only has to be an absolute path: a daemon listens in a hidden location by design, and the
+    path is hidden from agent commands on top of the others. Each ``allow_mounts`` entry is checked in this order:
+    absolute, then overlap with a hidden or protected location (the locations of ``agent_sandbox.allow_write`` and the
+    Docker locations, the configured ``daemon_socket`` included), then whether it equals or contains the system temp
+    directory or a directory that agent commands see only as an empty private view. The home directory, the state
+    home, the runtime directory and the token file come from *env*, falling back to the real home directory only when
+    ``HOME`` is unset. Nothing is read when no mount is listed.
+
+    Raises:
+        ValueError: The ``daemon_socket`` is not an absolute path, or an ``allow_mounts`` entry is not absolute, or
+            equals, contains or lies inside a hidden location, or equals or contains one of those directories. The
+            message names the key and the entry.
+    """
+    socket = raw.get("daemon_socket")
+    if socket is not None and (problem := _agent_docker_path_error(path, "agent_docker.daemon_socket", socket)):
+        raise ValueError(problem)
+    entries: list[str] = raw.get("allow_mounts") or []
+    if not entries:
+        return AgentDockerConfig(daemon_socket=socket)
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    hidden = agent_sandbox.docker_hidden_paths(home, socket)
+    covered = [Path(tempfile.gettempdir()), *agent_sandbox.mask_roots(env, os.geteuid())]
+    for entry in entries:
+        if problem := _agent_docker_path_error(path, "agent_docker.allow_mounts", entry):
+            raise ValueError(problem)
+        protected = agent_sandbox.refused_overlap(Path(entry), home, env, extra=hidden)
+        if protected is not None:
+            raise ValueError(
+                f"Config file '{path}': agent_docker.allow_mounts path '{entry}' overlaps the hidden location "
+                f"'{protected}'. Choose a path outside the credential locations, the Docker daemon sockets, the "
+                "broker state directory, the git configuration files and ~/.ssh."
+            )
+        if (root := agent_sandbox.covered_root(Path(entry), covered)) is not None:
+            template = AGENT_SANDBOX_MASK_ROOT_REFUSED_TEMPLATE.format(
+                key="agent_docker.allow_mounts", entry=entry, root=root
+            )
+            raise ValueError(f"Config file '{path}': {template}.")
+    return AgentDockerConfig(daemon_socket=socket, allow_mounts=tuple(entries))
+
+
 @dataclass
 class RepoConfig:
     """Per-repository configuration.
@@ -1413,6 +1842,11 @@ class RuntimeConfig:
         backlog: Backlog lifecycle settings (default status for new WUs).
         quota_handling: Quota wait-and-resume configuration (issue #236,
             spec S5.2). Absent YAML block yields the full default set.
+        verification: Run-each-tier-once-per-code-state settings, the fast tier's
+            selector and escalation paths included. Off by default;
+            an absent YAML block yields the disabled default.
+        agent_sandbox: Extra writable paths for agent sessions; an absent
+            YAML block yields none.
         allowed_orgs: List of permitted GitHub organisations.
         use_bedrock: Whether to route LLM calls through AWS Bedrock.
         bedrock_region: AWS region for Bedrock API calls.
@@ -1457,6 +1891,9 @@ class RuntimeConfig:
     validate: ValidateConfig = field(default_factory=ValidateConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    verification: VerificationConfig = field(default_factory=VerificationConfig)
+    agent_sandbox: AgentSandboxConfig = field(default_factory=AgentSandboxConfig)
+    agent_docker: AgentDockerConfig = field(default_factory=AgentDockerConfig)
     allowed_orgs: list[str] = field(default_factory=list)
     use_bedrock: bool = False
     bedrock_region: str | None = None
@@ -1668,6 +2105,35 @@ def _validate_auto_finalize_auto_merge(
         )
 
 
+def _validate_push_toggles(
+    path: Path,
+    local_only: bool,
+    raw_push_after_commit: bool | None,
+    raw_push_checkpoints: bool | None,
+) -> tuple[bool, bool]:
+    """Resolve both push toggles against ``git_ops.local_only`` (FR-0) and return the stored values.
+
+    The values come back in the order ``(push_after_commit, push_checkpoints)``. An absent key resolves to ``True``,
+    or to ``False`` under ``local_only: true``, which has no ``origin`` remote to push to or mirror to. An explicit
+    ``false`` is accepted anywhere. An explicit ``true`` under ``local_only: true`` contradicts it and fails the load
+    with a message naming both keys. ``push_after_commit`` is checked first, so a file with both keys explicitly
+    ``true`` under ``local_only`` fails on the first key.
+
+    Raises:
+        ValueError: On an explicit ``true`` together with ``local_only: true``.
+    """
+    resolved: list[bool] = []
+    for key, raw in (("push_after_commit", raw_push_after_commit), ("push_checkpoints", raw_push_checkpoints)):
+        if raw and local_only:
+            raise ValueError(
+                f"Config file '{path}': git_ops.{key}: true is incompatible with git_ops.local_only: true. "
+                f"Local-only repos have no origin remote to push to. Remove git_ops.{key} "
+                "(it resolves to false under local_only) or set it to false."
+            )
+        resolved.append(not local_only if raw is None else raw)
+    return resolved[0], resolved[1]
+
+
 def _schema_error_message(path: Path, exc: jsonschema.ValidationError) -> str:
     """Format a schema validation error with the dotted field path for actionable diagnostics.
 
@@ -1759,14 +2225,16 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     """Load YAML at *path*, validate against JSON Schema, and return a ``RuntimeConfig``.
 
     Value precedence: YAML values override code defaults.  The ``_env`` argument
-    is accepted for API compatibility; this function does not read env vars.
+    supplies the workspace root and, for ``agent_sandbox.allow_write``, the home
+    directory, state home, runtime directory and token file that the refusal rule
+    protects; no other value is read from it.
 
     Optional fields not present in YAML are set to ``None``.  ``config.py``
     applies environment-variable-driven defaults for any ``None`` field.
 
     Args:
         path: Path to the YAML config file.  Must exist.
-        _env: Environment variable mapping (accepted for API compatibility; not read).
+        _env: Environment variable mapping (normally ``os.environ``).
 
     Returns:
         ``RuntimeConfig`` populated from the YAML file.
@@ -1868,12 +2336,17 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     auto_finalize = bool(git_ops_raw.get("auto_finalize", False))
     auto_merge = bool(git_ops_raw.get("auto_merge", False))
     _validate_auto_finalize_auto_merge(path, defer_pr, local_only, auto_finalize, auto_merge)
+    push_after_commit, push_checkpoints = _validate_push_toggles(
+        path, local_only, git_ops_raw.get("push_after_commit"), git_ops_raw.get("push_checkpoints")
+    )
     branch_prefix_raw = _parse_branch_prefix(path, "git_ops.branch_prefix", git_ops_raw.get("branch_prefix"))
     isolate_worktrees = bool(git_ops_raw.get("isolate_worktrees", False))
     git_ops = GitOpsConfig(
         update_submodule=bool(git_ops_raw.get("update_submodule", False)),
         single_branch=single_branch_raw,
         defer_pr=defer_pr,
+        push_after_commit=push_after_commit,
+        push_checkpoints=push_checkpoints,
         pause_before_merge=pause_before_merge,
         inline_orphan_cleanup=bool(inline_cleanup_raw) if inline_cleanup_raw is not None else None,
         ci_failure_retry=bool(ci_failure_retry_raw) if ci_failure_retry_raw is not None else None,
@@ -2048,6 +2521,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         max_thinking_tokens=(
             int(orchestrate_raw["max_thinking_tokens"]) if "max_thinking_tokens" in orchestrate_raw else None
         ),
+        inherit_user_settings=(
+            bool(orchestrate_raw["inherit_user_settings"]) if "inherit_user_settings" in orchestrate_raw else None
+        ),
     )
 
     # Populate BacklogConfig from YAML backlog block (issue #189).
@@ -2078,6 +2554,16 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
     notifications_raw = raw.get("notifications") or {}
     notifications = _parse_notifications_config(notifications_raw)
 
+    # Populate VerificationConfig from the YAML verification block. The schema validates shape; the parser
+    # checks every command line and key file, and that each repo with verification enabled has a full tier.
+    verification = _parse_verification_config(path, raw.get("verification") or {}, repos)
+
+    # Populate AgentSandboxConfig; each listed path is refused when it overlaps a hidden location.
+    agent_sandbox_config = _parse_agent_sandbox_config(path, raw.get("agent_sandbox") or {}, _env)
+
+    # Populate AgentDockerConfig; the socket must be absolute and each mount is refused over a hidden location.
+    agent_docker_config = _parse_agent_docker_config(path, raw.get("agent_docker") or {}, _env)
+
     return RuntimeConfig(
         repos=repos,
         timeouts=timeouts,
@@ -2096,6 +2582,9 @@ def load_runtime_config(path: Path, _env: Mapping[str, str]) -> RuntimeConfig:
         validate=validate_cfg,
         debug=debug,
         notifications=notifications,
+        verification=verification,
+        agent_sandbox=agent_sandbox_config,
+        agent_docker=agent_docker_config,
         allowed_orgs=allowed_orgs,
         use_bedrock=bool(raw.get("use_bedrock", False)),
         bedrock_region=raw.get("bedrock_region") or None,
@@ -2198,6 +2687,36 @@ def get_effective_branch_prefix(repo: str, runtime_config: RuntimeConfig) -> str
     if runtime_config.git_ops.branch_prefix:
         return runtime_config.git_ops.branch_prefix
     return None
+
+
+def _resolve_effective_verification(repo: str, config: VerificationConfig) -> EffectiveVerification:
+    """Apply ``repo``'s override to the project section: a list or a tier given there replaces the project's."""
+    override = config.repos.get(repo, VerificationRepoConfig())
+    return EffectiveVerification(
+        enabled=config.enabled if override.enabled is None else override.enabled,
+        tiers={**config.tiers, **override.tiers},
+        key_files=config.key_files if override.key_files is None else override.key_files,
+        exclude=config.exclude if override.exclude is None else override.exclude,
+        escalate_paths=config.escalate_paths if override.escalate_paths is None else override.escalate_paths,
+    )
+
+
+def get_effective_verification(repo: str, runtime_config: RuntimeConfig) -> EffectiveVerification:
+    """Return the verification settings in force for ``repo``.
+
+    Resolution: a per-repo ``verification.repos.<org/repo>`` ``enabled`` overrides the project value; a per-repo
+    ``key_files``, ``exclude``, ``escalate_paths`` or tier ``commands`` list replaces the project list; a per-repo tier
+    replaces that whole tier, its selector included; a tier the repo does not name is inherited. Pure function -- no
+    env reads, no I/O, and the result shares no container with ``runtime_config``.
+
+    Args:
+        repo: Fully-qualified repository name (e.g. ``'org/repo'``).
+        runtime_config: Loaded runtime configuration.
+
+    Returns:
+        The effective settings; ``enabled`` is ``False`` for a workspace that does not configure verification.
+    """
+    return _resolve_effective_verification(repo, runtime_config.verification)
 
 
 def format_branch_name(unit_id: str, branch_prefix: str | None = None) -> str:

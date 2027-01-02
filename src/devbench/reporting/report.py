@@ -72,6 +72,7 @@ from devbench.config import (
     REPORT_DISPLAY_TIMEZONE,
     REPORT_FAST_MODE_MULTIPLIER,
     REPORT_MODEL_RATES,
+    RUNTIME_CONFIG,
     STOP_HOOK_WINDOW_SECONDS,
     WORKSPACE_ROOT,
 )
@@ -88,6 +89,18 @@ from devbench.constants import (
     SECONDS_PER_MINUTE,
     SIDE_BY_SIDE_GAP_CHARS,
     TOKENS_PER_MILLION,
+    VERIFICATION_COMMIT_CHECK_UNIT_ID,
+    VERIFICATION_RECORDS_DIR_NAME,
+    VERIFICATION_REPORT_LABEL_WIDTH,
+    VERIFICATION_REPORT_PANEL_COMMIT_TEMPLATE,
+    VERIFICATION_REPORT_PANEL_HEADING,
+    VERIFICATION_REPORT_PANEL_UNIT_TEMPLATE,
+    VERIFICATION_REPORT_RATE_TEMPLATE,
+    VERIFICATION_REPORT_TOTALS_LABEL,
+    VERIFICATION_REPORT_TOTALS_TEMPLATE,
+    VERIFICATION_REPORT_UNREADABLE_TEMPLATE,
+    VERIFICATION_REPORT_WARNING_ENTRY_TEMPLATE,
+    VERIFICATION_REPORT_WARNING_LABEL,
 )
 from devbench.drain import (
     DRAIN_SIGNAL_NAME,
@@ -99,6 +112,15 @@ from devbench.drain import (
 from devbench.instances import pid_file_path
 from devbench.reporting.event_index import EventIndex
 from devbench.scope import ScopeFilter
+from devbench.verification.stats import (
+    ReportFigures,
+    ReportUnit,
+    enabled_repos,
+    hit_percent,
+    read_store,
+    report_figures,
+)
+from devbench.verification.store import RecordStore
 
 _log = logging.getLogger("devbench.reporting.report")
 
@@ -1802,6 +1824,109 @@ def review_rejections_line(units: list[WorkUnit], budget_for_judge: Callable[[st
     return "Review rejections        " + "; ".join(entries)
 
 
+_ACTIVE_STATUSES = frozenset(
+    {WorkUnitStatus.IN_PROGRESS, WorkUnitStatus.IN_REVIEW, WorkUnitStatus.BLOCKED, WorkUnitStatus.HOLD}
+)
+
+
+def _verification_row(label: str, text: str) -> str:
+    return f"{label:<{VERIFICATION_REPORT_LABEL_WIDTH}}{text}"
+
+
+def _rate(hits: int, answered: int) -> str:
+    percent = hit_percent(hits, answered)
+    return "" if percent is None else VERIFICATION_REPORT_RATE_TEMPLATE.format(percent=percent)
+
+
+def verification_totals_line(figures: ReportFigures) -> str | None:
+    """The totals row of the verification figures, or ``None`` when there is nothing to say.
+
+    Shown when there is a full-tier run, an answered request, a disagreement or an unreadable key directory. The hit
+    rate is shown only when something was answered, and the unreadable count only when it is above 0.
+    """
+    if not (figures.runs or figures.answered or figures.disagreements or figures.unreadable):
+        return None
+    unreadable = VERIFICATION_REPORT_UNREADABLE_TEMPLATE.format(count=figures.unreadable) if figures.unreadable else ""
+    return _verification_row(
+        VERIFICATION_REPORT_TOTALS_LABEL,
+        VERIFICATION_REPORT_TOTALS_TEMPLATE.format(
+            runs=figures.runs,
+            hits=figures.hits,
+            answered=figures.answered,
+            rate=_rate(figures.hits, figures.answered),
+            saved=figures.saved_minutes,
+            disagreements=figures.disagreements,
+            unreadable=unreadable,
+        ),
+    )
+
+
+def verification_warning_line(figures: ReportFigures) -> str | None:
+    """The row of the active units whose suite wait is over the share, in the order given, or ``None``."""
+    if not figures.over:
+        return None
+    entries = [
+        VERIFICATION_REPORT_WARNING_ENTRY_TEMPLATE.format(
+            unit_id=over.unit_id,
+            share_percent=over.share_percent,
+            elapsed_minutes=over.elapsed_minutes,
+            limit_percent=over.limit_percent,
+        )
+        for over in figures.over
+    ]
+    return _verification_row(VERIFICATION_REPORT_WARNING_LABEL, "; ".join(entries))
+
+
+def verification_panel_lines(figures: ReportFigures) -> list[str]:
+    """The panel of the active units that have a record or a marker, then the commit checks; ``[]`` when empty."""
+    entries = [
+        VERIFICATION_REPORT_PANEL_UNIT_TEMPLATE.format(
+            unit_id=unit_id,
+            runs=unit.runs,
+            hits=unit.hits,
+            answered=unit.answered,
+            rate=_rate(unit.hits, unit.answered),
+            wait=unit.wait_minutes,
+            saved=unit.saved_minutes,
+        )
+        for unit_id, unit in figures.panel
+    ]
+    if figures.commit_runs:
+        entries.append(
+            VERIFICATION_REPORT_PANEL_COMMIT_TEMPLATE.format(
+                label=VERIFICATION_COMMIT_CHECK_UNIT_ID, runs=figures.commit_runs
+            )
+        )
+    return ["", VERIFICATION_REPORT_PANEL_HEADING, *entries] if entries else []
+
+
+def _verification_figures(
+    units: list[WorkUnit], progress_claims: dict[str, list[datetime]], *, unscoped: bool
+) -> ReportFigures | None:
+    """The figures of the shown ``units``, or ``None`` when verification is enabled for no repository.
+
+    With no repository enabled nothing is read. Otherwise the store is read once and each shown unit file once. A unit
+    file that cannot be read has no markers, and the first claim of a unit is the earliest one of the log.
+    """
+    if not enabled_repos(RUNTIME_CONFIG):
+        return None
+    report_units: list[ReportUnit] = []
+    for unit in units:
+        try:
+            text: str | None = unit.file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            text = None
+        claims = progress_claims.get(unit.id)
+        report_units.append(ReportUnit(unit.id, unit.status in _ACTIVE_STATUSES, text, min(claims) if claims else None))
+    return report_figures(
+        report_units,
+        read_store(RecordStore(WORKSPACE_ROOT / VERIFICATION_RECORDS_DIR_NAME)),
+        unscoped=unscoped,
+        share_limit=RUNTIME_CONFIG.verification.suite_wait_warning_share,
+        now=datetime.now(UTC),
+    )
+
+
 def _render_table(title: str, rows: list[tuple[str, str]], value_w: int = 18) -> list[str]:
     """Render a single bordered two-column table (metric | value).
 
@@ -3422,6 +3547,12 @@ def generate_report(
     progress_claim_candidate_counts: dict[str, int] = event_index.task_transition_candidate_counts_for_workspace(
         WORKSPACE_ROOT, log_path, "in-progress"
     )
+    # Verification figures, only with verification enabled for a repository: with none, nothing is read. The figures
+    # cover the units shown after the two filters; the commit checks' runs are added only to an unfiltered report.
+    verification = _verification_figures(units, progress_claims, unscoped=scope_filter is None and session_name is None)
+    verification_totals_row = None if verification is None else verification_totals_line(verification)
+    verification_warning_row = None if verification is None else verification_warning_line(verification)
+
     all_timestamps: list[datetime] = event_index.all_log_timestamps_for_workspace(WORKSPACE_ROOT, log_path)
     log_start_for_window, window_end, log_started = _resolve_window_endpoints(all_timestamps)
 
@@ -3495,7 +3626,13 @@ def generate_report(
         else None
     )
 
-    lines: list[str] = [banner_line, *_optional_banner_rows(transport_restarts_row, review_rejections_row), ""]
+    lines: list[str] = [
+        banner_line,
+        *_optional_banner_rows(
+            transport_restarts_row, review_rejections_row, verification_totals_row, verification_warning_row
+        ),
+        "",
+    ]
 
     # Spanning-row follow-up: thread the All-time cost (already paid in
     # lifetime_stats above) as the additive base for every narrower
@@ -3655,6 +3792,8 @@ def generate_report(
         lines.extend(_in_progress_listing(units, log_path))
         lines.extend(_blocked_listing(units))
         lines.extend(_declined_listing(units))
+        if verification is not None:
+            lines.extend(verification_panel_lines(verification))
 
     # Issue #251: close with the same actionability statement ``status``
     # prints. The per-status counts above do not answer whether the run can

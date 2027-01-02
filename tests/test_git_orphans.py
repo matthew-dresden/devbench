@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from git_identity import ensure_identity
 
 from devbench.git_orphans import (
     DEVBENCH_GITIGNORE_HEADER,
@@ -108,8 +109,7 @@ def polluted_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "x@y.z"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
+    ensure_identity(repo)
     subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True)
 
     (repo / "src").mkdir()
@@ -152,8 +152,7 @@ class TestDetectTrackedOrphans:
         repo = tmp_path / "clean"
         repo.mkdir()
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "x@y.z"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+        ensure_identity(repo)
         subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True)
         (repo / "README.md").write_text("hi\n")
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)

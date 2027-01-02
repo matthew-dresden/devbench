@@ -88,7 +88,7 @@ defaults for every question. Enter a blank line to accept the shown default.
 
 ## What the skill does (step by step)
 
-The skill walks through 17 sections, validating each before moving to the next:
+The skill walks through these sections, validating each before moving to the next:
 
 1. **Read existing config** -- pre-populates defaults if `devbench.yaml` exists.
 2. **repos section** -- target repositories. Required fields per entry:
@@ -101,9 +101,9 @@ The skill walks through 17 sections, validating each before moving to the next:
 4. **timeouts section** -- per-operation timeout values in seconds.
 5. **limits section** -- threshold and limit values.
 6. **agents section** -- per-agent model overrides (executor, judges, workflow agents).
-7. **git_ops section** -- `single_branch`, `defer_pr`, `auto_finalize`, `auto_merge`,
+7. **git_ops section** -- `single_branch`, `defer_pr`, `push_after_commit`, `auto_finalize`, `auto_merge`,
    `pause_before_merge`, `update_submodule`, `inline_orphan_cleanup`, `orphan_patterns`,
-   `ci_failure_retry`, `local_only`.
+   `ci_failure_retry`, `local_only`, `push_checkpoints`.
 8. **task_factory section** -- `enabled`, `auto_accept_proposals`.
 9. **manifest_amendment section** -- `enabled`, `allowed_reasons`,
    `max_requests_per_execution`.
@@ -120,7 +120,14 @@ The skill walks through 17 sections, validating each before moving to the next:
     `cache_write_1hr_multiplier`, `data_residency_multiplier`,
     `fast_mode_multiplier`, `recent_pace_tasks`). Every rate defaults to the
     cited value in `sample-config.yaml` (issue #260, spec FR-3.6).
-17. **Final validation and write** -- assembles the YAML (emitting every
+17. **verification section** (optional) -- asks first whether to run each declared verification tier once per code state; the default is no, and a no writes nothing. A yes collects the tiers, `key_files`, `exclude`, `escalate_paths`, the two project-level keys and any per-repo override ([the keys](../devbench-yaml-reference.md#verification----run-each-gate-once-per-code-state), [the feature](../verification.md)).
+18. **agent_sandbox section** (optional) -- asks whether tests in the target repositories write outside the workspace,
+    the checkouts, the temp directory and the tool caches; the default is none, and a blank answer writes nothing. A
+    path that overlaps a hidden location is refused by the loader ([the key](../devbench-yaml-reference.md#agent_sandbox----extra-writable-paths-for-agent-sessions)).
+19. **agent_docker section** (optional) -- asks which Docker daemon agent sessions use and which extra directories
+    tests bind-mount; the default is the platform's first daemon that answers and no extra directory, and a blank
+    answer writes nothing. A path that overlaps a hidden location is refused by the loader ([the key](../devbench-yaml-reference.md#agent_docker----docker-for-agent-sessions), [Docker for agents](../zero-to-ready.md#docker-for-agents)).
+20. **Final validation and write** -- assembles the YAML (emitting every
     remaining `RuntimeConfig` section at its built-in default, see
     "Full-default emission" above), runs the full `RuntimeConfig` round-trip
     equivalence check, then writes `backlog/config/devbench.yaml`.
@@ -158,6 +165,8 @@ rejects absolute paths and `..` traversals immediately.
 | One branch and PR per task (default) | `git_ops.single_branch` unset |
 | All tasks in one shared branch | `git_ops.single_branch: feat/my-branch` |
 | PR opened only at backlog completion | `git_ops.defer_pr: true` |
+| Keep the branch local until finalize | `git_ops.push_after_commit: false` |
+| Keep checkpoints local | `git_ops.push_checkpoints: false` |
 | Orchestrator auto-opens PR when all tasks are terminal | `git_ops.auto_finalize: true` (requires `defer_pr: true`) |
 
 ### default status for new work units
@@ -174,7 +183,7 @@ rejects absolute paths and `..` traversals immediately.
 
 | Artefact | Location | Condition |
 |----------|----------|-----------|
-| Config file | `backlog/config/devbench.yaml` | Written after all 17 sections validate |
+| Config file | `backlog/config/devbench.yaml` | Written after every section validates |
 | Summary message | stdout | `[CONFIGURE_DEVBENCH_DONE]` with a section summary |
 
 ## Cross-references

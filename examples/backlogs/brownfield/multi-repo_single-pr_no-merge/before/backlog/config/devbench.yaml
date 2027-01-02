@@ -121,7 +121,7 @@ git_ops:
   # Single-branch mode: every work unit commits to this branch.
   single_branch: feat/examplepm-deps-work-2026-05
 
-  # Defer-PR: commits stay local until git-ops-finalize creates the PR.
+  # Defer-PR: the branch is pushed after each commit; git-ops-finalize creates the PR.
   defer_pr: true
 
   # Pause-before-merge is incompatible with defer_pr. EXPLICITLY off.
@@ -153,8 +153,9 @@ git_ops:
   auto_finalize: true
 
   # Auto-merge: after the post-finalize CI watcher reports GREEN, the
-  # orchestrator runs `gh pr merge --squash` automatically. ON because we
-  # want zero manual steps; the only gate is CI green + PR-review settle.
+  # orchestrator runs `devbench merge-batch-pr`, which squash-merges through
+  # the push broker. ON because we want zero manual steps; the only gate is
+  # CI green + PR-review settle.
   auto_merge: true
 
   # PR review-comment polling: poll `gh pr view` between CI-pass and merge for

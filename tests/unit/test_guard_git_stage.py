@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from git_identity import ensure_identity
 
 SCRIPT_PATH = Path(__file__).parent.parent.parent / "plugin" / "devbench-orchestrate" / "scripts" / "guard-git-stage.sh"
 
@@ -40,18 +41,7 @@ def _make_payload(command: str) -> dict:
 def _init_git_repo(path: Path) -> None:
     """Initialize a bare git repo for testing."""
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        check=True,
-        capture_output=True,
-        cwd=str(path),
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        check=True,
-        capture_output=True,
-        cwd=str(path),
-    )
+    ensure_identity(path)
 
 
 @pytest.mark.unit

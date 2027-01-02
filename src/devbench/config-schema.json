@@ -125,7 +125,7 @@
         "gh_api": {
           "type": "integer",
           "minimum": 1,
-          "description": "GitHub API call timeout in seconds."
+          "description": "GitHub API call timeout in seconds; the default for a gh call that names no timeout."
         },
         "test": {
           "type": "integer",
@@ -155,7 +155,7 @@
         "github_check": {
           "type": "integer",
           "minimum": 1,
-          "description": "GitHub check status polling timeout in seconds."
+          "description": "GitHub check status polling timeout in seconds; at most 86400, the longest gh timeout the push broker accepts."
         },
         "orchestrator_inactivity": {
           "type": "integer",
@@ -183,7 +183,15 @@
         },
         "defer_pr": {
           "type": "boolean",
-          "description": "When true, git-ops commits locally only (no push, no PR, no merge). Use git-ops-finalize to push and create the PR after all work units are complete. Only meaningful when single_branch is set."
+          "description": "When true, git-ops commits on the shared branch and defers the PR to git-ops-finalize, which creates the PR after all work units are complete. The branch itself is pushed after each commit unless push_after_commit is false. Only meaningful when single_branch is set."
+        },
+        "push_after_commit": {
+          "type": "boolean",
+          "description": "When true (the default), the defer_pr commit path pushes the branch to origin right after each work-unit commit, so git-ops defers only the PR. Modes that open a PR per unit push regardless. A failed push logs [PUSH_AFTER_COMMIT_FAILED] and the unit still completes. Resolves to false under local_only: true; setting it true alongside local_only is a load error. No environment override. Default: true."
+        },
+        "push_checkpoints": {
+          "type": "boolean",
+          "description": "When true (the default), every refs/devbench/checkpoint/<unit-id> snapshot devbench writes (stop handler, claim-time and block-time quarantine) is mirrored to the same ref on origin, and the remote ref is deleted when the unit reaches done or declined. A snapshot holds the whole working tree, including untracked files .gitignore does not exclude, so anyone who can read the repository can read it; set false where in-progress work must not be exposed. Mirror and delete failures log a warning and never fail the unit. Resolves to false under local_only: true; setting it true alongside local_only is a load error. No environment override. Default: true."
         },
         "pause_before_merge": {
           "type": "boolean",
@@ -214,7 +222,7 @@
         },
         "auto_merge": {
           "type": "boolean",
-          "description": "When true, the orchestrate skill automatically invokes 'gh pr merge --<merge_strategy>' once the post-E7 CI watcher reports GREEN. Requires auto_finalize: true AND defer_pr: true. Incompatible with local_only: true. When the E7 watcher is absent, emits [AUTO_MERGE_SKIPPED] no_ci_watcher and skips. A marker file at <workspace>/.devbench/auto-merge-fired-<repo>.marker prevents duplicate invocations. Default: false."
+          "description": "When true, the orchestrate skill automatically runs 'devbench merge-batch-pr <repo>' once the post-E7 CI watcher reports GREEN. The command merges the batch PR through the push broker with the resolved merge_strategy. Requires auto_finalize: true AND defer_pr: true. Incompatible with local_only: true. When the E7 watcher is absent, emits [AUTO_MERGE_SKIPPED] no_ci_watcher and skips. A marker file at <workspace>/.devbench/auto-merge-fired-<repo>.marker prevents duplicate invocations. Default: false."
         },
         "pr_review_resolution": {
           "type": "object",
@@ -343,6 +351,10 @@
           "type": "integer",
           "minimum": 1,
           "description": "Ceiling on how many tokens one turn may spend reasoning. A turn that reasons for longer than the prompt-cache lifetime returns to a cold cache, so the whole prompt is re-uploaded and re-cached instead of read back, and the run reaches its quota limit sooner. Default: 16000."
+        },
+        "inherit_user_settings": {
+          "type": "boolean",
+          "description": "Load the operator's Claude Code settings sources into the orchestrator session (default false)."
         }
       }
     },
@@ -876,6 +888,199 @@
         "log_structured_events": {
           "type": "boolean",
           "description": "Emit structured log events on quota transitions. Default: true."
+        }
+      }
+    },
+    "agent_docker": {
+      "type": "object",
+      "description": "Docker access for agent sessions. Agents reach Docker only through a filtering proxy that devbench runs; this section names the daemon and adds mount sources. The filter itself cannot be turned off.",
+      "additionalProperties": false,
+      "properties": {
+        "daemon_socket": {
+          "type": "string",
+          "description": "Absolute path of the Docker daemon socket that the proxy forwards to. When absent, devbench uses the first default socket of the platform that answers. A devcontainer names its daemon here. The path is hidden from agent commands."
+        },
+        "allow_mounts": {
+          "type": "array",
+          "description": "Absolute paths that containers started by agents may bind-mount, in addition to the workspace, each repository checkout and the per-run temp directory. A path that overlaps a hidden location is refused at load.",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "agent_sandbox": {
+      "type": "object",
+      "description": "Agent sandbox settings. The sandbox itself cannot be turned off; this section only adds writable paths.",
+      "additionalProperties": false,
+      "properties": {
+        "allow_write": {
+          "type": "array",
+          "description": "Absolute paths agent commands may write, in addition to the workspace, each repository checkout, the temp directory and the tool caches. A path that overlaps a hidden location is refused at load.",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "description": "Run each declared verification tier once per code state and keep the result as a record (devbench run-verification <unit-id> --tier fast|full). Off by default: with enabled false or the section absent no command runs and no file is written; the few differences that remain are listed in docs/verification.md. A record is audit evidence, not tamper-proof: see docs/verification.md. Commands run without a shell, each split by shell quoting rules; declare a pipeline as sh -c '...'.",
+      "additionalProperties": false,
+      "definitions": {
+        "tiers": {
+          "type": "object",
+          "description": "The tiers devbench can run. full is required wherever verification is enabled; fast is optional.",
+          "additionalProperties": false,
+          "properties": {
+            "fast": {
+              "$ref": "#/properties/verification/definitions/fast_tier"
+            },
+            "full": {
+              "$ref": "#/properties/verification/definitions/full_tier"
+            }
+          }
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Commands run in order, each in the repository checkout. The first non-zero exit ends the tier. A command is split by shell quoting rules and run without a shell. A fast command may hold {selected} as one whole argument, once: it stands for the lines the selector printed."
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds the whole tier may run before it is stopped and recorded as aborted. Default: the timeouts.test setting."
+        },
+        "full_tier": {
+          "type": "object",
+          "description": "The full verification tier: the commands that stay mandatory before a commit.",
+          "additionalProperties": false,
+          "required": [
+            "commands"
+          ],
+          "properties": {
+            "commands": {
+              "$ref": "#/properties/verification/definitions/commands"
+            },
+            "timeout_seconds": {
+              "$ref": "#/properties/verification/definitions/timeout_seconds"
+            }
+          }
+        },
+        "fast_tier": {
+          "type": "object",
+          "description": "The fast verification tier: cheap commands for iteration, optionally narrowed by a selector. A request for it that cannot be decided runs the full tier instead; see docs/verification.md.",
+          "additionalProperties": false,
+          "required": [
+            "commands"
+          ],
+          "properties": {
+            "commands": {
+              "$ref": "#/properties/verification/definitions/commands"
+            },
+            "timeout_seconds": {
+              "$ref": "#/properties/verification/definitions/timeout_seconds"
+            },
+            "select": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A command line, split by shell quoting rules and run without a shell in the repository checkout. It reads the changed paths on standard input, one per line, and prints one selector per line; the lines replace {selected} in the fast commands, each as an argument of its own. Needs a fast command that holds {selected}."
+            },
+            "select_timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600,
+              "description": "Seconds the selector may run, from 1 to 3600, before it is stopped and the request runs the full tier. Default: 60. Needs select."
+            }
+          }
+        },
+        "key_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Files, relative to the repository root, whose contents join the code-state key. A tracked file is already part of the key: list a file only when it is ignored or lives outside the tracked content. No absolute path, no '..', no glob."
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Untracked files and unstaged changes under these globs are left out of the key; see docs/verification.md. devbench's own state files are always left out."
+        },
+        "escalate_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Git pathspec globs, relative to the repository root. A changed path that matches one makes a request for the fast tier run the full tier instead; see docs/verification.md."
+        }
+      },
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Turn verification on. Default: false. When true, tiers.full must be declared here or for each repo."
+        },
+        "tiers": {
+          "$ref": "#/properties/verification/definitions/tiers"
+        },
+        "key_files": {
+          "$ref": "#/properties/verification/definitions/key_files"
+        },
+        "exclude": {
+          "$ref": "#/properties/verification/definitions/exclude"
+        },
+        "escalate_paths": {
+          "$ref": "#/properties/verification/definitions/escalate_paths"
+        },
+        "suite_wait_warning_share": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "description": "Project level only. A share above 0 and up to 1. When the time that callers spent waiting for the verification runs of a unit, summed, is more than this share of the unit's elapsed time since its first claim, report lists the unit and run-verification prints a warning. Default: no warning. See docs/verification.md."
+        },
+        "canary_every_n_units": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Project level only. An integer from 1. Every this many code states that the check before a commit looks at, one that already has a passing record is verified again, and a failure is logged as a defect of the mechanism. Default: no canary. See docs/verification.md."
+        },
+        "repos": {
+          "type": "object",
+          "description": "Per-repository overrides, keyed org/repo. A list given here (key_files, exclude, escalate_paths or a tier's commands) replaces the project list, a tier given here replaces that whole tier, a tier not given is inherited, and enabled overrides the project value.",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[^/]+/[^/]+$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Overrides the project value of enabled for this repo."
+                },
+                "tiers": {
+                  "$ref": "#/properties/verification/definitions/tiers"
+                },
+                "key_files": {
+                  "$ref": "#/properties/verification/definitions/key_files"
+                },
+                "exclude": {
+                  "$ref": "#/properties/verification/definitions/exclude"
+                },
+                "escalate_paths": {
+                  "$ref": "#/properties/verification/definitions/escalate_paths"
+                }
+              }
+            }
+          }
         }
       }
     }

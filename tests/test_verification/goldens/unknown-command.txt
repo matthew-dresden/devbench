@@ -1,0 +1,7 @@
+exit: 1
+--- stdout ---
+
+--- stderr ---
+Unknown command: no-such-command
+Available: add-dep, apply-amendment, archive-session, check, check-manifest-scope, check-merge, claim, cleanup-tracked-orphans, config-resolve, cost-calibrate, decline, drain, ensure-branch, get-diff, git-ops, git-ops-finalize, green-green-check, hold, hook-tail, instances, list-proposals, log, log-comment, log-rejection-feedback, log-tdd, log-verdict, mark-done, materialise-proposal, merge-batch-pr, new-task, next, notify-test, pr-reply, prepare-plugin-shadow, promote, promote-proposal, quota-watcher, read-unit, rebuild-window-stats, reconcile-cascade, reject-amendment, reject-proposal, remove, remove-dep, report, request-amendment, restart, run-tests, scope, sessions, set-status, start, status, stop, stop-instance, sweep-proposals, sync-blocked, tail, tdd-gate, unhold, validate-backlog, watch, watchdog, write-proposal, write-snapshot
+

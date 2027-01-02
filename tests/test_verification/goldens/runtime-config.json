@@ -1,0 +1,174 @@
+{
+  "agent_models": {
+    "blocker_resolver": null,
+    "executor": null,
+    "manifest_amender": null,
+    "review_supervisor": null,
+    "review_team": {
+      "changes_manifest": null,
+      "code_reviewer": null,
+      "doc_reviewer": null,
+      "test_reviewer": null
+    },
+    "security_reviewer": null,
+    "task_factory": null
+  },
+  "allowed_orgs": [],
+  "backlog": {
+    "bulk_update_audit_path": "logs/bulk-updates.log",
+    "bulk_update_confirm_threshold": 10,
+    "default_status_for_new_work_units": "in-queue"
+  },
+  "bedrock_region": null,
+  "debug": {
+    "blocked_recovery_window_seconds": null,
+    "check_registration_delay_seconds": null,
+    "check_registration_retries": null
+  },
+  "display_timezone": null,
+  "git_ops": {
+    "auto_finalize": false,
+    "auto_merge": false,
+    "branch_prefix": null,
+    "ci_failure_retry": null,
+    "defer_pr": false,
+    "inline_orphan_cleanup": null,
+    "isolate_worktrees": false,
+    "local_only": false,
+    "orphan_patterns": [],
+    "pause_before_merge": null,
+    "pr_review_resolution": {
+      "agents": [],
+      "decision_blocks": null,
+      "enabled": null,
+      "poll_interval": null,
+      "settle_seconds": null
+    },
+    "single_branch": null,
+    "update_submodule": false
+  },
+  "hook_tail": {
+    "agent_width": null,
+    "description_max": null,
+    "stdout_preview_max": null,
+    "tool_width": null
+  },
+  "limits": {
+    "alert_summary": null,
+    "ci_failure_log_bytes": null,
+    "llm_evidence_truncation": null,
+    "llm_file_context": null,
+    "llm_file_preview_chars": null,
+    "output_truncation": null
+  },
+  "log_file": null,
+  "manifest_amendment": {
+    "allowed_reasons": [
+      "doc_sync_review_fix",
+      "tdd_green_production_fix"
+    ],
+    "enabled": true,
+    "max_requests_per_execution": 2
+  },
+  "max_executor_retries": null,
+  "max_executor_retries_per_judge": {},
+  "merge_strategy": "squash",
+  "notifications": {
+    "enabled": false,
+    "events": {
+      "ci_failure": false,
+      "ci_pass": false,
+      "orchestrator_auto_restart": false,
+      "orchestrator_stop": false,
+      "pr_merged": false,
+      "pr_opened": false,
+      "quota_resumed": false,
+      "quota_waiting": false,
+      "work_unit_blocked_amendment_recovery": false,
+      "work_unit_blocked_auto_clearing": false,
+      "work_unit_blocked_awaiting_dependency": false,
+      "work_unit_blocked_held": false,
+      "work_unit_blocked_on_held": false,
+      "work_unit_blocked_operator": false,
+      "work_unit_blocked_runtime_degradation": false,
+      "work_unit_done": false,
+      "work_unit_materialised": false,
+      "work_unit_promoted": false
+    },
+    "slack": {
+      "enabled": false,
+      "webhook_url": null
+    },
+    "timeout_seconds": 10.0
+  },
+  "orchestrate": {
+    "effort": null,
+    "inherit_user_settings": null,
+    "max_cascade_depth": null,
+    "max_thinking_tokens": null,
+    "max_transport_restarts": null,
+    "transport_restart_backoff_base_seconds": null,
+    "transport_restart_backoff_max_seconds": null
+  },
+  "quota_handling": {
+    "audit_comment_on_resume": true,
+    "audit_comment_on_wait": true,
+    "enabled": true,
+    "log_structured_events": true,
+    "max_wait_seconds": 18000,
+    "on_exhaustion": "wait",
+    "on_exhaustion_timeout": "drain",
+    "poll_interval_seconds": 60,
+    "resume_strategy": "continue_current_wu"
+  },
+  "report": {
+    "cache_read_multiplier": null,
+    "cache_write_1hr_multiplier": null,
+    "cache_write_5min_multiplier": null,
+    "data_residency_multiplier": null,
+    "default_model": {
+      "cache_read_multiplier": null,
+      "cache_write_1hr_multiplier": null,
+      "cache_write_5min_multiplier": null,
+      "correction_factor": 1.0,
+      "input": 5.0,
+      "output": 25.0
+    },
+    "display_timezone": null,
+    "fast_mode_multiplier": null,
+    "models": {},
+    "recent_pace_tasks": null
+  },
+  "repos": {},
+  "skills": {
+    "exemplar_backlog_path": null,
+    "exemplar_spec_path": null,
+    "fan_out_threshold": 10,
+    "max_iterations": 5
+  },
+  "stop_hook": {
+    "max_blocks": 5,
+    "stale_task_minutes": 120,
+    "window_seconds": 180
+  },
+  "task_factory": {
+    "auto_accept_proposals": false,
+    "enabled": true
+  },
+  "timeouts": {
+    "command": null,
+    "gh_api": null,
+    "github_check": null,
+    "llm": null,
+    "orchestrator_inactivity": null,
+    "orchestrator_poll_interval": null,
+    "security_fetch": null,
+    "test": null
+  },
+  "use_bedrock": false,
+  "validate": {
+    "check_orphan_path_tokens": true,
+    "production_source_extensions": null,
+    "production_source_paths": null
+  }
+}

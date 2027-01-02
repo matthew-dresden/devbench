@@ -58,7 +58,7 @@ from devbench.constants import (
     BROKER_SOCKET_ENV_VAR,
     CHECKPOINT_MIRROR_FAILED_TAG,
     CHECKPOINT_MIRROR_REFUSED_TAG,
-    SECRET_SCAN_PENDING_TAG,
+    SCAN_PENDING_TAG,
 )
 from devbench.git_quarantine import checkpoint_work_for
 from devbench.github import git_ops as git_ops_module
@@ -233,9 +233,9 @@ class TestRefusedMirror:
         assert document["source"] == "checkpoint"
         assert document["history_rewrite_required"] is False
         assert [finding["file"] for finding in document["findings"]] == [UNTRACKED_FILE]
-        pending = [m for m in _messages(ws.unit_file) if m.startswith(SECRET_SCAN_PENDING_TAG)]
+        pending = [m for m in _messages(ws.unit_file) if m.startswith(SCAN_PENDING_TAG)]
         assert len(pending) == 1
-        assert pending[0].startswith(f"{SECRET_SCAN_PENDING_TAG} findings={FINDINGS_RELATIVE}: ")
+        assert pending[0].startswith(f"{SCAN_PENDING_TAG} findings={FINDINGS_RELATIVE}: ")
 
     def test_a_claim_over_a_secret_pushes_nothing_writes_the_findings_and_still_succeeds(
         self, seed_workspace: Callable[..., SeededWorkspace], caplog: pytest.LogCaptureFixture
@@ -659,7 +659,7 @@ class TestEveryTddPhaseIsMirrored:
         assert CHECKPOINT_MIRROR_REFUSED_TAG in second.stderr
         assert _checkpoint_refs(ws.bare) == {}
         assert [path.name for path in ws.findings_dir.iterdir()] == [f"{UNIT_ID}-checkpoint-1.json"]
-        assert len([m for m in _messages(ws.unit_file) if m.startswith(SECRET_SCAN_PENDING_TAG)]) == 1
+        assert len([m for m in _messages(ws.unit_file) if m.startswith(SCAN_PENDING_TAG)]) == 1
         assert_secret_absent(
             token, caplog, ws.comments, first.stdout + second.stdout, first.stderr + second.stderr, ws.findings_dir
         )

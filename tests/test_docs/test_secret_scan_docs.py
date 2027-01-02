@@ -647,7 +647,7 @@ class TestOrchestrateSkillExitFour:
             "return to step 5",
             "second security review",
             "git-ops",
-            "SECRET_FIX_MAX_ATTEMPTS",
+            "SCAN_FIX_MAX_ATTEMPTS",
             "exhaust",
         ],
     )
@@ -787,7 +787,7 @@ class TestWhenASecretIsFoundDoc:
             ".devbench/secret-findings/<id>-<n>.json",
             "rule, file, line and commit",
             "three attempts",
-            "SECRET_FIX_MAX_ATTEMPTS",
+            "SCAN_FIX_MAX_ATTEMPTS",
             "[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]",
             "[SECRET_FALSE_POSITIVE_SUSPECTED]",
             "[BLOCKED] [SECRET_FALSE_POSITIVE]",
@@ -879,7 +879,7 @@ class TestCliReferenceExitFour:
     def test_exit_four_has_its_own_budget_stated_next_to_the_shared_one(self) -> None:
         contract = self._contract()
 
-        assert "SECRET_FIX_MAX_ATTEMPTS" in contract
+        assert "SCAN_FIX_MAX_ATTEMPTS" in contract
         assert "[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED]" in contract
 
     def test_the_secret_scan_paragraph_gives_the_pull_request_text_and_exhausted_budget_comments_separately(
@@ -931,7 +931,7 @@ class TestOverviewDocsDescribeTheFixLoop:
             "[SECRET_SCAN_FAIL]",
             ".devbench/secret-findings/<task-id>-<attempt>.json",
             "`secret-scan`",
-            "SECRET_FIX_MAX_ATTEMPTS",
+            "SCAN_FIX_MAX_ATTEMPTS",
             "[SECRET_SCAN_BLOCKED]",
             "second security review",
             LOOP_LINK,

@@ -323,17 +323,17 @@ from devbench.constants import (
     SANDBOX_CANARY_REACHABLE_LOG_FORMAT,
     SANDBOX_CANARY_RUNTIME_LOST_TEMPLATE,
     SANDBOX_RUNTIME_VERSION,
+    SCAN_BLOCKED_TAG,
+    SCAN_FAIL_TAG,
+    SCAN_FALSE_POSITIVE_TAG,
+    SCAN_FINDINGS_DIR_NAME,
+    SCAN_FIX_FORBIDDEN_TAG,
+    SCAN_FIX_MAX_ATTEMPTS,
+    SCAN_HISTORY_REWRITE_FAILED_TAG,
+    SCAN_HISTORY_REWRITTEN_TAG,
+    SCAN_PENDING_TAG,
     SECRET_FALSE_POSITIVE_SUSPECTED_TAG,
-    SECRET_FALSE_POSITIVE_TAG,
     SECRET_FINDING_RESOLVED_BY_TAGS,
-    SECRET_FINDINGS_DIR_NAME,
-    SECRET_FIX_FORBIDDEN_TAG,
-    SECRET_FIX_MAX_ATTEMPTS,
-    SECRET_HISTORY_REWRITE_FAILED_TAG,
-    SECRET_HISTORY_REWRITTEN_TAG,
-    SECRET_SCAN_BLOCKED_TAG,
-    SECRET_SCAN_FAIL_TAG,
-    SECRET_SCAN_PENDING_TAG,
     SECRET_SCAN_RETRY_EXIT_CODE,
     SESSION_DEFAULT_NAME,
     SESSION_DRAIN_SIGNAL_FILENAME,
@@ -3825,7 +3825,7 @@ def _check_gh_api_timeout() -> int:
         raise ValueError(f"{variable} must be an integer number of seconds, got {raw!r}") from None
 
 
-def _secret_scan_preflight_errors(*, local_only: bool) -> list[str]:
+def _scanner_preflight_errors(*, local_only: bool) -> list[str]:
     """Return the scanner and git preflight messages, or nothing under ``git_ops.local_only``.
 
     A local-only run has no ``origin`` and so pushes nothing: there is nothing to scan and the
@@ -3900,12 +3900,12 @@ def _start_preflight_errors(*, local_only: bool) -> list[str]:
     """Return every reason ``devbench start`` must not launch.
 
     The reasons are the scanner, git, the sandbox, the token and a token an agent could read. The scanner and git
-    messages come from :func:`_secret_scan_preflight_errors`; the sandbox messages from
+    messages come from :func:`_scanner_preflight_errors`; the sandbox messages from
     :func:`_sandbox_preflight_errors`; the token messages from :func:`_token_push_errors`; and the credential sweep
     from :func:`_credential_sweep_errors`, which needs a working scanner and so runs only when the scanner passed.
     Under ``git_ops.local_only`` nothing is pushed and there is no remote to ask, so only the sandbox messages remain.
     """
-    scanner_errors = _secret_scan_preflight_errors(local_only=local_only)
+    scanner_errors = _scanner_preflight_errors(local_only=local_only)
     errors = [*scanner_errors, *_sandbox_preflight_errors()]
     if not local_only:
         errors.extend(_token_push_errors(RUNTIME_CONFIG.repos))
@@ -4020,7 +4020,7 @@ def cmd_check() -> int:
     errors: list[str] = []
     for repo_name, repo_cfg in cfg.repos.items():
         errors.extend(_check_repo_preflight(repo_name, repo_cfg, single_branch, timeout, local_only=local_only))
-    scanner_errors = _secret_scan_preflight_errors(local_only=local_only)
+    scanner_errors = _scanner_preflight_errors(local_only=local_only)
     errors.extend(scanner_errors)
     errors.extend(_sandbox_preflight_errors())
     if not scanner_errors:
@@ -6623,7 +6623,7 @@ def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_sc
         logger.warning("no work-unit file for %s to tell about its checkpoint findings", unit_id)
         return None
     try:
-        pending = sum(1 for message in _unit_comment_messages(wu_file) if message.startswith(SECRET_SCAN_PENDING_TAG))
+        pending = sum(1 for message in _unit_comment_messages(wu_file) if message.startswith(SCAN_PENDING_TAG))
         unchanged = _unchanged_pending_findings_path(unit_id, pending, findings)
         if unchanged is not None:
             return unchanged
@@ -6640,7 +6640,7 @@ def _tell_unit_of_checkpoint_findings(unit_id: str, findings: Sequence[secret_sc
         return None
     relative = _secret_findings_relative_path(unit_id, attempt, stem=CHECKPOINT_FINDINGS_SOURCE)
     entries = " ".join(secret_scan.format_findings(findings).split())
-    text = f"{SECRET_SCAN_PENDING_TAG} findings={relative}: {entries}"
+    text = f"{SCAN_PENDING_TAG} findings={relative}: {entries}"
     try:
         BacklogManager()._append_agent_comment(wu_file, "orchestrator", text)
     except (OSError, ValueError) as exc:
@@ -7869,7 +7869,7 @@ def _last_comment_index(messages: Sequence[str], tags: Sequence[str]) -> int:
 
 def _secret_finding_unresolved(messages: Sequence[str]) -> bool:
     """Whether a ``[SECRET_SCAN_FAIL]`` is newer than the last push, merge or deferred commit (spec 4.10)."""
-    return _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,)) > _last_comment_index(
+    return _last_comment_index(messages, (SCAN_FAIL_TAG,)) > _last_comment_index(
         messages, SECRET_FINDING_RESOLVED_BY_TAGS
     )
 
@@ -7880,27 +7880,27 @@ def _false_positive_awaiting_human(messages: Sequence[str]) -> bool:
     An answer is a ``[BLOCKED] [SECRET_FALSE_POSITIVE]`` comment newer than the suspicion: each suspicion is
     blocked on once.
     """
-    finding = _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,))
+    finding = _last_comment_index(messages, (SCAN_FAIL_TAG,))
     suspicion = _last_comment_index(messages, (SECRET_FALSE_POSITIVE_SUSPECTED_TAG,))
-    answered = _last_comment_index(messages, (f"[BLOCKED] {SECRET_FALSE_POSITIVE_TAG}",))
+    answered = _last_comment_index(messages, (f"[BLOCKED] {SCAN_FALSE_POSITIVE_TAG}",))
     return finding >= 0 and suspicion > finding and suspicion > answered
 
 
 def _history_fold_pending(messages: Sequence[str]) -> bool:
     """Whether the newest finding is unresolved and no ``[SECRET_HISTORY_REWRITTEN]`` has followed it."""
-    finding = _last_comment_index(messages, (SECRET_SCAN_FAIL_TAG,))
+    finding = _last_comment_index(messages, (SCAN_FAIL_TAG,))
     return _secret_finding_unresolved(messages) and finding > _last_comment_index(
-        messages, (SECRET_HISTORY_REWRITTEN_TAG,)
+        messages, (SCAN_HISTORY_REWRITTEN_TAG,)
     )
 
 
-def _secret_fail_attempts(messages: Sequence[str]) -> int:
+def _fix_attempts_spent(messages: Sequence[str]) -> int:
     """The number of ``[SECRET_SCAN_FAIL]`` audit comments in *messages*: the fix attempts already spent.
 
     Counted over the unit's audit comments only. :func:`_count_ci_fail_attempts` counts a tag anywhere in the file,
     which would also count a tag quoted in a description; this loop's tag is quoted in the docs that describe it.
     """
-    return sum(1 for message in messages if message.startswith(SECRET_SCAN_FAIL_TAG))
+    return sum(1 for message in messages if message.startswith(SCAN_FAIL_TAG))
 
 
 def _secret_findings_relative_path(unit_id: str, attempt: int, *, stem: str | None = None) -> str:
@@ -7910,7 +7910,7 @@ def _secret_findings_relative_path(unit_id: str, attempt: int, *, stem: str | No
     checkpoint mirror passes ``"checkpoint"`` so that its files and the fix loop's never share a name.
     """
     name = f"{unit_id}-{attempt}" if stem is None else f"{unit_id}-{stem}-{attempt}"
-    return f"{SECRET_FINDINGS_DIR_NAME}/{name}.json"
+    return f"{SCAN_FINDINGS_DIR_NAME}/{name}.json"
 
 
 def _record_git_ops_refusal(wu_file: Path | None, message: str, *, level: int = logging.WARNING) -> int:
@@ -7938,7 +7938,7 @@ def _report_secret_scan_outcome(
     there is a unit to attach it to.
     """
     if isinstance(exc, secret_scan.SecretFindings):
-        message = f"{SECRET_SCAN_BLOCKED_TAG} source={exc.source}: {secret_scan.format_findings(exc.findings)}"
+        message = f"{SCAN_BLOCKED_TAG} source={exc.source}: {secret_scan.format_findings(exc.findings)}"
         return _record_git_ops_refusal(wu_file, message)
     return _record_git_ops_refusal(wu_file, f"[SECRET_SCAN_ERROR] {exc}", level=logging.ERROR)
 
@@ -8027,7 +8027,7 @@ def _write_secret_findings_file(
     document = {
         "unit_id": unit_id,
         "attempt": attempt,
-        "max_attempts": SECRET_FIX_MAX_ATTEMPTS,
+        "max_attempts": SCAN_FIX_MAX_ATTEMPTS,
         "source": exc.source,
         "history_rewrite_required": history_rewrite_required,
         "findings": [
@@ -8054,7 +8054,7 @@ def _handle_secret_findings(
     ``[SECRET_SCAN_FAIL]`` audit comments plus one. The findings file is written first and a write failure
     propagates, because exit 4 without the file the executor must read would send it away empty-handed. With
     budget left the unit gains ``[SECRET_SCAN_FAIL] attempt=<n>/<max> source=<s> findings=<path>: <entries>``, the
-    payload goes to stdout and the result is exit 4. Past ``SECRET_FIX_MAX_ATTEMPTS`` the unit gains
+    payload goes to stdout and the result is exit 4. Past ``SCAN_FIX_MAX_ATTEMPTS`` the unit gains
     ``[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] ...`` and the result is exit 1.
 
     Without a unit file there is no audit trail to count attempts in, so the finding blocks like a pull request
@@ -8062,16 +8062,16 @@ def _handle_secret_findings(
     """
     if wu_file is None:
         return _report_secret_scan_outcome(exc, None)
-    attempt = _secret_fail_attempts(_unit_comment_messages(wu_file)) + 1
+    attempt = _fix_attempts_spent(_unit_comment_messages(wu_file)) + 1
     findings_path = _write_secret_findings_file(
         unit_id, attempt, exc, history_rewrite_required=history_rewrite_required
     )
     detail = f"source={exc.source} findings={_secret_findings_relative_path(unit_id, attempt)}"
     entries = secret_scan.format_findings(exc.findings)
-    if attempt > SECRET_FIX_MAX_ATTEMPTS:
-        exhausted = f"[BLOCKED] {SECRET_SCAN_BLOCKED_TAG} {ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG}"
+    if attempt > SCAN_FIX_MAX_ATTEMPTS:
+        exhausted = f"[BLOCKED] {SCAN_BLOCKED_TAG} {ORCHESTRATOR_RETRY_BUDGET_EXHAUSTED_AUDIT_TAG}"
         return _record_git_ops_refusal(wu_file, f"{exhausted} {detail}: {entries}")
-    message = f"{SECRET_SCAN_FAIL_TAG} attempt={attempt}/{SECRET_FIX_MAX_ATTEMPTS} {detail}: {entries}"
+    message = f"{SCAN_FAIL_TAG} attempt={attempt}/{SCAN_FIX_MAX_ATTEMPTS} {detail}: {entries}"
     logger.warning("%s", message)
     BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
     print(
@@ -8080,7 +8080,7 @@ def _handle_secret_findings(
                 "unit_id": unit_id,
                 "secret_scan_retry": True,
                 "attempt": attempt,
-                "max_attempts": SECRET_FIX_MAX_ATTEMPTS,
+                "max_attempts": SCAN_FIX_MAX_ATTEMPTS,
                 "findings_path": str(findings_path),
                 "history_rewrite_required": history_rewrite_required,
             }
@@ -8114,16 +8114,16 @@ def _refuse_unresolved_secret_fix(
     if not _secret_finding_unresolved(messages):
         return None
     if _false_positive_awaiting_human(messages):
-        findings = _secret_findings_relative_path(unit_id, _secret_fail_attempts(messages))
+        findings = _secret_findings_relative_path(unit_id, _fix_attempts_spent(messages))
         return _record_git_ops_refusal(
             wu_file,
-            f"[BLOCKED] {SECRET_FALSE_POSITIVE_TAG} the executor suspects the findings in {findings} are false "
+            f"[BLOCKED] {SCAN_FALSE_POSITIVE_TAG} the executor suspects the findings in {findings} are false "
             "positives; a human decides: add an allowlist for them to backlog/config/gitleaks.toml (it must keep "
             f"[extend] useDefault = true), then run: uv run --locked devbench set-status {unit_id} in-queue",
         )
     forbidden = ops.staged_secret_suppressions(repo_path)
     if forbidden:
-        return _record_git_ops_refusal(wu_file, f"[BLOCKED] {SECRET_FIX_FORBIDDEN_TAG} {', '.join(forbidden)}")
+        return _record_git_ops_refusal(wu_file, f"[BLOCKED] {SCAN_FIX_FORBIDDEN_TAG} {', '.join(forbidden)}")
     return None
 
 
@@ -8168,7 +8168,7 @@ def _fold_secret_fix_into_history(
     messages = _unit_comment_messages(wu_file)
     if not _history_fold_pending(messages):
         return None
-    attempt = _secret_fail_attempts(messages)
+    attempt = _fix_attempts_spent(messages)
     try:
         document = _read_findings_document(unit_id, attempt)
         if not document["history_rewrite_required"]:
@@ -8192,8 +8192,8 @@ def _fold_secret_fix_into_history(
             repo_path, branch, _oldest_flagged_commit(flagged, unpushed), boundary[0]
         )
     except SecretHistoryRewriteError as exc:
-        return _record_git_ops_refusal(wu_file, f"{SECRET_HISTORY_REWRITE_FAILED_TAG} {exc}", level=logging.ERROR)
-    message = f"{SECRET_HISTORY_REWRITTEN_TAG} {rewritten} commit(s) from {boundary[0][:7]}"
+        return _record_git_ops_refusal(wu_file, f"{SCAN_HISTORY_REWRITE_FAILED_TAG} {exc}", level=logging.ERROR)
+    message = f"{SCAN_HISTORY_REWRITTEN_TAG} {rewritten} commit(s) from {boundary[0][:7]}"
     logger.info("%s", message)
     BacklogManager()._append_agent_comment(wu_file, "git_ops", message)
     ops.scan_before_push(canonical_repo, repo_path, branch)

@@ -651,7 +651,7 @@ loop (exit `2`) with its own tag, exit code and budget.
 3. **The executor removes the secret** from the working tree and stages the fix by Manifest. The four review
    judges then re-review the change and the security reviewer runs a second security review (the one exception
    to "once per work unit"), and `git-ops` runs again.
-4. **The budget is three attempts** (`SECRET_FIX_MAX_ATTEMPTS`, a budget of its own, not the shared
+4. **The budget is three attempts** (`SCAN_FIX_MAX_ATTEMPTS`, a budget of its own, not the shared
    `MAX_RETRY_ATTEMPTS`). The fourth finding for the same unit appends `[BLOCKED] [SECRET_SCAN_BLOCKED] [RETRY_BUDGET_EXHAUSTED] ...` and
    exits `1`, and the unit is blocked for a human. `git-ops-finalize` keeps exit `1` for every finding: it has no
    unit to send a finding back to.

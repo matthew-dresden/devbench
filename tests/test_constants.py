@@ -1107,11 +1107,11 @@ class TestSecretFixLoopConstants:
 
     @pytest.mark.unit
     def test_the_fix_loop_has_its_own_budget_of_three_attempts(self) -> None:
-        from devbench.constants import DEFAULT_MAX_RETRY_ATTEMPTS, SECRET_FIX_MAX_ATTEMPTS
+        from devbench.constants import DEFAULT_MAX_RETRY_ATTEMPTS, SCAN_FIX_MAX_ATTEMPTS
 
-        assert isinstance(SECRET_FIX_MAX_ATTEMPTS, int)
-        assert SECRET_FIX_MAX_ATTEMPTS == 3
-        assert SECRET_FIX_MAX_ATTEMPTS != DEFAULT_MAX_RETRY_ATTEMPTS
+        assert isinstance(SCAN_FIX_MAX_ATTEMPTS, int)
+        assert SCAN_FIX_MAX_ATTEMPTS == 3
+        assert SCAN_FIX_MAX_ATTEMPTS != DEFAULT_MAX_RETRY_ATTEMPTS
 
     @pytest.mark.unit
     def test_the_retry_exit_code_is_four_and_free_of_the_other_git_ops_codes(self) -> None:
@@ -1122,9 +1122,9 @@ class TestSecretFixLoopConstants:
 
     @pytest.mark.unit
     def test_findings_files_live_in_the_workspace_devbench_directory(self) -> None:
-        from devbench.constants import SECRET_FINDINGS_DIR_NAME
+        from devbench.constants import SCAN_FINDINGS_DIR_NAME
 
-        assert SECRET_FINDINGS_DIR_NAME == ".devbench/secret-findings"
+        assert SCAN_FINDINGS_DIR_NAME == ".devbench/secret-findings"
 
     @pytest.mark.unit
     def test_the_inline_suppression_marker_is_the_one_gitleaks_reads(self) -> None:
@@ -1143,13 +1143,13 @@ class TestSecretFixLoopConstants:
     @pytest.mark.parametrize(
         ("name", "value"),
         [
-            ("SECRET_SCAN_FAIL_TAG", "[SECRET_SCAN_FAIL]"),
-            ("SECRET_SCAN_BLOCKED_TAG", "[SECRET_SCAN_BLOCKED]"),
+            ("SCAN_FAIL_TAG", "[SECRET_SCAN_FAIL]"),
+            ("SCAN_BLOCKED_TAG", "[SECRET_SCAN_BLOCKED]"),
             ("SECRET_FALSE_POSITIVE_SUSPECTED_TAG", "[SECRET_FALSE_POSITIVE_SUSPECTED]"),
-            ("SECRET_FALSE_POSITIVE_TAG", "[SECRET_FALSE_POSITIVE]"),
-            ("SECRET_FIX_FORBIDDEN_TAG", "[SECRET_FIX_FORBIDDEN]"),
-            ("SECRET_HISTORY_REWRITTEN_TAG", "[SECRET_HISTORY_REWRITTEN]"),
-            ("SECRET_HISTORY_REWRITE_FAILED_TAG", "[SECRET_HISTORY_REWRITE_FAILED]"),
+            ("SCAN_FALSE_POSITIVE_TAG", "[SECRET_FALSE_POSITIVE]"),
+            ("SCAN_FIX_FORBIDDEN_TAG", "[SECRET_FIX_FORBIDDEN]"),
+            ("SCAN_HISTORY_REWRITTEN_TAG", "[SECRET_HISTORY_REWRITTEN]"),
+            ("SCAN_HISTORY_REWRITE_FAILED_TAG", "[SECRET_HISTORY_REWRITE_FAILED]"),
         ],
     )
     def test_audit_tag_spelling(self, name: str, value: str) -> None:
@@ -1164,7 +1164,7 @@ class TestSecretFixLoopConstants:
         assert SECRET_FINDING_RESOLVED_BY_TAGS == ("[BRANCH_PUSHED]", "[PR_MERGED]", "[COMMIT_DEFERRED]")
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("name", ["SECRET_FIX_MAX_ATTEMPTS", "SECRET_FINDINGS_DIR_NAME"])
+    @pytest.mark.parametrize("name", ["SCAN_FIX_MAX_ATTEMPTS", "SCAN_FINDINGS_DIR_NAME"])
     def test_each_loop_setting_is_defined_exactly_once(self, name: str) -> None:
         """Nothing else hard-codes the budget or the directory: one assignment, in this module."""
         import ast
@@ -2091,7 +2091,7 @@ CHECKPOINT_MIRROR_NAMES_AND_VALUES = [
     ("CHECKPOINT_MIRRORED_TAG", "[CHECKPOINT_MIRRORED]"),
     ("CHECKPOINT_MIRROR_FAILED_TAG", "[CHECKPOINT_MIRROR_FAILED]"),
     ("CHECKPOINT_MIRROR_REFUSED_TAG", "[CHECKPOINT_MIRROR_REFUSED]"),
-    ("SECRET_SCAN_PENDING_TAG", "[SECRET_SCAN_PENDING]"),
+    ("SCAN_PENDING_TAG", "[SECRET_SCAN_PENDING]"),
     ("CHECKPOINT_FINDINGS_SOURCE", "checkpoint"),
     ("DURABILITY_EVENT_CHECKPOINT_MIRROR_FAILED", "checkpoint-mirror-failed"),
     ("DURABILITY_EVENT_CHECKPOINT_MIRROR_REFUSED", "checkpoint-mirror-refused"),
@@ -2144,7 +2144,7 @@ class TestCheckpointMirrorConstants:
             "CHECKPOINT_MIRRORED_TAG",
             "CHECKPOINT_MIRROR_FAILED_TAG",
             "CHECKPOINT_MIRROR_REFUSED_TAG",
-            "SECRET_SCAN_PENDING_TAG",
+            "SCAN_PENDING_TAG",
         ],
     )
     def test_each_log_tag_is_wrapped_in_square_brackets(self, name: str) -> None:

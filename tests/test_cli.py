@@ -27053,11 +27053,11 @@ class TestMainReportsBrokerFailures:
 class TestScannerPreflightErrorsHelper:
     def test_returns_the_scanner_messages_when_pushes_exist(self) -> None:
         with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]):
-            assert cli._secret_scan_preflight_errors(local_only=False) == [SCANNER_MESSAGE]
+            assert cli._scanner_preflight_errors(local_only=False) == [SCANNER_MESSAGE]
 
     def test_returns_nothing_and_checks_nothing_under_local_only(self) -> None:
         with patch("devbench.cli.secret_scan.preflight_errors", return_value=[SCANNER_MESSAGE]) as preflight:
-            assert cli._secret_scan_preflight_errors(local_only=True) == []
+            assert cli._scanner_preflight_errors(local_only=True) == []
 
         preflight.assert_not_called()
 
@@ -27344,7 +27344,7 @@ class TestStartTokenPreflightNeutraliser:
 
         with (
             patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig(), "acme/b": RepoConfig()}),
-            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
             patch("devbench.cli._gh_api_repo_value", side_effect=AssertionError("gh api read by the start preflight")),
         ):
             errors = cli._start_preflight_errors(local_only=False)
@@ -27395,13 +27395,13 @@ class TestGitOpsSecretScanOutcomes:
 
     @staticmethod
     def _findings(source: str, count: int = 1) -> Any:
-        from devbench.secret_scan import Finding, SecretFindings
+        from devbench.secret_scan import Finding
 
         findings = [
             Finding(f"rule-{i}" if count > 1 else "github-pat", "src/a.py", i + 2, "1234567" + "8" * 33, source)
             for i in range(count)
         ]
-        return SecretFindings(findings, source)
+        return secret_scan.SecretFindings(findings, source)
 
     def _run(self, tmp_path: Path, mock_ops: MagicMock) -> tuple[int, Path]:
         wu = _seed_wu_file(tmp_path)
@@ -27487,9 +27487,9 @@ class TestReportSecretScanOutcome:
     def test_a_finding_without_a_file_or_commit_lists_only_the_rule_and_line(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from devbench.secret_scan import Finding, SecretFindings
+        from devbench.secret_scan import Finding
 
-        exc = SecretFindings([Finding("github-pat", None, 7, None, "pr-text")], "pr-text")
+        exc = secret_scan.SecretFindings([Finding("github-pat", None, 7, None, "pr-text")], "pr-text")
 
         cli._report_secret_scan_outcome(exc, None)
 
@@ -28432,10 +28432,10 @@ def _fix_loop_findings(
     source: str = "staged", *, commit: str | None = None, count: int = 1, rule: str = "github-pat"
 ) -> Any:
     """A ``SecretFindings`` carrying ``count`` findings in ``src/a.py`` (and ``commit`` when given)."""
-    from devbench.secret_scan import Finding, SecretFindings
+    from devbench.secret_scan import Finding
 
     findings = [Finding(rule if count == 1 else f"rule-{i}", "src/a.py", i + 2, commit, source) for i in range(count)]
-    return SecretFindings(findings, source)
+    return secret_scan.SecretFindings(findings, source)
 
 
 def _add_audit_comments(wu: Path, *messages: str, agent: str = "git_ops") -> None:
@@ -28623,8 +28623,8 @@ class TestSecretFindingStateFromComments:
             encoding="utf-8",
         )
 
-        assert cli._secret_fail_attempts(cli._unit_comment_messages(wu)) == 1
-        assert cli._secret_fail_attempts([]) == 0
+        assert cli._fix_attempts_spent(cli._unit_comment_messages(wu)) == 1
+        assert cli._fix_attempts_spent([]) == 0
 
 
 @pytest.mark.unit
@@ -28740,7 +28740,7 @@ class TestHandleSecretFindings:
         wu = _seed_wu_file(tmp_path)
         _add_audit_comments(wu, _fail_comment(1))
 
-        with patch("devbench.cli.SECRET_FIX_MAX_ATTEMPTS", 1):
+        with patch("devbench.cli.SCAN_FIX_MAX_ATTEMPTS", 1):
             rc, _, _ = self._run(tmp_path, wu, _fix_loop_findings(), capsys=capsys, caplog=caplog)
 
         assert rc == 1
@@ -30388,7 +30388,7 @@ class TestAgentSandboxPreflightNeutraliser:
         with (
             self._real_work_raises(),
             patch.object(cli.RUNTIME_CONFIG, "repos", {"acme/a": RepoConfig()}),
-            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
         ):
             errors = cli._start_preflight_errors(local_only=False)
 
@@ -30403,7 +30403,7 @@ class TestAgentSandboxPreflightNeutraliser:
         with (
             self._real_work_raises(),
             patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
-            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
         ):
             rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
 
@@ -32186,7 +32186,7 @@ class TestDockerProxyAndSocketProofNeutralisers:
             patch("devbench.sandbox_canary.prove_hidden", side_effect=AssertionError("the canary ran")),
             patch.object(cli.RUNTIME_CONFIG.git_ops, "local_only", True),
             patch.object(cli.platform, "system", return_value="Linux"),
-            patch("devbench.cli._secret_scan_preflight_errors", return_value=[]),
+            patch("devbench.cli._scanner_preflight_errors", return_value=[]),
         ):
             rc = TestCmdStartHostsTheBroker._start(tmp_path, TestCmdStartHostsTheBroker._sdk(mock_query))
 
@@ -32436,7 +32436,7 @@ class TestARefusedCheckpointMirror:
             ]
             assert document["unit_id"] == unit_id
             assert document["attempt"] == 1
-            assert document["max_attempts"] == cli.SECRET_FIX_MAX_ATTEMPTS
+            assert document["max_attempts"] == cli.SCAN_FIX_MAX_ATTEMPTS
             assert document["source"] == "checkpoint"
             assert document["history_rewrite_required"] is False
             assert document["findings"] == [
